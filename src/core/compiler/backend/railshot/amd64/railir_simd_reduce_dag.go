@@ -85,8 +85,9 @@ type simdReduceDAGPlan struct {
 	preIncCond  bool // single-block loop testing pre-increment Phi (i_old < lim)
 	idxPhiID    uint16
 	ptrBPhiID   uint16 // optional 2nd stepping (+1/+2/+4) pointer Phi
-	step        int64  // +1, +2, or +4
-	ptrBStep    int64  // +1, +2, or +4 when ptrBPhiID != railIRNoVal
+	step        int64  // +1, +2, +4 (or preUnroll * unitStep)
+	ptrBStep    int64  // +1, +2, +4 (or preUnroll * ptrBUnitStep) when ptrBPhiID != railIRNoVal
+	preUnroll   int64  // 1, 2, or 4 (when source Wasm loop was pre-unrolled)
 	cmpOp       irOp   // irI32LtU, irI32LtS, irI32Ne
 	limNode     uint16
 	nAcc        int
@@ -464,7 +465,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 				step = int64(int32(f.nodes[bn.arg0].imm64))
 			}
 		}
-		if step == 1 || step == 2 || step == 4 {
+		if step == 1 || step == 2 || step == 4 || step == 8 || step == 16 {
 			if nStep >= 2 {
 				return plan, false
 			}
@@ -752,6 +753,111 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		return false
 	}
 
+	preUnroll := int64(1)
+	matchLinearIdx := func(nid uint16) (bool, int64) {
+		if nid == idxPhi.id {
+			return true, 0
+		}
+		if nid == railIRNoVal || int(nid) >= len(f.nodes) {
+			return false, 0
+		}
+		nd := &f.nodes[nid]
+		if nd.dead {
+			return false, 0
+		}
+		if nd.op == irI32Add {
+			if nd.arg0 == idxPhi.id && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+				return true, int64(int32(f.nodes[nd.arg1].imm64))
+			}
+			if nd.arg1 == idxPhi.id && nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irConstI32 {
+				return true, int64(int32(f.nodes[nd.arg0].imm64))
+			}
+		} else if nd.op == irI32Sub {
+			if nd.arg0 == idxPhi.id && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+				return true, -int64(int32(f.nodes[nd.arg1].imm64))
+			}
+		}
+		return false, 0
+	}
+	var matchShiftedDAG func(a, b uint16, pu, uStep, pbUStep, lane int64, depth int) bool
+	matchShiftedDAG = func(a, b uint16, pu, uStep, pbUStep, lane int64, depth int) bool {
+		if depth > 24 || a == railIRNoVal || b == railIRNoVal || int(a) >= len(f.nodes) || int(b) >= len(f.nodes) {
+			return false
+		}
+		if okA, offA := matchLinearIdx(a); okA {
+			if okB, offB := matchLinearIdx(b); okB {
+				return offB-offA == lane*uStep
+			}
+			return false
+		}
+		if a == b {
+			na := &f.nodes[a]
+			return !na.dead && (na.op.isConst() || isSIMDLoopInv(f, a, hdrID, backPred, inLoop))
+		}
+		na, nb := &f.nodes[a], &f.nodes[b]
+		if na.dead || nb.dead || na.op != nb.op || na.typ != nb.typ {
+			return false
+		}
+		if na.op.isConst() {
+			return na.imm64 == nb.imm64
+		}
+		if na.op == irLoad {
+			if na.sub != nb.sub {
+				return false
+			}
+			eb, okE := rDagLoadElemBytes(na.sub &^ irMemFlagMask)
+			if !okE {
+				return false
+			}
+			var rIVs [6]simdMapIV
+			nRIVs := 0
+			if eb >= uStep {
+				rIVs[nRIVs] = simdMapIV{phiID: idxPhi.id, step: idxPhi.step}
+				nRIVs++
+			}
+			if ptrBPhiID != railIRNoVal && eb >= pbUStep {
+				rIVs[nRIVs] = simdMapIV{phiID: ptrBPhiID, step: ptrBStep}
+				nRIVs++
+			}
+			if nRIVs == 0 {
+				return false
+			}
+			ivA, bnA, acA, moA, okA := matchSIMDMapMemAddr(f, na, &rIVs, nRIVs, inLoop, eb, pu)
+			ivB, bnB, acB, moB, okB := matchSIMDMapMemAddr(f, nb, &rIVs, nRIVs, inLoop, eb, pu)
+			if !okA || !okB || ivA != ivB || bnA != bnB {
+				return false
+			}
+			return int64(int32((acB+moB)-(acA+moA))) == lane*eb
+		}
+		if na.sub != nb.sub || na.imm64 != nb.imm64 {
+			return false
+		}
+		switch na.op {
+		case irI32Add, irI32Mul, irI32And, irI32Or, irI32Xor, irI32Eq, irI32Ne:
+			if matchShiftedDAG(na.arg0, nb.arg0, pu, uStep, pbUStep, lane, depth+1) &&
+				matchShiftedDAG(na.arg1, nb.arg1, pu, uStep, pbUStep, lane, depth+1) {
+				return true
+			}
+			return matchShiftedDAG(na.arg0, nb.arg1, pu, uStep, pbUStep, lane, depth+1) &&
+				matchShiftedDAG(na.arg1, nb.arg0, pu, uStep, pbUStep, lane, depth+1)
+		}
+		if (na.arg0 == railIRNoVal) != (nb.arg0 == railIRNoVal) ||
+			(na.arg1 == railIRNoVal) != (nb.arg1 == railIRNoVal) ||
+			(na.arg2 == railIRNoVal) != (nb.arg2 == railIRNoVal) {
+			return false
+		}
+		if na.arg0 != railIRNoVal && !matchShiftedDAG(na.arg0, nb.arg0, pu, uStep, pbUStep, lane, depth+1) {
+			return false
+		}
+		if na.arg1 != railIRNoVal && !matchShiftedDAG(na.arg1, nb.arg1, pu, uStep, pbUStep, lane, depth+1) {
+			return false
+		}
+		if na.arg2 != railIRNoVal && !matchShiftedDAG(na.arg2, nb.arg2, pu, uStep, pbUStep, lane, depth+1) {
+			return false
+		}
+		return true
+	}
+
 	for i := 0; i < nAcc; i++ {
 		ap := accPhis[i]
 		bn := &f.nodes[ap.backID]
@@ -760,13 +866,99 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		spec.condRoot = railIRNoVal
 		if aop, ok := matchAssocOp(bn.op); ok {
 			if bn.arg0 == ap.id {
+				if preUnroll > 1 {
+					return plan, false
+				}
 				spec.op = aop
 				spec.exprRoot = bn.arg1
 			} else if bn.arg1 == ap.id {
+				if preUnroll > 1 {
+					return plan, false
+				}
 				spec.op = aop
 				spec.exprRoot = bn.arg0
 			} else {
-				return plan, false
+				// Match 2x or 4x pre-unrolled associative reduction chain:
+				// acc_next = op(...op(acc, e0)..., e_{k-1}) with structurally identical shifted lanes.
+				var terms [4]uint16
+				nTerms := 0
+				accHits := 0
+				flatOK := true
+				var flatten func(nid uint16, depth int)
+				flatten = func(nid uint16, depth int) {
+					if !flatOK || depth > 8 || nid == railIRNoVal || int(nid) >= len(f.nodes) {
+						flatOK = false
+						return
+					}
+					if nid == ap.id {
+						accHits++
+						return
+					}
+					nd := &f.nodes[nid]
+					if !nd.dead && inLoop(nd.block) && nd.op == bn.op {
+						flatten(nd.arg0, depth+1)
+						flatten(nd.arg1, depth+1)
+						return
+					}
+					if nTerms >= len(terms) {
+						flatOK = false
+						return
+					}
+					terms[nTerms] = nid
+					nTerms++
+				}
+				flatten(ap.backID, 0)
+				pu := int64(nTerms)
+				if !flatOK || accHits != 1 || (pu != 2 && pu != 4) || (i > 0 && pu != preUnroll) || nTrapGuards > 0 {
+					return plan, false
+				}
+				if idxPhi.step%pu != 0 {
+					return plan, false
+				}
+				uStep := idxPhi.step / pu
+				if uStep != 1 && uStep != 2 && uStep != 4 {
+					return plan, false
+				}
+				pbUStep := int64(0)
+				if ptrBPhiID != railIRNoVal {
+					if ptrBStep%pu != 0 {
+						return plan, false
+					}
+					pbUStep = ptrBStep / pu
+					if pbUStep != 1 && pbUStep != 2 && pbUStep != 4 {
+						return plan, false
+					}
+				}
+				baseIdx := -1
+				for cand := 0; cand < nTerms; cand++ {
+					var used [4]bool
+					used[cand] = true
+					allMatched := true
+					for lane := int64(1); lane < pu; lane++ {
+						found := false
+						for j := 0; j < nTerms; j++ {
+							if !used[j] && matchShiftedDAG(terms[cand], terms[j], pu, uStep, pbUStep, lane, 0) {
+								used[j] = true
+								found = true
+								break
+							}
+						}
+						if !found {
+							allMatched = false
+							break
+						}
+					}
+					if allMatched {
+						baseIdx = cand
+						break
+					}
+				}
+				if baseIdx < 0 {
+					return plan, false
+				}
+				preUnroll = pu
+				spec.op = aop
+				spec.exprRoot = terms[baseIdx]
 			}
 		} else if bn.op == irSelect {
 			// Check min/max reduction first: select(expr, acc, cmp(expr, acc)) or select(acc, expr, cmp(acc, expr)).
@@ -854,6 +1046,18 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		plan.accs[i] = spec
 	}
 
+	unitStep := idxPhi.step / preUnroll
+	if idxPhi.step%preUnroll != 0 || (unitStep != 1 && unitStep != 2 && unitStep != 4) {
+		return plan, false
+	}
+	ptrBUnitStep := int64(0)
+	if ptrBPhiID != railIRNoVal {
+		ptrBUnitStep = ptrBStep / preUnroll
+		if ptrBStep%preUnroll != 0 || (ptrBUnitStep != 1 && ptrBUnitStep != 2 && ptrBUnitStep != 4) {
+			return plan, false
+		}
+	}
+
 	// Quick DAG validation so isSIMDReduceDAGLoop never blocks unrolling on an
 	// un-vectorizable body (e.g. non-linear load, index use, unsupported op, or
 	// cross-accumulator dependency).
@@ -899,18 +1103,18 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 			}
 			var rIVs [6]simdMapIV
 			nRIVs := 0
-			if eb >= idxPhi.step {
+			if eb >= unitStep {
 				rIVs[nRIVs] = simdMapIV{phiID: idxPhi.id, step: idxPhi.step}
 				nRIVs++
 			}
-			if ptrBPhiID != railIRNoVal && eb >= ptrBStep {
+			if ptrBPhiID != railIRNoVal && eb >= ptrBUnitStep {
 				rIVs[nRIVs] = simdMapIV{phiID: ptrBPhiID, step: ptrBStep}
 				nRIVs++
 			}
 			if nRIVs == 0 {
 				return false
 			}
-			if _, _, _, _, okL := matchSIMDMapMemAddr(f, nd, &rIVs, nRIVs, inLoop, eb, 1); !okL {
+			if _, _, _, _, okL := matchSIMDMapMemAddr(f, nd, &rIVs, nRIVs, inLoop, eb, preUnroll); !okL {
 				return false
 			}
 			if nSeen >= len(seen) {
@@ -1006,12 +1210,13 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 	plan.ptrBPhiID = ptrBPhiID
 	plan.step = idxPhi.step
 	plan.ptrBStep = ptrBStep
+	plan.preUnroll = preUnroll
 	plan.cmpOp = normCmp
 	plan.limNode = limNode
 	plan.nAcc = nAcc
 	plan.nTrapGuards = nTrapGuards
 	plan.trapGuards = trapGuards
-	if isSIMDConstTripsTooSmall(f, idxPhi.id, backPred, idxPhi.step, normCmp, limNode, twoBlock, 8) {
+	if isSIMDConstTripsTooSmall(f, idxPhi.id, backPred, unitStep, normCmp, limNode, twoBlock, 8) {
 		return plan, false
 	}
 	return plan, true
@@ -1232,20 +1437,26 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				dagOK = false
 				return -1
 			}
+			preUnroll := plan.preUnroll
+			if preUnroll == 0 {
+				preUnroll = 1
+			}
+			uStep := plan.step / preUnroll
+			pbUStep := plan.ptrBStep / preUnroll
 			var rIVs [6]simdMapIV
 			var rUseB [6]bool
 			nRIVs := 0
-			if eb >= plan.step {
+			if eb >= uStep {
 				rIVs[nRIVs] = simdMapIV{phiID: plan.idxPhiID, step: plan.step}
 				rUseB[nRIVs] = false
 				nRIVs++
 			}
-			if plan.ptrBPhiID != railIRNoVal && eb >= plan.ptrBStep {
+			if plan.ptrBPhiID != railIRNoVal && eb >= pbUStep {
 				rIVs[nRIVs] = simdMapIV{phiID: plan.ptrBPhiID, step: plan.ptrBStep}
 				rUseB[nRIVs] = true
 				nRIVs++
 			}
-			ivk, bn, addC, lmo, okL := matchSIMDMapMemAddr(e.ir, nd, &rIVs, nRIVs, inLoop, eb, 1)
+			ivk, bn, addC, lmo, okL := matchSIMDMapMemAddr(e.ir, nd, &rIVs, nRIVs, inLoop, eb, preUnroll)
 			if !okL {
 				dagOK = false
 				return -1
@@ -1973,16 +2184,22 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			exitBlk, canSkipTail = eb, true
 		}
 	}
+	preUnroll := plan.preUnroll
+	if preUnroll == 0 {
+		preUnroll = 1
+	}
+	unitStep := plan.step / preUnroll
+	ptrBUnitStep := plan.ptrBStep / preUnroll
 	if !plan.twoBlock && !plan.preIncCond && !canSkipTail {
-		a.AluRI(5, RAX, 1, false)
+		a.AluRI(5, RAX, int32(plan.step), false)
 		addBail(a.JccPlaceholder(condB))
 	}
 
-	// Step 2: Convert EAX (remaining_units - 1) to kIters (multiple of 8, >= 8).
+	// Step 2: Convert EAX (remaining_units - step) to kIters (multiple of 8, >= 8).
 	stepShift := byte(0)
-	if plan.step == 2 {
+	if unitStep == 2 {
 		stepShift = 1
-	} else if plan.step == 4 {
+	} else if unitStep == 4 {
 		stepShift = 2
 	}
 	minUnits := int32(8 << stepShift)
@@ -1992,15 +2209,15 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	if stepShift > 0 {
 		a.ShiftImm(5, RAX, stepShift, false)
 	}
-	// Check that kIters * maxElemBytes (and kIters * ptrBStep) fits in uint32.
+	// Check that kIters * maxElemBytes (and kIters * ptrBUnitStep) fits in uint32.
 	maxMul := int64(1)
 	for s := 0; s < nSrcs; s++ {
 		if srcs[s].elemBytes > maxMul {
 			maxMul = srcs[s].elemBytes
 		}
 	}
-	if plan.ptrBPhiID != railIRNoVal && plan.ptrBStep > maxMul {
-		maxMul = plan.ptrBStep
+	if plan.ptrBPhiID != railIRNoVal && ptrBUnitStep > maxMul {
+		maxMul = ptrBUnitStep
 	}
 	if maxMul == 4 {
 		a.TestImm(RAX, 0xC000_0000, false)
@@ -2044,10 +2261,10 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			continue
 		}
 		pr := srcs[s].ptrReg
-		ivStep := plan.step
+		ivStep := unitStep
 		if srcs[s].usePtrB {
 			a.MovRegReg32(pr, ptrBReg)
-			ivStep = plan.ptrBStep
+			ivStep = ptrBUnitStep
 		} else {
 			a.MovRegReg32(pr, idxReg)
 		}
@@ -2234,7 +2451,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		iv := nodeVReg[idxNodeIdx]
 		a.YPshufd(iv, iv, 0)
 		a.YInsertI128(iv, iv, iv, 1)
-		st32 := uint64(uint32(plan.step))
+		st32 := uint64(uint32(unitStep))
 		a.Push(RAX)
 		a.AluRI(5, RSP, 32, true)
 		for q := 0; q < 4; q++ {
@@ -2245,7 +2462,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		}
 		a.YMovdquLoadDisp(step8YMM, RSP, 0)
 		a.YPaddd(iv, iv, step8YMM)
-		a.MovImm32(RAX, int32(8*plan.step))
+		a.MovImm32(RAX, int32(8*unitStep))
 		a.StoreRsp64(0, RAX)
 		a.YBroadcastDLoadDisp(step8YMM, RSP, 0)
 		a.AluRI(0, RSP, 32, true)
@@ -2272,9 +2489,9 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 	if ptrBReg != regNone {
 		bShift := byte(0)
-		if plan.ptrBStep == 2 {
+		if ptrBUnitStep == 2 {
 			bShift = 1
-		} else if plan.ptrBStep == 4 {
+		} else if ptrBUnitStep == 4 {
 			bShift = 2
 		}
 		if bShift > 0 {
