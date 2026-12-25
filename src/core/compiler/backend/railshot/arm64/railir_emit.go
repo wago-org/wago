@@ -9630,6 +9630,26 @@ func tryCompileRailIR(
 		csFP = sc.calleeSavedFP
 		csABI = csGP != 0 || csFP != 0
 	}
+	{
+		unwrappedEqz := false
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			if b.term == irTermBranch && !b.termOvf && b.termCond != railIRNoVal {
+				for {
+					cn := &ir.nodes[b.termCond]
+					if cn.dead || cn.op != irI32Eqz || cn.arg0 == railIRNoVal || !ir.nodes[cn.arg0].op.isCompare() {
+						break
+					}
+					b.termCond = cn.arg0
+					b.succ0, b.succ1 = b.succ1, b.succ0
+					unwrappedEqz = true
+				}
+			}
+		}
+		if unwrappedEqz {
+			ir.runDCE()
+		}
+	}
 	ir.markPreRegAllocFusions()
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI, roModGlobals); err != nil {
 		return nil, nil, 0, err

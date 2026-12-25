@@ -3317,6 +3317,33 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 			}
 			// Distribute constant-operand binary ops over select(c0, c1, cond):
 			// e.g. select(-2, 0x7FFFFFFE, cond) >>> 31 -> cond (when bool) or eqz(cond).
+			// Fold sign-bit XOR compares: (x ^ C) < 0 -> x < 0 (C >= 0) or x >= 0 (C < 0),
+			// and (x ^ C) >= 0 -> x >= 0 (C >= 0) or x < 0 (C < 0). Common in IEEE-754
+			// sign-bit checks such as C99 fminf/fmaxf after constant reinterpret folding.
+			if (nd.op == irI32LtS || nd.op == irI32GeS) && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
+				f.nodes[nd.arg1].op == irConstI32 && f.nodes[nd.arg1].imm64 == 0 {
+				if xn := &f.nodes[nd.arg0]; !xn.dead && xn.op == irI32Xor && xn.arg0 != railIRNoVal && xn.arg1 != railIRNoVal {
+					var xID uint16 = railIRNoVal
+					var cVal int32
+					if f.nodes[xn.arg1].op == irConstI32 {
+						xID, cVal = xn.arg0, int32(f.nodes[xn.arg1].imm64)
+					} else if f.nodes[xn.arg0].op == irConstI32 {
+						xID, cVal = xn.arg1, int32(f.nodes[xn.arg0].imm64)
+					}
+					if xID != railIRNoVal {
+						nd.arg0 = xID
+						if cVal < 0 {
+							if nd.op == irI32LtS {
+								nd.op = irI32GeS
+							} else {
+								nd.op = irI32LtS
+							}
+						}
+						foldedBoolSel = true
+						continue
+					}
+				}
+			}
 			// Fold double-negation eqz(eqz(b)) -> b for 0/1 booleans.
 			if nd.op == irI32Eqz && nd.arg0 != railIRNoVal {
 				if inner := &f.nodes[nd.arg0]; !inner.dead && inner.op == irI32Eqz && inner.arg0 != railIRNoVal &&

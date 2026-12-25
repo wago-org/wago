@@ -2592,6 +2592,40 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irF32Min, irF32Max, irF64Min, irF64Max:
 		f64 := nd.op == irF64Min || nd.op == irF64Max
 		isMax := nd.op == irF32Max || nd.op == irF64Max
+		constFinNonZero := func(id uint16) bool {
+			cn := &e.ir.nodes[id]
+			if !f64 && cn.op == irConstF32 {
+				bits := uint32(cn.imm64)
+				exp := (bits >> 23) & 0xFF
+				return (bits&0x7FFFFFFF) != 0 && exp != 0xFF
+			}
+			if f64 && cn.op == irConstF64 {
+				bits := cn.imm64
+				exp := (bits >> 52) & 0x7FF
+				return (bits&0x7FFFFFFFFFFFFFFF) != 0 && exp != 0x7FF
+			}
+			return false
+		}
+		if e.f.cpuHas(shared.AMD64AVX) && (constFinNonZero(nd.arg0) || constFinNonZero(nd.arg1)) {
+			cArg, xArg := nd.arg0, nd.arg1
+			if !constFinNonZero(cArg) {
+				cArg, xArg = xArg, cArg
+			}
+			rX := e.loadFP(xArg, 0)
+			rC := e.loadFP(cArg, 1)
+			d := e.destFP(nd, 0)
+			a.VUcomis(rX, rX, f64)
+			if isMax {
+				a.VFMax(d, rC, rX, f64)
+			} else {
+				a.VFMin(d, rC, rX, f64)
+			}
+			jok := a.JccPlaceholder(condNP)
+			a.VFAdd(d, d, d, f64) // quieten sNaN -> qNaN (d holds rX when rX is NaN)
+			a.PatchRel32(jok, a.Len())
+			e.commitFP(nd, d)
+			break
+		}
 		r0 := e.loadFP(nd.arg0, 0)
 		r1 := e.loadFP(nd.arg1, 1)
 		d := e.destFP(nd, 0)
@@ -2811,19 +2845,27 @@ func (e *irEmitter) emitNode(nid uint16) {
 		case irF32Gt, irF64Gt:
 			emitCmp(nd.arg0, nd.arg1)
 			a.SetccAL(condA)
-			a.Movzx8(d, RAX, false)
+			if d != RAX {
+				a.MovRegReg32(d, RAX)
+			}
 		case irF32Ge, irF64Ge:
 			emitCmp(nd.arg0, nd.arg1)
 			a.SetccAL(condAE)
-			a.Movzx8(d, RAX, false)
+			if d != RAX {
+				a.MovRegReg32(d, RAX)
+			}
 		case irF32Lt, irF64Lt:
 			emitCmp(nd.arg1, nd.arg0)
 			a.SetccAL(condA)
-			a.Movzx8(d, RAX, false)
+			if d != RAX {
+				a.MovRegReg32(d, RAX)
+			}
 		case irF32Le, irF64Le:
 			emitCmp(nd.arg1, nd.arg0)
 			a.SetccAL(condAE)
-			a.Movzx8(d, RAX, false)
+			if d != RAX {
+				a.MovRegReg32(d, RAX)
+			}
 		}
 		e.commitGP(nd, d)
 
@@ -5723,6 +5765,26 @@ func tryCompileRailIR(
 	if guardVecCalleeSaveR15 {
 		csGP = csGP.add(R15)
 		csABI = true
+	}
+	{
+		unwrappedEqz := false
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			if b.term == irTermBranch && !b.termOvf && b.termCond != railIRNoVal {
+				for {
+					cn := &ir.nodes[b.termCond]
+					if cn.dead || cn.op != irI32Eqz || cn.arg0 == railIRNoVal || !ir.nodes[cn.arg0].op.isCompare() {
+						break
+					}
+					b.termCond = cn.arg0
+					b.succ0, b.succ1 = b.succ1, b.succ0
+					unwrappedEqz = true
+				}
+			}
+		}
+		if unwrappedEqz {
+			ir.runDCE()
+		}
 	}
 	ir.markPreRegAllocFusions()
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI, features.Has(shared.AMD64SSE41), features.Has(shared.AMD64BMI2)); err != nil {

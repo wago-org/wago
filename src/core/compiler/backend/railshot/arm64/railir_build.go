@@ -3880,6 +3880,28 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 			b.pushVal(id)
 			return nil
 		}
+		if an := &b.fn.nodes[a]; an.op.isConst() {
+			var cop irOp
+			var cbits uint64
+			switch {
+			case uop == irI32ReinterpretF32 && an.op == irConstF32:
+				cop, cbits = irConstI32, uint64(uint32(an.imm64))
+			case uop == irI64ReinterpretF64 && an.op == irConstF64:
+				cop, cbits = irConstI64, an.imm64
+			case uop == irF32ReinterpretI32 && an.op == irConstI32:
+				cop, cbits = irConstF32, uint64(uint32(an.imm64))
+			case uop == irF64ReinterpretI64 && an.op == irConstI64:
+				cop, cbits = irConstF64, an.imm64
+			}
+			if cop != 0 {
+				id, err := b.addConst(cop, utyp, cbits)
+				if err != nil {
+					return err
+				}
+				b.pushVal(id)
+				return nil
+			}
+		}
 		var id uint16
 		if uop.isPure() {
 			id, err = b.addGVNNode(irNode{op: uop, typ: utyp, arg0: a}, false)
