@@ -9140,7 +9140,7 @@ func tryCompileRailIR(
 			((len(body) >= 512 && nLocals >= 14) ||
 				(len(body) >= 240 && hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 5) ||
 				(hints.flags.has(hintHasInlineLoopCall) &&
-					((nLocals >= 10 && len(body) <= 1536) ||
+					(len(body) <= 2048 ||
 						(hints.flags.has(hintHasCall) && !hints.flags.has(hintHasFloatConst) && nLocals >= 14 && len(body) <= 4096) ||
 						(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 32 && len(body) <= 8192))) ||
 				(hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 10 && len(body) <= 4096)))
