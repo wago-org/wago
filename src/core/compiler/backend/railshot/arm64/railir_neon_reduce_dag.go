@@ -787,11 +787,163 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		}
 		a.LsrImm(a64.X17, a64.X17, 2, true) // 32-bit LSR by 2
 	}
-	// Require count >= 5 (1x) or >= 9 (2x) so at least 1 NEON vector iter runs and >= 1 scalar tail iter
-	// handles exact exit registers, phis, and edge moves without needing a custom exit jump.
+	// Check if a 1-block bottom-tested loop can skip the scalar tail completely
+	// when idxReg reaches lim (zero remaining iterations), jumping straight to exitBlk.
+	var exitBlk uint16 = railIRNoBlock
+	canSkipTail := false
+	if !plan.twoBlock {
+		hb := &f.blocks[bid]
+		eb := hb.succ1
+		if eb == bid {
+			eb = hb.succ0
+		}
+		if eb != railIRNoBlock && eb != bid {
+			exitPhisOK := true
+			for _, epnid := range f.blocks[eb].phis {
+				epnd := &f.nodes[epnid]
+				if epnd.dead || epnd.op != irPhi {
+					continue
+				}
+				if epnd.physReg == regNone || epnd.homeSlot != railIRNoSlot {
+					exitPhisOK = false
+					break
+				}
+				epd := &f.phis[epnd.arg0]
+				for k := uint16(0); k < epd.inCount; k++ {
+					inp := f.phiInputs[epd.inStart+uint32(k)]
+					if inp.pred == bid {
+						if inp.val == railIRNoVal || int(inp.val) >= len(f.nodes) {
+							exitPhisOK = false
+							break
+						}
+						vn := &f.nodes[inp.val]
+						if vn.physReg != epnd.physReg || vn.homeSlot != railIRNoSlot {
+							exitPhisOK = false
+							break
+						}
+					}
+				}
+				if !exitPhisOK {
+					break
+				}
+			}
+			okAll := exitPhisOK && f.nodes[plan.idxPhiID].homeSlot == railIRNoSlot
+			allowedNext := make([]uint16, 0, 5)
+			checkPhiCoalesced := func(phiID uint16) bool {
+				pnd := &f.nodes[phiID]
+				if pnd.op != irPhi || pnd.physReg == regNone || pnd.homeSlot != railIRNoSlot {
+					return false
+				}
+				pd := &f.phis[pnd.arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					inp := f.phiInputs[pd.inStart+uint32(k)]
+					if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < len(f.nodes) {
+						nn := &f.nodes[inp.val]
+						if nn.physReg == pnd.physReg && nn.homeSlot == railIRNoSlot {
+							allowedNext = append(allowedNext, inp.val)
+							return true
+						}
+					}
+				}
+				return false
+			}
+			if okAll {
+				_ = checkPhiCoalesced(plan.idxPhiID)
+				for i := 0; i < plan.nAcc; i++ {
+					if f.nodes[plan.accs[i].phiID].homeSlot != railIRNoSlot {
+						okAll = false
+						break
+					}
+					_ = checkPhiCoalesced(plan.accs[i].phiID)
+				}
+			}
+			isForbidden := func(v uint16) bool {
+				if v == railIRNoVal || int(v) >= len(f.nodes) {
+					return false
+				}
+				vn := &f.nodes[v]
+				if vn.dead || vn.op.isConst() || vn.block != bid {
+					return false
+				}
+				for _, okV := range allowedNext {
+					if v == okV {
+						return false
+					}
+				}
+				return true
+			}
+			if okAll {
+				for _, obid := range f.rpo {
+					if obid == bid {
+						continue
+					}
+					ob := &f.blocks[obid]
+					if isForbidden(ob.termCond) {
+						okAll = false
+						break
+					}
+					for _, pnid := range ob.phis {
+						if f.nodes[pnid].dead {
+							continue
+						}
+						pd := &f.phis[f.nodes[pnid].arg0]
+						for k := uint16(0); k < pd.inCount; k++ {
+							if isForbidden(f.phiInputs[pd.inStart+uint32(k)].val) {
+								okAll = false
+								break
+							}
+						}
+						if !okAll {
+							break
+						}
+					}
+					if !okAll {
+						break
+					}
+					for _, nid := range ob.nodes {
+						nd := &f.nodes[nid]
+						if nd.dead || nd.op.isConst() {
+							continue
+						}
+						args, nA, extra := f.nodeArgs(nd)
+						for i := 0; i < nA; i++ {
+							if isForbidden(args[i]) {
+								okAll = false
+								break
+							}
+						}
+						for _, av := range extra {
+							if isForbidden(av) {
+								okAll = false
+								break
+							}
+						}
+						if !okAll {
+							break
+						}
+					}
+					if !okAll {
+						break
+					}
+				}
+			}
+			if okAll {
+				exitBlk = eb
+				canSkipTail = true
+			}
+		}
+	}
+
+	// In 1-block bottom-tested mode without tail-skip, require count >= VL+1 so >= 1
+	// scalar tail iter handles exact exit registers, phis, and edge moves. In 2-block
+	// top-tested mode or with tail-skip, count >= VL (e.g. exact 8-element tiles)
+	// runs completely in NEON with zero scalar tail iterations!
 	minCount := uint32(5)
 	if unroll2x {
 		minCount = 9
+	}
+	if plan.twoBlock || canSkipTail {
+		minCount--
 	}
 	a.CmpImm32(a64.X17, minCount)
 	skipBranches = append(skipBranches, a.Bcond(a64.CondCC))
@@ -886,7 +1038,9 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	if plan.step == 4 {
 		a.LsrImm(cntGP, cntGP, 2, true)
 	}
-	a.SubImm32(cntGP, cntGP, 1)
+	if !plan.twoBlock && !canSkipTail {
+		a.SubImm32(cntGP, cntGP, 1)
+	}
 	if unroll2x {
 		a.LsrImm(cntGP, cntGP, 3, true)
 	} else {
@@ -1212,6 +1366,22 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 				a.Csel32(ar, a64.X16, ar, cc)
 			}
 		}
+	}
+
+	if canSkipTail {
+		if limIsConst {
+			a.MovImm32(a64.X16, int32(limNd.imm64))
+			a.CmpReg32(idxReg, a64.X16)
+		} else {
+			a.CmpReg32(idxReg, limReg)
+		}
+		bEq := a.Bcond(a64.CondEQ)
+		e.branchPatches = append(e.branchPatches, irBranchPatch{
+			at:      bEq,
+			target:  exitBlk,
+			isB19:   true,
+			stubIdx: -1,
+		})
 	}
 
 	scalarOff := a.Len()
