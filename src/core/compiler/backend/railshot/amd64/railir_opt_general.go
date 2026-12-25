@@ -3364,6 +3364,81 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 			if nd.dead || nd.typ != mtI32 {
 				continue
 			}
+			// Fold double-negation eqz(eqz(b)) -> b for 0/1 booleans.
+			if nd.op == irI32Eqz && nd.arg0 != railIRNoVal {
+				if inner := &f.nodes[nd.arg0]; !inner.dead && inner.op == irI32Eqz && inner.arg0 != railIRNoVal &&
+					ub[inner.arg0] >= 0 && ub[inner.arg0] <= 1 {
+					nd.op = irCopy
+					nd.arg0 = inner.arg0
+					ub[nid] = 1
+					nonNeg[nid] = 1
+					foldedBoolSel = true
+					continue
+				}
+			}
+			// Fold comparisons/bitwise ops between a 0/1 boolean (ub <= 1) and a constant:
+			// e.g. gt_s(b, 0) -> b, le_s(b, 0) -> eqz(b), ne(b, 0) -> b, eq(b, 0) -> eqz(b).
+			if nd.op != irSelect && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+				a0, a1 := nd.arg0, nd.arg1
+				var bID uint16 = railIRNoVal
+				var k uint32
+				var boolOnLeft bool
+				if !f.nodes[a0].op.isConst() && ub[a0] >= 0 && ub[a0] <= 1 && f.nodes[a1].op == irConstI32 {
+					bID, k, boolOnLeft = a0, uint32(f.nodes[a1].imm64), true
+				} else if !f.nodes[a1].op.isConst() && ub[a1] >= 0 && ub[a1] <= 1 && f.nodes[a0].op == irConstI32 {
+					bID, k, boolOnLeft = a1, uint32(f.nodes[a0].imm64), false
+				}
+				if bID != railIRNoVal {
+					var r0, r1 uint32
+					var ok0, ok1 bool
+					if boolOnLeft {
+						r0, ok0 = evalI32BinConst(nd.op, 0, k)
+						r1, ok1 = evalI32BinConst(nd.op, 1, k)
+					} else {
+						r0, ok0 = evalI32BinConst(nd.op, k, 0)
+						r1, ok1 = evalI32BinConst(nd.op, k, 1)
+					}
+					if ok0 && ok1 {
+						if r0 == r1 {
+							nd.op = irConstI32
+							nd.arg0 = railIRNoVal
+							nd.arg1 = railIRNoVal
+							nd.arg2 = railIRNoVal
+							nd.imm64 = uint64(r0)
+							if int32(r0) >= 0 {
+								ub[nid] = int64(int32(r0))
+								nonNeg[nid] = 1
+							}
+							foldedBoolSel = true
+							continue
+						} else if r0 == 0 && r1 == 1 {
+							nd.op = irCopy
+							nd.arg0 = bID
+							nd.arg1 = railIRNoVal
+							nd.arg2 = railIRNoVal
+							ub[nid] = 1
+							nonNeg[nid] = 1
+							foldedBoolSel = true
+							continue
+						} else if r0 == 1 && r1 == 0 {
+							if bn := &f.nodes[bID]; !bn.dead && bn.op == irI32Eqz && bn.arg0 != railIRNoVal &&
+								ub[bn.arg0] >= 0 && ub[bn.arg0] <= 1 {
+								nd.op = irCopy
+								nd.arg0 = bn.arg0
+							} else {
+								nd.op = irI32Eqz
+								nd.arg0 = bID
+							}
+							nd.arg1 = railIRNoVal
+							nd.arg2 = railIRNoVal
+							ub[nid] = 1
+							nonNeg[nid] = 1
+							foldedBoolSel = true
+							continue
+						}
+					}
+				}
+			}
 			if nd.op != irSelect && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
 				a0, a1 := nd.arg0, nd.arg1
 				var selID uint16 = railIRNoVal
