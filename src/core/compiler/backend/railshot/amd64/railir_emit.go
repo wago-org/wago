@@ -6636,6 +6636,14 @@ func tryCompileRailIR(
 		if ir.foldConstantBoolLoopPhis() || ir.foldUnrolledConstants() {
 			ir.foldUnrolledConstants()
 			ir.foldSelectBranches()
+			ir.computeRPO()
+			ir.rebuildPredsAndPrunePhis()
+			ir.mergeSinglePredBlocks()
+			if ir.foldConstantBoolLoopPhis() || ir.foldUnrolledConstants() {
+				ir.computeRPO()
+				ir.rebuildPredsAndPrunePhis()
+				ir.mergeSinglePredBlocks()
+			}
 			if ir.threadConstBranchEdges(true) {
 				ir.mergeSinglePredBlocks()
 			}
