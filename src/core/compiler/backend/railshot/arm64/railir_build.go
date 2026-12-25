@@ -4146,6 +4146,67 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (uint16, bool, error) {
 	ln := &b.fn.nodes[lhs]
 	rn := &b.fn.nodes[rhs]
+	// f32/f64 comparison constant folding (returns exact 0/1 i32).
+	if ln.op == irConstF32 && rn.op == irConstF32 {
+		a := math.Float32frombits(uint32(ln.imm64))
+		c := math.Float32frombits(uint32(rn.imm64))
+		var cond bool
+		folded := true
+		switch op {
+		case irF32Eq:
+			cond = a == c
+		case irF32Ne:
+			cond = a != c
+		case irF32Lt:
+			cond = a < c
+		case irF32Gt:
+			cond = a > c
+		case irF32Le:
+			cond = a <= c
+		case irF32Ge:
+			cond = a >= c
+		default:
+			folded = false
+		}
+		if folded {
+			var res uint64
+			if cond {
+				res = 1
+			}
+			id, err := b.addConst(irConstI32, mtI32, res)
+			return id, true, err
+		}
+	}
+	if ln.op == irConstF64 && rn.op == irConstF64 {
+		a := math.Float64frombits(ln.imm64)
+		c := math.Float64frombits(rn.imm64)
+		var cond bool
+		folded := true
+		switch op {
+		case irF64Eq:
+			cond = a == c
+		case irF64Ne:
+			cond = a != c
+		case irF64Lt:
+			cond = a < c
+		case irF64Gt:
+			cond = a > c
+		case irF64Le:
+			cond = a <= c
+		case irF64Ge:
+			cond = a >= c
+		default:
+			folded = false
+		}
+		if folded {
+			var res uint64
+			if cond {
+				res = 1
+			}
+			id, err := b.addConst(irConstI32, mtI32, res)
+			return id, true, err
+		}
+	}
 	// i32 algebraic & constant folding
 	if rn.op == irConstI32 {
 		c := uint32(rn.imm64)
@@ -4233,6 +4294,14 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 			}
 		}
 		switch op {
+		case irI32LtS, irI32GeS:
+			// Sign-bit test: (x ^ c) < 0  <=>  x < 0 when int32(c) >= 0 (bit 31 == 0).
+			if c == 0 && ln.op == irI32Xor && ln.arg0 != railIRNoVal && ln.arg1 != railIRNoVal {
+				if xn := &b.fn.nodes[ln.arg1]; xn.op == irConstI32 && int32(xn.imm64) >= 0 {
+					id, err := b.addGVNNode(irNode{op: op, typ: mtI32, arg0: ln.arg0, arg1: rhs}, false)
+					return id, true, err
+				}
+			}
 		case irI32Add, irI32Sub, irI32Or, irI32Xor:
 			if c == 0 {
 				return lhs, true, nil

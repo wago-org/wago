@@ -941,7 +941,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 					(nd.arg1 != railIRNoVal && int(nd.arg1) < n && e.fused[nd.arg1]))
 			if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irSelect && prevEmit == nd.arg2 && e.useCount[prevEmit] == 1 {
 				pn := &e.ir.nodes[prevEmit]
-				if pn.op.isCompare() && (!pn.op.isFloatCompare() || pn.op.isOrderedFloatCompare()) {
+				if pn.op.isCompare() && (!pn.op.isFloatCompare() || isSingleFlagFloatCompare(pn)) {
 					e.fused[prevEmit] = true
 				}
 			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI32Add && nd.sub&irAluNeedOF == 0 && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
@@ -1137,7 +1137,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 		}
 		if b.term == irTermBranch && b.termCond != railIRNoVal && !e.fused[b.termCond] {
 			cnd := &e.ir.nodes[b.termCond]
-			if cnd.op.isCompare() && (!cnd.op.isFloatCompare() || cnd.op.isOrderedFloatCompare()) && cnd.block == bid && e.useCount[b.termCond] == 1 {
+			if cnd.op.isCompare() && (!cnd.op.isFloatCompare() || isSingleFlagFloatCompare(cnd)) && cnd.block == bid && e.useCount[b.termCond] == 1 {
 				if prevEmit == b.termCond {
 					e.fused[b.termCond] = true
 				} else {
@@ -1313,6 +1313,19 @@ func (op irOp) isOrderedFloatCompare() bool {
 	return false
 }
 
+// isSingleFlagFloatCompare reports whether nd maps to a single UCOMIS + Jcc/CMOVcc
+// (ordered <, <=, >, >=, or self-compare x == x / x != x using PF via condNP/condP).
+func isSingleFlagFloatCompare(nd *irNode) bool {
+	if nd.op.isOrderedFloatCompare() {
+		return true
+	}
+	switch nd.op {
+	case irF32Eq, irF32Ne, irF64Eq, irF64Ne:
+		return nd.arg0 == nd.arg1
+	}
+	return false
+}
+
 func (e *irEmitter) emitTestAnd(andID uint16, w bool) {
 	a := e.f.a
 	an := &e.ir.nodes[andID]
@@ -1354,6 +1367,19 @@ func (e *irEmitter) emitIntCompareToFlags(v uint16) Cond {
 	nd := &e.ir.nodes[v]
 	var cc Cond
 	switch nd.op {
+	case irF32Eq, irF32Ne, irF64Eq, irF64Ne:
+		// Self-compare (x == x / x != x): PF=0 iff non-NaN (condNP), PF=1 iff NaN (condP).
+		f64 := nd.op == irF64Eq || nd.op == irF64Ne
+		r0 := e.loadFP(nd.arg0, 0)
+		e.emitUcomis(r0, r0, f64)
+		e.zfVal, e.zfSignValid = railIRNoVal, false
+		if nd.op == irF32Eq || nd.op == irF64Eq {
+			cc = condNP
+		} else {
+			cc = condP
+		}
+		e.cmpFlagVal, e.cmpFlagCC = v, cc
+		return cc
 	case irF32Gt, irF32Ge, irF64Gt, irF64Ge:
 		f64 := nd.op == irF64Gt || nd.op == irF64Ge
 		r0 := e.loadFP(nd.arg0, 0)
@@ -2899,22 +2925,32 @@ func (e *irEmitter) emitNode(nid uint16) {
 		d := e.destGP(nd, RAX)
 		switch nd.op {
 		case irF32Eq, irF64Eq:
-			emitCmp(nd.arg0, nd.arg1)
-			a.SetccAL(condE)
-			a.Movzx8(RAX, RAX, false)
-			a.MovImm32(RDX, 0)
-			a.Cmovcc(condP, RAX, RDX, false)
-			if d != RAX {
-				a.MovRegReg32(d, RAX)
+			if nd.arg0 == nd.arg1 {
+				r0 := e.loadFP(nd.arg0, 0)
+				e.emitUcomis(r0, r0, f64)
+				a.SetccReg(condNP, d)
+			} else {
+				emitCmp(nd.arg0, nd.arg1)
+				a.SetccAL(condE)
+				a.MovImm32(RDX, 0)
+				a.Cmovcc(condP, RAX, RDX, false)
+				if d != RAX {
+					a.MovRegReg32(d, RAX)
+				}
 			}
 		case irF32Ne, irF64Ne:
-			emitCmp(nd.arg0, nd.arg1)
-			a.SetccAL(condNE)
-			a.Movzx8(RAX, RAX, false)
-			a.MovImm32(RDX, 1)
-			a.Cmovcc(condP, RAX, RDX, false)
-			if d != RAX {
-				a.MovRegReg32(d, RAX)
+			if nd.arg0 == nd.arg1 {
+				r0 := e.loadFP(nd.arg0, 0)
+				e.emitUcomis(r0, r0, f64)
+				a.SetccReg(condP, d)
+			} else {
+				emitCmp(nd.arg0, nd.arg1)
+				a.SetccAL(condNE)
+				a.MovImm32(RDX, 1)
+				a.Cmovcc(condP, RAX, RDX, false)
+				if d != RAX {
+					a.MovRegReg32(d, RAX)
+				}
 			}
 		case irF32Gt, irF64Gt:
 			emitCmp(nd.arg0, nd.arg1)
