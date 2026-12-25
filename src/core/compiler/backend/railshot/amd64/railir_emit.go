@@ -1488,7 +1488,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 		// skip materializing SetccReg (emitting only CMP and reusing EFLAGS across selects).
 		for idx, nid := range b.nodes {
 			nd := &e.ir.nodes[nid]
-			if nd.dead || e.fused[nid] || !nd.op.isCompare() || nd.op.isFloatCompare() || e.useCount[nid] == 0 {
+			if nd.dead || e.fused[nid] || !nd.op.isCompare() || (nd.op.isFloatCompare() && !isSingleFlagFloatCompare(nd)) || e.useCount[nid] == 0 {
 				continue
 			}
 			usesFound := 0
@@ -1500,7 +1500,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 					continue
 				}
 				if mn.op == irSelect {
-					if mn.arg2 == nid && mn.arg0 != nid && mn.arg1 != nid && !mn.typ.isFloat() {
+					if mn.arg2 == nid && mn.arg0 != nid && mn.arg1 != nid {
 						usesFound++
 						if usesFound == int(e.useCount[nid]) {
 							break
@@ -3352,13 +3352,22 @@ func (e *irEmitter) emitNode(nid uint16) {
 			r1 := e.loadFP(rhsID, 1)
 			e.emitUcomis(r0, r1, f64)
 		}
-		d := e.destGP(nd, RAX)
+		flagsOnly := e.flagsOnly != nil && e.curEmitNode != railIRNoVal && e.flagsOnly[e.curEmitNode]
+		d := Reg(RAX)
+		if !flagsOnly {
+			d = e.destGP(nd, RAX)
+		}
+		e.zfVal, e.zfSignValid = railIRNoVal, false
+		e.cmpFlagVal = railIRNoVal
 		switch nd.op {
 		case irF32Eq, irF64Eq:
 			if nd.arg0 == nd.arg1 {
 				r0 := e.loadFP(nd.arg0, 0)
 				e.emitUcomis(r0, r0, f64)
-				a.SetccReg(condNP, d)
+				if !flagsOnly {
+					a.SetccReg(condNP, d)
+				}
+				e.cmpFlagVal, e.cmpFlagCC = e.curEmitNode, condNP
 			} else {
 				emitCmp(nd.arg0, nd.arg1)
 				a.SetccAL(condE)
@@ -3372,7 +3381,10 @@ func (e *irEmitter) emitNode(nid uint16) {
 			if nd.arg0 == nd.arg1 {
 				r0 := e.loadFP(nd.arg0, 0)
 				e.emitUcomis(r0, r0, f64)
-				a.SetccReg(condP, d)
+				if !flagsOnly {
+					a.SetccReg(condP, d)
+				}
+				e.cmpFlagVal, e.cmpFlagCC = e.curEmitNode, condP
 			} else {
 				emitCmp(nd.arg0, nd.arg1)
 				a.SetccAL(condNE)
@@ -3384,30 +3396,44 @@ func (e *irEmitter) emitNode(nid uint16) {
 			}
 		case irF32Gt, irF64Gt:
 			emitCmp(nd.arg0, nd.arg1)
-			a.SetccAL(condA)
-			if d != RAX {
-				a.MovRegReg32(d, RAX)
+			if !flagsOnly {
+				a.SetccAL(condA)
+				if d != RAX {
+					a.MovRegReg32(d, RAX)
+				}
 			}
+			e.cmpFlagVal, e.cmpFlagCC = e.curEmitNode, condA
 		case irF32Ge, irF64Ge:
 			emitCmp(nd.arg0, nd.arg1)
-			a.SetccAL(condAE)
-			if d != RAX {
-				a.MovRegReg32(d, RAX)
+			if !flagsOnly {
+				a.SetccAL(condAE)
+				if d != RAX {
+					a.MovRegReg32(d, RAX)
+				}
 			}
+			e.cmpFlagVal, e.cmpFlagCC = e.curEmitNode, condAE
 		case irF32Lt, irF64Lt:
 			emitCmp(nd.arg1, nd.arg0)
-			a.SetccAL(condA)
-			if d != RAX {
-				a.MovRegReg32(d, RAX)
+			if !flagsOnly {
+				a.SetccAL(condA)
+				if d != RAX {
+					a.MovRegReg32(d, RAX)
+				}
 			}
+			e.cmpFlagVal, e.cmpFlagCC = e.curEmitNode, condA
 		case irF32Le, irF64Le:
 			emitCmp(nd.arg1, nd.arg0)
-			a.SetccAL(condAE)
-			if d != RAX {
-				a.MovRegReg32(d, RAX)
+			if !flagsOnly {
+				a.SetccAL(condAE)
+				if d != RAX {
+					a.MovRegReg32(d, RAX)
+				}
 			}
+			e.cmpFlagVal, e.cmpFlagCC = e.curEmitNode, condAE
 		}
-		e.commitGP(nd, d)
+		if !flagsOnly {
+			e.commitGP(nd, d)
+		}
 
 	case irF64PromoteF32:
 		r0 := e.loadFP(nd.arg0, 0)
