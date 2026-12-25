@@ -5172,11 +5172,35 @@ func (f *irFunc) foldUnrolledConstants() bool {
 					if nd.sub&irMemConstBaseFlag != 0 {
 						nd.arg2 = resolve(nd.arg2)
 					}
+					if scale := (nd.sub & irMemScaleMask) >> irMemScaleShift; scale != 0 && nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irConstI32 && len(f.nodes) < railIRMaxNodes-2 {
+						scaled := uint32(f.nodes[nd.arg0].imm64) << scale
+						cID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstI32, typ: mtI32, imm64: uint64(scaled),
+							arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+							block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						nd = &f.nodes[nid]
+						nd.arg0 = cID
+						nd.sub &^= irMemScaleMask
+					}
 				case irStore:
 					nd.arg0 = resolve(nd.arg0)
 					nd.arg1 = resolve(nd.arg1)
 					if nd.sub&irMemConstBaseFlag != 0 {
 						nd.arg2 = resolve(nd.arg2)
+					}
+					if scale := (nd.sub & irMemScaleMask) >> irMemScaleShift; scale != 0 && nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irConstI32 && len(f.nodes) < railIRMaxNodes-2 {
+						scaled := uint32(f.nodes[nd.arg0].imm64) << scale
+						cID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstI32, typ: mtI32, imm64: uint64(scaled),
+							arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+							block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						nd = &f.nodes[nid]
+						nd.arg0 = cID
+						nd.sub &^= irMemScaleMask
 					}
 				case irCall, irCallIndirect:
 					for k := uint16(0); k < nd.arg1; k++ {

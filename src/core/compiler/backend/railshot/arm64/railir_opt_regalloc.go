@@ -6537,11 +6537,53 @@ func (f *irFunc) foldUnrolledConstants() bool {
 					if nd.sub&irMemConstBaseFlag != 0 {
 						nd.arg2 = resolve(nd.arg2)
 					}
+					if nd.sub&irMemScaledIdxFlag != 0 && nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irConstI32 && len(f.nodes) < railIRMaxNodes-2 {
+						shift := uint(0)
+						switch irMemSizeBytes(nd.sub &^ irMemFlagMask) {
+						case 2:
+							shift = 1
+						case 4:
+							shift = 2
+						case 8:
+							shift = 3
+						}
+						scaled := uint32(f.nodes[nd.arg0].imm64) << shift
+						cID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstI32, typ: mtI32, imm64: uint64(scaled),
+							arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+							block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						nd = &f.nodes[nid]
+						nd.arg0 = cID
+						nd.sub &^= irMemScaledIdxFlag
+					}
 				case irStore:
 					nd.arg0 = resolve(nd.arg0)
 					nd.arg1 = resolve(nd.arg1)
 					if nd.sub&irMemConstBaseFlag != 0 {
 						nd.arg2 = resolve(nd.arg2)
+					}
+					if nd.sub&irMemScaledIdxFlag != 0 && nd.arg0 != railIRNoVal && f.nodes[nd.arg0].op == irConstI32 && len(f.nodes) < railIRMaxNodes-2 {
+						shift := uint(0)
+						switch irMemSizeBytes(nd.sub &^ irMemFlagMask) {
+						case 2:
+							shift = 1
+						case 4:
+							shift = 2
+						case 8:
+							shift = 3
+						}
+						scaled := uint32(f.nodes[nd.arg0].imm64) << shift
+						cID := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstI32, typ: mtI32, imm64: uint64(scaled),
+							arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+							block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						nd = &f.nodes[nid]
+						nd.arg0 = cID
+						nd.sub &^= irMemScaledIdxFlag
 					}
 				case irCall, irCallIndirect:
 					for k := uint16(0); k < nd.arg1; k++ {
@@ -20400,18 +20442,29 @@ func (f *irFunc) clusterCondSelects() {
 		return
 	}
 	var posInBlk []int32
+	var seenBlk []uint32
+	var blkEpoch uint32
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		m := len(b.nodes)
 		if m < 3 {
 			continue
 		}
+		if posInBlk == nil {
+			posInBlk = make([]int32, nNodes)
+			seenBlk = make([]uint32, nNodes)
+		}
+		blkEpoch++
 		hasCandidate := false
+		for i, nid := range b.nodes {
+			posInBlk[nid] = int32(i)
+			seenBlk[nid] = blkEpoch
+		}
 		for i := 2; i < m; i++ {
 			nd := &f.nodes[b.nodes[i]]
 			if !nd.dead && nd.op == irSelect && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes {
 				cnd := &f.nodes[nd.arg2]
-				if !cnd.dead && cnd.block == bid && cnd.op.isCompare() {
+				if !cnd.dead && seenBlk[nd.arg2] == blkEpoch && cnd.op.isCompare() {
 					hasCandidate = true
 					break
 				}
@@ -20419,12 +20472,6 @@ func (f *irFunc) clusterCondSelects() {
 		}
 		if !hasCandidate {
 			continue
-		}
-		if posInBlk == nil {
-			posInBlk = make([]int32, nNodes)
-		}
-		for i, nid := range b.nodes {
-			posInBlk[nid] = int32(i)
 		}
 		// Attach each eligible irSelect right after its compare node (preserving
 		// relative order of multiple selects on the same compare).
@@ -20438,7 +20485,7 @@ func (f *irFunc) clusterCondSelects() {
 			}
 			cid := nd.arg2
 			cnd := &f.nodes[cid]
-			if cnd.dead || cnd.block != bid || !cnd.op.isCompare() {
+			if cnd.dead || seenBlk[cid] != blkEpoch || !cnd.op.isCompare() {
 				continue
 			}
 			cpos := posInBlk[cid]
@@ -20451,7 +20498,7 @@ func (f *irFunc) clusterCondSelects() {
 					return true
 				}
 				vn := &f.nodes[v]
-				if vn.op.isConst() || vn.op == irPhi || vn.op == irParam || vn.block != bid {
+				if vn.op == irPhi || vn.op == irParam || seenBlk[v] != blkEpoch {
 					return true
 				}
 				return posInBlk[v] < cpos

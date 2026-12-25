@@ -10923,18 +10923,29 @@ func (f *irFunc) clusterCondSelects() {
 		return
 	}
 	var posInBlk []int32
+	var seenBlk []uint32
+	var blkEpoch uint32
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		m := len(b.nodes)
 		if m < 3 {
 			continue
 		}
+		if posInBlk == nil {
+			posInBlk = make([]int32, nNodes)
+			seenBlk = make([]uint32, nNodes)
+		}
+		blkEpoch++
 		hasCandidate := false
+		for i, nid := range b.nodes {
+			posInBlk[nid] = int32(i)
+			seenBlk[nid] = blkEpoch
+		}
 		for i := 2; i < m; i++ {
 			nd := &f.nodes[b.nodes[i]]
 			if !nd.dead && nd.op == irSelect && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes {
 				cnd := &f.nodes[nd.arg2]
-				if !cnd.dead && cnd.block == bid && cnd.op.isCompare() {
+				if !cnd.dead && seenBlk[nd.arg2] == blkEpoch && cnd.op.isCompare() {
 					hasCandidate = true
 					break
 				}
@@ -10942,12 +10953,6 @@ func (f *irFunc) clusterCondSelects() {
 		}
 		if !hasCandidate {
 			continue
-		}
-		if posInBlk == nil {
-			posInBlk = make([]int32, nNodes)
-		}
-		for i, nid := range b.nodes {
-			posInBlk[nid] = int32(i)
 		}
 		var moved []bool
 		var attach map[uint16][]uint16
@@ -10959,7 +10964,7 @@ func (f *irFunc) clusterCondSelects() {
 			}
 			cid := nd.arg2
 			cnd := &f.nodes[cid]
-			if cnd.dead || cnd.block != bid || !cnd.op.isCompare() {
+			if cnd.dead || seenBlk[cid] != blkEpoch || !cnd.op.isCompare() {
 				continue
 			}
 			cpos := posInBlk[cid]
@@ -10971,7 +10976,7 @@ func (f *irFunc) clusterCondSelects() {
 					return true
 				}
 				vn := &f.nodes[v]
-				if vn.op.isConst() || vn.op == irPhi || vn.op == irParam || vn.block != bid {
+				if vn.op == irPhi || vn.op == irParam || seenBlk[v] != blkEpoch {
 					return true
 				}
 				return posInBlk[v] < cpos
