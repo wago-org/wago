@@ -7269,6 +7269,132 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 			}
 			b.nodes = bk
 		}
+		// Distributive LICM for 2D/strided array addressing:
+		//   (inv + var) << sh -> (inv << sh) [hoisted] + (var << sh)
+		// Only when (inv + var) is single-use inside the loop so it becomes dead
+		// (avoiding duplicating work when (inv + var) is also used by a bounds check).
+		if !loopHasCall && len(natBlks) <= 8 && len(f.nodes) < railIRMaxNodes-32 {
+			addUseCnt := make(map[uint16]int, 16)
+			for _, bid := range natBlks {
+				b := &f.blocks[bid]
+				if b.termCond != railIRNoVal {
+					addUseCnt[b.termCond]++
+				}
+				for _, nid := range b.nodes {
+					nd := &f.nodes[nid]
+					if nd.dead {
+						continue
+					}
+					if nd.arg0 != railIRNoVal {
+						addUseCnt[nd.arg0]++
+					}
+					if nd.arg1 != railIRNoVal {
+						addUseCnt[nd.arg1]++
+					}
+					if nd.arg2 != railIRNoVal {
+						addUseCnt[nd.arg2]++
+					}
+				}
+			}
+			type shlKey struct {
+				v  uint16
+				sh uint32
+			}
+			var hoistedShl [8]struct {
+				k  shlKey
+				id uint16
+			}
+			nHoistedShl := 0
+			for _, bid := range natBlks {
+				b := &f.blocks[bid]
+				var localVarShl [8]struct {
+					k  shlKey
+					id uint16
+				}
+				nLocalVarShl := 0
+				for ni := 0; ni < len(b.nodes); ni++ {
+					if len(f.nodes) >= railIRMaxNodes-16 {
+						break
+					}
+					nid := b.nodes[ni]
+					nd := &f.nodes[nid]
+					if nd.dead {
+						continue
+					}
+					if nd.op == irI32Shl && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
+						f.nodes[nd.arg1].op == irConstI32 && addUseCnt[nd.arg0] == 1 {
+						sh := uint32(f.nodes[nd.arg1].imm64) & 31
+						if sh >= 1 && sh <= 3 {
+							an := &f.nodes[nd.arg0]
+							if !an.dead && an.op == irI32Add && an.arg0 != railIRNoVal && an.arg1 != railIRNoVal && !isInvariant(nd.arg0) {
+								invArg, varArg := uint16(railIRNoVal), uint16(railIRNoVal)
+								if isInvariant(an.arg0) && !isInvariant(an.arg1) {
+									invArg, varArg = an.arg0, an.arg1
+								} else if isInvariant(an.arg1) && !isInvariant(an.arg0) {
+									invArg, varArg = an.arg1, an.arg0
+								}
+								if invArg != railIRNoVal && !f.nodes[invArg].op.isConst() {
+									shConst := nd.arg1
+									var invShl uint16 = railIRNoVal
+									for hi := 0; hi < nHoistedShl; hi++ {
+										if hoistedShl[hi].k.v == invArg && hoistedShl[hi].k.sh == sh {
+											invShl = hoistedShl[hi].id
+											break
+										}
+									}
+									if invShl == railIRNoVal {
+										invShl = uint16(len(f.nodes))
+										f.nodes = append(f.nodes, irNode{
+											op: irI32Shl, typ: mtI32, block: preID,
+											arg0: invArg, arg1: shConst, arg2: railIRNoVal,
+											physReg: regNone, homeSlot: railIRNoSlot,
+										})
+										appendToPreheader(invShl)
+										if nHoistedShl < len(hoistedShl) {
+											hoistedShl[nHoistedShl] = struct {
+												k  shlKey
+												id uint16
+											}{shlKey{invArg, sh}, invShl}
+											nHoistedShl++
+										}
+									}
+									var varShl uint16 = railIRNoVal
+									for li := 0; li < nLocalVarShl; li++ {
+										if localVarShl[li].k.v == varArg && localVarShl[li].k.sh == sh {
+											varShl = localVarShl[li].id
+											break
+										}
+									}
+									if varShl == railIRNoVal {
+										varShl = uint16(len(f.nodes))
+										f.nodes = append(f.nodes, irNode{
+											op: irI32Shl, typ: mtI32, block: bid,
+											arg0: varArg, arg1: shConst, arg2: railIRNoVal,
+											physReg: regNone, homeSlot: railIRNoSlot,
+										})
+										b.nodes = append(b.nodes, 0)
+										copy(b.nodes[ni+1:], b.nodes[ni:])
+										b.nodes[ni] = varShl
+										ni++
+										if nLocalVarShl < len(localVarShl) {
+											localVarShl[nLocalVarShl] = struct {
+												k  shlKey
+												id uint16
+											}{shlKey{varArg, sh}, varShl}
+											nLocalVarShl++
+										}
+									}
+									nd = &f.nodes[nid]
+									nd.op = irI32Add
+									nd.arg0 = invShl
+									nd.arg1 = varShl
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 		// Hoist and deduplicate loop-invariant irGlobalGet appearing across inner
 		// blocks (loopWrittenGlobals already unions calleeClobbers.writtenGlobals).
 		{
