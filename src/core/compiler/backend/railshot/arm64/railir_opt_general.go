@@ -1058,7 +1058,7 @@ func (f *irFunc) forwardDominatedLoads() {
 			sB, eB := uint64(cb)+uint64(offB), uint64(cb)+uint64(offB)+uint64(szB)
 			return eA <= sB || eB <= sA
 		}
-		if !isCA && !isCB && ba == bb && offA == 0 && offB == 0 {
+		if !isCA && !isCB && (ba == bb || sameExpr(ba, bb, 3)) && offA == 0 && offB == 0 {
 			dAB := cb - ca
 			dBA := ca - cb
 			return dAB >= szA && dBA >= szB
@@ -1089,7 +1089,32 @@ func (f *irFunc) forwardDominatedLoads() {
 			var matchSub uint8
 			matchIsStore := false
 
-			for hops := 0; hops < 5; hops++ {
+			blockPreservesAddr := func(blk uint16) bool {
+				if blk == railIRNoBlock || int(blk) >= len(f.blocks) {
+					return false
+				}
+				for _, pid := range f.blocks[blk].nodes {
+					pn := &f.nodes[pid]
+					if pn.dead {
+						continue
+					}
+					if isMemBarrier(pn.op) {
+						return false
+					}
+					if pn.op == irStore {
+						if (pn.sub & irMemFlagMask) != 0 {
+							return false
+						}
+						stSz := uint32(irMemSizeBytes(pn.sub &^ irMemFlagMask))
+						if !disjointAddr(pn.arg0, pn.imm32, stSz, loadAddr, loadOff, loadSz) {
+							return false
+						}
+					}
+				}
+				return true
+			}
+
+			for hops := 0; hops < 8; hops++ {
 				cb := &f.blocks[curBlk]
 				stopped := false
 				for j := startPos; j >= 0; j-- {
@@ -1147,14 +1172,36 @@ func (f *irFunc) forwardDominatedLoads() {
 						}
 					}
 				}
-				if stopped || matchID != railIRNoVal {
+				if stopped || matchID != railIRNoVal || cb.isLoopHdr {
 					break
 				}
-				if len(cb.preds) != 1 || cb.preds[0] == curBlk || cb.isLoopHdr {
+				if len(cb.preds) == 1 && cb.preds[0] != curBlk {
+					curBlk = cb.preds[0]
+					startPos = len(f.blocks[curBlk].nodes) - 1
+				} else if len(cb.preds) == 2 {
+					p0, p1 := cb.preds[0], cb.preds[1]
+					if p0 != curBlk && p1 != curBlk {
+						b0, b1 := &f.blocks[p0], &f.blocks[p1]
+						if len(b1.preds) == 1 && b1.preds[0] == p0 && !b1.isLoopHdr && blockPreservesAddr(p1) {
+							curBlk = p0
+							startPos = len(b0.nodes) - 1
+						} else if len(b0.preds) == 1 && b0.preds[0] == p1 && !b0.isLoopHdr && blockPreservesAddr(p0) {
+							curBlk = p1
+							startPos = len(b1.nodes) - 1
+						} else if len(b0.preds) == 1 && len(b1.preds) == 1 && b0.preds[0] == b1.preds[0] &&
+							b0.preds[0] != curBlk && !b0.isLoopHdr && !b1.isLoopHdr &&
+							blockPreservesAddr(p0) && blockPreservesAddr(p1) {
+							curBlk = b0.preds[0]
+							startPos = len(f.blocks[curBlk].nodes) - 1
+						} else {
+							break
+						}
+					} else {
+						break
+					}
+				} else {
 					break
 				}
-				curBlk = cb.preds[0]
-				startPos = len(f.blocks[curBlk].nodes) - 1
 			}
 
 			if matchID == railIRNoVal {
