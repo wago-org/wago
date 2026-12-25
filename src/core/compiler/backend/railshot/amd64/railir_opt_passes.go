@@ -9,6 +9,75 @@
 
 package amd64
 
+// foldBranchCondSelectPhis specializes Phi inputs along conditional branch edges
+// when an incoming value is an irSelect controlled by the branch condition itself
+// (or its irI32Eqz negation). Along the taken edge the select is guaranteed to
+// produce arg0 (or arg1 if negated), and along the fallthrough edge arg1 (or arg0).
+// Eliminates redundant cmov/csel and dead edge-copy trampolines.
+func (f *irFunc) foldBranchCondSelectPhis() bool {
+	if len(f.blocks) < 2 {
+		return false
+	}
+	nNodes := len(f.nodes)
+	changed := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.term != irTermBranch || b.termCond == railIRNoVal ||
+			b.succ0 == railIRNoBlock || b.succ1 == railIRNoBlock || b.succ0 == b.succ1 {
+			continue
+		}
+		cond := b.termCond
+		if int(cond) >= nNodes || f.nodes[cond].dead {
+			continue
+		}
+		condIsEqz := f.nodes[cond].op == irI32Eqz && f.nodes[cond].arg0 != railIRNoVal
+		condInner := f.nodes[cond].arg0
+		for edge := 0; edge < 2; edge++ {
+			succ := b.succ0
+			isTrue := true
+			if edge == 1 {
+				succ = b.succ1
+				isTrue = false
+			}
+			sb := &f.blocks[succ]
+			for _, pnid := range sb.phis {
+				if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+					continue
+				}
+				p := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < p.inCount; k++ {
+					inp := &f.phiInputs[p.inStart+uint32(k)]
+					if inp.pred != bid || inp.val == railIRNoVal || int(inp.val) >= nNodes {
+						continue
+					}
+					sn := &f.nodes[inp.val]
+					if sn.dead || sn.op != irSelect || sn.arg2 == railIRNoVal || int(sn.arg2) >= nNodes {
+						continue
+					}
+					takeT := false
+					matched := false
+					if sn.arg2 == cond {
+						matched, takeT = true, isTrue
+					} else if condIsEqz && sn.arg2 == condInner {
+						matched, takeT = true, !isTrue
+					} else if f.nodes[sn.arg2].op == irI32Eqz && f.nodes[sn.arg2].arg0 == cond {
+						matched, takeT = true, !isTrue
+					}
+					if matched {
+						if takeT {
+							inp.val = sn.arg0
+						} else {
+							inp.val = sn.arg1
+						}
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
 // threadConstBranchEdges threads incoming edges P -> M directly to M.succ0/succ1
 // when M has no side-effecting nodes, branches on its sole live Phi (used ONLY as
 // M.termCond), and that Phi's incoming value from P is a constant i32 (and the

@@ -10103,6 +10103,7 @@ func tryCompileRailIR(
 		}
 		ir.unrollPredicatedBitScanLoops([]int{2, 4})
 		ir.unrollSmallInnerLoops(4)
+		ir.foldBranchCondSelectPhis()
 		ir.foldKnownBoundOffsets()
 		ir.dupTinyLoopLatches()
 		ir.dedupConstants()

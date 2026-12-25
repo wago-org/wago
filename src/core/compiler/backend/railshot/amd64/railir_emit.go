@@ -6159,6 +6159,17 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 				if nd.physReg == regNone && e.raxVal != nid {
 					e.raxVal = railIRNoVal
 				}
+			case irLoad, irStore:
+				// emitLoad/emitStore and emitNodeMemAddr maintain raxVal/rdxVal/xmm0Val/xmm1Val
+				// precisely; preserve cached spilled base pointers and FP values across memory ops.
+				if nd.op == irLoad {
+					if nd.physReg == regNone && !nd.typ.isFloat() && e.raxVal != nid {
+						e.raxVal = railIRNoVal
+					}
+					if nd.physReg == regNone && nd.typ.isFloat() && e.xmm0Val != nid {
+						e.xmm0Val = railIRNoVal
+					}
+				}
 			default:
 				if e.raxVal != nid {
 					e.raxVal = railIRNoVal
@@ -6688,6 +6699,7 @@ func tryCompileRailIR(
 		if ir.unrollSmallInnerLoops(4) {
 			ir.runDCE()
 		}
+		ir.foldBranchCondSelectPhis()
 		ir.foldKnownBoundOffsets()
 		// ir.dupTinyLoopLatches()
 		if ir.dedupConstants() {
