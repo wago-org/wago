@@ -6753,6 +6753,8 @@ func tryCompileRailIR(
 			ir.runDCE()
 		}
 		ir.runLocalCSE()
+		ir.runDomGVN()
+		ir.foldFPNaNOrCompares()
 		ir.runDCE()
 		ir.scheduleTermCondEarly()
 		if ir.hasAnyCall {

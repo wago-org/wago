@@ -10196,6 +10196,8 @@ func tryCompileRailIR(
 		ir.dupTinyLoopLatches()
 		ir.dedupConstants()
 		ir.runLocalCSE()
+		ir.runDomGVN()
+		ir.foldFPNaNOrCompares()
 		ir.runDCE()
 		ir.scheduleTermCondEarly()
 		if ir.hasAnyCall {
