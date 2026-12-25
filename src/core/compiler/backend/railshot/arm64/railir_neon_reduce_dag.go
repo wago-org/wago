@@ -709,6 +709,20 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	if cntGP == regNone {
 		return -1
 	}
+	liveGP |= 1 << uint(cntGP)
+	loadPtrReg := make(map[uint16]a64.Reg, len(plan.loads))
+	for _, ld := range plan.loads {
+		for _, gr := range []a64.Reg{
+			a64.X0, a64.X1, a64.X2, a64.X3, a64.X4, a64.X5, a64.X6, a64.X7,
+			a64.X8, a64.X9, a64.X10, a64.X11, a64.X12, a64.X13, a64.X14, a64.X15,
+		} {
+			if liveGP&(1<<uint(gr)) == 0 {
+				loadPtrReg[ld.nodeID] = gr
+				liveGP |= 1 << uint(gr)
+				break
+			}
+		}
+	}
 	var freeV []a64.Reg
 	for _, vr := range []a64.Reg{
 		a64.Reg(0), a64.Reg(1), a64.Reg(2), a64.Reg(3), a64.Reg(4), a64.Reg(5), a64.Reg(6), a64.Reg(7),
@@ -1047,6 +1061,45 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		a.LsrImm(cntGP, cntGP, 2, true)
 	}
 
+	// Pre-compute 64-bit host pointers for loads that have dedicated free GP regs.
+	for _, ld := range plan.loads {
+		ptrR, ok := loadPtrReg[ld.nodeID]
+		if !ok {
+			continue
+		}
+		scale := ld.elemSz
+		if plan.step == 4 {
+			scale = 1
+		}
+		if ld.baseNode != railIRNoVal {
+			a.MovReg32(a64.X17, f.nodes[ld.baseNode].physReg)
+			if scale == 1 {
+				a.Add32(a64.X17, a64.X17, idxReg)
+			} else if scale == 2 {
+				a.AddShiftedReg(a64.X17, a64.X17, idxReg, a64.RegShiftLSL, 1, true)
+			} else {
+				a.AddShiftedReg(a64.X17, a64.X17, idxReg, a64.RegShiftLSL, 2, true)
+			}
+		} else {
+			if scale == 1 {
+				a.MovReg32(a64.X17, idxReg)
+			} else if scale == 2 {
+				a.LslImm(a64.X17, idxReg, 1, true)
+			} else {
+				a.LslImm(a64.X17, idxReg, 2, true)
+			}
+		}
+		if ld.off != 0 {
+			if ld.off <= 4095 {
+				a.AddImm32(a64.X17, a64.X17, uint32(ld.off))
+			} else {
+				a.MovImm32(a64.X16, int32(ld.off))
+				a.Add32(a64.X17, a64.X17, a64.X16)
+			}
+		}
+		a.AddExtUXTW(ptrR, a64.X26, a64.X17)
+	}
+
 	emitDAGChunk := func(laneByteOff int64, curAcc *[4]a64.Reg) {
 		for _, nid := range plan.dagOrder {
 			nd := &f.nodes[nid]
@@ -1062,8 +1115,12 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 					scale = 1
 				}
 				effOff := ld.off + laneByteOff*ld.elemSz
+				basePtr := a64.X16
 				disp := int32(0)
-				if ld.baseNode == railIRNoVal && effOff >= 0 && effOff <= 4095 && (effOff%16 == 0 || (ld.memKind != irMemI32 && effOff%8 == 0)) {
+				if ptrR, ok := loadPtrReg[nid]; ok {
+					basePtr = ptrR
+					disp = int32(laneByteOff * ld.elemSz)
+				} else if ld.baseNode == railIRNoVal && effOff >= 0 && effOff <= 4095 && (effOff%16 == 0 || (ld.memKind != irMemI32 && effOff%8 == 0)) {
 					if scale == 1 {
 						a.AddExtUXTW(a64.X16, a64.X26, idxReg)
 					} else if scale == 2 {
@@ -1105,19 +1162,19 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 				}
 				switch ld.memKind {
 				case irMemI32:
-					a.LdrQ(vr, a64.X16, disp)
+					a.LdrQ(vr, basePtr, disp)
 				case irMemI16U:
-					a.LdrD(vr, a64.X16, disp)
+					a.LdrD(vr, basePtr, disp)
 					a.NeonUxtlSfromH(vr, vr)
 				case irMemI16S:
-					a.LdrD(vr, a64.X16, disp)
+					a.LdrD(vr, basePtr, disp)
 					a.NeonSxtlSfromH(vr, vr)
 				case irMemI8U:
-					a.LdrS(vr, a64.X16, disp)
+					a.LdrS(vr, basePtr, disp)
 					a.NeonUxtlHfromB(vr, vr)
 					a.NeonUxtlSfromH(vr, vr)
 				case irMemI8S:
-					a.LdrS(vr, a64.X16, disp)
+					a.LdrS(vr, basePtr, disp)
 					a.NeonSxtlHfromB(vr, vr)
 					a.NeonSxtlSfromH(vr, vr)
 				}
@@ -1290,6 +1347,15 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		adv = uint32(8 * plan.step)
 	}
 	a.AddImm32(idxReg, idxReg, adv)
+	vl := int64(4)
+	if unroll2x {
+		vl = 8
+	}
+	for _, ld := range plan.loads {
+		if ptrR, ok := loadPtrReg[ld.nodeID]; ok {
+			a.AddImm64(ptrR, ptrR, uint32(vl*ld.elemSz))
+		}
+	}
 	if vIdx, ok := dagReg[plan.idxPhiID]; ok {
 		a.MovImm32(a64.X16, int32(adv))
 		a.NeonDupGprS(vTmp0, a64.X16)
