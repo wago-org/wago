@@ -9235,7 +9235,9 @@ func tryCompileRailIR(
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll && !v6GCMode {
 		hasLoop := hints.flags.has(hintHasLoop)
-		isLoopCallHelper := !hasLoop && hints.flags.has(hintHasCall) && (hints.flags.has(hintHasInlineLoopCall) || (hints.directCallRefs >= 2 && len(body) <= 256)) && len(body) >= 4 && len(body) <= 4096
+		isLoopCallHelper := !hasLoop &&
+			((hints.flags.has(hintHasInlineLoopCall) && len(body) >= 48 && len(body) <= 8192) ||
+				(hints.flags.has(hintHasCall) && (hints.flags.has(hintHasInlineLoopCall) || (hints.directCallRefs >= 2 && len(body) <= 256)) && len(body) >= 4 && len(body) <= 4096))
 		isHotAcyclic := isLoopCallHelper || (!hasLoop && len(body) >= 160 && len(body) <= 16384 &&
 			((len(body) >= 512 && nLocals >= 14) ||
 				(len(body) >= 240 && hints.flags.has(hintHasCall|hintHasNonDirectCall) && nLocals >= 5) ||
@@ -9249,7 +9251,7 @@ func tryCompileRailIR(
 		}
 		minBody := 160
 		if hasLoop {
-			minBody = 80
+			minBody = 32
 		} else if isLoopCallHelper {
 			minBody = 4
 		}
