@@ -2992,6 +2992,14 @@ func (a *Asm) NeonFmul(dst, n, m Reg, f64 bool) {
 	}
 
 }
+
+// NeonFmulElemS encodes FMUL Vd.4S, Vn.4S, Vm.S[0] (Vm must be V0..V15).
+func (a *Asm) NeonFmulElemS(dst, n, m Reg) {
+	a.word(0x4F809000 | (r(m)&15)<<16 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
 func (a *Asm) NeonFmla(dst, n, m Reg, f64 bool) {
 	a.word(fbase(f64, 0x4E20CC00, 0x4E60CC00) | r(m)<<16 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {

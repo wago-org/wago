@@ -9205,6 +9205,16 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 					continue
 				}
 			}
+			if (nd.op == irLoad && nd.sub == irMemF32) || nd.op == irI32Add {
+				if endNi, ok := e.tryEmitStraightLineF32AXPY4(b, ni); ok {
+					ni = endNi
+					continue
+				}
+				if endNi, ok := e.tryEmitStraightLineF32Dot4(b, ni); ok {
+					ni = endNi
+					continue
+				}
+			}
 			if nd.op == irLoad || nd.op == irStore {
 				nj := ni + 1
 				for nj < len(b.nodes) {

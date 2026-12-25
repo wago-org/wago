@@ -5985,7 +5985,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 		e.cmpFlagVal = railIRNoVal
 		e.rdxGlobalsValid = false
-		for ni, nid := range b.nodes {
+		for ni := 0; ni < len(b.nodes); ni++ {
+			nid := b.nodes[ni]
 			nd := &ir.nodes[nid]
 			if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 				continue
@@ -6040,6 +6041,16 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			}
 			if nd.op == irLoad && nd.sub == irMemI8U {
 				if endNi, ok := e.tryEmitStraightLineSAD16(b, ni); ok {
+					ni = endNi
+					continue
+				}
+			}
+			if (nd.op == irLoad && nd.sub == irMemF32) || nd.op == irI32Add || nd.op == irF32Mul {
+				if endNi, ok := e.tryEmitStraightLineF32AXPY4(b, ni); ok {
+					ni = endNi
+					continue
+				}
+				if endNi, ok := e.tryEmitStraightLineF32Dot4(b, ni); ok {
 					ni = endNi
 					continue
 				}
