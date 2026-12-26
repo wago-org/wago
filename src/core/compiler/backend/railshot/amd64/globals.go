@@ -37,7 +37,11 @@ func (f *fn) globalCellPtr(x uint32) Reg {
 	f.invalidateGlobalsCache() // evict a stale cell for a different global
 	r := f.allocReg(maskOf(RAX, RCX, RDX))
 	f.a.Load64(r, RBX, -int32(abi.GlobalsPtrOffset)) // r = slot array (base), used transiently
-	f.a.Load64(r, r, int32(x*8))                     // r = &global[x]
+	if directOff, ok := irLocalGlobalCellOffset(f.m, x); ok {
+		f.a.LeaDisp(r, r, directOff) // r = &global[x] (inline cell, no 2nd load!)
+	} else {
+		f.a.Load64(r, r, int32(x*8)) // r = &global[x]
+	}
 	f.pinned = f.pinned.add(r)
 	f.globalCellReg, f.globalCellIdx = r, x
 	if regallocCheckEnabled {

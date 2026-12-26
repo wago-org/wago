@@ -266,6 +266,10 @@ func (a *Asm) vex3MemIdx(opcodeMap, pp, op byte, reg Reg, src1 Reg, hasSrc1 bool
 }
 
 func (a *Asm) vex3MemIdxL(opcodeMap, pp, op byte, reg Reg, src1 Reg, hasSrc1 bool, base, index Reg, disp int32, l byte) {
+	a.vex3MemIdxScaledL(opcodeMap, pp, op, reg, src1, hasSrc1, base, index, 0, disp, l)
+}
+
+func (a *Asm) vex3MemIdxScaledL(opcodeMap, pp, op byte, reg Reg, src1 Reg, hasSrc1 bool, base, index Reg, scale byte, disp int32, l byte) {
 	if regallocCheckEnabled {
 		a.regallocGPVEX(opcodeMap, pp, op, reg, 0, true)
 		a.regallocFPVEX(opcodeMap, pp, op, reg, src1, 0, true)
@@ -278,7 +282,7 @@ func (a *Asm) vex3MemIdxL(opcodeMap, pp, op byte, reg Reg, src1 Reg, hasSrc1 boo
 
 	a.vex3MemPrefixL(opcodeMap, pp, reg, src1, hasSrc1, base, index, true, l)
 	a.emit(op)
-	a.sibAddr(reg, base, index, disp)
+	a.sibAddrScaled(reg, base, index, scale, disp)
 }
 
 func (a *Asm) vex3MemRipPlaceholder(opcodeMap, pp, op byte, reg, src1 Reg) int {
@@ -301,6 +305,32 @@ func (a *Asm) VFAdd(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x58, dst
 func (a *Asm) VFSub(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x5C, dst, s1, s2) }
 func (a *Asm) VFMul(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x59, dst, s1, s2) }
 func (a *Asm) VFDiv(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x5E, dst, s1, s2) }
+func (a *Asm) VFMin(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x5D, dst, s1, s2) }
+func (a *Asm) VFMax(dst, s1, s2 Reg, f64 bool) { a.vex3RRR(vexPP(f64), 0x5F, dst, s1, s2) }
+func (a *Asm) VFCmpS(dst, s1, s2 Reg, f64 bool, imm byte) {
+	a.vex3RRIMap(vexMap0F, vexPP(f64), 0xC2, dst, s1, s2, imm)
+}
+func (a *Asm) VBlendV(dst, sFalse, sTrue, mask Reg, f64 bool) {
+	op := byte(0x4A) // VBLENDVPS
+	if f64 {
+		op = 0x4B // VBLENDVPD
+	}
+	a.vex3RRIMap(vexMap0F3A, 0b01, op, dst, sFalse, sTrue, byte(mask)<<4)
+}
+func (a *Asm) VMovaps(dst, src Reg)       { a.vex3RRReserved(vexMap0F, 0b00, 0x28, dst, src) }
+func (a *Asm) VUcomis(x, y Reg, f64 bool) { a.vex3RRReserved(vexMap0F, packedPP(f64), 0x2E, x, y) }
+func (a *Asm) VRound(dst, src Reg, f64 bool, mode byte) {
+	op := byte(0x0A) // VROUNDSS
+	if f64 {
+		op = 0x0B // VROUNDSD
+	}
+	a.vex3RRIMap(vexMap0F3A, 0b01, op, dst, src, src, mode)
+}
+func (a *Asm) VCvtss2sd(dst, s1, s2 Reg) { a.vex3RRR(0b10, 0x5A, dst, s1, s2) }
+func (a *Asm) VCvtsd2ss(dst, s1, s2 Reg) { a.vex3RRR(0b11, 0x5A, dst, s1, s2) }
+func (a *Asm) VCvtsi2f(dst, s1, gpr Reg, f64, w bool) {
+	a.vexRR(vexFormat(vexMap0F, vexPP(f64), 0, w), 0x2A, dst, s1, gpr)
+}
 
 // VFMAdd231SD computes dst = s1*s2 + dst with one rounding.
 func (a *Asm) VFMAdd231SD(dst, s1, s2 Reg) {
@@ -332,10 +362,32 @@ func (a *Asm) VFMemIdx(op byte, dst, src1, base, index Reg, disp int32, f64 bool
 	a.vex3MemIdx(vexMap0F, vexPP(f64), op, dst, src1, true, base, index, disp)
 }
 
+// VFMemIdxScaled emits scalar AVX arithmetic with a scaled indexed memory operand:
+// dst = src1 <op> [base+index*(1<<scale)+disp].
+func (a *Asm) VFMemIdxScaled(op byte, dst, src1, base, index Reg, scale byte, disp int32, f64 bool) {
+	a.vex3MemIdxScaledL(vexMap0F, vexPP(f64), op, dst, src1, true, base, index, scale, disp, 0)
+}
+
 // VFMemDisp emits scalar AVX arithmetic with a folded base+disp memory operand:
 // dst = src1 <op> [base+disp].
 func (a *Asm) VFMemDisp(op byte, dst, src1, base Reg, disp int32, f64 bool) {
 	a.vex3MemDisp(vexMap0F, vexPP(f64), op, dst, src1, true, base, disp)
+}
+
+// VMovsRipPlaceholder emits VEX VMOVSS/VMOVSD dst, [rip+disp32] and returns the disp32 offset.
+func (a *Asm) VMovsRipPlaceholder(dst Reg, f64 bool) int {
+	return a.vex3MemRipPlaceholder(vexMap0F, vexPP(f64), 0x10, dst, 0)
+}
+
+// VFMemRipPlaceholder emits scalar AVX arithmetic with a RIP-relative constant operand:
+// dst = src1 <op> [rip+disp32], returning the disp32 offset.
+func (a *Asm) VFMemRipPlaceholder(op byte, dst, src1 Reg, f64 bool) int {
+	return a.vex3MemRipPlaceholder(vexMap0F, vexPP(f64), op, dst, src1)
+}
+
+// VUcomiRipPlaceholder emits VUCOMISS/VUCOMISD src1, [rip+disp32], returning the disp32 offset.
+func (a *Asm) VUcomiRipPlaceholder(src1 Reg, f64 bool) int {
+	return a.vex3MemRipPlaceholder(vexMap0F, packedPP(f64), 0x2E, src1, 0)
 }
 
 // VFPackedMemIdx emits VEX.128 packed arithmetic with an indexed memory operand.
@@ -465,6 +517,15 @@ func (a *Asm) VMovdquLoadIdx(dst, base, index Reg, disp int32) {
 func (a *Asm) VMovdquStoreIdx(base, index, src Reg, disp int32) {
 	a.vex3MemIdx(vexMap0F, 0b10, 0x7F, src, 0, false, base, index, disp)
 }
+func (a *Asm) VMovqStoreIdx(base, index, src Reg, disp int32) {
+	a.vex3MemIdx(vexMap0F, 0b01, 0xD6, src, 0, false, base, index, disp)
+}
+func (a *Asm) VPackusdw(dst, s1, s2 Reg) {
+	a.vex3RRRMap(vexMap0F38, 0b01, 0x2B, dst, s1, s2)
+}
+func (a *Asm) VPackuswb(dst, s1, s2 Reg) {
+	a.vex3RRRMap(vexMap0F, 0b01, 0x67, dst, s1, s2)
+}
 func (a *Asm) VMovdqu(dst, src Reg) {
 	if regallocCheckEnabled {
 		a.regallocCopy(dst, src, true, 16)
@@ -487,6 +548,18 @@ func (a *Asm) YMovdquLoadIdx(dst, base, index Reg, disp int32) {
 func (a *Asm) YMovdquStoreIdx(base, index, src Reg, disp int32) {
 	a.vex3MemIdxL(vexMap0F, 0b10, 0x7F, src, 0, false, base, index, disp, 1)
 }
+func (a *Asm) YPmovzxbdLoadIdx(dst, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F38, 0b01, 0x31, dst, 0, false, base, index, disp, 1)
+}
+func (a *Asm) YPmovsxbdLoadIdx(dst, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F38, 0b01, 0x21, dst, 0, false, base, index, disp, 1)
+}
+func (a *Asm) YPmovzxwdLoadIdx(dst, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F38, 0b01, 0x33, dst, 0, false, base, index, disp, 1)
+}
+func (a *Asm) YPmovsxwdLoadIdx(dst, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F38, 0b01, 0x23, dst, 0, false, base, index, disp, 1)
+}
 func (a *Asm) YMovdqu(dst, src Reg) {
 	a.vex3RRReservedL(vexMap0F, 0b10, 0x6F, dst, src, 1)
 }
@@ -497,6 +570,10 @@ func (a *Asm) YBroadcastDLoadDisp(dst, base Reg, disp int32) {
 }
 func (a *Asm) YBroadcastDLoadIdx(dst, base, index Reg, disp int32) {
 	a.vex3MemIdxL(vexMap0F38, 1, 0x58, dst, 0, false, base, index, disp, 1)
+}
+func (a *Asm) VPshufd(dst, src Reg, imm byte) {
+	a.vex3RRReservedL(vexMap0F, 1, 0x70, dst, src, 0)
+	a.emit(imm)
 }
 func (a *Asm) YPshufd(dst, src Reg, imm byte) {
 	a.vex3RRReservedL(vexMap0F, 1, 0x70, dst, src, 1)
@@ -588,6 +665,9 @@ func (a *Asm) YPcmpgtq(d, x, y Reg) {
 func (a *Asm) YPabsb(d, x Reg) { a.vex3RRReservedL(vexMap0F38, 1, 0x1C, d, x, 1) }
 func (a *Asm) YPabsw(d, x Reg) { a.vex3RRReservedL(vexMap0F38, 1, 0x1D, d, x, 1) }
 func (a *Asm) YPabsd(d, x Reg) { a.vex3RRReservedL(vexMap0F38, 1, 0x1E, d, x, 1) }
+func (a *Asm) YPmovsxdq(d, x Reg) {
+	a.vex3RRReservedL(vexMap0F38, 1, 0x25, d, x, 1)
+}
 func (a *Asm) YPshufb(d, x, y Reg) {
 	a.vex3RRRMapL(vexMap0F38, 1, 0x00, d, x, y, 1)
 }
@@ -602,6 +682,7 @@ func (a *Asm) YPmulhrsw(d, x, y Reg) {
 }
 func (a *Asm) YPmaddwd(d, x, y Reg) { a.vex3RRRMapL(vexMap0F, 1, 0xF5, d, x, y, 1) }
 func (a *Asm) YPmuludq(d, x, y Reg) { a.vex3RRRMapL(vexMap0F, 1, 0xF4, d, x, y, 1) }
+func (a *Asm) YPmuldq(d, x, y Reg)  { a.vex3RRRMapL(vexMap0F38, 1, 0x28, d, x, y, 1) }
 func (a *Asm) YPminsb(d, x, y Reg) {
 	a.vex3RRRMapL(vexMap0F38, 1, 0x38, d, x, y, 1)
 }
@@ -664,6 +745,10 @@ func (a *Asm) VPand(dst, s1, s2 Reg)    { a.vex3RRR(0b01, 0xDB, dst, s1, s2) }
 func (a *Asm) VPandn(dst, s1, s2 Reg)   { a.vex3RRR(0b01, 0xDF, dst, s1, s2) }
 func (a *Asm) VPor(dst, s1, s2 Reg)     { a.vex3RRR(0b01, 0xEB, dst, s1, s2) }
 func (a *Asm) VPxor(dst, s1, s2 Reg)    { a.vex3RRR(0b01, 0xEF, dst, s1, s2) }
+func (a *Asm) VAndps(dst, s1, s2 Reg)   { a.vex3RRR(0b00, 0x54, dst, s1, s2) }
+func (a *Asm) VAndpd(dst, s1, s2 Reg)   { a.vex3RRR(0b01, 0x54, dst, s1, s2) }
+func (a *Asm) VXorps(dst, s1, s2 Reg)   { a.vex3RRR(0b00, 0x57, dst, s1, s2) }
+func (a *Asm) VXorpd(dst, s1, s2 Reg)   { a.vex3RRR(0b01, 0x57, dst, s1, s2) }
 func (a *Asm) VPcmpeqb(dst, s1, s2 Reg) { a.vex3RRR(0b01, 0x74, dst, s1, s2) }
 func (a *Asm) VPcmpeqw(dst, s1, s2 Reg) { a.vex3RRR(0b01, 0x75, dst, s1, s2) }
 func (a *Asm) VPcmpeqd(dst, s1, s2 Reg) { a.vex3RRR(0b01, 0x76, dst, s1, s2) }
@@ -764,9 +849,14 @@ func (a *Asm) vexShiftImmL(op, ext byte, dst, src Reg, imm, l byte) {
 }
 
 func (a *Asm) YPsrldImm(dst, src Reg, imm byte) { a.vexShiftDwordImmL(2, dst, src, imm, 1) }
+func (a *Asm) YPslldImm(dst, src Reg, imm byte) { a.vexShiftDwordImmL(6, dst, src, imm, 1) }
+func (a *Asm) YPsradImm(dst, src Reg, imm byte) { a.vexShiftDwordImmL(4, dst, src, imm, 1) }
 func (a *Asm) YPsrlqImm(dst, src Reg, imm byte) { a.vexShiftQwordImmL(2, dst, src, imm, 1) }
 func (a *Asm) YPsllqImm(dst, src Reg, imm byte) { a.vexShiftQwordImmL(6, dst, src, imm, 1) }
 func (a *Asm) YPsrlwImm(dst, src Reg, imm byte) { a.vexShiftWordImmL(2, dst, src, imm, 1) }
+func (a *Asm) VPsadbw(d, x, y Reg)              { a.vex3RRRMapL(vexMap0F, 1, 0xF6, d, x, y, 0) }
+func (a *Asm) YPsadbw(d, x, y Reg)              { a.vex3RRRMapL(vexMap0F, 1, 0xF6, d, x, y, 1) }
+func (a *Asm) VMovdToGpr(gpr, xmm Reg)          { a.vex3RRReservedL(vexMap0F, 1, 0x7E, xmm, gpr, 0) }
 
 func (a *Asm) VPadddMemDisp(dst, s1, base Reg, disp int32) {
 	a.vex3MemDisp(vexMap0F, 0b01, 0xFE, dst, s1, true, base, disp)
@@ -1066,6 +1156,13 @@ func (a *Asm) YInsertF128(dst, src256, src128 Reg, lane byte) {
 
 func (a *Asm) YFPackedMemIdx(op byte, dst, src1, base, index Reg, disp int32, f64 bool) {
 	a.vex3MemIdxL(vexMap0F, packedPP(f64), op, dst, src1, true, base, index, disp, 1)
+}
+
+// YPMaskMovDLoadIdx emits VPMASKMOVD ymmDst, ymmMask, [base+index+disp] (AVX2).
+// Loads 32-bit lanes where bit 31 of ymmMask is 1, zeros 0-mask lanes, and suppresses
+// memory faults on 0-mask lanes.
+func (a *Asm) YPMaskMovDLoadIdx(dst, mask, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F38, 1, 0x8C, dst, mask, true, base, index, disp, 1)
 }
 
 // YBroadcastSD memory forms read exactly eight bytes and require only AVX.

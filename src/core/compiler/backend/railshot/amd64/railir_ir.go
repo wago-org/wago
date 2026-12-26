@@ -20,9 +20,12 @@ import (
 var railIREnabled = os.Getenv("WAGO_AMD64_NO_RAILIR") != "1"
 
 type irCalleeClobber struct {
-	gp    regMask
-	fp    regMask
-	valid bool
+	gp               regMask
+	fp               regMask
+	writtenGlobals   uint64
+	valid            bool
+	globalsValid     bool
+	writesHighGlobal bool
 }
 
 var errRailIRFallback = errors.New("railir: fallback to level 1")
@@ -30,7 +33,7 @@ var errRailIRFallback = errors.New("railir: fallback to level 1")
 const (
 	railIRMaxNodes  = 60000
 	railIRMaxBlocks = 8192
-	railIRMaxLocals = 256
+	railIRMaxLocals = 1024
 	railIRNoVal     = uint16(0xFFFF)
 	railIRNoBlock   = uint16(0xFFFF)
 	railIRNoSlot    = int16(-1)
@@ -229,6 +232,7 @@ const (
 
 	// Trap
 	irUnreachable
+	irConstLUT32 // PC-relative constant i32 lookup table: arg0=idx, imm32=lutIdx (clamps >=count to count)
 )
 
 // Load/store sub-kinds encoded in irNode.sub.
@@ -331,10 +335,15 @@ type irEdgeMove struct {
 	srcVal uint16 // source ValueID
 }
 
+const (
+	irAluNeedOF uint8 = 1 // irI32Add/irI64Add/irI32Sub/irI64Sub: must set OF (no LEA) for irBlock.termOvf
+)
+
 type irBlock struct {
 	id            uint16
 	loopDepth     uint8
 	isLoopHdr     bool
+	termOvf       bool   // irTermBranch tests OF (condO) produced by termCond (irI32Add/Sub/irI64Add/Sub)
 	loopEndBlk    uint16 // for loop headers: last block in loop body (inclusive)
 	idom          uint16
 	preds         []uint16
@@ -352,6 +361,7 @@ type irBlock struct {
 	loopScalarOff int
 	loopLiveGP    regMask // GP regs live during loop header block (populated at end of runRegAlloc)
 	loopLiveFP    regMask // FP/XMM regs (including altHomes) live during loop header block
+	loopEntryFP   regMask // FP/XMM regs (including altHomes) live at entry to loop header block
 }
 
 type irInterval struct {
@@ -367,6 +377,11 @@ type irInterval struct {
 	hintReg   Reg
 }
 
+type irConstLUT struct {
+	start uint32 // start in fn.constLUTVals (length is count+1; entry count is default)
+	count uint32 // number of table entries (clamped at count)
+}
+
 type irFunc struct {
 	nodes         []irNode
 	blocks        []irBlock
@@ -374,6 +389,8 @@ type irFunc struct {
 	phiInputs     []irPhiInput
 	extraArgs     []uint16
 	tableTargets  []uint16
+	constLUTs     []irConstLUT
+	constLUTVals  []int32
 	rpo           []uint16 // blocks in RPO order
 	intervals     []irInterval
 	callSites     []irCallSitePos
@@ -389,6 +406,7 @@ type irFunc struct {
 	usedCSFP      regMask
 	hasAnyCall    bool
 	hasAnyLoop    bool
+	memMinBytes   uint64
 
 	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
 	raLiveIn     []uint64
@@ -539,6 +557,8 @@ func resetIRFunc(f *irFunc) *irFunc {
 		f.blocks[i].phis = f.blocks[i].phis[:0]
 	}
 	f.blocks = f.blocks[:0]
+	f.constLUTs = f.constLUTs[:0]
+	f.constLUTVals = f.constLUTVals[:0]
 	f.nParams = 0
 	f.nLocals = 0
 	f.resultType = mtNone
@@ -553,6 +573,7 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.simdClobFP = 0
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
+	f.memMinBytes = 0
 	return f
 }
 
@@ -579,6 +600,8 @@ func releaseIRFunc(f *irFunc) {
 		*f.builder = irBuilder{}
 	}
 	f.blocks = f.blocks[:0]
+	f.constLUTs = f.constLUTs[:0]
+	f.constLUTVals = f.constLUTVals[:0]
 	if cap(f.blocks) > 1024 {
 		f.blocks = nil
 	}
@@ -621,7 +644,7 @@ func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 			return args, 3, nil
 		}
 		return args, 2, nil
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 		irI64Clz, irI64Ctz, irI64Popcnt,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -673,7 +696,7 @@ func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
 		if nd.sub&irMemConstBaseFlag != 0 {
 			nd.arg2 = fn(nd.arg2)
 		}
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 		irI64Clz, irI64Ctz, irI64Popcnt,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,

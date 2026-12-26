@@ -945,6 +945,8 @@ func (a *Asm) BtImm(r Reg, bit uint8, w bool) {
 type Cond byte
 
 const (
+	CondO  Cond = 0x0 // overflow (OF=1)
+	CondNO Cond = 0x1 // not overflow (OF=0)
 	CondE  Cond = 0x4 // ==
 	CondNE Cond = 0x5
 	CondB  Cond = 0x2 // unsigned <
@@ -1012,6 +1014,7 @@ func (a *Asm) AluRR8(rrOpcode byte, dst, src Reg) {
 	a.emit(rrOpcode, 0xC0|((byte(src)&7)<<3)|byte(dst&7))
 }
 
+// AluRM emits `dst = dst <op> [base + disp]` (reg,r/m form).
 func (a *Asm) AluRM(rmOpcode byte, dst, base Reg, disp int32, w bool) {
 	if regallocCheckEnabled {
 		a.regallocRead(base, disp, regallocWidth(w))
@@ -1019,9 +1022,71 @@ func (a *Asm) AluRM(rmOpcode byte, dst, base Reg, disp int32, w bool) {
 	a.memOp(rmOpcode, byte(dst), base, disp, w)
 }
 
+// AluMR emits `[base + disp] = [base + disp] <op> src` (r/m,reg form).
+func (a *Asm) AluMR(mrOpcode byte, base Reg, disp int32, src Reg, w bool) {
+	a.memOp(mrOpcode, byte(src), base, disp, w)
+}
+
+// AluMI emits `[base + disp] = [base + disp] <op> imm32` (r/m,imm form).
+func (a *Asm) AluMI(digit byte, base Reg, disp, imm int32, w bool) {
+	if imm >= -128 && imm <= 127 {
+		a.memOp(0x83, digit, base, disp, w)
+		a.emit(byte(imm))
+	} else {
+		a.memOp(0x81, digit, base, disp, w)
+		a.imm32(imm)
+	}
+}
+
+// AluMRIdxScaled emits `[base + index*(1<<scale) + disp] <op>= src`.
+func (a *Asm) AluMRIdxScaled(mrOpcode byte, base, index Reg, scale byte, disp int32, src Reg, w bool) {
+	if w || src >= 8 || index >= 8 || base >= 8 {
+		a.emit(a.rex(w, src >= 8, index >= 8, base >= 8))
+	}
+	a.emit(mrOpcode)
+	a.sibAddrScaled(src, base, index, scale, disp)
+}
+
+// AluMIIdxScaled emits `[base + index*(1<<scale) + disp] <op>= imm32`.
+func (a *Asm) AluMIIdxScaled(digit byte, base, index Reg, scale byte, disp, imm int32, w bool) {
+	if w || index >= 8 || base >= 8 {
+		a.emit(a.rex(w, false, index >= 8, base >= 8))
+	}
+	if imm >= -128 && imm <= 127 {
+		a.emit(0x83)
+		a.sibAddrScaled(Reg(digit), base, index, scale, disp)
+		a.emit(byte(imm))
+	} else {
+		a.emit(0x81)
+		a.sibAddrScaled(Reg(digit), base, index, scale, disp)
+		a.imm32(imm)
+	}
+}
+
+// CmpMemImm8 emits `cmp byte ptr [base + disp], imm8` (0x80 /7 ib).
+func (a *Asm) CmpMemImm8(base Reg, disp int32, imm byte) {
+	a.memOp(0x80, 7, base, disp, false)
+	a.emit(imm)
+}
+
+// CmpIdxScaledImm8 emits `cmp byte ptr [base + index*(1<<scale) + disp], imm8` (0x80 /7 ib).
+func (a *Asm) CmpIdxScaledImm8(base, index Reg, scale byte, disp int32, imm byte) {
+	if index >= 8 || base >= 8 {
+		a.emit(a.rex(false, false, index >= 8, base >= 8))
+	}
+	a.emit(0x80)
+	a.sibAddrScaled(Reg(7), base, index, scale, disp)
+	a.emit(imm)
+}
+
 // AluIdx emits `dst = dst <op> [base + index + disp]` (reg,r/m form) — folding a
 // bounds-checked memory operand into an ALU op. rmOpcode is the reg,r/m opcode.
 func (a *Asm) AluIdx(rmOpcode byte, dst, base, index Reg, disp int32, w bool) {
+	a.AluIdxScaled(rmOpcode, dst, base, index, 0, disp, w)
+}
+
+// AluIdxScaled emits `dst <op>= [base + index*(1<<scale) + disp]`.
+func (a *Asm) AluIdxScaled(rmOpcode byte, dst, base, index Reg, scale byte, disp int32, w bool) {
 	if regallocCheckEnabled {
 		a.regallocGPMem(rmOpcode, dst, w || dst >= 8 || base >= 8 || index >= 8)
 	}
@@ -1030,11 +1095,16 @@ func (a *Asm) AluIdx(rmOpcode byte, dst, base, index Reg, disp int32, w bool) {
 		a.emit(a.rex(w, dst >= 8, index >= 8, base >= 8))
 	}
 	a.emit(rmOpcode)
-	a.sibAddr(dst, base, index, disp)
+	a.sibAddrScaled(dst, base, index, scale, disp)
 }
 
 // ImulIdx emits `dst = dst * [base + index + disp]`.
 func (a *Asm) ImulIdx(dst, base, index Reg, disp int32, w bool) {
+	a.ImulIdxScaled(dst, base, index, 0, disp, w)
+}
+
+// ImulIdxScaled emits `dst = dst * [base + index*(1<<scale) + disp]`.
+func (a *Asm) ImulIdxScaled(dst, base, index Reg, scale byte, disp int32, w bool) {
 	if regallocCheckEnabled {
 		a.regallocGPWrite(regallocGPRegMask(dst))
 	}
@@ -1043,7 +1113,7 @@ func (a *Asm) ImulIdx(dst, base, index Reg, disp int32, w bool) {
 		a.emit(a.rex(w, dst >= 8, index >= 8, base >= 8))
 	}
 	a.emit(0x0F, 0xAF)
-	a.sibAddr(dst, base, index, disp)
+	a.sibAddrScaled(dst, base, index, scale, disp)
 }
 
 // digit selects add/or/and/sub/xor/cmp.
@@ -1297,6 +1367,20 @@ func (a *Asm) LeaScaledW(dst, base, index Reg, scaleLog uint8, disp int32, w boo
 
 // LeaDispW is `lea dst, [base + disp]` with an explicit destination width.
 func (a *Asm) LeaDispW(dst, base Reg, disp int32, w bool) { a.memOp(0x8D, byte(dst), base, disp, w) }
+
+// LeaIndexDispW emits `lea dst, [index*(1<<scaleLog) + disp32]` with no base register.
+// Caller must ensure index != RSP.
+func (a *Asm) LeaIndexDispW(dst, index Reg, scaleLog uint8, disp int32, w bool) {
+	if regallocCheckEnabled {
+		a.regallocGPWrite(regallocGPRegMask(dst))
+	}
+	if w || dst >= 8 || index >= 8 {
+		a.emit(a.rex(w, dst >= 8, index >= 8, false))
+	}
+	a.emit(0x8D, ((byte(dst)&7)<<3)|0x04)
+	a.emit((scaleLog << 6) | ((byte(index) & 7) << 3) | 0x05)
+	a.emitDisp(0x80, disp)
+}
 
 func (a *Asm) Add64(dst, src Reg) {
 	if regallocCheckEnabled {

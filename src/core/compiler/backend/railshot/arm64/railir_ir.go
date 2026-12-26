@@ -24,7 +24,7 @@ var errRailIRFallback = errors.New("railir: fallback to level 1")
 const (
 	railIRMaxNodes  = 60000
 	railIRMaxBlocks = 8192
-	railIRMaxLocals = 256
+	railIRMaxLocals = 1024
 	railIRNoVal     = uint16(0xFFFF)
 	railIRNoBlock   = uint16(0xFFFF)
 	railIRNoSlot    = int16(-1)
@@ -246,6 +246,7 @@ const (
 	irV128Unary   // arg0, imm32 = Wasm 0xfd sub-opcode, sub = lane (for extract_lane) (1 arg)
 	irV128Binary  // arg0, arg1, imm32 = Wasm 0xfd sub-opcode, sub = lane or flags (2 args)
 	irV128Ternary // arg0, arg1, arg2, imm32 = Wasm 0xfd sub-opcode (3 args)
+	irConstLUT32  // PC-relative constant i32 lookup table: arg0=idx, imm32=lutIdx (clamps >=count to count)
 )
 
 // Load/store sub-kinds encoded in irNode.sub.
@@ -279,6 +280,7 @@ const (
 	irMemScaledIdxFlag  uint8 = 0x20 // arg0 is unshifted index (KnownLZ >= log2(size)), use UXTW #s
 	irMemRefBarrierFlag uint8 = 0x20 // irGCV6StructSet stores a traced WasmRef (emit SATB + dual-bit card barrier)
 	irMemFlagMask       uint8 = 0xE0
+	irAluNeedOF         uint8 = 1 // on irI32Add/Sub/irI64Add/Sub: must set NZCV overflow flag (ADDS/SUBS) for termOvf
 )
 
 func irIsFPBank(t machineType) bool {
@@ -352,7 +354,7 @@ func (f *irFunc) visitNodeArgs(nd *irNode, fn func(*uint16)) {
 		if nd.sub&irMemConstBaseFlag != 0 {
 			fn(&nd.arg2)
 		}
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -411,7 +413,7 @@ func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 			return args, 3, nil
 		}
 		return args, 2, nil
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -470,7 +472,7 @@ func (f *irFunc) forEachNodeArg(nd *irNode, fn func(uint16)) {
 		if nd.sub&irMemConstBaseFlag != 0 {
 			fn(nd.arg2)
 		}
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -523,7 +525,7 @@ func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
 		if nd.sub&irMemConstBaseFlag != 0 {
 			nd.arg2 = fn(nd.arg2)
 		}
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -613,6 +615,7 @@ type irBlock struct {
 	nodes      []uint16 // ordered ValueIDs emitted in this block
 	phis       []uint16 // ordered ValueIDs of irPhi nodes in this block
 	term       irTermKind
+	termOvf    bool   // if true on irTermBranch: branch on NZCV.V (B.VS/B.VC) set by termCond
 	termCond   uint16 // ValueID for irTermBranch / irTermBrTable / irTermReturn
 	succ0      uint16 // true target / jump target / br_table default
 	succ1      uint16 // false target (for irTermBranch)
@@ -636,6 +639,11 @@ type irInterval struct {
 	hintReg   Reg
 }
 
+type irConstLUT struct {
+	start uint32 // start in fn.constLUTVals (length is count+1; entry count is default)
+	count uint32 // number of table entries (clamped at count)
+}
+
 type irFunc struct {
 	nodes          []irNode
 	blocks         []irBlock
@@ -643,6 +651,8 @@ type irFunc struct {
 	phiInputs      []irPhiInput
 	extraArgs      []uint16
 	tableTargets   []uint16
+	constLUTs      []irConstLUT
+	constLUTVals   []int32
 	rpo            []uint16 // blocks in RPO order
 	intervals      []irInterval
 	callSites      []irCallSitePos
@@ -661,6 +671,7 @@ type irFunc struct {
 	lo32Ranges     *[32][]irPosRange
 	hasAnyCall     bool
 	hasAnyLoop     bool
+	memMinBytes    uint64
 	hasGCAlloc     bool
 	hasAllocCall   bool
 	hasV128        bool
@@ -886,6 +897,8 @@ func resetIRFunc(f *irFunc) *irFunc {
 		f.tmpArena.Reset()
 	}
 	f.blocks = f.blocks[:0]
+	f.constLUTs = f.constLUTs[:0]
+	f.constLUTVals = f.constLUTVals[:0]
 	f.raCtrl = f.raCtrl[:0]
 	f.nParams = 0
 	f.nLocals = 0
@@ -907,6 +920,7 @@ func resetIRFunc(f *irFunc) *irFunc {
 	}
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
+	f.memMinBytes = 0
 	f.hasGCAlloc = false
 	f.hasAllocCall = false
 	f.hasV128 = false
@@ -937,6 +951,8 @@ func releaseIRFunc(f *irFunc) {
 		*f.builder = irBuilder{}
 	}
 	f.blocks = f.blocks[:0]
+	f.constLUTs = f.constLUTs[:0]
+	f.constLUTVals = f.constLUTVals[:0]
 	if cap(f.raCtrl) > 256 {
 		f.raCtrl = nil
 	} else {

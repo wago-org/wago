@@ -101,6 +101,12 @@ func (a *Asm) AddExtUXTW(rd, rn, rm Reg) {
 	}
 }
 
+// CmpExtSXTW is CMP Xn, Wm, SXTW (SUBS XZR, Xn, Wm, SXTW) — compares 64-bit Xn
+// against sign-extended 32-bit Wm. option=SXTW(110), imm3=0.
+func (a *Asm) CmpExtSXTW(rn, rm Reg) {
+	a.word(0xEB20C01F | r(rm)<<16 | r(rn)<<5)
+}
+
 // AddExtSigned adds a sign-extended byte, halfword or word.
 func (a *Asm) AddExtSigned(rd, rn, rm Reg, bits uint8, wide bool) {
 	var option uint32
@@ -2550,6 +2556,18 @@ func (a *Asm) NeonAbsD(dst, n Reg) {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}
 }
+func (a *Asm) NeonUabd16b(dst, n, m Reg) { // UABD Vd.16B, Vn.16B, Vm.16B
+	a.word(0x6E207400 | r(m)<<16 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+func (a *Asm) NeonUaddlv16b(dst, n Reg) { // UADDLV Hd, Vn.16B
+	a.word(0x6E303800 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
 func (a *Asm) NeonNegB(dst, n Reg) {
 	a.word(0x6E20B800 | neonSize(1)<<22 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {
@@ -2607,12 +2625,24 @@ func (a *Asm) NeonXtnHfromS(dst, n Reg) {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}
 } // XTN Vd.4H,Vn.4S
+func (a *Asm) NeonXtn2HfromS(dst, n Reg) {
+	a.word(0x4E612800 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+} // XTN2 Vd.8H,Vn.4S
 func (a *Asm) NeonXtnSfromD(dst, n Reg) {
 	a.word(0x0EA12800 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}
 } // XTN Vd.2S,Vn.2D
+func (a *Asm) NeonXtn2SfromD(dst, n Reg) {
+	a.word(0x4EA12800 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+} // XTN2 Vd.4S,Vn.2D
 func (a *Asm) NeonUaddlpDfromS(dst, n Reg) {
 	a.word(0x6EA02800 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {
@@ -2623,6 +2653,15 @@ func (a *Asm) NeonUaddlpDfromS(dst, n Reg) {
 // full-precision pair sum to its modular i64 accumulator lane.
 func (a *Asm) NeonUadalpDfromS(dst, n Reg) {
 	a.word(0x6EA06800 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+
+// NeonSadalpDfromS widens signed adjacent i32 pairs, then adds each
+// full-precision pair sum to its modular i64 accumulator lane.
+func (a *Asm) NeonSadalpDfromS(dst, n Reg) {
+	a.word(0x4EA06800 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}
@@ -2649,6 +2688,13 @@ func (a *Asm) NeonSliS(dst, n Reg, shift uint8) {
 }
 func (a *Asm) NeonUmlalDfromS(dst, n, m Reg) { // UMLAL Vd.2D,Vn.2S,Vm.2S (Vd += widen(n)*widen(m))
 	a.word(0x2EA08000 | r(m)<<16 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+
+}
+func (a *Asm) NeonUmlal2DfromS(dst, n, m Reg) { // UMLAL2 Vd.2D,Vn.4S,Vm.4S (Vd += widen_hi(n)*widen_hi(m))
+	a.word(0x6EA08000 | r(m)<<16 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}
@@ -2951,6 +2997,14 @@ func (a *Asm) NeonFmul(dst, n, m Reg, f64 bool) {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}
 
+}
+
+// NeonFmulElemS encodes FMUL Vd.4S, Vn.4S, Vm.S[0] (Vm must be V0..V15).
+func (a *Asm) NeonFmulElemS(dst, n, m Reg) {
+	a.word(0x4F809000 | (r(m)&15)<<16 | r(n)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
 }
 func (a *Asm) NeonFmla(dst, n, m Reg, f64 bool) {
 	a.word(fbase(f64, 0x4E20CC00, 0x4E60CC00) | r(m)<<16 | r(n)<<5 | r(dst))

@@ -9,11 +9,461 @@
 
 package amd64
 
+// threadConstAndOrBranchEdges threads short-circuit `AND`/`OR` branch edges
+// through pure merge blocks (e.g. `while (p > 0 && flag > 0)` where a `break`
+// path sets `flag = 0` and jumps to the merge block). When an incoming edge
+// provides a constant to a Phi that forces `AND` to 0 or `OR` to 1, redirect
+// that edge directly to the known successor, resolving any live merge-block
+// Phis passed into the target's Phis.
+func (f *irFunc) threadConstAndOrBranchEdges() bool {
+	if len(f.blocks) < 3 {
+		return false
+	}
+	nNodes := len(f.nodes)
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	// Track whether any node/Phi is used outside its defining block by a non-Phi
+	// (or by a Phi on an edge not coming from its defining block).
+	badOutside := irArenaMake[bool](f.tmpArena, nNodes)
+	markNonPhiUse := func(v, useBlk uint16) {
+		if v != railIRNoVal && int(v) < nNodes && !f.nodes[v].op.isConst() && f.nodes[v].block != useBlk {
+			badOutside[v] = true
+		}
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for _, pnid := range b.phis {
+			if f.nodes[pnid].dead {
+				continue
+			}
+			p := &f.phis[f.nodes[pnid].arg0]
+			for k := uint16(0); k < p.inCount; k++ {
+				inp := f.phiInputs[p.inStart+uint32(k)]
+				if inp.val != railIRNoVal && int(inp.val) < nNodes && !f.nodes[inp.val].op.isConst() {
+					defBlk := f.nodes[inp.val].block
+					if defBlk != bid && inp.pred != defBlk {
+						badOutside[inp.val] = true
+					}
+				}
+			}
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			switch nd.op {
+			case irCall, irCallIndirect:
+				for i := uint16(0); i < nd.arg1; i++ {
+					markNonPhiUse(f.extraArgs[nd.arg0+i], bid)
+				}
+				if nd.op == irCallIndirect {
+					markNonPhiUse(nd.arg2, bid)
+				}
+			case irSelect, irMemCopy, irMemFill:
+				markNonPhiUse(nd.arg0, bid)
+				markNonPhiUse(nd.arg1, bid)
+				markNonPhiUse(nd.arg2, bid)
+			case irLoad:
+				markNonPhiUse(nd.arg0, bid)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					markNonPhiUse(nd.arg2, bid)
+				}
+			case irStore:
+				markNonPhiUse(nd.arg0, bid)
+				markNonPhiUse(nd.arg1, bid)
+				if nd.sub&irMemConstBaseFlag != 0 {
+					markNonPhiUse(nd.arg2, bid)
+				}
+			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
+			default:
+				markNonPhiUse(nd.arg0, bid)
+				if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap {
+					markNonPhiUse(nd.arg1, bid)
+				}
+			}
+		}
+		if b.termCond != railIRNoVal {
+			markNonPhiUse(b.termCond, bid)
+		}
+	}
+
+	evalArm := func(armID, mID uint16) (phiID uint16, eval func(uint32) bool, ok bool) {
+		if armID == railIRNoVal || int(armID) >= nNodes || f.nodes[armID].dead {
+			return railIRNoVal, nil, false
+		}
+		an := &f.nodes[armID]
+		if an.block != mID {
+			return railIRNoVal, nil, false
+		}
+		if an.op == irPhi && an.typ == mtI32 {
+			return armID, func(c uint32) bool { return c != 0 }, true
+		}
+		if an.op == irI32Eqz && an.arg0 != railIRNoVal && int(an.arg0) < nNodes {
+			p := &f.nodes[an.arg0]
+			if !p.dead && p.op == irPhi && p.block == mID && p.typ == mtI32 {
+				return an.arg0, func(c uint32) bool { return c == 0 }, true
+			}
+		}
+		if an.arg0 == railIRNoVal || an.arg1 == railIRNoVal || int(an.arg0) >= nNodes || int(an.arg1) >= nNodes {
+			return railIRNoVal, nil, false
+		}
+		a0, a1 := &f.nodes[an.arg0], &f.nodes[an.arg1]
+		var pID uint16
+		var imm uint32
+		swapped := false
+		if !a0.dead && a0.op == irPhi && a0.block == mID && a0.typ == mtI32 && a1.op == irConstI32 {
+			pID, imm = an.arg0, uint32(a1.imm64)
+		} else if !a1.dead && a1.op == irPhi && a1.block == mID && a1.typ == mtI32 && a0.op == irConstI32 {
+			pID, imm, swapped = an.arg1, uint32(a0.imm64), true
+		} else {
+			return railIRNoVal, nil, false
+		}
+		op := an.op
+		switch op {
+		case irI32Eq:
+			return pID, func(c uint32) bool { return c == imm }, true
+		case irI32Ne:
+			return pID, func(c uint32) bool { return c != imm }, true
+		case irI32LtS:
+			if swapped {
+				return pID, func(c uint32) bool { return int32(imm) < int32(c) }, true
+			}
+			return pID, func(c uint32) bool { return int32(c) < int32(imm) }, true
+		case irI32LeS:
+			if swapped {
+				return pID, func(c uint32) bool { return int32(imm) <= int32(c) }, true
+			}
+			return pID, func(c uint32) bool { return int32(c) <= int32(imm) }, true
+		case irI32GtS:
+			if swapped {
+				return pID, func(c uint32) bool { return int32(imm) > int32(c) }, true
+			}
+			return pID, func(c uint32) bool { return int32(c) > int32(imm) }, true
+		case irI32GeS:
+			if swapped {
+				return pID, func(c uint32) bool { return int32(imm) >= int32(c) }, true
+			}
+			return pID, func(c uint32) bool { return int32(c) >= int32(imm) }, true
+		case irI32LtU:
+			if swapped {
+				return pID, func(c uint32) bool { return imm < c }, true
+			}
+			return pID, func(c uint32) bool { return c < imm }, true
+		case irI32LeU:
+			if swapped {
+				return pID, func(c uint32) bool { return imm <= c }, true
+			}
+			return pID, func(c uint32) bool { return c <= imm }, true
+		case irI32GtU:
+			if swapped {
+				return pID, func(c uint32) bool { return imm > c }, true
+			}
+			return pID, func(c uint32) bool { return c > imm }, true
+		case irI32GeU:
+			if swapped {
+				return pID, func(c uint32) bool { return imm >= c }, true
+			}
+			return pID, func(c uint32) bool { return c >= imm }, true
+		}
+		return railIRNoVal, nil, false
+	}
+
+	changed := false
+	for _, mID := range f.rpo {
+		m := &f.blocks[mID]
+		if m.isLoopHdr || m.term != irTermBranch || m.termCond == railIRNoVal ||
+			m.succ0 == railIRNoBlock || m.succ1 == railIRNoBlock || m.succ0 == m.succ1 || len(m.phis) == 0 {
+			continue
+		}
+		// Require all live nodes in M to be pure and not used outside M.
+		pureAndLocal := true
+		for _, nid := range m.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() || nd.op == irNop {
+				continue
+			}
+			if !nd.op.isPure() || badOutside[nid] {
+				pureAndLocal = false
+				break
+			}
+		}
+		if !pureAndLocal {
+			continue
+		}
+		for _, pnid := range m.phis {
+			if !f.nodes[pnid].dead && badOutside[pnid] {
+				pureAndLocal = false
+				break
+			}
+		}
+		if !pureAndLocal {
+			continue
+		}
+		// Match `irI32And(a, b)` or `irI32Or(a, b)` (optionally wrapped in `irI32Eqz`).
+		condID := m.termCond
+		invertCond := false
+		if int(condID) < nNodes && f.nodes[condID].op == irI32Eqz && f.nodes[condID].arg0 != railIRNoVal {
+			invertCond = true
+			condID = f.nodes[condID].arg0
+		}
+		if int(condID) >= nNodes || f.nodes[condID].dead {
+			continue
+		}
+		cn := &f.nodes[condID]
+		if cn.op != irI32And && cn.op != irI32Or {
+			continue
+		}
+		isAnd := cn.op == irI32And
+		type armSpec struct {
+			phiID uint16
+			eval  func(uint32) bool
+		}
+		var arms [2]armSpec
+		nArms := 0
+		if pid, ev, ok := evalArm(cn.arg0, mID); ok {
+			arms[nArms] = armSpec{pid, ev}
+			nArms++
+		}
+		if pid, ev, ok := evalArm(cn.arg1, mID); ok {
+			arms[nArms] = armSpec{pid, ev}
+			nArms++
+		}
+		if nArms == 0 {
+			continue
+		}
+
+		// Helper to look up a Phi in M's incoming value from predID.
+		mPhiVal := func(mpID, predID uint16) (uint16, bool) {
+			mp := &f.phis[f.nodes[mpID].arg0]
+			for k := uint16(0); k < mp.inCount; k++ {
+				inp := f.phiInputs[mp.inStart+uint32(k)]
+				if inp.pred == predID {
+					return inp.val, true
+				}
+			}
+			return railIRNoVal, false
+		}
+
+		// Snapshot predecessors of M and thread any that short-circuit.
+		predsSnap := make([]uint16, len(m.preds))
+		copy(predsSnap, m.preds)
+		for _, predID := range predsSnap {
+			if predID == railIRNoBlock || predID == mID || len(m.preds) < 2 {
+				continue
+			}
+			pb := &f.blocks[predID]
+			if pb.term != irTermJump && pb.term != irTermBranch {
+				continue
+			}
+			if pb.term == irTermBranch && pb.succ0 == mID && pb.succ1 == mID {
+				continue
+			}
+			known := false
+			resTrue := false
+			for ai := 0; ai < nArms; ai++ {
+				v, ok := mPhiVal(arms[ai].phiID, predID)
+				if !ok || v == railIRNoVal || int(v) >= nNodes || f.nodes[v].op != irConstI32 {
+					continue
+				}
+				armT := arms[ai].eval(uint32(f.nodes[v].imm64))
+				if isAnd && !armT {
+					known, resTrue = true, false
+					break
+				}
+				if !isAnd && armT {
+					known, resTrue = true, true
+					break
+				}
+			}
+			if !known {
+				continue
+			}
+			if invertCond {
+				resTrue = !resTrue
+			}
+			tgtID := m.succ1
+			if resTrue {
+				tgtID = m.succ0
+			}
+			if tgtID == mID || tgtID == predID {
+				continue
+			}
+			tgt := &f.blocks[tgtID]
+			if tgt.isLoopHdr || pb.succ0 == tgtID || pb.succ1 == tgtID {
+				continue
+			}
+			alreadyPred := false
+			for _, pr := range tgt.preds {
+				if pr == predID {
+					alreadyPred = true
+					break
+				}
+			}
+			if alreadyPred {
+				continue
+			}
+			// Verify every live Phi in tgt can resolve its incoming value from mID.
+			tgtOK := true
+			for _, pnid := range tgt.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				tp := &f.phis[f.nodes[pnid].arg0]
+				found := false
+				for ti := uint16(0); ti < tp.inCount; ti++ {
+					tinp := f.phiInputs[tp.inStart+uint32(ti)]
+					if tinp.pred == mID {
+						found = true
+						if tinp.val == railIRNoVal || int(tinp.val) >= nNodes {
+							tgtOK = false
+						} else if f.nodes[tinp.val].block == mID {
+							if f.nodes[tinp.val].op != irPhi {
+								tgtOK = false
+							} else if _, ok := mPhiVal(tinp.val, predID); !ok {
+								tgtOK = false
+							}
+						}
+						break
+					}
+				}
+				if !found || !tgtOK {
+					tgtOK = false
+					break
+				}
+			}
+			if !tgtOK {
+				continue
+			}
+			// Redirect predID -> tgtID.
+			if pb.succ0 == mID {
+				pb.succ0 = tgtID
+			} else if pb.succ1 == mID {
+				pb.succ1 = tgtID
+			} else {
+				continue
+			}
+			tgt.preds = append(tgt.preds, predID)
+			for _, pnid := range tgt.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				phiIdx := f.nodes[pnid].arg0
+				tp := &f.phis[phiIdx]
+				for ti := uint16(0); ti < tp.inCount; ti++ {
+					tinp := f.phiInputs[tp.inStart+uint32(ti)]
+					if tinp.pred == mID {
+						rval := tinp.val
+						if f.nodes[rval].block == mID && f.nodes[rval].op == irPhi {
+							rval, _ = mPhiVal(rval, predID)
+						}
+						f.appendPhiInputAlloc(phiIdx, predID, rval)
+						break
+					}
+				}
+			}
+			for pi, pr := range m.preds {
+				if pr == predID {
+					m.preds = append(m.preds[:pi], m.preds[pi+1:]...)
+					break
+				}
+			}
+			for _, pnid := range m.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				mp := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < mp.inCount; k++ {
+					if f.phiInputs[mp.inStart+uint32(k)].pred == predID {
+						last := mp.inCount - 1
+						if k < last {
+							f.phiInputs[mp.inStart+uint32(k)] = f.phiInputs[mp.inStart+uint32(last)]
+						}
+						mp.inCount--
+						break
+					}
+				}
+			}
+			changed = true
+		}
+	}
+	return changed
+}
+
+// foldBranchCondSelectPhis specializes Phi inputs along conditional branch edges
+// when an incoming value is an irSelect controlled by the branch condition itself
+// (or its irI32Eqz negation). Along the taken edge the select is guaranteed to
+// produce arg0 (or arg1 if negated), and along the fallthrough edge arg1 (or arg0).
+// Eliminates redundant cmov/csel and dead edge-copy trampolines.
+func (f *irFunc) foldBranchCondSelectPhis() bool {
+	if len(f.blocks) < 2 {
+		return false
+	}
+	nNodes := len(f.nodes)
+	changed := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.term != irTermBranch || b.termCond == railIRNoVal ||
+			b.succ0 == railIRNoBlock || b.succ1 == railIRNoBlock || b.succ0 == b.succ1 {
+			continue
+		}
+		cond := b.termCond
+		if int(cond) >= nNodes || f.nodes[cond].dead {
+			continue
+		}
+		condIsEqz := f.nodes[cond].op == irI32Eqz && f.nodes[cond].arg0 != railIRNoVal
+		condInner := f.nodes[cond].arg0
+		for edge := 0; edge < 2; edge++ {
+			succ := b.succ0
+			isTrue := true
+			if edge == 1 {
+				succ = b.succ1
+				isTrue = false
+			}
+			sb := &f.blocks[succ]
+			for _, pnid := range sb.phis {
+				if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+					continue
+				}
+				p := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < p.inCount; k++ {
+					inp := &f.phiInputs[p.inStart+uint32(k)]
+					if inp.pred != bid || inp.val == railIRNoVal || int(inp.val) >= nNodes {
+						continue
+					}
+					sn := &f.nodes[inp.val]
+					if sn.dead || sn.op != irSelect || sn.arg2 == railIRNoVal || int(sn.arg2) >= nNodes {
+						continue
+					}
+					takeT := false
+					matched := false
+					if sn.arg2 == cond {
+						matched, takeT = true, isTrue
+					} else if condIsEqz && sn.arg2 == condInner {
+						matched, takeT = true, !isTrue
+					} else if f.nodes[sn.arg2].op == irI32Eqz && f.nodes[sn.arg2].arg0 == cond {
+						matched, takeT = true, !isTrue
+					}
+					if matched {
+						if takeT {
+							inp.val = sn.arg0
+						} else {
+							inp.val = sn.arg1
+						}
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
 // threadConstBranchEdges threads incoming edges P -> M directly to M.succ0/succ1
 // when M has no side-effecting nodes, branches on its sole live Phi (used ONLY as
 // M.termCond), and that Phi's incoming value from P is a constant i32 (and the
 // target has no live Phis).
-func (f *irFunc) threadConstBranchEdges() bool {
+func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 	if len(f.blocks) < 3 {
 		return false
 	}
@@ -24,6 +474,9 @@ func (f *irFunc) threadConstBranchEdges() bool {
 		if !m.isLoopHdr && m.term == irTermBranch && m.termCond != railIRNoVal &&
 			m.succ0 != railIRNoBlock && m.succ1 != railIRNoBlock && m.succ0 != m.succ1 && len(m.phis) > 0 {
 			cn := &f.nodes[m.termCond]
+			if !cn.dead && cn.op == irI32Eqz && cn.block == mID && cn.arg0 != railIRNoVal && int(cn.arg0) < len(f.nodes) {
+				cn = &f.nodes[cn.arg0]
+			}
 			if !cn.dead && cn.op == irPhi && cn.block == mID && cn.typ == mtI32 {
 				hasCand = true
 				break
@@ -78,8 +531,19 @@ func (f *irFunc) threadConstBranchEdges() bool {
 			m.succ0 == railIRNoBlock || m.succ1 == railIRNoBlock || m.succ0 == m.succ1 {
 			continue
 		}
+		// Unwrap a single in-block irI32Eqz(phi) branch condition (common in Wasm short-circuit &&/||).
+		phiID := m.termCond
+		invertCond := false
+		if int(phiID) < len(f.nodes) && f.nodes[phiID].op == irI32Eqz &&
+			f.nodes[phiID].block == mID && otherUses[phiID] == 1 && f.nodes[phiID].arg0 != railIRNoVal {
+			invertCond = true
+			phiID = f.nodes[phiID].arg0
+		}
 		hasLiveNode := false
 		for _, nid := range m.nodes {
+			if invertCond && nid == m.termCond {
+				continue
+			}
 			nd := &f.nodes[nid]
 			if !nd.dead && !nd.op.isConst() && nd.op != irNop {
 				hasLiveNode = true
@@ -89,8 +553,8 @@ func (f *irFunc) threadConstBranchEdges() bool {
 		if hasLiveNode {
 			continue
 		}
-		condNd := &f.nodes[m.termCond]
-		if condNd.dead || condNd.op != irPhi || condNd.block != mID || condNd.typ != mtI32 || otherUses[m.termCond] != 1 {
+		condNd := &f.nodes[phiID]
+		if condNd.dead || condNd.op != irPhi || condNd.block != mID || condNd.typ != mtI32 || otherUses[phiID] != 1 {
 			continue
 		}
 		livePhis := 0
@@ -113,32 +577,82 @@ func (f *irFunc) threadConstBranchEdges() bool {
 				k++
 				continue
 			}
+			pb := &f.blocks[predID]
 			vn := &f.nodes[inp.val]
-			if vn.op != irConstI32 {
+			knownVal := false
+			isTrue := false
+			if vn.op == irConstI32 {
+				knownVal = true
+				isTrue = vn.imm64 != 0
+			} else if allowShortCircuit && pb.term == irTermBranch && pb.termCond != railIRNoVal && pb.succ0 != pb.succ1 {
+				// Short-circuit `&&` / `||`: pred branches on inp.val (or eqz(inp.val))
+				// directly to mID, so inp.val's truthiness is known along that edge.
+				if pb.termCond == inp.val {
+					if pb.succ0 == mID {
+						knownVal, isTrue = true, true
+					} else if pb.succ1 == mID {
+						knownVal, isTrue = true, false
+					}
+				} else if int(pb.termCond) < len(f.nodes) && f.nodes[pb.termCond].op == irI32Eqz && f.nodes[pb.termCond].arg0 == inp.val {
+					if pb.succ0 == mID {
+						knownVal, isTrue = true, false
+					} else if pb.succ1 == mID {
+						knownVal, isTrue = true, true
+					}
+				}
+			}
+			if !knownVal {
 				k++
 				continue
 			}
+			if invertCond {
+				isTrue = !isTrue
+			}
 			tgtID := m.succ1
-			if vn.imm64 != 0 {
+			if isTrue {
 				tgtID = m.succ0
 			}
 			if tgtID == mID || tgtID == predID {
 				k++
 				continue
 			}
+			// Check whether target can accept the threaded edge from predID.
+			// If target has live Phis, require !tgt.isLoopHdr and that every live Phi
+			// has an incoming value from mID not defined in mID (so it dominates predID).
 			tgt := &f.blocks[tgtID]
 			tgtHasPhi := false
+			tgtPhiOK := true
 			for _, pnid := range tgt.phis {
-				if !f.nodes[pnid].dead {
-					tgtHasPhi = true
+				if f.nodes[pnid].dead {
+					continue
+				}
+				tgtHasPhi = true
+				if tgt.isLoopHdr {
+					tgtPhiOK = false
+					break
+				}
+				tp := &f.phis[f.nodes[pnid].arg0]
+				found := false
+				for ti := uint16(0); ti < tp.inCount; ti++ {
+					tinp := f.phiInputs[tp.inStart+uint32(ti)]
+					if tinp.pred == mID {
+						if tinp.val == railIRNoVal || int(tinp.val) >= len(f.nodes) ||
+							f.nodes[tinp.val].block == mID || tinp.val == m.termCond || tinp.val == phiID {
+							tgtPhiOK = false
+						}
+						found = true
+						break
+					}
+				}
+				if !found || !tgtPhiOK {
+					tgtPhiOK = false
 					break
 				}
 			}
-			if tgtHasPhi {
+			if tgtHasPhi && !tgtPhiOK {
 				k++
 				continue
 			}
-			pb := &f.blocks[predID]
 			if pb.term != irTermJump && pb.term != irTermBranch {
 				k++
 				continue
@@ -151,6 +665,17 @@ func (f *irFunc) threadConstBranchEdges() bool {
 				k++
 				continue
 			}
+			alreadyPred := false
+			for _, pr := range tgt.preds {
+				if pr == predID {
+					alreadyPred = true
+					break
+				}
+			}
+			if alreadyPred {
+				k++
+				continue
+			}
 			if pb.succ0 == mID {
 				pb.succ0 = tgtID
 			} else if pb.succ1 == mID {
@@ -160,6 +685,22 @@ func (f *irFunc) threadConstBranchEdges() bool {
 				continue
 			}
 			tgt.preds = append(tgt.preds, predID)
+			if tgtHasPhi {
+				for _, pnid := range tgt.phis {
+					if f.nodes[pnid].dead {
+						continue
+					}
+					phiIdx := f.nodes[pnid].arg0
+					tp := &f.phis[phiIdx]
+					for ti := uint16(0); ti < tp.inCount; ti++ {
+						tinp := f.phiInputs[tp.inStart+uint32(ti)]
+						if tinp.pred == mID {
+							f.appendPhiInputAlloc(phiIdx, predID, tinp.val)
+							break
+						}
+					}
+				}
+			}
 			for pi, pr := range m.preds {
 				if pr == predID {
 					m.preds = append(m.preds[:pi], m.preds[pi+1:]...)
@@ -181,9 +722,12 @@ func (f *irFunc) threadConstBranchEdges() bool {
 			condNd.arg2 = railIRNoVal
 			p.inCount = 0
 			m.phis = m.phis[:0]
-			m.nodes = append([]uint16{m.termCond}, m.nodes...)
+			m.nodes = append([]uint16{phiID}, m.nodes...)
 		} else if p.inCount == 0 {
 			condNd.dead = true
+			if invertCond {
+				f.nodes[m.termCond].dead = true
+			}
 			m.phis = m.phis[:0]
 			m.term = irTermNone
 			m.succ0, m.succ1 = railIRNoBlock, railIRNoBlock
@@ -738,14 +1282,66 @@ func (f *irFunc) scheduleTermCondEarly() {
 }
 
 // forwardLocalGlobals forwards intra-block irGlobalGet nodes that follow an
-// irGlobalSet or earlier irGlobalGet of the same global with no intervening call.
-func (f *irFunc) forwardLocalGlobals() {
+// irGlobalSet or earlier irGlobalGet of the same global with no intervening
+// write to that global (using exact calleeClobbers.writtenGlobals across direct
+// calls), and propagates function-invariant entry globals.
+func (f *irFunc) forwardLocalGlobals(calleeClobbers []irCalleeClobber) {
+	var funcWritten uint64
+	funcWritesHigh := false
+	for _, bid := range f.rpo {
+		for _, nid := range f.blocks[bid].nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			switch nd.op {
+			case irGlobalSet:
+				if nd.imm32 < 64 {
+					funcWritten |= 1 << nd.imm32
+				} else {
+					funcWritesHigh = true
+				}
+			case irCall:
+				tgt := int(nd.imm32)
+				if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].globalsValid {
+					funcWritten |= calleeClobbers[tgt].writtenGlobals
+					if calleeClobbers[tgt].writesHighGlobal {
+						funcWritesHigh = true
+					}
+				} else {
+					funcWritten = ^uint64(0)
+					funcWritesHigh = true
+				}
+			case irCallIndirect:
+				funcWritten = ^uint64(0)
+				funcWritesHigh = true
+			}
+		}
+	}
+	isFuncInvariantGlobal := func(g uint32) bool {
+		if g < 64 {
+			return (funcWritten & (1 << g)) == 0
+		}
+		return !funcWritesHigh
+	}
 	var remap map[uint16]uint16
 	var known map[uint32]uint16
+	var entryImm map[uint32]uint16
+	entryMutCount := 0
+	entryBid := uint16(railIRNoBlock)
+	if len(f.rpo) > 0 {
+		entryBid = f.rpo[0]
+	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		if len(known) > 0 {
 			clear(known)
+		}
+		for g, v := range entryImm {
+			if known == nil {
+				known = make(map[uint32]uint16, len(entryImm)+4)
+			}
+			known[g] = v
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
@@ -753,9 +1349,31 @@ func (f *irFunc) forwardLocalGlobals() {
 				continue
 			}
 			switch nd.op {
-			case irCall, irCallIndirect:
-				if len(known) > 0 {
-					clear(known)
+			case irCall:
+				tgt := int(nd.imm32)
+				hasSummary := tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].globalsValid
+				var cwg uint64
+				var cwh bool
+				if hasSummary {
+					cwg = calleeClobbers[tgt].writtenGlobals
+					cwh = calleeClobbers[tgt].writesHighGlobal
+				}
+				for g, v := range known {
+					if int(v) < len(f.nodes) && f.nodes[v].op == irGlobalGet && f.nodes[v].sub == 1 {
+						continue
+					}
+					if hasSummary {
+						if (g < 64 && (cwg&(1<<g)) == 0) || (g >= 64 && !cwh) {
+							continue
+						}
+					}
+					delete(known, g)
+				}
+			case irCallIndirect:
+				for g, v := range known {
+					if int(v) >= len(f.nodes) || f.nodes[v].op != irGlobalGet || f.nodes[v].sub != 1 {
+						delete(known, g)
+					}
 				}
 			case irGlobalSet:
 				if known == nil {
@@ -774,6 +1392,17 @@ func (f *irFunc) forwardLocalGlobals() {
 						known = make(map[uint32]uint16, 8)
 					}
 					known[nd.imm32] = nid
+					if bid == entryBid && (nd.sub == 1 || (entryMutCount < 6 && isFuncInvariantGlobal(nd.imm32))) {
+						if entryImm == nil {
+							entryImm = make(map[uint32]uint16, 8)
+						}
+						if _, exists := entryImm[nd.imm32]; !exists {
+							entryImm[nd.imm32] = nid
+							if nd.sub != 1 {
+								entryMutCount++
+							}
+						}
+					}
 				}
 			}
 		}

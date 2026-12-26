@@ -1024,6 +1024,10 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 		sc.calleeClobbers = nil
 		sc.privateGlobalOwner = hintSidecar.privateGlobalOwner
+		sc.globalInitOnlyWriter = hintSidecar.globalInitOnlyWriter
+		sc.startGlobalConsts = hintSidecar.startGlobalConsts
+		sc.startReachable = hintSidecar.startReachable
+		sc.startFuncIdx = hintSidecar.startFuncIdx
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -1935,6 +1939,8 @@ func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFu
 		intervalRangeAt = 0
 	}
 	privateGlobalOwner := computePrivateGlobalOwners(m, nGlobals, allHints, sparseGlobals)
+	globalInitOnlyWriter := computeGlobalInitOnlyWriters(m, nGlobals, allHints, sparseGlobals)
+	startGlobalConsts, startReachable, startFuncIdx := shared.ComputeStartGlobalConsts(m, globalInitOnlyWriter)
 	return allHints, funcHintSidecar{
 		localScore:             localScores,
 		localLastGet:           localLastGets,
@@ -1943,6 +1949,10 @@ func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFu
 		loopIntConsts:          loopIntConsts,
 		sparseGlobals:          sparseGlobals,
 		privateGlobalOwner:     privateGlobalOwner,
+		globalInitOnlyWriter:   globalInitOnlyWriter,
+		startGlobalConsts:      startGlobalConsts,
+		startReachable:         startReachable,
+		startFuncIdx:           startFuncIdx,
 		localLastGetRangeCount: uint32(intervalRangeAt / 2),
 	}, agg, nil
 }
@@ -2005,6 +2015,107 @@ func computePrivateGlobalOwners(m *wasm.Module, nGlobals int, allHints []funcHin
 		}
 	}
 	return owner
+}
+
+// computeGlobalInitOnlyWriters identifies non-imported, non-exported globals
+// that are either never written by any global.set (-1) or only written by a
+// single uncalled, non-table-referenced local function W (when the module has
+// no imported functions that could re-enter W). For every function funcIdx != W,
+// such globals are immutable for the entire duration of the call.
+func computeGlobalInitOnlyWriters(m *wasm.Module, nGlobals int, allHints []funcHints, sparseGlobals []shared.GlobalHint) []int32 {
+	if nGlobals <= 0 || len(allHints) == 0 || len(sparseGlobals) == 0 {
+		return nil
+	}
+	writer := make([]int32, nGlobals)
+	for i := range writer {
+		writer[i] = -1
+	}
+	importedGlobals := m.ImportedGlobalCount()
+	for g := 0; g < nGlobals; g++ {
+		if g < importedGlobals {
+			writer[g] = -2
+			continue
+		}
+		gt, ok := m.GlobalTypeByIndex(uint32(g))
+		if !ok {
+			writer[g] = -2
+			continue
+		}
+		if !gt.Mutable {
+			writer[g] = -1
+		}
+	}
+	for _, ex := range m.Exports {
+		if ex.Index.Kind == wasm.ExternGlobal && int(ex.Index.Index) < nGlobals {
+			if gt, ok := m.GlobalTypeByIndex(uint32(ex.Index.Index)); ok && gt.Mutable {
+				writer[ex.Index.Index] = -2
+			}
+		}
+	}
+	for fnIdx := range allHints {
+		s := allHints[fnIdx].globalStart
+		c := allHints[fnIdx].globalCount
+		if c == 0 {
+			continue
+		}
+		for _, gh := range sparseGlobals[s : s+c] {
+			if !gh.Written {
+				continue
+			}
+			g := int(gh.Index)
+			if g < 0 || g >= nGlobals || writer[g] == -2 {
+				continue
+			}
+			if writer[g] == -1 {
+				writer[g] = int32(fnIdx)
+			} else if writer[g] != int32(fnIdx) {
+				writer[g] = -2
+			}
+		}
+	}
+	// If the module has imported functions or non-ElemFuncs element segments,
+	// we cannot prove an uncalled sole-writer function won't be re-entered;
+	// keep only never-written (-1) globals.
+	hasImports := m.ImportedFuncCount() > 0
+	var inTable []bool
+	nonFuncElems := false
+	if !hasImports {
+		importedFuncs := m.ImportedFuncCount()
+		for _, e := range m.Elements {
+			if e.Kind.Kind != wasm.ElemFuncs {
+				nonFuncElems = true
+				break
+			}
+			for _, fidx := range e.Kind.Funcs {
+				li := int(fidx) - importedFuncs
+				if li >= 0 && li < len(allHints) {
+					if inTable == nil {
+						inTable = make([]bool, len(allHints))
+					}
+					inTable[li] = true
+				}
+			}
+		}
+	}
+	anyUseful := false
+	for g := 0; g < nGlobals; g++ {
+		w := writer[g]
+		if w >= 0 {
+			if hasImports || nonFuncElems || int(w) >= len(allHints) || allHints[w].directCallRefs > 0 || (inTable != nil && inTable[w]) {
+				writer[g] = -2
+			} else {
+				anyUseful = true
+			}
+		} else if w == -1 {
+			if gt, ok := m.GlobalTypeByIndex(uint32(g)); ok && gt.Mutable {
+				anyUseful = true
+			}
+		}
+	}
+	if !anyUseful {
+		return nil
+	}
+	return writer
 }
 
 const (

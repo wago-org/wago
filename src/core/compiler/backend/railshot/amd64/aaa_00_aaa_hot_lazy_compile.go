@@ -130,9 +130,10 @@ type LazyCompiler struct {
 
 	mu                  sync.Mutex
 	compact             compactLazyCode
-	modGlobals          []moduleGlobalPin
-	privateGlobalOwner  []int32
-	modGlobalsReady     bool
+	modGlobals           []moduleGlobalPin
+	privateGlobalOwner   []int32
+	globalInitOnlyWriter []int32
+	modGlobalsReady      bool
 	entry               []int
 	internalEntry       []int
 	hostAdapters        []bool
@@ -786,12 +787,20 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 	sc.calleeSavedGP = lc.calleeSavedGP
 	sc.calleeSavedFP = lc.calleeSavedFP
 	sc.calleeClobbers = nil
+	sc.globalInitOnlyWriter = nil
+	sc.startGlobalConsts = nil
+	sc.startReachable = nil
+	sc.startFuncIdx = -1
 	defer func() {
 		sc.calleeSavedGP = 0
 		sc.calleeSavedFP = 0
 		sc.guardVectorCache = false
 		sc.skipRailIR = false
 		sc.calleeClobbers = nil
+		sc.globalInitOnlyWriter = nil
+	sc.startGlobalConsts = nil
+	sc.startReachable = nil
+	sc.startFuncIdx = -1
 		sc.lastRailIRClobber = irCalleeClobber{}
 	}()
 
@@ -909,6 +918,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 				}
 				sc.calleeSavedGP = lc.calleeSavedGP
 			}
+			lc.globalInitOnlyWriter = computeReadOnlyMutableGlobalsLazyAMD64(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
 			lc.modGlobalsReady = true
 		}
 		allowTail := buildfeatures.TailCall != 0 && lc.policy.EnabledOption(optTailLoopInline) &&
@@ -929,9 +939,11 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 		} else if lc.nGlobals > 0 && lc.numFuncs == 1 {
 			lc.privateGlobalOwner = singleFuncPrivateGlobalOwnerAMD64(lc.m, lc.nGlobals)
 		}
+		lc.globalInitOnlyWriter = computeReadOnlyMutableGlobalsLazyAMD64(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
 		lc.modGlobalsReady = true
 	}
 	sc.privateGlobalOwner = lc.privateGlobalOwner
+	sc.globalInitOnlyWriter = lc.globalInitOnlyWriter
 
 	// Partition batch into Wave 0 (pure leaves) before Wave 1 (callers) so callers
 	// consume exact callee GP/FP clobber summaries deterministically.
@@ -1412,6 +1424,84 @@ func singleFuncPrivateGlobalOwnerAMD64(m *wasm.Module, nGlobals int) []int32 {
 		return nil
 	}
 	return owner
+}
+
+func computeReadOnlyMutableGlobalsLazyAMD64(m *wasm.Module, compact *compactLazyCode, classifier *wasm.ModuleInstructionClassifier, numFuncs, nGlobals int) []int32 {
+	if m == nil || nGlobals <= 0 || numFuncs <= 0 || len(m.Globals) == 0 {
+		return nil
+	}
+	imported := m.ImportedGlobalCount()
+	anyCand := false
+	for i, gl := range m.Globals {
+		if gl.Type.Mutable && imported+i < nGlobals {
+			anyCand = true
+			break
+		}
+	}
+	if !anyCand {
+		return nil
+	}
+	writer := make([]int32, nGlobals)
+	for i := range writer {
+		writer[i] = -2
+	}
+	rem := 0
+	for i, gl := range m.Globals {
+		g := imported + i
+		if g >= nGlobals {
+			break
+		}
+		if gl.Type.Mutable {
+			writer[g] = -1
+			rem++
+		}
+	}
+	for _, ex := range m.Exports {
+		if ex.Index.Kind == wasm.ExternGlobal && int(ex.Index.Index) < nGlobals {
+			if writer[ex.Index.Index] == -1 {
+				writer[ex.Index.Index] = -2
+				rem--
+			}
+		}
+	}
+	if rem <= 0 {
+		return nil
+	}
+	var imm wasm.InstructionImmediate
+	for i := 0; i < numFuncs; i++ {
+		body := compact.bodyBytes(m, i)
+		if len(body) == 0 || bytes.IndexByte(body, 0x24) < 0 {
+			continue
+		}
+		r := wasm.NewReader(body)
+		for r.HasNext() {
+			op, err := r.Byte()
+			if err != nil {
+				return nil
+			}
+			if op == 0x24 {
+				g, err := r.U32()
+				if err != nil {
+					return nil
+				}
+				if int(g) < nGlobals && writer[g] == -1 {
+					writer[g] = -2
+					rem--
+					if rem <= 0 {
+						return nil
+					}
+				}
+				continue
+			}
+			if classifier.ClassifyInto(r, op, &imm) != nil {
+				return nil
+			}
+		}
+	}
+	if rem <= 0 {
+		return nil
+	}
+	return writer
 }
 
 func scanModuleGlobalScoresFastAMD64(m *wasm.Module, compact *compactLazyCode, classifier *wasm.ModuleInstructionClassifier, numFuncs, nGlobals int) ([]int64, []int32) {

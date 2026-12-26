@@ -215,6 +215,8 @@ func (a *Asm) addSubImmLSL12(base uint32, rd, rn Reg, imm uint32) {
 
 func (a *Asm) AddImm64(rd, rn Reg, imm uint32)  { a.addSubImm(0x91000000, rd, rn, imm) }
 func (a *Asm) AddImm32(rd, rn Reg, imm uint32)  { a.addSubImm(0x11000000, rd, rn, imm) }
+func (a *Asm) AddsImm64(rd, rn Reg, imm uint32) { a.addSubImm(0xB1000000, rd, rn, imm) }
+func (a *Asm) AddsImm32(rd, rn Reg, imm uint32) { a.addSubImm(0x31000000, rd, rn, imm) }
 func (a *Asm) SubImm64(rd, rn Reg, imm uint32)  { a.addSubImm(0xD1000000, rd, rn, imm) }
 func (a *Asm) SubImm32(rd, rn Reg, imm uint32)  { a.addSubImm(0x51000000, rd, rn, imm) }
 func (a *Asm) SubsImm64(rd, rn Reg, imm uint32) { a.addSubImm(0xF1000000, rd, rn, imm) }
@@ -704,6 +706,16 @@ func (a *Asm) CcmpImm(rn Reg, imm uint8, nzcv uint8, c Cond, w32 bool) {
 		base = 0x7A400800
 	}
 	a.word(base | uint32(imm&31)<<16 | uint32(c)<<12 | r(rn)<<5 | uint32(nzcv&15))
+}
+
+// Fccmp conditionally compares floating-point registers Vn and Vm. If c is false,
+// the instruction installs the supplied NZCV value instead.
+func (a *Asm) Fccmp(vn, vm Reg, nzcv uint8, c Cond, f64 bool) {
+	base := uint32(0x1E200400)
+	if f64 {
+		base = 0x1E600400
+	}
+	a.word(base | r(vm)<<16 | uint32(c)<<12 | r(vn)<<5 | uint32(nzcv&15))
 }
 
 // --- Logical (bitmask immediate) ---

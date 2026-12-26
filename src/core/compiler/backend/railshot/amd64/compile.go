@@ -927,6 +927,10 @@ type scratch struct {
 	calleeSavedFP         regMask
 	calleeClobbers        []irCalleeClobber
 	privateGlobalOwner    []int32
+	globalInitOnlyWriter  []int32
+	startGlobalConsts     []shared.StartGlobalConst
+	startReachable        []bool
+	startFuncIdx          int
 	lastRailIRClobber     irCalleeClobber
 	guardVectorCache      bool
 	controlCap            int        // target control frames, reserved with the first fallback
@@ -2199,6 +2203,10 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode, guardVectorCache)
 		sc.calleeClobbers = buildAMD64CalleeClobbers(m, allHints, sc.calleeSavedGP)
 		sc.privateGlobalOwner = hintSidecar.privateGlobalOwner
+		sc.globalInitOnlyWriter = hintSidecar.globalInitOnlyWriter
+		sc.startGlobalConsts = hintSidecar.startGlobalConsts
+		sc.startReachable = hintSidecar.startReachable
+		sc.startFuncIdx = hintSidecar.startFuncIdx
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2480,9 +2488,17 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var funcWave []uint32
 	var callsImport []bool
 	if waveClobberSummaryEnabledAMD64 && !policy.CompactNative {
-		waveGroups, funcWave, callsImport = buildModuleSCCWavesAMD64(m, allHints, hostAdapters, inlineTargets)
+		var initClobbers []irCalleeClobber
+		waveGroups, funcWave, callsImport, initClobbers = buildModuleSCCWavesAMD64(m, allHints, hostAdapters, inlineTargets)
 		if len(waveGroups) > 1 && calleeClobbers == nil {
 			calleeClobbers = make([]irCalleeClobber, n)
+		}
+		for i := range initClobbers {
+			if initClobbers[i].globalsValid && !calleeClobbers[i].globalsValid {
+				calleeClobbers[i].writtenGlobals = initClobbers[i].writtenGlobals
+				calleeClobbers[i].writesHighGlobal = initClobbers[i].writesHighGlobal
+				calleeClobbers[i].globalsValid = true
+			}
 		}
 	}
 	var waveClobberOut []irCalleeClobber
@@ -2500,6 +2516,10 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.calleeSavedFP = calleeSavedFP
 		states[i].scratch.calleeClobbers = calleeClobbers
 		states[i].scratch.privateGlobalOwner = hintSidecar.privateGlobalOwner
+		states[i].scratch.globalInitOnlyWriter = hintSidecar.globalInitOnlyWriter
+		states[i].scratch.startGlobalConsts = hintSidecar.startGlobalConsts
+		states[i].scratch.startReachable = hintSidecar.startReachable
+		states[i].scratch.startFuncIdx = hintSidecar.startFuncIdx
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}
@@ -3275,7 +3295,9 @@ func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, impo
 		inlineCaller = nil
 	}
 	privateGlobalOwner := computePrivateGlobalOwners(m, nGlobals, allHints, sparseGlobals)
-	return allHints, funcHintSidecar{inlineCaller: inlineCaller, localScore: localScores, localLastGet: localLastGets, localEventMeta: localEventMeta, sparseGlobals: sparseGlobals, residencyShadow: residencyShadow, loopIntConsts: loopIntConsts, privateGlobalOwner: privateGlobalOwner}, agg, nil
+	globalInitOnlyWriter := computeGlobalInitOnlyWriters(m, nGlobals, allHints, sparseGlobals)
+	startGlobalConsts, startReachable, startFuncIdx := shared.ComputeStartGlobalConsts(m, globalInitOnlyWriter)
+	return allHints, funcHintSidecar{inlineCaller: inlineCaller, localScore: localScores, localLastGet: localLastGets, localEventMeta: localEventMeta, sparseGlobals: sparseGlobals, residencyShadow: residencyShadow, loopIntConsts: loopIntConsts, privateGlobalOwner: privateGlobalOwner, globalInitOnlyWriter: globalInitOnlyWriter, startGlobalConsts: startGlobalConsts, startReachable: startReachable, startFuncIdx: startFuncIdx}, agg, nil
 }
 
 // summarizeHintResidency uses the same bounded event tape and planner for

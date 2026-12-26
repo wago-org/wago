@@ -1,0 +1,1837 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build arm64
+
+package arm64
+
+import (
+	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
+)
+
+// neonMapPlan describes a general 1-block bottom-tested elementwise map/stencil
+// loop (1..4 contiguous f64/f32/i32 stores fed by a pure DAG of loads,
+// invariants, constants, and arithmetic) eligible for a 128-bit NEON pre-loop.
+type neonMapPlan struct {
+	elemTyp  machineType // mtF64, mtF32, mtI32
+	elemSz   uint32      // 8, 4, 4
+	lanes     uint32 // 2, 4, 4
+	step      uint32 // step of stepping Phis (elemSz, preUnroll*elemSz, or 1 if scaled)
+	preUnroll uint32 // 1, 2, or 4 (when source Wasm loop was pre-unrolled)
+	scaled    bool   // true if step==1 and addresses use phi<<log2(elemSz)
+	condPhi  int         // index into stepPhis
+	cmpOp    irOp        // normalized continue cond: irI32Ne, irI32LtU, irI32LtS
+	limNode  uint16      // limit node or railIRNoVal (for != 0)
+	stepPhis [4]neonMapStepPhi
+	nStep    int
+	bases    [4]neonMapBase
+	nBases   int
+	stores   [4]neonMapStore
+	nStores  int
+	ops      []neonMapOp // topological order of DAG ops
+}
+
+type neonMapStepPhi struct {
+	id     uint16
+	nextID uint16
+	reg    Reg
+}
+
+type neonMapBase struct {
+	stepIdx int    // index into stepPhis
+	invNode uint16 // optional loop-invariant base node (railIRNoVal if none)
+	minOff  int64
+	maxOff  int64
+}
+
+type neonMapStore struct {
+	nodeID  uint16
+	baseIdx int
+	off     int64
+	valOp   int // index into plan.ops
+}
+
+type neonMapOpKind uint8
+
+const (
+	nmOpLoad neonMapOpKind = iota + 1
+	nmOpConst
+	nmOpInv
+	nmOpAdd
+	nmOpSub
+	nmOpMul
+	nmOpDiv
+	nmOpNeg
+	nmOpAbs
+	nmOpSqrt
+	nmOpAnd
+	nmOpOr
+	nmOpXor
+	nmOpShlImm
+	nmOpShrUImm
+	nmOpShrSImm
+	nmOpUmulh
+	nmOpMinS
+	nmOpMaxS
+	nmOpMinU
+	nmOpMaxU
+	nmOpCmpEq
+	nmOpCmpEqz
+	nmOpCmpGtS
+	nmOpCmpGeS
+	nmOpCmpGtU
+	nmOpCmpGeU
+	nmOpSelect
+	nmOpRamp
+)
+
+type neonMapOp struct {
+	kind    neonMapOpKind
+	memKind uint8
+	nodeID  uint16
+	baseIdx int
+	off     int64
+	imm64   uint64 // for const / shift amount / umulh extra shift / ramp stepIdx
+	arg0    int
+	arg1    int
+	arg2    int
+}
+
+// isNeonMapLoop reports whether 1-block self-loop hdrID matches the general
+// NEON elementwise map/stencil pattern (used to inhibit scalar unrolling and
+// host-ptr IV rewriting that would obscure the 32-bit stepping Phi).
+func (f *irFunc) isNeonMapLoop(hdrID uint16) bool {
+	_, ok := f.matchNeonMapLoop(hdrID)
+	return ok
+}
+
+func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
+	var plan neonMapPlan
+	b := &f.blocks[hdrID]
+	if !b.isLoopHdr || b.term != irTermBranch || len(b.preds) != 2 || b.termCond == railIRNoVal {
+		return plan, false
+	}
+	backTrue := b.succ0 == hdrID
+	backFalse := b.succ1 == hdrID
+	if backTrue == backFalse {
+		return plan, false
+	}
+	if len(b.nodes) < 4 || len(b.nodes) > 160 {
+		return plan, false
+	}
+
+	// Collect all live stepping mtI32 Phis (all must share the same positive constant step).
+	for _, pnid := range b.phis {
+		pnd := &f.nodes[pnid]
+		if pnd.dead || pnd.op != irPhi {
+			continue
+		}
+		pd := &f.phis[pnd.arg0]
+		if pd.inCount != 2 {
+			return plan, false
+		}
+		var bv uint16 = railIRNoVal
+		for k := uint16(0); k < pd.inCount; k++ {
+			if f.phiInputs[pd.inStart+uint32(k)].pred == hdrID {
+				bv = f.phiInputs[pd.inStart+uint32(k)].val
+			}
+		}
+		if bv == pnid {
+			continue
+		}
+		if plan.nStep >= len(plan.stepPhis) || pnd.typ != mtI32 || bv == railIRNoVal {
+			return plan, false
+		}
+		bn := &f.nodes[bv]
+		if bn.dead || bn.op != irI32Add {
+			return plan, false
+		}
+		var st uint32
+		if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 {
+			st = uint32(f.nodes[bn.arg1].imm64)
+		} else if bn.arg1 == pnid && f.nodes[bn.arg0].op == irConstI32 {
+			st = uint32(f.nodes[bn.arg0].imm64)
+		} else {
+			return plan, false
+		}
+		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 {
+			return plan, false
+		}
+		if plan.nStep == 0 {
+			plan.step = st
+		} else if plan.step != st {
+			return plan, false
+		}
+		plan.stepPhis[plan.nStep] = neonMapStepPhi{id: pnid, nextID: bv, reg: pnd.physReg}
+		plan.nStep++
+	}
+	if plan.nStep == 0 {
+		return plan, false
+	}
+
+	// Match exit condition on one of the stepping Phis:
+	//   jNext != 0, jNext != lim, jNext <u lim, jNext <s lim.
+	findStepByNext := func(nid uint16) int {
+		for i := 0; i < plan.nStep; i++ {
+			if plan.stepPhis[i].nextID == nid {
+				return i
+			}
+		}
+		return -1
+	}
+	isLimInv := func(v uint16) bool {
+		return v != railIRNoVal && int(v) < len(f.nodes) && (f.nodes[v].op.isConst() || f.nodes[v].block != hdrID)
+	}
+	condNd := &f.nodes[b.termCond]
+	if condNd.dead {
+		return plan, false
+	}
+	plan.condPhi = -1
+	plan.limNode = railIRNoVal
+	if backTrue {
+		if idx := findStepByNext(b.termCond); idx >= 0 {
+			plan.condPhi = idx
+			plan.cmpOp = irI32Ne
+			plan.limNode = railIRNoVal // != 0
+		} else if condNd.op == irI32Ne || condNd.op == irI32LtU || condNd.op == irI32LtS {
+			if idx := findStepByNext(condNd.arg0); idx >= 0 && isLimInv(condNd.arg1) {
+				plan.condPhi = idx
+				plan.cmpOp = condNd.op
+				plan.limNode = condNd.arg1
+			} else if condNd.op == irI32Ne {
+				if idx := findStepByNext(condNd.arg1); idx >= 0 && isLimInv(condNd.arg0) {
+					plan.condPhi = idx
+					plan.cmpOp = irI32Ne
+					plan.limNode = condNd.arg0
+				}
+			}
+		} else if condNd.op == irI32GtU || condNd.op == irI32GtS {
+			if idx := findStepByNext(condNd.arg1); idx >= 0 && isLimInv(condNd.arg0) {
+				plan.condPhi = idx
+				if condNd.op == irI32GtU {
+					plan.cmpOp = irI32LtU
+				} else {
+					plan.cmpOp = irI32LtS
+				}
+				plan.limNode = condNd.arg0
+			}
+		}
+	} else {
+		if condNd.op == irI32Eqz {
+			if idx := findStepByNext(condNd.arg0); idx >= 0 {
+				plan.condPhi = idx
+				plan.cmpOp = irI32Ne
+				plan.limNode = railIRNoVal
+			}
+		} else if condNd.op == irI32Eq {
+			if idx := findStepByNext(condNd.arg0); idx >= 0 && isLimInv(condNd.arg1) {
+				plan.condPhi = idx
+				plan.cmpOp = irI32Ne
+				plan.limNode = condNd.arg1
+			} else if idx := findStepByNext(condNd.arg1); idx >= 0 && isLimInv(condNd.arg0) {
+				plan.condPhi = idx
+				plan.cmpOp = irI32Ne
+				plan.limNode = condNd.arg0
+			}
+		} else if condNd.op == irI32GeU || condNd.op == irI32GeS {
+			if idx := findStepByNext(condNd.arg0); idx >= 0 && isLimInv(condNd.arg1) {
+				plan.condPhi = idx
+				if condNd.op == irI32GeU {
+					plan.cmpOp = irI32LtU
+				} else {
+					plan.cmpOp = irI32LtS
+				}
+				plan.limNode = condNd.arg1
+			}
+		}
+	}
+	if plan.condPhi < 0 {
+		return plan, false
+	}
+
+	// Ensure no non-stepping value defined in hdrID escapes to outside the loop.
+	isStepOrNext := func(v uint16) bool {
+		for i := 0; i < plan.nStep; i++ {
+			if v == plan.stepPhis[i].id || v == plan.stepPhis[i].nextID {
+				return true
+			}
+		}
+		return false
+	}
+	for _, bid := range f.rpo {
+		if bid == hdrID {
+			continue
+		}
+		ob := &f.blocks[bid]
+		checkUse := func(v uint16) bool {
+			if v == railIRNoVal || int(v) >= len(f.nodes) {
+				return true
+			}
+			vn := &f.nodes[v]
+			if vn.dead || vn.op.isConst() || vn.block != hdrID {
+				return true
+			}
+			return isStepOrNext(v)
+		}
+		if !checkUse(ob.termCond) {
+			return plan, false
+		}
+		for _, pnid := range ob.phis {
+			if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+				continue
+			}
+			pd := &f.phis[f.nodes[pnid].arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				if !checkUse(f.phiInputs[pd.inStart+uint32(k)].val) {
+					return plan, false
+				}
+			}
+		}
+		for _, nid := range ob.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			args, nA, extra := f.nodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				if !checkUse(args[i]) {
+					return plan, false
+				}
+			}
+			for _, av := range extra {
+				if !checkUse(av) {
+					return plan, false
+				}
+			}
+		}
+	}
+
+	// Collect stores and verify no calls/traps/other side effects in loop.
+	var storeNodes [4]uint16
+	nStores := 0
+	for _, nid := range b.nodes {
+		nd := &f.nodes[nid]
+		if nd.dead {
+			continue
+		}
+		if nd.op == irStore {
+			if nStores >= len(storeNodes) {
+				return plan, false
+			}
+			sk := nd.sub &^ irMemFlagMask
+			var et machineType
+			var es uint32
+			switch sk {
+			case irMemF64:
+				et, es = mtF64, 8
+			case irMemF32:
+				et, es = mtF32, 4
+			case irMemI32:
+				et, es = mtI32, 4
+			case irMemI16U:
+				et, es = mtI32, 2
+			case irMemI8U:
+				et, es = mtI32, 1
+			default:
+				return plan, false
+			}
+			if nStores == 0 {
+				plan.elemTyp = et
+				plan.elemSz = es
+				if es >= 4 {
+					plan.lanes = 16 / es
+				} else {
+					plan.lanes = 4
+				}
+			} else if plan.elemTyp != et || plan.elemSz != es {
+				return plan, false
+			}
+			storeNodes[nStores] = nid
+			nStores++
+			continue
+		}
+		if nd.op == irLoad {
+			continue
+		}
+		if !nd.op.isPure() {
+			return plan, false
+		}
+	}
+	if nStores == 0 {
+		return plan, false
+	}
+	plan.preUnroll = 1
+	if plan.step == plan.elemSz {
+		plan.scaled = false
+	} else if plan.step == 1 {
+		plan.scaled = true
+	} else if (nStores == 2 || nStores == 4) && plan.step == uint32(nStores)*plan.elemSz && plan.lanes%uint32(nStores) == 0 {
+		plan.scaled = false
+		plan.preUnroll = uint32(nStores)
+	} else {
+		return plan, false
+	}
+
+	wantShift := uint32(2)
+	if plan.elemSz == 8 {
+		wantShift = 3
+	} else if plan.elemSz == 2 {
+		wantShift = 1
+	}
+	findStepPhi := func(v uint16) int {
+		for i := 0; i < plan.nStep; i++ {
+			if plan.stepPhis[i].id == v {
+				return i
+			}
+		}
+		return -1
+	}
+	var matchAddrExpr func(v uint16, depth int) (stepIdx int, invNode uint16, constOff int64, ok bool)
+	matchAddrExpr = func(v uint16, depth int) (int, uint16, int64, bool) {
+		if depth > 6 || v == railIRNoVal || int(v) >= len(f.nodes) {
+			return -1, railIRNoVal, 0, false
+		}
+		nd := &f.nodes[v]
+		if nd.dead {
+			return -1, railIRNoVal, 0, false
+		}
+		if nd.op == irCopy || nd.op == irHostBase {
+			return matchAddrExpr(nd.arg0, depth+1)
+		}
+		if !plan.scaled {
+			if si := findStepPhi(v); si >= 0 {
+				return si, railIRNoVal, 0, true
+			}
+		} else if nd.op == irI32Shl && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 && (uint32(f.nodes[nd.arg1].imm64)&31) == wantShift {
+			if si := findStepPhi(nd.arg0); si >= 0 {
+				return si, railIRNoVal, 0, true
+			}
+		}
+		if nd.op == irI32Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if f.nodes[nd.arg1].op == irConstI32 {
+				si, inv, off, ok := matchAddrExpr(nd.arg0, depth+1)
+				if ok {
+					return si, inv, off + int64(int32(f.nodes[nd.arg1].imm64)), true
+				}
+			}
+			if f.nodes[nd.arg0].op == irConstI32 {
+				si, inv, off, ok := matchAddrExpr(nd.arg1, depth+1)
+				if ok {
+					return si, inv, off + int64(int32(f.nodes[nd.arg0].imm64)), true
+				}
+			}
+			if f.nodes[nd.arg1].block != hdrID && !f.nodes[nd.arg1].op.isConst() {
+				si, inv, off, ok := matchAddrExpr(nd.arg0, depth+1)
+				if ok && inv == railIRNoVal {
+					return si, nd.arg1, off, true
+				}
+			}
+			if f.nodes[nd.arg0].block != hdrID && !f.nodes[nd.arg0].op.isConst() {
+				si, inv, off, ok := matchAddrExpr(nd.arg1, depth+1)
+				if ok && inv == railIRNoVal {
+					return si, nd.arg0, off, true
+				}
+			}
+		}
+		if nd.op == irI32Sub && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if f.nodes[nd.arg1].op == irConstI32 {
+				si, inv, off, ok := matchAddrExpr(nd.arg0, depth+1)
+				if ok {
+					return si, inv, off - int64(int32(f.nodes[nd.arg1].imm64)), true
+				}
+			}
+		}
+		return -1, railIRNoVal, 0, false
+	}
+
+	getOrAddBase := func(stepIdx int, invNode uint16, off int64) (int, bool) {
+		for i := 0; i < plan.nBases; i++ {
+			if plan.bases[i].stepIdx == stepIdx && plan.bases[i].invNode == invNode {
+				if off < plan.bases[i].minOff {
+					plan.bases[i].minOff = off
+				}
+				if off > plan.bases[i].maxOff {
+					plan.bases[i].maxOff = off
+				}
+				return i, true
+			}
+		}
+		if plan.nBases >= len(plan.bases) {
+			return -1, false
+		}
+		idx := plan.nBases
+		plan.bases[idx] = neonMapBase{stepIdx: stepIdx, invNode: invNode, minOff: off, maxOff: off}
+		plan.nBases++
+		return idx, true
+	}
+
+	decomposeMemNode := func(nd *irNode) (baseIdx int, totalOff int64, ok bool) {
+		if nd.sub&irMemScaledIdxFlag != 0 {
+			return -1, 0, false
+		}
+		extraOff := int64(nd.imm32)
+		if nd.sub&irMemConstBaseFlag != 0 {
+			if nd.arg2 == railIRNoVal || int(nd.arg2) >= len(f.nodes) || f.nodes[nd.arg2].op != irHostConstBase {
+				return -1, 0, false
+			}
+			// irHostConstBase already folds the constant offset; nd.imm32 is unused.
+			extraOff = int64(f.nodes[nd.arg2].imm32)
+		}
+		si, inv, off, okExpr := matchAddrExpr(nd.arg0, 0)
+		if !okExpr {
+			return -1, 0, false
+		}
+		total := off + extraOff
+		if total < -0x40000000 || total > 0x7FFFFFFF {
+			return -1, 0, false
+		}
+		bi, okB := getOrAddBase(si, inv, total)
+		return bi, total, okB
+	}
+
+	nodeToOp := make(map[uint16]int, 32)
+	var buildDAG func(v uint16, depth int) (int, bool)
+	buildDAG = func(v uint16, depth int) (int, bool) {
+		if depth > 24 || v == railIRNoVal || int(v) >= len(f.nodes) {
+			return -1, false
+		}
+		if idx, exists := nodeToOp[v]; exists {
+			return idx, true
+		}
+		nd := &f.nodes[v]
+		if nd.dead || nd.typ != plan.elemTyp {
+			return -1, false
+		}
+		if nd.op == irCopy {
+			return buildDAG(nd.arg0, depth+1)
+		}
+		if nd.op.isConst() {
+			for i, op := range plan.ops {
+				if op.kind == nmOpConst && op.imm64 == nd.imm64 {
+					nodeToOp[v] = i
+					return i, true
+				}
+			}
+			idx := len(plan.ops)
+			plan.ops = append(plan.ops, neonMapOp{kind: nmOpConst, nodeID: v, imm64: nd.imm64, arg0: -1, arg1: -1, arg2: -1})
+			nodeToOp[v] = idx
+			return idx, true
+		}
+		if plan.elemTyp == mtI32 && plan.preUnroll == 1 {
+			if si := findStepPhi(v); si >= 0 {
+				idx := len(plan.ops)
+				plan.ops = append(plan.ops, neonMapOp{kind: nmOpRamp, nodeID: v, imm64: uint64(si), arg0: -1, arg1: -1, arg2: -1})
+				nodeToOp[v] = idx
+				return idx, true
+			}
+		}
+		if nd.block != hdrID {
+			idx := len(plan.ops)
+			plan.ops = append(plan.ops, neonMapOp{kind: nmOpInv, nodeID: v, arg0: -1, arg1: -1, arg2: -1})
+			nodeToOp[v] = idx
+			return idx, true
+		}
+		if nd.op == irLoad {
+			sk := nd.sub &^ irMemFlagMask
+			okLoad := false
+			switch plan.elemSz {
+			case 8:
+				okLoad = plan.elemTyp == mtF64 && sk == irMemF64
+			case 4:
+				okLoad = (plan.elemTyp == mtF32 && sk == irMemF32) || (plan.elemTyp == mtI32 && sk == irMemI32)
+			case 2:
+				okLoad = plan.elemTyp == mtI32 && (sk == irMemI16U || sk == irMemI16S)
+			case 1:
+				okLoad = plan.elemTyp == mtI32 && (sk == irMemI8U || sk == irMemI8S)
+			}
+			if !okLoad {
+				return -1, false
+			}
+			bi, off, ok := decomposeMemNode(nd)
+			if !ok {
+				return -1, false
+			}
+			idx := len(plan.ops)
+			plan.ops = append(plan.ops, neonMapOp{kind: nmOpLoad, memKind: sk, nodeID: v, baseIdx: bi, off: off, arg0: -1, arg1: -1, arg2: -1})
+			nodeToOp[v] = idx
+			return idx, true
+		}
+
+		var kind neonMapOpKind
+		var isUnary bool
+		var imm uint64
+		switch plan.elemTyp {
+		case mtF64:
+			switch nd.op {
+			case irF64Add:
+				kind = nmOpAdd
+			case irF64Sub:
+				kind = nmOpSub
+			case irF64Mul:
+				kind = nmOpMul
+			case irF64Div:
+				kind = nmOpDiv
+			case irF64Neg:
+				kind, isUnary = nmOpNeg, true
+			case irF64Abs:
+				kind, isUnary = nmOpAbs, true
+			case irF64Sqrt:
+				kind, isUnary = nmOpSqrt, true
+			default:
+				return -1, false
+			}
+		case mtF32:
+			switch nd.op {
+			case irF32Add:
+				kind = nmOpAdd
+			case irF32Sub:
+				kind = nmOpSub
+			case irF32Mul:
+				kind = nmOpMul
+			case irF32Div:
+				kind = nmOpDiv
+			case irF32Neg:
+				kind, isUnary = nmOpNeg, true
+			case irF32Abs:
+				kind, isUnary = nmOpAbs, true
+			case irF32Sqrt:
+				kind, isUnary = nmOpSqrt, true
+			default:
+				return -1, false
+			}
+		case mtI32:
+			switch nd.op {
+			case irI32Add:
+				kind = nmOpAdd
+			case irI32Sub:
+				kind = nmOpSub
+			case irI32Mul:
+				kind = nmOpMul
+			case irI32And:
+				kind = nmOpAnd
+			case irI32Or:
+				kind = nmOpOr
+			case irI32Xor:
+				kind = nmOpXor
+			case irI32Shl:
+				if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 {
+					return -1, false
+				}
+				kind, isUnary, imm = nmOpShlImm, true, f.nodes[nd.arg1].imm64&31
+			case irI32ShrU:
+				if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 {
+					return -1, false
+				}
+				kind, isUnary, imm = nmOpShrUImm, true, f.nodes[nd.arg1].imm64&31
+			case irI32ShrS:
+				if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 {
+					return -1, false
+				}
+				kind, isUnary, imm = nmOpShrSImm, true, f.nodes[nd.arg1].imm64&31
+			case irI32Umulh:
+				if nd.sub >= 32 {
+					return -1, false
+				}
+				kind, imm = nmOpUmulh, uint64(nd.sub)
+			case irSelect:
+				if nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal || nd.arg2 == railIRNoVal {
+					return -1, false
+				}
+				cn := &f.nodes[nd.arg2]
+				if cn.dead {
+					return -1, false
+				}
+				if cn.block == hdrID && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+					var mmKind neonMapOpKind
+					if cn.arg0 == nd.arg0 && cn.arg1 == nd.arg1 {
+						switch cn.op {
+						case irI32LtS, irI32LeS:
+							mmKind = nmOpMinS
+						case irI32GtS, irI32GeS:
+							mmKind = nmOpMaxS
+						case irI32LtU, irI32LeU:
+							mmKind = nmOpMinU
+						case irI32GtU, irI32GeU:
+							mmKind = nmOpMaxU
+						}
+					} else if cn.arg0 == nd.arg1 && cn.arg1 == nd.arg0 {
+						switch cn.op {
+						case irI32GtS, irI32GeS:
+							mmKind = nmOpMinS
+						case irI32LtS, irI32LeS:
+							mmKind = nmOpMaxS
+						case irI32GtU, irI32GeU:
+							mmKind = nmOpMinU
+						case irI32LtU, irI32LeU:
+							mmKind = nmOpMaxU
+						}
+					}
+					if mmKind != 0 {
+						kind = mmKind
+						break
+					}
+				}
+				// General select(t, f, cond): emit a NEON mask op + nmOpSelect.
+				tOp, okT := buildDAG(nd.arg0, depth+1)
+				if !okT {
+					return -1, false
+				}
+				fOp, okF := buildDAG(nd.arg1, depth+1)
+				if !okF {
+					return -1, false
+				}
+				var maskOp int
+				swapTF := false
+				if cn.block == hdrID {
+					switch cn.op {
+					case irI32Eq, irI32Ne, irI32GtS, irI32GeS, irI32LtS, irI32LeS, irI32GtU, irI32GeU, irI32LtU, irI32LeU:
+						lhs, okL := buildDAG(cn.arg0, depth+1)
+						if !okL {
+							return -1, false
+						}
+						rhs, okR := buildDAG(cn.arg1, depth+1)
+						if !okR {
+							return -1, false
+						}
+						var ck neonMapOpKind
+						switch cn.op {
+						case irI32Eq:
+							ck = nmOpCmpEq
+						case irI32Ne:
+							ck, swapTF = nmOpCmpEq, true
+						case irI32GtS:
+							ck = nmOpCmpGtS
+						case irI32GeS:
+							ck = nmOpCmpGeS
+						case irI32LtS:
+							ck, lhs, rhs = nmOpCmpGtS, rhs, lhs
+						case irI32LeS:
+							ck, lhs, rhs = nmOpCmpGeS, rhs, lhs
+						case irI32GtU:
+							ck = nmOpCmpGtU
+						case irI32GeU:
+							ck = nmOpCmpGeU
+						case irI32LtU:
+							ck, lhs, rhs = nmOpCmpGtU, rhs, lhs
+						case irI32LeU:
+							ck, lhs, rhs = nmOpCmpGeU, rhs, lhs
+						}
+						if len(plan.ops) >= 47 {
+							return -1, false
+						}
+						maskOp = len(plan.ops)
+						plan.ops = append(plan.ops, neonMapOp{kind: ck, nodeID: nd.arg2, arg0: lhs, arg1: rhs, arg2: -1})
+					case irI32Eqz:
+						c0, okC := buildDAG(cn.arg0, depth+1)
+						if !okC || len(plan.ops) >= 47 {
+							return -1, false
+						}
+						maskOp = len(plan.ops)
+						plan.ops = append(plan.ops, neonMapOp{kind: nmOpCmpEqz, nodeID: nd.arg2, arg0: c0, arg1: -1, arg2: -1})
+					default:
+						c0, okC := buildDAG(nd.arg2, depth+1)
+						if !okC || len(plan.ops) >= 47 {
+							return -1, false
+						}
+						maskOp = len(plan.ops)
+						plan.ops = append(plan.ops, neonMapOp{kind: nmOpCmpEqz, nodeID: nd.arg2, arg0: c0, arg1: -1, arg2: -1})
+						swapTF = true
+					}
+				} else {
+					c0, okC := buildDAG(nd.arg2, depth+1)
+					if !okC || len(plan.ops) >= 47 {
+						return -1, false
+					}
+					maskOp = len(plan.ops)
+					plan.ops = append(plan.ops, neonMapOp{kind: nmOpCmpEqz, nodeID: nd.arg2, arg0: c0, arg1: -1, arg2: -1})
+					swapTF = true
+				}
+				if swapTF {
+					tOp, fOp = fOp, tOp
+				}
+				if len(plan.ops) >= 48 {
+					return -1, false
+				}
+				idx := len(plan.ops)
+				plan.ops = append(plan.ops, neonMapOp{kind: nmOpSelect, nodeID: v, arg0: tOp, arg1: fOp, arg2: maskOp})
+				nodeToOp[v] = idx
+				return idx, true
+			default:
+				return -1, false
+			}
+		}
+
+		a0, ok0 := buildDAG(nd.arg0, depth+1)
+		if !ok0 {
+			return -1, false
+		}
+		a1 := -1
+		if !isUnary {
+			var ok1 bool
+			a1, ok1 = buildDAG(nd.arg1, depth+1)
+			if !ok1 {
+				return -1, false
+			}
+		}
+		if len(plan.ops) >= 48 {
+			return -1, false
+		}
+		idx := len(plan.ops)
+		plan.ops = append(plan.ops, neonMapOp{kind: kind, nodeID: v, imm64: imm, arg0: a0, arg1: a1, arg2: -1})
+		nodeToOp[v] = idx
+		return idx, true
+	}
+
+	for i := 0; i < nStores; i++ {
+		sn := &f.nodes[storeNodes[i]]
+		bi, off, ok := decomposeMemNode(sn)
+		if !ok {
+			return plan, false
+		}
+		valOp, okV := buildDAG(sn.arg1, 0)
+		if !okV {
+			return plan, false
+		}
+		plan.stores[i] = neonMapStore{nodeID: storeNodes[i], baseIdx: bi, off: off, valOp: valOp}
+	}
+	plan.nStores = nStores
+
+	// Merge any base[j] whose invNode is outer-block (base[i].invNode +/- const)
+	// with the same stepIdx. Since base[i].invNode is directly used in hdrID, its
+	// physReg is guaranteed live at loop entry.
+	for j := plan.nBases - 1; j >= 0; j-- {
+		invJ := plan.bases[j].invNode
+		if invJ == railIRNoVal || int(invJ) >= len(f.nodes) {
+			continue
+		}
+		jn := &f.nodes[invJ]
+		if jn.dead || (jn.op != irI32Add && jn.op != irI32Sub) {
+			continue
+		}
+		var baseInv uint16 = railIRNoVal
+		var delta int64
+		if jn.op == irI32Add {
+			if jn.arg1 != railIRNoVal && f.nodes[jn.arg1].op == irConstI32 {
+				baseInv, delta = jn.arg0, int64(int32(f.nodes[jn.arg1].imm64))
+			} else if jn.arg0 != railIRNoVal && f.nodes[jn.arg0].op == irConstI32 {
+				baseInv, delta = jn.arg1, int64(int32(f.nodes[jn.arg0].imm64))
+			}
+		} else if jn.arg1 != railIRNoVal && f.nodes[jn.arg1].op == irConstI32 {
+			baseInv, delta = jn.arg0, -int64(int32(f.nodes[jn.arg1].imm64))
+		}
+		if baseInv == railIRNoVal {
+			continue
+		}
+		targetI := -1
+		for i := 0; i < plan.nBases; i++ {
+			if i != j && plan.bases[i].stepIdx == plan.bases[j].stepIdx && plan.bases[i].invNode == baseInv {
+				targetI = i
+				break
+			}
+		}
+		if targetI < 0 {
+			continue
+		}
+		// Redirect all ops and stores from j -> targetI, adding delta to off,
+		// and compact base indices > j down by 1.
+		for oi := range plan.ops {
+			if plan.ops[oi].kind == nmOpLoad {
+				if plan.ops[oi].baseIdx == j {
+					plan.ops[oi].baseIdx = targetI
+					plan.ops[oi].off += delta
+				} else if plan.ops[oi].baseIdx > j {
+					plan.ops[oi].baseIdx--
+				}
+			}
+		}
+		for si := 0; si < plan.nStores; si++ {
+			if plan.stores[si].baseIdx == j {
+				plan.stores[si].baseIdx = targetI
+				plan.stores[si].off += delta
+			} else if plan.stores[si].baseIdx > j {
+				plan.stores[si].baseIdx--
+			}
+		}
+		if targetI > j {
+			targetI--
+		}
+		if plan.bases[j].minOff+delta < plan.bases[targetI].minOff {
+			plan.bases[targetI].minOff = plan.bases[j].minOff + delta
+		}
+		if plan.bases[j].maxOff+delta > plan.bases[targetI].maxOff {
+			plan.bases[targetI].maxOff = plan.bases[j].maxOff + delta
+		}
+		for k := j; k+1 < plan.nBases; k++ {
+			plan.bases[k] = plan.bases[k+1]
+		}
+		plan.nBases--
+	}
+	if plan.preUnroll > 1 {
+		// Sort stores by ascending offset and verify all preUnroll lanes have
+		// consecutive offsets and structurally identical expression DAGs shifted by si*elemSz.
+		for i := 1; i < nStores; i++ {
+			cur := plan.stores[i]
+			j := i - 1
+			for j >= 0 && plan.stores[j].off > cur.off {
+				plan.stores[j+1] = plan.stores[j]
+				j--
+			}
+			plan.stores[j+1] = cur
+		}
+		var opsMatchLane func(o0, oK int, delta int64) bool
+		opsMatchLane = func(o0, oK int, delta int64) bool {
+			if o0 < 0 || oK < 0 {
+				return o0 == oK
+			}
+			a, b := plan.ops[o0], plan.ops[oK]
+			if a.kind != b.kind {
+				return false
+			}
+			switch a.kind {
+			case nmOpConst:
+				return a.imm64 == b.imm64
+			case nmOpInv:
+				return a.nodeID == b.nodeID
+			case nmOpLoad:
+				return a.baseIdx == b.baseIdx && a.memKind == b.memKind && b.off == a.off+delta
+			case nmOpAdd, nmOpMul, nmOpAnd, nmOpOr, nmOpXor, nmOpMinS, nmOpMaxS, nmOpMinU, nmOpMaxU, nmOpCmpEq:
+				return (opsMatchLane(a.arg0, b.arg0, delta) && opsMatchLane(a.arg1, b.arg1, delta)) ||
+					(opsMatchLane(a.arg0, b.arg1, delta) && opsMatchLane(a.arg1, b.arg0, delta))
+			default:
+				return a.imm64 == b.imm64 && opsMatchLane(a.arg0, b.arg0, delta) && opsMatchLane(a.arg1, b.arg1, delta) && opsMatchLane(a.arg2, b.arg2, delta)
+			}
+		}
+		st0 := plan.stores[0]
+		for si := 1; si < nStores; si++ {
+			stK := plan.stores[si]
+			delta := int64(si) * int64(plan.elemSz)
+			if stK.baseIdx != st0.baseIdx || stK.off != st0.off+delta || !opsMatchLane(st0.valOp, stK.valOp, delta) {
+				return plan, false
+			}
+		}
+		// Compact plan.ops to lane 0's reachable subgraph and reset minOff/maxOff per base.
+		remap := make([]int, len(plan.ops))
+		for i := range remap {
+			remap[i] = -1
+		}
+		newOps := make([]neonMapOp, 0, len(plan.ops)/nStores+2)
+		var copyOp func(oi int) int
+		copyOp = func(oi int) int {
+			if oi < 0 {
+				return -1
+			}
+			if remap[oi] >= 0 {
+				return remap[oi]
+			}
+			op := plan.ops[oi]
+			op.arg0 = copyOp(op.arg0)
+			op.arg1 = copyOp(op.arg1)
+			op.arg2 = copyOp(op.arg2)
+			ni := len(newOps)
+			newOps = append(newOps, op)
+			remap[oi] = ni
+			return ni
+		}
+		plan.stores[0].valOp = copyOp(st0.valOp)
+		plan.ops = newOps
+		plan.nStores = 1
+		var seenBase [4]bool
+		for _, op := range plan.ops {
+			if op.kind == nmOpLoad {
+				bi := op.baseIdx
+				if !seenBase[bi] {
+					plan.bases[bi].minOff = op.off
+					plan.bases[bi].maxOff = op.off
+					seenBase[bi] = true
+				} else {
+					if op.off < plan.bases[bi].minOff {
+						plan.bases[bi].minOff = op.off
+					}
+					if op.off > plan.bases[bi].maxOff {
+						plan.bases[bi].maxOff = op.off
+					}
+				}
+			}
+		}
+		{
+			bi := plan.stores[0].baseIdx
+			off := plan.stores[0].off
+			if !seenBase[bi] {
+				plan.bases[bi].minOff = off
+				plan.bases[bi].maxOff = off
+				seenBase[bi] = true
+			} else {
+				if off < plan.bases[bi].minOff {
+					plan.bases[bi].minOff = off
+				}
+				if off > plan.bases[bi].maxOff {
+					plan.bases[bi].maxOff = off
+				}
+			}
+		}
+	}
+
+	hasLoadOrRamp := false
+	for _, op := range plan.ops {
+		if op.kind == nmOpLoad || op.kind == nmOpRamp {
+			hasLoadOrRamp = true
+			break
+		}
+	}
+	if !hasLoadOrRamp || plan.nBases > 3 {
+		return plan, false
+	}
+
+	minChunkBytes := int64(plan.lanes * plan.elemSz)
+	for si := 0; si < plan.nStores; si++ {
+		st := plan.stores[si]
+		for sj := si + 1; sj < plan.nStores; sj++ {
+			st2 := plan.stores[sj]
+			if st.baseIdx == st2.baseIdx {
+				diff := st.off - st2.off
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff < minChunkBytes {
+					return plan, false
+				}
+			}
+		}
+		for _, op := range plan.ops {
+			if op.kind != nmOpLoad || op.baseIdx != st.baseIdx {
+				continue
+			}
+			if op.off == st.off {
+				if plan.nStores != 1 {
+					return plan, false
+				}
+				continue
+			}
+			diff := st.off - op.off
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < minChunkBytes {
+				return plan, false
+			}
+		}
+	}
+
+	return plan, true
+}
+
+// liveRegsAtLoopEntry computes the conservative set of GP and FP registers
+// that must be preserved across a pre-loop emitted at the entry of loop header
+// bid, using only persistent f.nodes / f.blocks (never tmpArena scratch).
+func (e *irEmitter) liveRegsAtLoopEntry(bid uint16) (usedGP, usedFP regMask) {
+	b := &e.ir.blocks[bid]
+	bStart := b.startPos
+	usedGP = e.ir.usedCSGP
+	usedFP = e.ir.usedCSFP
+	for _, r := range e.modGlobalReg {
+		usedGP |= 1 << r
+	}
+	// For GP registers (we need at most 1 free caller-saved GP reg), mark EVERY
+	// GP reg assigned to any live node outside bid (or Phi of bid) as used —
+	// 100% immune to any outer-loop or remat liveness subtleties.
+	for i := range e.ir.nodes {
+		nd := &e.ir.nodes[i]
+		if nd.dead || nd.physReg == regNone || irIsFPBank(nd.typ) {
+			continue
+		}
+		if nd.block != bid || nd.op == irPhi {
+			usedGP |= 1 << nd.physReg
+		}
+	}
+	markVal := func(v uint16) {
+		if v == railIRNoVal || int(v) >= len(e.ir.nodes) {
+			return
+		}
+		nd := &e.ir.nodes[v]
+		if nd.dead || nd.physReg == regNone {
+			return
+		}
+		if irIsFPBank(nd.typ) {
+			usedFP |= 1 << nd.physReg
+		} else {
+			usedGP |= 1 << nd.physReg
+		}
+	}
+	// 1. All live Phis of bid itself.
+	for _, pnid := range b.phis {
+		markVal(pnid)
+	}
+	// 2. Find the outermost enclosing loop span [outerMinStart, outerMaxEnd]
+	//    containing bid so values live across an enclosing outer loop backedge
+	//    are always preserved.
+	outerMinStart := bStart
+	outerMaxEnd := b.endPos
+	if b.loopDepth > 1 {
+		for _, hid := range e.ir.rpo {
+			hb := &e.ir.blocks[hid]
+			if !hb.isLoopHdr || hb.loopDepth >= b.loopDepth || hb.startPos >= bStart {
+				continue
+			}
+			encloses := false
+			maxBack := hb.endPos
+			for _, p := range hb.preds {
+				if int(p) < len(e.ir.blocks) && e.ir.blocks[p].endPos >= bStart {
+					encloses = true
+					if e.ir.blocks[p].endPos > maxBack {
+						maxBack = e.ir.blocks[p].endPos
+					}
+				}
+			}
+			if encloses {
+				if hb.startPos < outerMinStart {
+					outerMinStart = hb.startPos
+				}
+				if maxBack > outerMaxEnd {
+					outerMaxEnd = maxBack
+				}
+			}
+		}
+	}
+	checkUse := func(v uint16, usePos int32) {
+		if v == railIRNoVal || int(v) >= len(e.ir.nodes) {
+			return
+		}
+		nd := &e.ir.nodes[v]
+		if nd.dead || nd.physReg == regNone || nd.block == bid {
+			return
+		}
+		if (nd.pos < bStart && usePos >= bStart) ||
+			(nd.pos >= bStart && usePos < bStart) ||
+			(usePos >= outerMinStart && usePos <= outerMaxEnd) {
+			markVal(v)
+		}
+	}
+	for _, obid := range e.ir.rpo {
+		ob := &e.ir.blocks[obid]
+		if ob.termCond != railIRNoVal {
+			checkUse(ob.termCond, ob.endPos)
+		}
+		for _, pnid := range ob.phis {
+			pnd := &e.ir.nodes[pnid]
+			if pnd.dead || pnd.op != irPhi {
+				continue
+			}
+			pd := &e.ir.phis[pnd.arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				in := e.ir.phiInputs[pd.inStart+uint32(k)]
+				if int(in.pred) < len(e.ir.blocks) {
+					checkUse(in.val, e.ir.blocks[in.pred].endPos)
+				}
+			}
+		}
+		for _, nid := range ob.nodes {
+			nd := &e.ir.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			args, nA, extra := e.ir.nodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				checkUse(args[i], nd.pos)
+			}
+			for _, av := range extra {
+				checkUse(av, nd.pos)
+			}
+		}
+	}
+	return usedGP, usedFP
+}
+
+// tryEmitNeonMapPreLoop emits a 128-bit NEON vector pre-loop (2x unrolled when
+// enough free NEON Q registers are available, else 1x) for general elementwise
+// f64/f32/i32 map/stencil loops. Always leaves >= 1 iteration for the scalar loop.
+func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
+	if !e.f.guardMode || e.ir.hasV128 {
+		return -1
+	}
+	plan, ok := e.ir.matchNeonMapLoop(bid)
+	if !ok {
+		return -1
+	}
+
+	isBadGP := func(r Reg) bool {
+		return r == regNone || r == X1 || r == X16 || r == X17 || r == linMemReg || r == SP
+	}
+	for i := 0; i < plan.nStep; i++ {
+		r := e.ir.nodes[plan.stepPhis[i].id].physReg
+		if isBadGP(r) {
+			return -1
+		}
+		plan.stepPhis[i].reg = r
+	}
+	var limReg Reg = regNone
+	var limConst uint32
+	limIsConst := false
+	if plan.limNode == railIRNoVal {
+		limIsConst = true
+		limConst = 0
+	} else {
+		ln := &e.ir.nodes[plan.limNode]
+		if ln.op == irConstI32 {
+			limIsConst = true
+			limConst = uint32(ln.imm64)
+		} else if !isBadGP(ln.physReg) {
+			limReg = ln.physReg
+		} else {
+			return -1
+		}
+	}
+	for i := 0; i < plan.nBases; i++ {
+		if plan.bases[i].invNode != railIRNoVal {
+			r := e.ir.nodes[plan.bases[i].invNode].physReg
+			if isBadGP(r) {
+				return -1
+			}
+		}
+	}
+
+	usedGP, usedFP := e.liveRegsAtLoopEntry(bid)
+	var freeGPs [16]Reg
+	nFreeGP := 0
+	for r := Reg(0); r <= 15; r++ {
+		if r == X1 {
+			continue
+		}
+		if usedGP&(1<<r) == 0 {
+			freeGPs[nFreeGP] = r
+			nFreeGP++
+		}
+	}
+	var baseRegs [4]Reg
+	baseRegs[0] = X1
+	if plan.nBases > 1 {
+		if nFreeGP < plan.nBases-1 {
+			return -1
+		}
+		for bi := 1; bi < plan.nBases; bi++ {
+			baseRegs[bi] = freeGPs[bi-1]
+		}
+	}
+
+	var freeFPs [24]Reg
+	nFreeFP := 0
+	for r := Reg(0); r <= 7; r++ {
+		if usedFP&(1<<r) == 0 {
+			freeFPs[nFreeFP] = r
+			nFreeFP++
+		}
+	}
+	for r := Reg(16); r <= 31; r++ {
+		if usedFP&(1<<r) == 0 {
+			freeFPs[nFreeFP] = r
+			nFreeFP++
+		}
+	}
+
+	nOps := len(plan.ops)
+	opReg := make([]Reg, nOps)
+	for i := range opReg {
+		opReg[i] = regNone
+	}
+	nextFP := 0
+	allocFP := func() (Reg, bool) {
+		if nextFP >= nFreeFP {
+			return regNone, false
+		}
+		r := freeFPs[nextFP]
+		nextFP++
+		return r, true
+	}
+	var rampRegs [4]Reg
+	for i := range rampRegs {
+		rampRegs[i] = regNone
+	}
+	hasRamp := false
+	rampStepReg := regNone
+	for i, op := range plan.ops {
+		if op.kind == nmOpConst {
+			r, okA := allocFP()
+			if !okA {
+				return -1
+			}
+			opReg[i] = r
+		} else if op.kind == nmOpInv {
+			nd := &e.ir.nodes[op.nodeID]
+			if nd.physReg == regNone {
+				return -1
+			}
+			if plan.elemTyp == mtF64 {
+				opReg[i] = nd.physReg
+			} else {
+				r, okA := allocFP()
+				if !okA {
+					return -1
+				}
+				opReg[i] = r
+			}
+		} else if op.kind == nmOpRamp {
+			si := int(op.imm64)
+			if rampRegs[si] == regNone {
+				r, okA := allocFP()
+				if !okA {
+					return -1
+				}
+				rampRegs[si] = r
+			}
+			opReg[i] = rampRegs[si]
+			hasRamp = true
+		}
+	}
+	if hasRamp {
+		var okS bool
+		rampStepReg, okS = allocFP()
+		if !okS {
+			return -1
+		}
+	}
+
+	lastUse := make([]int, nOps)
+	for i := range lastUse {
+		lastUse[i] = -1
+	}
+	for i, op := range plan.ops {
+		if op.arg0 >= 0 {
+			lastUse[op.arg0] = i
+		}
+		if op.arg1 >= 0 {
+			lastUse[op.arg1] = i
+		}
+		if op.arg2 >= 0 {
+			lastUse[op.arg2] = i
+		}
+	}
+	for si := 0; si < plan.nStores; si++ {
+		lastUse[plan.stores[si].valOp] = nOps + si
+	}
+
+	vTmp := regNone
+	needsTmp := plan.elemSz < 4 || hasRamp
+	if !needsTmp {
+		for _, op := range plan.ops {
+			if op.kind == nmOpUmulh {
+				needsTmp = true
+				break
+			}
+		}
+	}
+	if needsTmp {
+		var okT bool
+		vTmp, okT = allocFP()
+		if !okT {
+			return -1
+		}
+	}
+
+	poolBase := nextFP
+	assignChunkRegs := func(startPool int, isChunk1 bool) ([]Reg, int, bool) {
+		regs := make([]Reg, nOps)
+		copy(regs, opReg)
+		avail := make([]Reg, 0, nFreeFP-startPool)
+		for k := startPool; k < nFreeFP; k++ {
+			avail = append(avail, freeFPs[k])
+		}
+		usedMax := startPool
+		pop := func() (Reg, bool) {
+			if len(avail) == 0 {
+				return regNone, false
+			}
+			r := avail[0]
+			avail = avail[1:]
+			for k := startPool; k < nFreeFP; k++ {
+				if freeFPs[k] == r && k+1 > usedMax {
+					usedMax = k + 1
+				}
+			}
+			return r, true
+		}
+		isPersistent := func(oi int) bool {
+			k := plan.ops[oi].kind
+			return k == nmOpConst || k == nmOpInv || (!isChunk1 && k == nmOpRamp)
+		}
+		for i, op := range plan.ops {
+			if isPersistent(i) {
+				continue
+			}
+			r, okP := pop()
+			if !okP {
+				return nil, 0, false
+			}
+			regs[i] = r
+			if op.arg0 >= 0 && lastUse[op.arg0] == i && !isPersistent(op.arg0) {
+				avail = append(avail, regs[op.arg0])
+			}
+			if op.arg1 >= 0 && op.arg1 != op.arg0 && lastUse[op.arg1] == i && !isPersistent(op.arg1) {
+				avail = append(avail, regs[op.arg1])
+			}
+			if op.arg2 >= 0 && op.arg2 != op.arg0 && op.arg2 != op.arg1 && lastUse[op.arg2] == i && !isPersistent(op.arg2) {
+				avail = append(avail, regs[op.arg2])
+			}
+		}
+		return regs, usedMax, true
+	}
+
+	regs0, usedEnd0, ok0 := assignChunkRegs(poolBase, false)
+	if !ok0 {
+		return -1
+	}
+
+	vecBytes := int32(plan.lanes * plan.elemSz)
+	min2xDist := int64(vecBytes) * 2
+	unroll := uint32(1)
+	var regs1 []Reg
+	if usedEnd0 < nFreeFP {
+		can2x := true
+		for si := 0; si < plan.nStores && can2x; si++ {
+			st := plan.stores[si]
+			for sj := si + 1; sj < plan.nStores; sj++ {
+				st2 := plan.stores[sj]
+				if st.baseIdx == st2.baseIdx {
+					diff := st.off - st2.off
+					if st2.off > st.off {
+						diff = st2.off - st.off
+					}
+					if diff < min2xDist {
+						can2x = false
+						break
+					}
+				}
+			}
+			for _, op := range plan.ops {
+				if op.kind != nmOpLoad || op.baseIdx != st.baseIdx {
+					continue
+				}
+				if op.off == st.off {
+					continue
+				}
+				diff := st.off - op.off
+				if op.off > st.off {
+					diff = op.off - st.off
+				}
+				if diff < min2xDist {
+					can2x = false
+					break
+				}
+			}
+		}
+		if can2x {
+			if r1, _, ok1 := assignChunkRegs(usedEnd0, true); ok1 {
+				unroll = 2
+				regs1 = r1
+			}
+		}
+	}
+
+	chunkLanes := plan.lanes * unroll
+	chunkBytes := uint32(vecBytes) * unroll
+	chunkStep := (plan.step / plan.preUnroll) * chunkLanes
+
+	a := e.f.a
+	e.clobberX16()
+	var bailPatches [24]int
+	nBail := 0
+	addBail := func(at int) {
+		bailPatches[nBail] = at
+		nBail++
+	}
+
+	// 1. Compute remaining iterations in X17 (always leave >= 1 iter for scalar tail).
+	condReg := plan.stepPhis[plan.condPhi].reg
+	if limIsConst {
+		if limConst == 0 {
+			a.Sub32(X17, a64.ZR, condReg)
+		} else {
+			a.MovImm32(X16, int32(limConst))
+			a.Sub32(X17, X16, condReg)
+		}
+	} else {
+		a.Sub32(X17, limReg, condReg)
+	}
+	switch plan.cmpOp {
+	case irI32LtS:
+		if limIsConst {
+			a.MovImm32(X16, int32(limConst))
+			a.CmpReg32(condReg, X16)
+		} else {
+			a.CmpReg32(condReg, limReg)
+		}
+		addBail(a.Bcond(a64.CondGE))
+	case irI32LtU:
+		if limIsConst {
+			a.MovImm32(X16, int32(limConst))
+			a.CmpReg32(condReg, X16)
+		} else {
+			a.CmpReg32(condReg, limReg)
+		}
+		addBail(a.Bcond(a64.CondCS))
+	case irI32Ne:
+		if plan.step > 1 {
+			a.TstImm32(X17, plan.step-1)
+			addBail(a.Bcond(a64.CondNE))
+		}
+	}
+
+	a.CmpImm32(X17, chunkStep)
+	addBail(a.Bcond(a64.CondLS))
+	a.SubImm32(X17, X17, plan.step)
+	totalShift := uint8(0)
+	for s := chunkStep; s > 1; s >>= 1 {
+		totalShift++
+	}
+	a.LsrImm32(X17, X17, totalShift)
+
+	// 2. Guard against 32-bit address wraparound for every base.
+	shB := uint8(0)
+	for s := chunkBytes; s > 1; s >>= 1 {
+		shB++
+	}
+	emitBaseStart32 := func(dst Reg, bi int) {
+		bs := plan.bases[bi]
+		sr := plan.stepPhis[bs.stepIdx].reg
+		if plan.scaled {
+			sh := uint8(2)
+			if plan.elemSz == 8 {
+				sh = 3
+			} else if plan.elemSz == 2 {
+				sh = 1
+			}
+			a.LslImm(dst, sr, sh, true)
+		} else {
+			a.MovReg32(dst, sr)
+		}
+		if bs.invNode != railIRNoVal {
+			a.Add32(dst, dst, e.ir.nodes[bs.invNode].physReg)
+		}
+	}
+	for bi := 0; bi < plan.nBases; bi++ {
+		bs := plan.bases[bi]
+		emitBaseStart32(X16, bi)
+		if bs.minOff != 0 {
+			a.MovImm32(X1, int32(bs.minOff))
+			a.Add32(X16, X16, X1)
+		}
+		spanOff := uint64(bs.maxOff - bs.minOff)
+		a.LslImm64(X1, X17, shB)
+		a.Add64(X16, X16, X1)
+		if spanOff > 0 {
+			a.MovImm64(X1, spanOff)
+			a.Add64(X16, X16, X1)
+		}
+		a.LsrImm(X16, X16, 32, false)
+		addBail(a.Cbnz64(X16))
+	}
+
+	// 3. Runtime non-overlap guards when nBases >= 2.
+	if plan.nBases >= 2 {
+		checkPair := func(bA int, offA int64, bB int, offB int64) {
+			if bA == bB {
+				return
+			}
+			emitBaseStart32(X1, bA)
+			emitBaseStart32(X16, bB)
+			a.Sub32(X16, X1, X16)
+			cOff := int32(int64(offA)-int64(offB)) + int32(chunkBytes) - 1
+			if cOff != 0 {
+				a.MovImm32(X1, cOff)
+				a.Add32(X16, X16, X1)
+			}
+			a.CmpImm32(X16, 2*chunkBytes-1)
+			addBail(a.Bcond(a64.CondCC))
+		}
+		for si := 0; si < plan.nStores; si++ {
+			st := plan.stores[si]
+			for sj := si + 1; sj < plan.nStores; sj++ {
+				checkPair(st.baseIdx, st.off, plan.stores[sj].baseIdx, plan.stores[sj].off)
+			}
+			for _, op := range plan.ops {
+				if op.kind == nmOpLoad {
+					checkPair(st.baseIdx, st.off, op.baseIdx, op.off)
+				}
+			}
+		}
+	}
+
+	// 4. Materialize host base pointers.
+	for bi := plan.nBases - 1; bi >= 0; bi-- {
+		bs := plan.bases[bi]
+		emitBaseStart32(X16, bi)
+		if bs.minOff != 0 {
+			a.MovImm32(baseRegs[bi], int32(bs.minOff))
+			a.Add32(X16, X16, baseRegs[bi])
+		}
+		a.Add64(baseRegs[bi], linMemReg, X16)
+	}
+
+	// 5. Splat constants and loop-invariant scalars.
+	for i, op := range plan.ops {
+		r := opReg[i]
+		if op.kind == nmOpConst {
+			switch plan.elemTyp {
+			case mtF64:
+				a.MovImm64(X16, op.imm64)
+				a.NeonDupGprD(r, X16)
+			case mtF32, mtI32:
+				a.MovImm32(X16, int32(uint32(op.imm64)))
+				a.NeonDupGprS(r, X16)
+			}
+		} else if op.kind == nmOpInv {
+			srcR := e.ir.nodes[op.nodeID].physReg
+			switch plan.elemTyp {
+			case mtF64:
+				a.NeonDupLaneD(r, srcR, 0)
+			case mtF32:
+				a.NeonDupLaneS(r, srcR, 0)
+			case mtI32:
+				a.NeonDupGprS(r, srcR)
+			}
+		}
+	}
+	if hasRamp {
+		s := plan.step / plan.preUnroll
+		a.NeonDupGprS(vTmp, a64.ZR)
+		a.MovImm32(X16, int32(s))
+		a.NeonInsS(vTmp, X16, 1)
+		a.MovImm32(X16, int32(2*s))
+		a.NeonInsS(vTmp, X16, 2)
+		a.MovImm32(X16, int32(3*s))
+		a.NeonInsS(vTmp, X16, 3)
+		for si := 0; si < plan.nStep; si++ {
+			if rampRegs[si] != regNone {
+				a.NeonDupGprS(rampRegs[si], plan.stepPhis[si].reg)
+				a.NeonAddS(rampRegs[si], rampRegs[si], vTmp)
+			}
+		}
+		a.MovImm32(X16, int32(s*plan.lanes))
+		a.NeonDupGprS(rampStepReg, X16)
+	}
+
+	// 6. Emit the 128-bit NEON vector loop (1x or 2x unrolled).
+	vecAddr := func(baseR Reg, disp int32, align int32) (Reg, int32) {
+		if disp >= 0 && disp%align == 0 && disp/align < 4096 {
+			return baseR, disp
+		}
+		if disp >= 0 && disp < 4096 {
+			a.AddImm64(X16, baseR, uint32(disp))
+		} else {
+			a.MovImm64(X16, uint64(int64(disp)))
+			a.Add64(X16, baseR, X16)
+		}
+		return X16, 0
+	}
+	emitOp := func(op neonMapOp, dst, r0, r1, r2 Reg, dispAdd int32) {
+		switch op.kind {
+		case nmOpLoad:
+			bs := plan.bases[op.baseIdx]
+			disp := int32(op.off-bs.minOff) + dispAdd
+			switch plan.elemSz {
+			case 1:
+				br, d := vecAddr(baseRegs[op.baseIdx], disp, 4)
+				a.LdrS(dst, br, d)
+				if op.memKind == irMemI8S {
+					a.NeonSxtlHfromB(dst, dst)
+					a.NeonSxtlSfromH(dst, dst)
+				} else {
+					a.NeonUxtlHfromB(dst, dst)
+					a.NeonUxtlSfromH(dst, dst)
+				}
+			case 2:
+				br, d := vecAddr(baseRegs[op.baseIdx], disp, 8)
+				a.LdrD(dst, br, d)
+				if op.memKind == irMemI16S {
+					a.NeonSxtlSfromH(dst, dst)
+				} else {
+					a.NeonUxtlSfromH(dst, dst)
+				}
+			default:
+				a.LdrQ(dst, baseRegs[op.baseIdx], disp)
+			}
+		case nmOpAdd:
+			if plan.elemTyp == mtI32 {
+				a.NeonAddS(dst, r0, r1)
+			} else {
+				a.NeonFadd(dst, r0, r1, plan.elemTyp == mtF64)
+			}
+		case nmOpSub:
+			if plan.elemTyp == mtI32 {
+				a.NeonSubS(dst, r0, r1)
+			} else {
+				a.NeonFsub(dst, r0, r1, plan.elemTyp == mtF64)
+			}
+		case nmOpMul:
+			if plan.elemTyp == mtI32 {
+				a.NeonMulS(dst, r0, r1)
+			} else {
+				a.NeonFmul(dst, r0, r1, plan.elemTyp == mtF64)
+			}
+		case nmOpDiv:
+			a.NeonFdiv(dst, r0, r1, plan.elemTyp == mtF64)
+		case nmOpNeg:
+			a.NeonFneg(dst, r0, plan.elemTyp == mtF64)
+		case nmOpAbs:
+			a.NeonFabs(dst, r0, plan.elemTyp == mtF64)
+		case nmOpSqrt:
+			a.NeonFsqrt(dst, r0, plan.elemTyp == mtF64)
+		case nmOpAnd:
+			a.NeonAnd16b(dst, r0, r1)
+		case nmOpOr:
+			a.NeonOrr16b(dst, r0, r1)
+		case nmOpXor:
+			a.NeonEor16b(dst, r0, r1)
+		case nmOpShlImm:
+			if op.imm64 == 0 {
+				a.NeonOrr16b(dst, r0, r0)
+			} else {
+				a.NeonShlS(dst, r0, uint8(op.imm64))
+			}
+		case nmOpShrUImm:
+			if op.imm64 == 0 {
+				a.NeonOrr16b(dst, r0, r0)
+			} else {
+				a.NeonUshrS(dst, r0, uint8(op.imm64))
+			}
+		case nmOpShrSImm:
+			if op.imm64 == 0 {
+				a.NeonOrr16b(dst, r0, r0)
+			} else {
+				a.NeonSshrS(dst, r0, uint8(op.imm64))
+			}
+		case nmOpUmulh:
+			sh := uint8(32 + op.imm64)
+			a.NeonUmullDfromS(vTmp, r0, r1)
+			a.NeonUmull2DfromS(dst, r0, r1)
+			a.NeonUshrD(vTmp, vTmp, sh)
+			a.NeonUshrD(dst, dst, sh)
+			a.NeonXtnSfromD(vTmp, vTmp)
+			a.NeonXtn2SfromD(vTmp, dst)
+			a.NeonOrr16b(dst, vTmp, vTmp)
+		case nmOpMinS:
+			a.NeonSminS(dst, r0, r1)
+		case nmOpMaxS:
+			a.NeonSmaxS(dst, r0, r1)
+		case nmOpMinU:
+			a.NeonUminS(dst, r0, r1)
+		case nmOpMaxU:
+			a.NeonUmaxS(dst, r0, r1)
+		case nmOpCmpEq:
+			a.NeonCmeqS(dst, r0, r1)
+		case nmOpCmpEqz:
+			a.NeonCmeqZero(dst, r0, 4)
+		case nmOpCmpGtS:
+			a.NeonCmgtS(dst, r0, r1)
+		case nmOpCmpGeS:
+			a.NeonCmgeS(dst, r0, r1)
+		case nmOpCmpGtU:
+			a.NeonCmhiS(dst, r0, r1)
+		case nmOpCmpGeU:
+			a.NeonCmhsS(dst, r0, r1)
+		case nmOpSelect:
+			a.NeonOrr16b(dst, r2, r2)
+			a.NeonBsl16b(dst, r0, r1)
+		case nmOpRamp:
+			if dispAdd != 0 {
+				a.NeonAddS(dst, rampRegs[op.imm64], rampStepReg)
+			}
+		}
+	}
+
+	emitStore := func(baseR Reg, disp int32, src Reg) {
+		switch plan.elemSz {
+		case 1:
+			a.NeonXtnHfromS(vTmp, src)
+			a.NeonXtnBfromH(vTmp, vTmp)
+			br, d := vecAddr(baseR, disp, 4)
+			a.StrS(br, d, vTmp)
+		case 2:
+			a.NeonXtnHfromS(vTmp, src)
+			br, d := vecAddr(baseR, disp, 8)
+			a.StrD(br, d, vTmp)
+		default:
+			a.StrQ(baseR, disp, src)
+		}
+	}
+
+	vecLoopOff := a.Len()
+	for i, op := range plan.ops {
+		if op.kind == nmOpConst || op.kind == nmOpInv {
+			continue
+		}
+		if op.kind != nmOpRamp {
+			var r0, r1, r2 Reg
+			if op.arg0 >= 0 {
+				r0 = regs0[op.arg0]
+			}
+			if op.arg1 >= 0 {
+				r1 = regs0[op.arg1]
+			}
+			if op.arg2 >= 0 {
+				r2 = regs0[op.arg2]
+			}
+			emitOp(op, regs0[i], r0, r1, r2, 0)
+		}
+		if unroll == 2 {
+			var r0b, r1b, r2b Reg
+			if op.arg0 >= 0 {
+				r0b = regs1[op.arg0]
+			}
+			if op.arg1 >= 0 {
+				r1b = regs1[op.arg1]
+			}
+			if op.arg2 >= 0 {
+				r2b = regs1[op.arg2]
+			}
+			emitOp(op, regs1[i], r0b, r1b, r2b, vecBytes)
+		}
+	}
+	for si := 0; si < plan.nStores; si++ {
+		st := plan.stores[si]
+		bs := plan.bases[st.baseIdx]
+		disp := int32(st.off - bs.minOff)
+		if unroll == 2 && (plan.elemSz == 1 || plan.elemSz == 2) {
+			// Pack both 4-lane chunks into a single 8-lane vector store (STR D for 8B, STR Q for 16B).
+			a.NeonXtnHfromS(vTmp, regs0[st.valOp])
+			a.NeonXtn2HfromS(vTmp, regs1[st.valOp])
+			if plan.elemSz == 1 {
+				a.NeonXtnBfromH(vTmp, vTmp)
+				br, d := vecAddr(baseRegs[st.baseIdx], disp, 8)
+				a.StrD(br, d, vTmp)
+			} else {
+				br, d := vecAddr(baseRegs[st.baseIdx], disp, 16)
+				a.StrQ(br, d, vTmp)
+			}
+		} else {
+			emitStore(baseRegs[st.baseIdx], disp, regs0[st.valOp])
+			if unroll == 2 {
+				emitStore(baseRegs[st.baseIdx], disp+vecBytes, regs1[st.valOp])
+			}
+		}
+	}
+
+	for bi := 0; bi < plan.nBases; bi++ {
+		a.AddImm64(baseRegs[bi], baseRegs[bi], chunkBytes)
+	}
+	for si := 0; si < plan.nStep; si++ {
+		a.AddImm32(plan.stepPhis[si].reg, plan.stepPhis[si].reg, chunkStep)
+		if rampRegs[si] != regNone {
+			a.NeonAddS(rampRegs[si], rampRegs[si], rampStepReg)
+			if unroll == 2 {
+				a.NeonAddS(rampRegs[si], rampRegs[si], rampStepReg)
+			}
+		}
+	}
+	a.SubImm64(X17, X17, 1)
+	cbnzAt := a.Cbnz64(X17)
+	a.PatchBranch19(cbnzAt, vecLoopOff)
+
+	scalarOff := a.Len()
+	for i := 0; i < nBail; i++ {
+		a.PatchBranch19(bailPatches[i], scalarOff)
+	}
+	return scalarOff
+}
