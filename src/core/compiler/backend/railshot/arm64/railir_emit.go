@@ -9191,7 +9191,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	// target's Phi predecessor from the empty block to its unique predecessor so
 	// hot loop backedges emit a single conditional branch instead of `b.cond +8; b hdr`.
 	{
-		inDeg := make([]int, len(ir.blocks))
+		inDegMark := ir.tmpArena.Mark()
+		inDeg := irArenaMake[int](ir.tmpArena, len(ir.blocks))
 		for _, bid := range ir.rpo {
 			b := &ir.blocks[bid]
 			switch b.term {
@@ -9301,6 +9302,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 				}
 			}
 		}
+		ir.tmpArena.Rewind(inDegMark)
 	}
 	// Drop blocks made unreachable by empty-block jump threading from ir.rpo so
 	// fallthrough detection sees the actual next emitted block (eliminating dead `b +4`).

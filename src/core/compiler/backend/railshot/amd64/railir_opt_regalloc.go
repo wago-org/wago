@@ -8467,7 +8467,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	fpCallerRegs := []Reg{2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 	fpCalleeRegs := []Reg{12, 13, 14, 15}
 
-	gpCallerRegs := make([]Reg, 0, len(rawGPCaller)+len(gpCalleeRegs))
+	var gpCallerBuf [16]Reg
+	gpCallerRegs := gpCallerBuf[:0]
 	for _, r := range rawGPCaller {
 		if !excludeGP.has(r) {
 			gpCallerRegs = append(gpCallerRegs, r)
@@ -9521,13 +9522,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 			return int(totalBytes / 8)
 		}
-		spillIdx := make([]int32, nNodes)
+		pMark := f.tmpArena.Mark()
+		defer f.tmpArena.Rewind(pMark)
+		spillIdx := irArenaMakeNoZero[int32](f.tmpArena, nNodes)
 		for i := range spillIdx {
 			spillIdx[i] = -1
 		}
-		parent := make([]int32, nS)
-		hStart := make([]uint32, nS)
-		hEnd := make([]uint32, nS)
+		parent := irArenaMakeNoZero[int32](f.tmpArena, nS)
+		hStart := irArenaMakeNoZero[uint32](f.tmpArena, nS)
+		hEnd := irArenaMakeNoZero[uint32](f.tmpArena, nS)
 		for i := 0; i < nS; i++ {
 			spillIdx[spillVals[i]] = int32(i)
 			parent[i] = int32(i)
@@ -9583,8 +9586,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 			return int(totalBytes / 8)
 		}
-		rootMap := make([]int32, nS)
-		mergedHulls := make([]shared.HomeHull, 0, nS)
+		rootMap := irArenaMakeNoZero[int32](f.tmpArena, nS)
+		mergedHulls := irArenaCap[shared.HomeHull](f.tmpArena, nS)
 		for i := 0; i < nS; i++ {
 			if parent[i] == int32(i) {
 				rootMap[i] = int32(len(mergedHulls))
@@ -9615,7 +9618,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 	var bypassPairs []bypassCoalescePair
 	if f.hasAnyLoop && len(gpSpills) > 0 && len(f.phis) > 0 {
-		gpSpillIdx := make([]int32, nNodes)
+		gpSpillIdx := irArenaMakeNoZero[int32](f.tmpArena, nNodes)
 		for i := range gpSpillIdx {
 			gpSpillIdx[i] = -1
 		}

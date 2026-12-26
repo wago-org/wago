@@ -7467,8 +7467,10 @@ func (f *irFunc) recognizePopcountLoops() bool {
 	if !f.hasAnyLoop || len(f.rpo) < 2 || len(f.nodes) >= railIRMaxNodes-32 {
 		return false
 	}
+	rMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(rMark)
 	nBlocks := len(f.blocks)
-	rpoIdx := make([]int, nBlocks)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlocks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
@@ -8090,8 +8092,10 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 	if !f.hasAnyLoop || len(f.rpo) < 2 || len(f.nodes) >= railIRMaxNodes-32 {
 		return false
 	}
+	rMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(rMark)
 	nBlocks := len(f.blocks)
-	rpoIdx := make([]int, nBlocks)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlocks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
@@ -8767,8 +8771,10 @@ func (f *irFunc) recognizeLowbitLoops() bool {
 	if !f.hasAnyLoop || len(f.rpo) < 2 || len(f.nodes) >= railIRMaxNodes-32 {
 		return false
 	}
+	rMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(rMark)
 	nBlocks := len(f.blocks)
-	rpoIdx := make([]int, nBlocks)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlocks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
