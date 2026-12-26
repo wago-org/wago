@@ -3022,11 +3022,14 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 	unrolledAny := false
 
 	for _, hdrID := range rpoSnap {
-		if f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID) {
+		if !f.blocks[hdrID].isLoopHdr {
 			continue
 		}
 		lp, ok := f.matchSmallInnerLoop(hdrID, 6, rpoIdx)
 		if !ok {
+			continue
+		}
+		if f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID) {
 			continue
 		}
 		hdr := &f.blocks[hdrID]

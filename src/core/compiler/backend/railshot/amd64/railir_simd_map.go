@@ -391,12 +391,28 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 
 	// General acyclic multi-block loop discovery (2..16 blocks, single-entry, single-exit).
 	if nLoopBlks == 0 {
-		// Find RPO position of every block.
-		rpoOf := func(bid uint16) int {
+		// O(1) RPO position lookup (reuse f.raRPOIdx if valid, else build once in tmpArena).
+		var rpoIdx []int
+		if len(f.raRPOIdx) == len(f.blocks) {
+			ri := f.raRPOIdx[hdrID]
+			if ri >= 0 && ri < len(f.rpo) && f.rpo[ri] == hdrID {
+				rpoIdx = f.raRPOIdx
+			}
+		}
+		if rpoIdx == nil {
+			tmpMark := f.tmpArena.Mark()
+			defer f.tmpArena.Rewind(tmpMark)
+			rpoIdx = irArenaMakeNoZero[int](f.tmpArena, len(f.blocks))
+			for i := range rpoIdx {
+				rpoIdx[i] = -1
+			}
 			for i, b := range f.rpo {
-				if b == bid {
-					return i
-				}
+				rpoIdx[b] = i
+			}
+		}
+		rpoOf := func(bid uint16) int {
+			if int(bid) < len(rpoIdx) {
+				return rpoIdx[bid]
 			}
 			return -1
 		}

@@ -4408,8 +4408,7 @@ func (f *irFunc) reduceLoopMulIVs(
 ) {
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
-	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 ||
-		f.isSIMDCopyLoop(hdrID) || f.isSIMDConstFillLoop(hdrID) || f.isSIMDMapLoop(hdrID) || f.isSIMDReduceDAGLoop(hdrID) {
+	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 {
 		return
 	}
 	// Only strength-reduce innermost loops so added recurrence Phis never stay
@@ -4556,6 +4555,9 @@ func (f *irFunc) reduceLoopMulIVs(
 		}
 	}
 	if len(cands) == 0 {
+		return
+	}
+	if f.isSIMDCopyLoop(hdrID) || f.isSIMDConstFillLoop(hdrID) || f.isSIMDMapLoop(hdrID) || f.isSIMDReduceDAGLoop(hdrID) {
 		return
 	}
 
@@ -9330,8 +9332,16 @@ func (f *irFunc) computeLoopLiveMasks() {
 	if !f.hasAnyLoop {
 		return
 	}
-	var maxIvVal uint16
-	maxIvComputed := false
+	type loopSpan struct {
+		bi       uint16
+		startPos int32
+		endPos   int32
+		lgp      regMask
+		lfp      regMask
+		entryFP  regMask
+	}
+	var loopsBuf [32]loopSpan
+	loops := loopsBuf[:0]
 	for bi := range f.blocks {
 		b := &f.blocks[bi]
 		b.loopLiveGP = 0
@@ -9340,10 +9350,6 @@ func (f *irFunc) computeLoopLiveMasks() {
 		if !b.isLoopHdr {
 			continue
 		}
-		// Cover 1-block self-loops, 2-block loops, and multi-block diamond loops
-		// (all of which can be vectorized by railir_simd_map / railir_simd_reduce_dag).
-		// Block positions are assigned in RPO order, so spanning [b.startPos, maxBackEndPos]
-		// covers every block inside the natural loop.
 		startPos := b.startPos
 		endPos := b.endPos
 		for _, p := range b.preds {
@@ -9355,84 +9361,162 @@ func (f *irFunc) computeLoopLiveMasks() {
 				endPos = pb.endPos
 			}
 		}
-		if !maxIvComputed {
-			for idx := range f.intervals {
-				if f.intervals[idx].val > maxIvVal {
-					maxIvVal = f.intervals[idx].val
-				}
-			}
-			maxIvComputed = true
+		loops = append(loops, loopSpan{bi: uint16(bi), startPos: startPos, endPos: endPos})
+	}
+	if len(loops) == 0 {
+		return
+	}
+	// Sort loops by startPos (insertion sort; usually already nearly sorted by block/RPO order).
+	for i := 1; i < len(loops); i++ {
+		cur := loops[i]
+		j := i - 1
+		for j >= 0 && loops[j].startPos > cur.startPos {
+			loops[j+1] = loops[j]
+			j--
 		}
-		var lgp, lfp regMask
-		markNode := func(nid uint16) {
-			if int(nid) >= len(f.nodes) {
-				return
+		loops[j+1] = cur
+	}
+	// Precompute prefix max endPos so interval overlap search skips non-overlapping prefixes.
+	var maxEndBuf [32]int32
+	var prefixMaxEnd []int32
+	if len(loops) <= len(maxEndBuf) {
+		prefixMaxEnd = maxEndBuf[:len(loops)]
+	} else {
+		prefixMaxEnd = make([]int32, len(loops))
+	}
+	var runMax int32
+	for i := range loops {
+		if loops[i].endPos > runMax {
+			runMax = loops[i].endPos
+		}
+		prefixMaxEnd[i] = runMax
+	}
+
+	var maxIvVal uint16
+	for idx := range f.intervals {
+		if f.intervals[idx].val > maxIvVal {
+			maxIvVal = f.intervals[idx].val
+		}
+	}
+	nodeMasks := func(nid uint16) (gp, fp, efp regMask, ok bool) {
+		if int(nid) >= len(f.nodes) {
+			return 0, 0, 0, false
+		}
+		nd := &f.nodes[nid]
+		if nd.dead {
+			return 0, 0, 0, false
+		}
+		if nd.physReg != regNone {
+			if nd.typ.isFloat() {
+				fp = fp.add(nd.physReg)
+				efp = efp.add(nd.physReg)
+			} else {
+				gp = gp.add(nd.physReg)
 			}
-			nd := &f.nodes[nid]
-			if nd.dead {
-				return
-			}
-			if nd.physReg != regNone {
-				if nd.typ.isFloat() {
-					lfp = lfp.add(nd.physReg)
+		}
+		if int(nid) < len(f.altHomes) {
+			ah := f.altHomes[nid]
+			if ah.kind != irAltNone {
+				if ah.kind == irAltHi32 {
+					gp = gp.add(ah.reg)
 				} else {
-					lgp = lgp.add(nd.physReg)
-				}
-			}
-			if int(nid) < len(f.altHomes) && f.altHomes[nid].kind != irAltNone {
-				if f.altHomes[nid].kind == irAltHi32 {
-					lgp = lgp.add(f.altHomes[nid].reg)
-				} else {
-					lfp = lfp.add(f.altHomes[nid].reg)
+					fp = fp.add(ah.reg)
+					efp = efp.add(ah.reg)
 				}
 			}
 		}
-		var entryFP regMask
-		markEntryFP := func(v uint16) {
-			if int(v) >= len(f.nodes) {
-				return
+		return gp, fp, efp, (gp | fp | efp) != 0
+	}
+
+	// Single scan over f.intervals.
+	for idx := range f.intervals {
+		iv := &f.intervals[idx]
+		if iv.start > runMax {
+			continue
+		}
+		gp, fp, efp, ok := nodeMasks(iv.val)
+		if !ok {
+			continue
+		}
+		vnd := &f.nodes[iv.val]
+		alwaysEntry := vnd.op == irPhi || vnd.pos == 0
+		for li := 0; li < len(loops); li++ {
+			lp := &loops[li]
+			if lp.startPos > iv.end {
+				break
 			}
-			nd := &f.nodes[v]
-			if nd.dead {
-				return
-			}
-			if nd.physReg != regNone && nd.typ.isFloat() {
-				entryFP = entryFP.add(nd.physReg)
-			}
-			if int(v) < len(f.altHomes) {
-				ah := f.altHomes[v]
-				if ah.kind != irAltNone && ah.kind != irAltHi32 {
-					entryFP = entryFP.add(ah.reg)
+			if lp.endPos >= iv.start {
+				lp.lgp |= gp
+				lp.lfp |= fp
+				if alwaysEntry || vnd.block != lp.bi {
+					lp.entryFP |= efp
 				}
 			}
 		}
-		for idx := range f.intervals {
-			iv := &f.intervals[idx]
-			if iv.start <= endPos && iv.end >= startPos {
-				markNode(iv.val)
-				if int(iv.val) < len(f.nodes) {
-					vnd := &f.nodes[iv.val]
-					if vnd.block != uint16(bi) || vnd.op == irPhi || vnd.pos == 0 {
-						markEntryFP(iv.val)
+	}
+
+	// Single scan over f.nodes.
+	var globalGP, globalFP, globalEntryFP regMask
+	for i := range f.nodes {
+		nd := &f.nodes[i]
+		if nd.dead || nd.op.isConst() {
+			continue
+		}
+		gp, fp, efp, ok := nodeMasks(uint16(i))
+		if !ok {
+			continue
+		}
+		if nd.pos == 0 || nd.op == irPhi {
+			globalGP |= gp
+			globalFP |= fp
+			globalEntryFP |= efp
+			continue
+		}
+		if uint16(i) > maxIvVal {
+			globalGP |= gp
+			globalFP |= fp
+			if efp != 0 {
+				for li := range loops {
+					if nd.block != loops[li].bi {
+						loops[li].entryFP |= efp
 					}
 				}
 			}
+			continue
 		}
-		for i := range f.nodes {
-			nd := &f.nodes[i]
-			if nd.dead || nd.op.isConst() {
-				continue
+		if nd.pos > runMax {
+			continue
+		}
+		// Binary search first loop with prefixMaxEnd >= nd.pos, then scan while startPos <= nd.pos.
+		lo, hi := 0, len(loops)
+		for lo < hi {
+			mid := (lo + hi) >> 1
+			if prefixMaxEnd[mid] < nd.pos {
+				lo = mid + 1
+			} else {
+				hi = mid
 			}
-			if (nd.pos >= startPos && nd.pos <= endPos) || nd.pos == 0 || nd.op == irPhi || uint16(i) > maxIvVal {
-				markNode(uint16(i))
-				if nd.block != uint16(bi) || nd.op == irPhi || nd.pos == 0 {
-					markEntryFP(uint16(i))
+		}
+		for li := lo; li < len(loops); li++ {
+			lp := &loops[li]
+			if lp.startPos > nd.pos {
+				break
+			}
+			if lp.endPos >= nd.pos {
+				lp.lgp |= gp
+				lp.lfp |= fp
+				if nd.block != lp.bi {
+					lp.entryFP |= efp
 				}
 			}
 		}
-		b.loopLiveGP = lgp
-		b.loopLiveFP = lfp
-		b.loopEntryFP = entryFP
+	}
+	for li := range loops {
+		lp := &loops[li]
+		b := &f.blocks[lp.bi]
+		b.loopLiveGP = lp.lgp | globalGP
+		b.loopLiveFP = lp.lfp | globalFP
+		b.loopEntryFP = lp.entryFP | globalEntryFP
 	}
 }
 

@@ -367,11 +367,14 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 	unrolledAny := false
 
 	for _, hdrID := range rpoSnap {
-		if f.isSIMDArrayVectorizable(hdrID) || f.isSIMDConstFillLoop(hdrID) || f.isSIMDCopyLoop(hdrID) || f.isSIMDReduceLoop(hdrID) || f.isSIMDReduceDAGLoop(hdrID) || f.isSIMDMapLoop(hdrID) {
+		if !f.blocks[hdrID].isLoopHdr {
 			continue
 		}
 		lp, ok := f.matchSmallInnerLoop(hdrID, 6, rpoIdx)
 		if !ok {
+			continue
+		}
+		if f.isSIMDArrayVectorizable(hdrID) || f.isSIMDConstFillLoop(hdrID) || f.isSIMDCopyLoop(hdrID) || f.isSIMDReduceLoop(hdrID) || f.isSIMDReduceDAGLoop(hdrID) || f.isSIMDMapLoop(hdrID) {
 			continue
 		}
 		hdr := &f.blocks[hdrID]

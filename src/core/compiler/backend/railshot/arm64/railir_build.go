@@ -158,7 +158,7 @@ type irBuilder struct {
 	globalCacheLen     uint8
 	ifCacheStack       [8]irCacheSnap
 	ifCacheDepth       int
-	inlineCache        [256]int8 // 0=unknown, -1=no, 1=leaf, 2=1-call
+	inlineCache        []int8 // 0=unknown, -1=no, 1=leaf, 2=1-call (reused per module)
 	partialInlineCache map[int]guardedFastPathMatch
 }
 
@@ -826,33 +826,53 @@ func buildRailIR(
 		irf.builder = &irBuilder{}
 	}
 	b := irf.builder
+	var cachedCls wasm.ModuleInstructionClassifier
+	var cachedIC []int8
+	var cachedPIC map[int]guardedFastPathMatch
+	if b.m == m {
+		cachedCls = b.classifier
+		cachedIC = b.inlineCache
+		cachedPIC = b.partialInlineCache
+	} else {
+		cachedCls = wasm.NewModuleInstructionClassifier(m, true)
+		if nCode := len(m.Code); nCode <= 8192 {
+			if cap(b.inlineCache) >= nCode {
+				cachedIC = b.inlineCache[:nCode]
+				clear(cachedIC)
+			} else {
+				cachedIC = make([]int8, nCode)
+			}
+		}
+	}
 	*b = irBuilder{
-		fn:             irf,
-		m:              m,
-		funcIdx:        funcIdx,
-		classifier:     wasm.NewModuleInstructionClassifier(m, true),
-		inlineTargets:  inlineTargets,
-		allowInline:    allowInline,
-		regABIEnabled:  regABIEnabled,
-		inHotCaller:    inHotCaller,
+		fn:                   irf,
+		m:                    m,
+		funcIdx:              funcIdx,
+		classifier:           cachedCls,
+		inlineTargets:        inlineTargets,
+		allowInline:          allowInline,
+		regABIEnabled:        regABIEnabled,
+		inHotCaller:          inHotCaller,
 		calleeClobbers:       calleeClobbers,
 		globalInitOnlyWriter: globalInitOnlyWriter,
 		startGlobalConsts:    startGlobalConsts,
 		startReachable:       startReachable,
 		startFuncIdx:         startFuncIdx,
 		immutableTable:       immutableTable,
-		gcTypeLayouts:  gcTypeLayouts,
-		v6GCMode:       v6GCMode,
-		v6AllocMode:    v6AllocMode,
-		v6NoRefRegABI:  v6NoRefRegABI,
-		lazyCompile:    lazyCompile,
-		importedFuncs:  m.ImportedFuncCount(),
-		localTypes:     localTypes,
-		curDefs:        irf.raCurDefs,
-		valStack:       irf.raValStack,
-		ctrl:           irf.raCtrl[:0],
-		gvnUndo:        irf.raGVNUndo,
-		defPool:        irf.raDefPool,
+		gcTypeLayouts:        gcTypeLayouts,
+		v6GCMode:             v6GCMode,
+		v6AllocMode:          v6AllocMode,
+		v6NoRefRegABI:        v6NoRefRegABI,
+		lazyCompile:          lazyCompile,
+		importedFuncs:        m.ImportedFuncCount(),
+		localTypes:           localTypes,
+		curDefs:              irf.raCurDefs,
+		valStack:             irf.raValStack,
+		ctrl:                 irf.raCtrl[:0],
+		gvnUndo:              irf.raGVNUndo,
+		defPool:              irf.raDefPool,
+		inlineCache:          cachedIC,
+		partialInlineCache:   cachedPIC,
 	}
 	defer func() {
 		if cap(b.ctrl) <= 1024 {
@@ -3058,7 +3078,8 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 		return false, nil
 	}
 	prefixEnd, elseStart, elseEnd, epiStart, epiEnd := m.prefixEnd, m.elseStart, m.elseEnd, m.epiStart, m.epiEnd
-	lTypes := irArenaCap[machineType](b.fn.tmpArena, nLoc)
+	var lTypesBuf [16]machineType
+	lTypes := lTypesBuf[:0]
 	for _, pt := range ft.Params {
 		mt := mtOf(pt)
 		if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
@@ -3086,7 +3107,8 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 	savedCtrl := b.ctrl
 	savedStackBase := len(b.valStack)
 
-	newDefs := make([]uint16, nLoc)
+	var newDefsBuf [16]uint16
+	newDefs := newDefsBuf[:nLoc]
 	copy(newDefs[:p], callArgs[:p])
 	for i := p; i < nLoc; i++ {
 		var cop irOp
