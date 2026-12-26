@@ -16777,7 +16777,189 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		return int(totalBytes / 8)
 	}
+	type bypassCoalescePair struct {
+		mPhi uint16
+		hPhi uint16
+	}
+	var bypassPairs []bypassCoalescePair
+	if f.hasAnyLoop && len(gpSpills) > 0 && len(f.phis) > 0 {
+		gpSpillIdx := make([]int32, nNodes)
+		for i := range gpSpillIdx {
+			gpSpillIdx[i] = -1
+		}
+		for i, v := range gpSpillVals {
+			gpSpillIdx[v] = int32(i)
+		}
+		var candH []uint16
+		var candM []uint16
+		var candEnd []int32
+		seenM := make(map[uint16]bool, 4)
+		for _, hPhi := range gpSpillVals {
+			hNd := &f.nodes[hPhi]
+			if hNd.dead || hNd.op != irPhi || !f.blocks[hNd.block].isLoopHdr {
+				continue
+			}
+			hdrRPO := rpoIdx[hNd.block]
+			if hdrRPO < 0 {
+				continue
+			}
+			hPd := &f.phis[hNd.arg0]
+			for k := uint16(0); k < hPd.inCount; k++ {
+				inp := f.phiInputs[hPd.inStart+uint32(k)]
+				if inp.val == railIRNoVal || int(inp.val) >= nNodes || rpoIdx[inp.pred] < hdrRPO {
+					continue
+				}
+				mPhi := inp.val
+				if seenM[mPhi] {
+					continue
+				}
+				mNd := &f.nodes[mPhi]
+				if mNd.dead || mNd.op != irPhi || mNd.physReg == regNone || mNd.typ != hNd.typ {
+					continue
+				}
+				mBlkID := mNd.block
+				mBlk := &f.blocks[mBlkID]
+				if mBlk.isLoopHdr || mBlk.loopDepth < f.blocks[hNd.block].loopDepth || rpoIdx[mBlkID] <= hdrRPO {
+					continue
+				}
+				mPd := &f.phis[mNd.arg0]
+				hasBypass := false
+				for mk := uint16(0); mk < mPd.inCount; mk++ {
+					if f.phiInputs[mPd.inStart+uint32(mk)].val == hPhi {
+						hasBypass = true
+						break
+					}
+				}
+				if !hasBypass {
+					continue
+				}
+				usedInM := mBlk.termCond == mPhi
+				if !usedInM {
+					for _, nid := range mBlk.nodes {
+						un := &f.nodes[nid]
+						if un.dead {
+							continue
+						}
+						if un.op == irCall || un.op == irCallIndirect {
+							for ak := uint16(0); ak < un.arg1; ak++ {
+								if f.extraArgs[un.arg0+ak] == mPhi {
+									usedInM = true
+									break
+								}
+							}
+							if un.op == irCallIndirect && un.arg2 == mPhi {
+								usedInM = true
+							}
+						} else if un.arg0 == mPhi || un.arg1 == mPhi || un.arg2 == mPhi {
+							usedInM = true
+						}
+						if usedInM {
+							break
+						}
+					}
+				}
+				if usedInM {
+					continue
+				}
+				seenM[mPhi] = true
+				candH = append(candH, hPhi)
+				candM = append(candM, mPhi)
+				candEnd = append(candEnd, 0)
+			}
+		}
+		if len(candH) > 0 {
+			for idx := range f.intervals {
+				iv := &f.intervals[idx]
+				for ci, mPhi := range candM {
+					if iv.val == mPhi && iv.end > candEnd[ci] {
+						candEnd[ci] = iv.end
+					}
+				}
+			}
+			badCand := make([]bool, len(candH))
+			candMap := make(map[uint16][]int, len(candH))
+			for ci, hPhi := range candH {
+				candMap[hPhi] = append(candMap[hPhi], ci)
+			}
+			checkHUse := func(v uint16, useBlk uint16, phiTarget uint16) {
+				cis, ok := candMap[v]
+				if !ok {
+					return
+				}
+				ur := rpoIdx[useBlk]
+				for _, ci := range cis {
+					if badCand[ci] {
+						continue
+					}
+					if phiTarget == candM[ci] {
+						continue
+					}
+					if ur >= rpoIdx[f.nodes[candM[ci]].block] {
+						badCand[ci] = true
+					}
+				}
+			}
+			for _, bid := range f.rpo {
+				b := &f.blocks[bid]
+				if b.termCond != railIRNoVal {
+					checkHUse(b.termCond, bid, railIRNoVal)
+				}
+				for _, pnid := range b.phis {
+					if f.nodes[pnid].dead {
+						continue
+					}
+					pd := &f.phis[f.nodes[pnid].arg0]
+					for k := uint16(0); k < pd.inCount; k++ {
+						if v := f.phiInputs[pd.inStart+uint32(k)].val; v != railIRNoVal {
+							checkHUse(v, bid, pnid)
+						}
+					}
+				}
+				for _, nid := range b.nodes {
+					un := &f.nodes[nid]
+					if un.dead {
+						continue
+					}
+					if un.op == irCall || un.op == irCallIndirect {
+						for ak := uint16(0); ak < un.arg1; ak++ {
+							if v := f.extraArgs[un.arg0+ak]; v != railIRNoVal {
+								checkHUse(v, bid, railIRNoVal)
+							}
+						}
+						if un.op == irCallIndirect && un.arg2 != railIRNoVal {
+							checkHUse(un.arg2, bid, railIRNoVal)
+						}
+					} else {
+						if un.arg0 != railIRNoVal {
+							checkHUse(un.arg0, bid, railIRNoVal)
+						}
+						if un.arg1 != railIRNoVal {
+							checkHUse(un.arg1, bid, railIRNoVal)
+						}
+						if un.arg2 != railIRNoVal {
+							checkHUse(un.arg2, bid, railIRNoVal)
+						}
+					}
+				}
+			}
+			for ci := range candH {
+				if badCand[ci] {
+					continue
+				}
+				hPhi, mPhi := candH[ci], candM[ci]
+				hIdx := gpSpillIdx[hPhi]
+				if uint32(candEnd[ci]+1) > gpSpills[hIdx].EndInst {
+					gpSpills[hIdx].EndInst = uint32(candEnd[ci] + 1)
+				}
+				f.nodes[mPhi].physReg = regNone
+				bypassPairs = append(bypassPairs, bypassCoalescePair{mPhi: mPhi, hPhi: hPhi})
+			}
+		}
+	}
 	f.numSpillGP = packCoalesced(gpSpills, gpSpillVals, 0)
+	for _, bp := range bypassPairs {
+		f.nodes[bp.mPhi].homeSlot = f.nodes[bp.hPhi].homeSlot
+	}
 	f.numSpillFP = packCoalesced(fpSpills, fpSpillVals, f.numSpillGP)
 
 	// Protect base registers of any live rematerialized GEP (nd.remat && !isConst)
