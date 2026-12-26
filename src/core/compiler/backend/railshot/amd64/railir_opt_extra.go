@@ -1917,6 +1917,36 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 			}
 		}
 
+		// When the two arms are NOT mutually exclusive, merging them still emits two
+		// branches (via irSelect -> irI32Or/And); if mBlk also has differing Phis,
+		// the merge adds speculative CMOV + edge-move cold stubs on both branches.
+		if !mutuallyExclusive {
+			hasDiffPhi := false
+			for _, pnid := range mBlk.phis {
+				pnd := &f.nodes[pnid]
+				if pnd.dead {
+					continue
+				}
+				p := &f.phis[pnd.arg0]
+				var vJ, vB uint16 = railIRNoVal, railIRNoVal
+				for k := uint16(0); k < p.inCount; k++ {
+					inp := f.phiInputs[p.inStart+uint32(k)]
+					if inp.pred == jumpArm {
+						vJ = inp.val
+					} else if inp.pred == branchPredInM {
+						vB = inp.val
+					}
+				}
+				if vJ != vB {
+					hasDiffPhi = true
+					break
+				}
+			}
+			if hasDiffPhi {
+				return false
+			}
+		}
+
 		for _, nid := range jb.nodes {
 			if !f.nodes[nid].dead {
 				f.nodes[nid].block = headID
