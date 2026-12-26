@@ -1074,6 +1074,14 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				}
 				continue
 			}
+			// Fold redundant IEEE-754 quiet-NaN canonicalization emitted by LLVM/SIMDe:
+			//   select(f32.reinterpret_i32(i32.reinterpret_f32(y) | 0x7FC00000), y, y != y) -> y
+			// (and the f64 / y == y equivalents) when y is produced by an op whose hardware
+			// instruction already quiets any signaling NaN (VROUND*/VSQRT*/VADD*/VSUB*/VMUL*/VDIV*).
+			if folded, ok := b.tryFoldQuietNaNSelect(valTrue, valFalse, cond); ok {
+				b.pushVal(folded)
+				continue
+			}
 			typ := b.fn.nodes[valTrue].typ
 			id, err := b.addNode(irNode{op: irSelect, typ: typ, arg0: valTrue, arg1: valFalse, arg2: cond})
 			if err != nil {
@@ -3680,4 +3688,100 @@ func hasNewtonSqrtChain(r *wasm.Reader, rawY uint32) bool {
 		}
 	}
 	return true
+}
+
+func (b *irBuilder) tryFoldQuietNaNSelect(valTrue, valFalse, cond uint16) (uint16, bool) {
+	if cond == railIRNoVal || valTrue == railIRNoVal || valFalse == railIRNoVal {
+		return 0, false
+	}
+	cnd := &b.fn.nodes[cond]
+	var yID, qID uint16
+	var isF64 bool
+	switch cnd.op {
+	case irF32Ne:
+		if cnd.arg0 != cnd.arg1 || cnd.arg0 != valFalse {
+			return 0, false
+		}
+		yID, qID, isF64 = valFalse, valTrue, false
+	case irF32Eq:
+		if cnd.arg0 != cnd.arg1 || cnd.arg0 != valTrue {
+			return 0, false
+		}
+		yID, qID, isF64 = valTrue, valFalse, false
+	case irF64Ne:
+		if cnd.arg0 != cnd.arg1 || cnd.arg0 != valFalse {
+			return 0, false
+		}
+		yID, qID, isF64 = valFalse, valTrue, true
+	case irF64Eq:
+		if cnd.arg0 != cnd.arg1 || cnd.arg0 != valTrue {
+			return 0, false
+		}
+		yID, qID, isF64 = valTrue, valFalse, true
+	default:
+		return 0, false
+	}
+	yn := &b.fn.nodes[yID]
+	if isF64 {
+		switch yn.op {
+		case irF64Nearest, irF64Floor, irF64Ceil, irF64Trunc, irF64Sqrt, irF64Add, irF64Sub, irF64Mul, irF64Div:
+		default:
+			return 0, false
+		}
+		qn := &b.fn.nodes[qID]
+		if qn.op != irF64ReinterpretI64 || qn.arg0 == railIRNoVal {
+			return 0, false
+		}
+		orn := &b.fn.nodes[qn.arg0]
+		if orn.op != irI64Or || orn.arg0 == railIRNoVal || orn.arg1 == railIRNoVal {
+			return 0, false
+		}
+		var bitsID, maskID uint16
+		if b.fn.nodes[orn.arg1].op == irConstI64 {
+			bitsID, maskID = orn.arg0, orn.arg1
+		} else if b.fn.nodes[orn.arg0].op == irConstI64 {
+			bitsID, maskID = orn.arg1, orn.arg0
+		} else {
+			return 0, false
+		}
+		mask := b.fn.nodes[maskID].imm64
+		if mask != 0x7FF8000000000000 && mask != 0x0008000000000000 {
+			return 0, false
+		}
+		bn := &b.fn.nodes[bitsID]
+		if bn.op == irI64ReinterpretF64 && bn.arg0 == yID {
+			return yID, true
+		}
+		return 0, false
+	}
+	switch yn.op {
+	case irF32Nearest, irF32Floor, irF32Ceil, irF32Trunc, irF32Sqrt, irF32Add, irF32Sub, irF32Mul, irF32Div:
+	default:
+		return 0, false
+	}
+	qn := &b.fn.nodes[qID]
+	if qn.op != irF32ReinterpretI32 || qn.arg0 == railIRNoVal {
+		return 0, false
+	}
+	orn := &b.fn.nodes[qn.arg0]
+	if orn.op != irI32Or || orn.arg0 == railIRNoVal || orn.arg1 == railIRNoVal {
+		return 0, false
+	}
+	var bitsID, maskID uint16
+	if b.fn.nodes[orn.arg1].op == irConstI32 {
+		bitsID, maskID = orn.arg0, orn.arg1
+	} else if b.fn.nodes[orn.arg0].op == irConstI32 {
+		bitsID, maskID = orn.arg1, orn.arg0
+	} else {
+		return 0, false
+	}
+	mask := uint32(b.fn.nodes[maskID].imm64)
+	if mask != 0x7FC00000 && mask != 0x00400000 {
+		return 0, false
+	}
+	bn := &b.fn.nodes[bitsID]
+	if bn.op == irI32ReinterpretF32 && bn.arg0 == yID {
+		return yID, true
+	}
+	return 0, false
 }
