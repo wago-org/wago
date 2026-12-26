@@ -922,9 +922,12 @@ func buildRailIR(
 		cachedPIC = b.partialInlineCache
 		cachedTK = b.typeKeyCache
 		cachedTKS = b.typeKeyState
-		cachedMonoBuilt = b.monoTableBuilt
-		cachedMonoValid = b.monoTableValid
-		cachedMonoMap = b.monoByTypeKey
+		if !lazyCompile && len(b.immutableTable.preparedTargets) == len(immutableTable.preparedTargets) &&
+			(len(immutableTable.preparedTargets) == 0 || &b.immutableTable.preparedTargets[0] == &immutableTable.preparedTargets[0]) {
+			cachedMonoBuilt = b.monoTableBuilt
+			cachedMonoValid = b.monoTableValid
+			cachedMonoMap = b.monoByTypeKey
+		}
 	} else {
 		cachedCls = wasm.NewModuleInstructionClassifier(m, true)
 		if nCode := len(m.Code); nCode <= 8192 {

@@ -605,7 +605,7 @@ func (f *irFunc) assignAltSpillHomes(
 	totFP, totNonI32, totGW := 0, 0, 0
 	for r := 0; r < 32; r++ {
 		totFP += fpBusyCnt[r]
-		totNonI32 += gpNonI32Cnt[r]
+		totNonI32 += gpNonI32Cnt[r] + len(gpNonI32Busy[r])
 		totGW += gpWriteCnt[r]
 	}
 	if totFP > 0 {
@@ -622,8 +622,11 @@ func (f *irFunc) assignAltSpillHomes(
 		pool := irArenaMakeNoZero[irPosRange](f.tmpArena, totNonI32)
 		off := 0
 		for r := 0; r < 32; r++ {
-			if c := gpNonI32Cnt[r]; c > 0 {
-				gpNonI32Busy[r] = pool[off : off : off+c]
+			old := gpNonI32Busy[r]
+			c := gpNonI32Cnt[r] + len(old)
+			if c > 0 {
+				copy(pool[off:], old)
+				gpNonI32Busy[r] = pool[off : off+len(old) : off+c]
 				off += c
 			}
 		}

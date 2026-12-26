@@ -15434,7 +15434,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			if nSpans <= 8 {
 				for v := 0; v < nNodes; v++ {
 					vs, ve := ivStart[v], ivEnd[v]
-					if vs < 0 || ve < minSpanStart || vs >= maxSpanStart || ve <= f.blocks[f.nodes[v].block].endPos {
+					if vs < 0 || ve < minSpanStart || vs >= maxSpanStart {
+						continue
+					}
+					defB := &f.blocks[f.nodes[v].block]
+					if vs >= defB.startPos && ve <= defB.endPos {
 						continue
 					}
 					for _, sp := range spans {
@@ -15462,7 +15466,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 				for v := 0; v < nNodes; v++ {
 					vs, ve := ivStart[v], ivEnd[v]
-					if vs < 0 || ve < minSpanStart || vs >= maxSpanStart || ve <= f.blocks[f.nodes[v].block].endPos {
+					if vs < 0 || ve < minSpanStart || vs >= maxSpanStart {
+						continue
+					}
+					defB := &f.blocks[f.nodes[v].block]
+					if vs >= defB.startPos && ve <= defB.endPos {
 						continue
 					}
 					// lo = first i with spans[i].startPos > vs

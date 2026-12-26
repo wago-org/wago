@@ -1121,12 +1121,16 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		if targetI < 0 {
 			continue
 		}
-		// Redirect all ops and stores from j -> targetI, adding delta to off,
+		// Redirect all ops and stores from j -> newTargetI, adding delta to off,
 		// and compact base indices > j down by 1.
+		newTargetI := targetI
+		if targetI > j {
+			newTargetI = targetI - 1
+		}
 		for oi := range plan.ops {
 			if plan.ops[oi].kind == nmOpLoad {
 				if plan.ops[oi].baseIdx == j {
-					plan.ops[oi].baseIdx = targetI
+					plan.ops[oi].baseIdx = newTargetI
 					plan.ops[oi].off += delta
 				} else if plan.ops[oi].baseIdx > j {
 					plan.ops[oi].baseIdx--
@@ -1135,14 +1139,11 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		}
 		for si := 0; si < plan.nStores; si++ {
 			if plan.stores[si].baseIdx == j {
-				plan.stores[si].baseIdx = targetI
+				plan.stores[si].baseIdx = newTargetI
 				plan.stores[si].off += delta
 			} else if plan.stores[si].baseIdx > j {
 				plan.stores[si].baseIdx--
 			}
-		}
-		if targetI > j {
-			targetI--
 		}
 		if plan.bases[j].minOff+delta < plan.bases[targetI].minOff {
 			plan.bases[targetI].minOff = plan.bases[j].minOff + delta
