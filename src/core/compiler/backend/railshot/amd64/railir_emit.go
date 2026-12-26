@@ -6959,6 +6959,7 @@ func tryCompileRailIR(
 		ir.foldBranchCondSelectPhis()
 		ir.foldKnownBoundOffsets()
 		// ir.dupTinyLoopLatches()
+		ir.sinkExpensiveSelectsToBranch()
 		if ir.dedupConstants() {
 			ir.runDCE()
 		}

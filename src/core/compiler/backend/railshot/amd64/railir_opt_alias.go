@@ -1158,3 +1158,579 @@ func (f *irFunc) hoistAliasedLoopInvariantDAGOnce(memMinBytes uint64, doneHdr []
 	}
 	return transformed
 }
+
+// sinkExpensiveSelectsToBranch converts loop-body `select(expVal, cheapVal, cond)`
+// patterns whose selected arm depends on an expensive single-use FP divide or
+// sqrt (`irF32Div`/`irF64Div`/`irF32Sqrt`/`irF64Sqrt`) into a guarded diamond:
+//
+//	bid:      if (cond) goto expBlk else mergeBlk
+//	expBlk:   <pure backward slice of expVal(s)> ; goto mergeBlk
+//	mergeBlk: res = phi(expBlk: expVal, bid: cheapVal)
+//
+// When multiple selects in the same block share the same `cond` (e.g., Lennard-Jones
+// cutoff mask guarding `1/r^2`, potential, and force), intermediate selects whose
+// only uses are inside the guarded slice are absorbed so the entire gated computation
+// skips execution when `cond` is false. Pure ops only -> 100% IEEE-754 & trap exact.
+func (f *irFunc) sinkExpensiveSelectsToBranch() bool {
+	if !f.hasAnyLoop || len(f.rpo) < 2 || len(f.blocks) >= railIRMaxBlocks-16 || len(f.nodes) >= railIRMaxNodes-64 {
+		return false
+	}
+	isExpFP := func(op irOp) bool {
+		switch op {
+		case irF32Div, irF64Div, irF32Sqrt, irF64Sqrt:
+			return true
+		}
+		return false
+	}
+	// Quick pre-check: any loop block with both an irSelect and an expensive FP op?
+	hasCand := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.loopDepth == 0 || len(b.nodes) < 3 {
+			continue
+		}
+		hasSel, hasExp := false, false
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			if nd.op == irSelect {
+				hasSel = true
+			} else if isExpFP(nd.op) {
+				hasExp = true
+			}
+		}
+		if hasSel && hasExp {
+			hasCand = true
+			break
+		}
+	}
+	if !hasCand {
+		return false
+	}
+
+	changedAny := false
+	for round := 0; round < 16; round++ {
+		if len(f.blocks) >= railIRMaxBlocks-8 || len(f.nodes) >= railIRMaxNodes-32 {
+			break
+		}
+		nNodes := len(f.nodes)
+		mark := f.tmpArena.Mark()
+		uses := irArenaMake[int32](f.tmpArena, nNodes)
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			if b.termCond != railIRNoVal && int(b.termCond) < nNodes {
+				uses[b.termCond]++
+			}
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op == irPhi {
+					continue
+				}
+				args, nA, extra := f.nodeArgs(nd)
+				for k := 0; k < nA; k++ {
+					if args[k] != railIRNoVal && int(args[k]) < nNodes {
+						uses[args[k]]++
+					}
+				}
+				for _, a := range extra {
+					if a != railIRNoVal && int(a) < nNodes {
+						uses[a]++
+					}
+				}
+			}
+			for _, pnid := range b.phis {
+				pnd := &f.nodes[pnid]
+				if pnd.dead || pnd.op != irPhi {
+					continue
+				}
+				pd := &f.phis[pnd.arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					v := f.phiInputs[pd.inStart+uint32(k)].val
+					if v != railIRNoVal && int(v) < nNodes {
+						uses[v]++
+					}
+				}
+			}
+		}
+
+		didSplit := false
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			if b.loopDepth == 0 || len(b.nodes) < 3 {
+				continue
+			}
+			type candPlan struct {
+				condID      uint16
+				expIsTrue   bool
+				lastSelIdx  int
+				selSet      map[uint16]bool
+				absorbedSel map[uint16]bool
+				inS         map[uint16]bool
+				survSels    []uint16
+				preNodes    []uint16
+				expNodes    []uint16
+				postNodes   []uint16
+			}
+			var best *candPlan
+			type condKey struct {
+				cond uint16
+				pol  bool
+			}
+			tried := make(map[condKey]bool, 8)
+
+			for si := 0; si < len(b.nodes); si++ {
+				s0ID := b.nodes[si]
+				s0 := &f.nodes[s0ID]
+				if s0.dead || s0.op != irSelect || s0.arg0 == railIRNoVal || s0.arg1 == railIRNoVal || s0.arg2 == railIRNoVal || s0.arg0 == s0.arg1 {
+					continue
+				}
+				condID := s0.arg2
+				for _, expIsTrue := range [2]bool{true, false} {
+					ck := condKey{cond: condID, pol: expIsTrue}
+					if tried[ck] {
+						continue
+					}
+					expRoot := s0.arg0
+					if !expIsTrue {
+						expRoot = s0.arg1
+					}
+					if int(expRoot) >= nNodes || f.nodes[expRoot].block != bid || uses[expRoot] != 1 {
+						continue
+					}
+					en := &f.nodes[expRoot]
+					if en.dead || !en.op.isPure() || en.op == irPhi || en.op == irParam || en.op.isConst() {
+						continue
+					}
+					// Quick check: does expRoot's single-use pure slice in bid contain div/sqrt?
+					hasExp := isExpFP(en.op)
+					if !hasExp {
+						var st [16]uint16
+						sp := 1
+						st[0] = expRoot
+						for sp > 0 && !hasExp {
+							sp--
+							cur := &f.nodes[st[sp]]
+							args, nA, _ := f.nodeArgs(cur)
+							for k := 0; k < nA; k++ {
+								a := args[k]
+								if a == railIRNoVal || int(a) >= nNodes || f.nodes[a].block != bid || uses[a] != 1 {
+									continue
+								}
+								an := &f.nodes[a]
+								if an.dead || !an.op.isPure() || an.op == irPhi || an.op == irParam || an.op.isConst() {
+									continue
+								}
+								if isExpFP(an.op) {
+									hasExp = true
+									break
+								}
+								if sp < len(st) {
+									st[sp] = a
+									sp++
+								}
+							}
+						}
+					}
+					if !hasExp {
+						continue
+					}
+					tried[ck] = true
+
+					// Collect all selects in b.nodes[si:] sharing (condID, expIsTrue), stopping
+					// only if an impure op transitively depends on an already-collected select
+					// (since moving an impure op into postNodes past later impure ops is illegal).
+					var selIDs []uint16
+					var selPos []int
+					selSet := make(map[uint16]bool, 4)
+					depOnSel := make(map[uint16]bool, 16)
+					for j := si; j < len(b.nodes); j++ {
+						nid := b.nodes[j]
+						nd := &f.nodes[nid]
+						if nd.dead {
+							continue
+						}
+						isSameSel := nd.op == irSelect && nd.arg2 == condID && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && nd.arg0 != nd.arg1
+						if isSameSel {
+							ch := nd.arg1
+							if !expIsTrue {
+								ch = nd.arg0
+							}
+							if !depOnSel[ch] && !selSet[ch] {
+								selIDs = append(selIDs, nid)
+								selPos = append(selPos, j)
+								selSet[nid] = true
+								continue
+							}
+						}
+						args, nA, extra := f.nodeArgs(nd)
+						deps := false
+						for k := 0; k < nA; k++ {
+							if selSet[args[k]] || depOnSel[args[k]] {
+								deps = true
+								break
+							}
+						}
+						if !deps {
+							for _, a := range extra {
+								if selSet[a] || depOnSel[a] {
+									deps = true
+									break
+								}
+							}
+						}
+						if deps {
+							if !nd.op.isPure() {
+								break
+							}
+							depOnSel[nid] = true
+						}
+					}
+					if len(selIDs) == 0 {
+						continue
+					}
+					lastSelIdx := selPos[len(selPos)-1]
+					if best != nil && lastSelIdx <= best.lastSelIdx {
+						continue
+					}
+
+					// Compute closed set `inS` of pure nodes in b.nodes[:lastSelIdx+1]
+					// whose EVERY use in the function is inside `inS` or is the expArm of selIDs.
+					// Also absorb intermediate selects in selIDs whose every use is inside `inS`/expArm.
+					inS := make(map[uint16]bool, 24)
+					absorbedSel := make(map[uint16]bool, 4)
+					sUseCnt := make(map[uint16]int32, 32)
+					for _, sid := range selIDs {
+						sn := &f.nodes[sid]
+						ea := sn.arg0
+						if !expIsTrue {
+							ea = sn.arg1
+						}
+						if ea != railIRNoVal {
+							sUseCnt[ea]++
+						}
+					}
+					cheapBlocked := make(map[uint16]bool, 8)
+					cheapBlocked[condID] = true
+					for _, sid := range selIDs {
+						sn := &f.nodes[sid]
+						ch := sn.arg1
+						if !expIsTrue {
+							ch = sn.arg0
+						}
+						cheapBlocked[ch] = true
+					}
+					for idx := lastSelIdx; idx >= 0; idx-- {
+						nid := b.nodes[idx]
+						nd := &f.nodes[nid]
+						if nd.dead || cheapBlocked[nid] {
+							continue
+						}
+						if selSet[nid] {
+							if sUseCnt[nid] > 0 && sUseCnt[nid] == uses[nid] {
+								absorbedSel[nid] = true
+							}
+							continue
+						}
+						if !nd.op.isPure() || nd.op == irPhi || nd.op == irParam || nd.op.isConst() {
+							continue
+						}
+						if sUseCnt[nid] > 0 && sUseCnt[nid] == uses[nid] {
+							inS[nid] = true
+							args, nA, _ := f.nodeArgs(nd)
+							for k := 0; k < nA; k++ {
+								if args[k] != railIRNoVal {
+									sUseCnt[args[k]]++
+								}
+							}
+						}
+					}
+
+					sinkExpCount := 0
+					for nid := range inS {
+						if isExpFP(f.nodes[nid].op) {
+							sinkExpCount++
+						}
+					}
+					var survSels []uint16
+					for _, sid := range selIDs {
+						if !absorbedSel[sid] {
+							survSels = append(survSels, sid)
+						}
+					}
+					if sinkExpCount == 0 || len(survSels) == 0 {
+						continue
+					}
+
+					resolveSel := func(v uint16) uint16 {
+						for steps := 0; steps < 16 && selSet[v]; steps++ {
+							sn := &f.nodes[v]
+							if expIsTrue {
+								v = sn.arg0
+							} else {
+								v = sn.arg1
+							}
+						}
+						return v
+					}
+
+					// Partition b.nodes into preNodes, expNodes, postNodes while verifying
+					// strict SSA dominance and side-effect ordering.
+					// Pure nodes in b.nodes[:lastSelIdx+1] that depend on surviving selects
+					// (e.g. `acc += select(...)` between two selects) safely move to postNodes.
+					inPost := make(map[uint16]bool, 16)
+					preNodes := make([]uint16, 0, len(b.nodes))
+					expNodes := make([]uint16, 0, len(inS))
+					postNodes := make([]uint16, 0, len(b.nodes)-lastSelIdx)
+					badOrder := false
+					for idx, nid := range b.nodes {
+						nd := &f.nodes[nid]
+						if nd.dead {
+							continue
+						}
+						if idx > lastSelIdx {
+							inPost[nid] = true
+							postNodes = append(postNodes, nid)
+							continue
+						}
+						if selSet[nid] {
+							continue
+						}
+						if inS[nid] {
+							args, nA, _ := f.nodeArgs(nd)
+							for k := 0; k < nA; k++ {
+								ra := resolveSel(args[k])
+								if selSet[ra] || inPost[ra] {
+									badOrder = true
+									break
+								}
+							}
+							if badOrder {
+								break
+							}
+							expNodes = append(expNodes, nid)
+							continue
+						}
+						args, nA, extra := f.nodeArgs(nd)
+						usesPostOrSel := false
+						for k := 0; k < nA; k++ {
+							a := args[k]
+							if inS[a] || absorbedSel[a] {
+								badOrder = true
+								break
+							}
+							if selSet[a] || inPost[a] {
+								usesPostOrSel = true
+							}
+						}
+						if !badOrder {
+							for _, a := range extra {
+								if inS[a] || absorbedSel[a] {
+									badOrder = true
+									break
+								}
+								if selSet[a] || inPost[a] {
+									usesPostOrSel = true
+								}
+							}
+						}
+						if badOrder {
+							break
+						}
+						if usesPostOrSel {
+							if !nd.op.isPure() {
+								badOrder = true
+								break
+							}
+							inPost[nid] = true
+							postNodes = append(postNodes, nid)
+						} else {
+							preNodes = append(preNodes, nid)
+						}
+					}
+					if badOrder || inPost[condID] || selSet[condID] || inS[condID] {
+						continue
+					}
+					for _, sid := range survSels {
+						sn := &f.nodes[sid]
+						expA, cheapA := sn.arg0, sn.arg1
+						if !expIsTrue {
+							expA, cheapA = sn.arg1, sn.arg0
+						}
+						expA = resolveSel(expA)
+						if selSet[expA] || inPost[expA] || selSet[cheapA] || inS[cheapA] || inPost[cheapA] {
+							badOrder = true
+							break
+						}
+					}
+					if badOrder {
+						continue
+					}
+
+					best = &candPlan{
+						condID:      condID,
+						expIsTrue:   expIsTrue,
+						lastSelIdx:  lastSelIdx,
+						selSet:      selSet,
+						absorbedSel: absorbedSel,
+						inS:         inS,
+						survSels:    survSels,
+						preNodes:    preNodes,
+						expNodes:    expNodes,
+						postNodes:   postNodes,
+					}
+				}
+			}
+			if best == nil {
+				continue
+			}
+
+			resolveSel := func(v uint16) uint16 {
+				for steps := 0; steps < 16 && best.selSet[v]; steps++ {
+					sn := &f.nodes[v]
+					if best.expIsTrue {
+						v = sn.arg0
+					} else {
+						v = sn.arg1
+					}
+				}
+				return v
+			}
+
+			// Split bid into:
+			//   bid:      preNodes ; if (cond) goto expBlk/mergeBlk
+			//   expBlk:   expNodes ; goto mergeBlk
+			//   mergeBlk: survSels Phis + postNodes + orig terminator
+			expBlkID := uint16(len(f.blocks))
+			mergeBlkID := expBlkID + 1
+			f.blocks = append(f.blocks,
+				irBlock{id: expBlkID, preds: []uint16{bid}, loopDepth: b.loopDepth, loopEndBlk: railIRNoBlock},
+				irBlock{id: mergeBlkID, preds: []uint16{bid, expBlkID}, loopDepth: b.loopDepth, loopEndBlk: railIRNoBlock},
+			)
+			b = &f.blocks[bid]
+
+			for sid := range best.absorbedSel {
+				f.nodes[sid].dead = true
+			}
+			for _, nid := range best.expNodes {
+				nd := &f.nodes[nid]
+				f.remapNodeArgs(nd, resolveSel)
+				nd.block = expBlkID
+			}
+			for _, nid := range best.postNodes {
+				f.nodes[nid].block = mergeBlkID
+			}
+
+			// Convert each surviving select into a Phi in mergeBlkID (reusing its ValueID!).
+			for _, sid := range best.survSels {
+				sn := &f.nodes[sid]
+				expA, cheapA := sn.arg0, sn.arg1
+				if !best.expIsTrue {
+					expA, cheapA = sn.arg1, sn.arg0
+				}
+				expA = resolveSel(expA)
+				phiIdx := uint16(len(f.phis))
+				inStart := uint32(len(f.phiInputs))
+				f.phiInputs = append(f.phiInputs,
+					irPhiInput{pred: expBlkID, val: expA},
+					irPhiInput{pred: bid, val: cheapA},
+				)
+				f.phis = append(f.phis, irPhiDesc{valID: sid, block: mergeBlkID, inStart: inStart, inCount: 2})
+				sn.op = irPhi
+				sn.block = mergeBlkID
+				sn.arg0 = phiIdx
+				sn.arg1 = railIRNoVal
+				sn.arg2 = railIRNoVal
+				f.blocks[mergeBlkID].phis = append(f.blocks[mergeBlkID].phis, sid)
+			}
+
+			// Move original terminator to mergeBlkID and wire bid -> expBlkID / mergeBlkID.
+			mb := &f.blocks[mergeBlkID]
+			mb.nodes = best.postNodes
+			mb.term = b.term
+			mb.termCond = b.termCond
+			mb.termOvf = b.termOvf
+			mb.succ0 = b.succ0
+			mb.succ1 = b.succ1
+			mb.tableStart = b.tableStart
+			mb.tableCount = b.tableCount
+
+			eb := &f.blocks[expBlkID]
+			eb.nodes = best.expNodes
+			eb.term = irTermJump
+			eb.succ0 = mergeBlkID
+			eb.succ1 = railIRNoBlock
+
+			b.nodes = best.preNodes
+			b.term = irTermBranch
+			b.termCond = best.condID
+			b.termOvf = false
+			if best.expIsTrue {
+				b.succ0 = expBlkID
+				b.succ1 = mergeBlkID
+			} else {
+				b.succ0 = mergeBlkID
+				b.succ1 = expBlkID
+			}
+			b.tableStart = 0
+			b.tableCount = 0
+
+			// Update successor preds & Phi inputs from bid -> mergeBlkID.
+			updSucc := func(s uint16) {
+				if s == railIRNoBlock || int(s) >= len(f.blocks) {
+					return
+				}
+				sb := &f.blocks[s]
+				for pi := range sb.preds {
+					if sb.preds[pi] == bid {
+						sb.preds[pi] = mergeBlkID
+					}
+				}
+				for _, pnid := range sb.phis {
+					if f.nodes[pnid].dead {
+						continue
+					}
+					pd := &f.phis[f.nodes[pnid].arg0]
+					for k := uint16(0); k < pd.inCount; k++ {
+						if f.phiInputs[pd.inStart+uint32(k)].pred == bid {
+							f.phiInputs[pd.inStart+uint32(k)].pred = mergeBlkID
+						}
+					}
+				}
+			}
+			switch mb.term {
+			case irTermJump:
+				updSucc(mb.succ0)
+			case irTermBranch:
+				updSucc(mb.succ0)
+				if mb.succ1 != mb.succ0 {
+					updSucc(mb.succ1)
+				}
+			case irTermBrTable:
+				updSucc(mb.succ0)
+				for k := uint32(0); k < mb.tableCount; k++ {
+					updSucc(f.tableTargets[mb.tableStart+k])
+				}
+			}
+			for bi := range f.blocks {
+				if f.blocks[bi].loopEndBlk == bid {
+					f.blocks[bi].loopEndBlk = mergeBlkID
+				}
+			}
+
+			didSplit = true
+			changedAny = true
+			break
+		}
+		f.tmpArena.Rewind(mark)
+		if !didSplit {
+			break
+		}
+		f.computeRPO()
+	}
+	if changedAny {
+		f.runDCE()
+	}
+	return changedAny
+}
