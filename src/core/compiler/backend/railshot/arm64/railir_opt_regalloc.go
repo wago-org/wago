@@ -2352,7 +2352,13 @@ func (f *irFunc) foldSwitchChainsToBrTable() bool {
 			}
 		}
 		scaledSpan := ((maxC - minC) >> uint(shift)) + 1
-		if scaledSpan < 5 || scaledSpan > 128 || int64(len(cases))*2 < scaledSpan {
+		maxSpan := int64(128)
+		maxInvDensity := int64(2)
+		if len(cases) >= 10 {
+			maxSpan = 256
+			maxInvDensity = 4
+		}
+		if scaledSpan < 5 || scaledSpan > maxSpan || int64(len(cases))*maxInvDensity < scaledSpan {
 			continue
 		}
 		// Never target an intermediate chain block.
