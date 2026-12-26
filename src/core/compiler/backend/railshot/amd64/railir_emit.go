@@ -6931,6 +6931,7 @@ func tryCompileRailIR(
 		if ifConverted && ir.peepholeKnownNonNeg() {
 			ir.runDCE()
 		}
+		ir.foldBranchCondSelectPhis()
 		ir.lowerLoopConstDivRem()
 		ir.foldKnownBoundOffsets()
 		ir.runDCE()

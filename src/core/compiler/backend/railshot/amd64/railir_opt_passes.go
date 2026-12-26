@@ -390,17 +390,285 @@ func (f *irFunc) threadConstAndOrBranchEdges() bool {
 	return changed
 }
 
-// foldBranchCondSelectPhis specializes Phi inputs along conditional branch edges
-// when an incoming value is an irSelect controlled by the branch condition itself
-// (or its irI32Eqz negation). Along the taken edge the select is guaranteed to
-// produce arg0 (or arg1 if negated), and along the fallthrough edge arg1 (or arg0).
-// Eliminates redundant cmov/csel and dead edge-copy trampolines.
+// foldBranchCondSelectPhis specializes Phi inputs and single-predecessor uses
+// along conditional branch edges when a value is an irSelect controlled by a
+// condition implied by the branch (exact, negated, structurally equivalent or
+// inverted compare, or conjunctive/disjunctive AND/OR clauses), and narrows
+// single-use compares combined with a matching boolean guard via irI32And.
+// Eliminates redundant cmov/csel, breaks false loop-carried dependencies, and
+// uncovers pure induction variables.
 func (f *irFunc) foldBranchCondSelectPhis() bool {
 	if len(f.blocks) < 2 {
 		return false
 	}
 	nNodes := len(f.nodes)
 	changed := false
+
+	sameVal := func(a, b uint16) bool {
+		if a == b {
+			return true
+		}
+		if a == railIRNoVal || b == railIRNoVal || int(a) >= nNodes || int(b) >= nNodes {
+			return false
+		}
+		na, nb := &f.nodes[a], &f.nodes[b]
+		return na.op == nb.op && na.op.isConst() && na.imm64 == nb.imm64
+	}
+	isIntCmpOp := func(op irOp) bool {
+		return (op >= irI32Eq && op <= irI32GeU) || (op >= irI64Eq && op <= irI64GeU)
+	}
+	// matchCondPolarity compares condition node `sc` against known condition `fc`.
+	// Returns (matched, samePolarity): if matched, `sc != 0` iff `fc != 0` when
+	// samePolarity is true, or `sc != 0` iff `fc == 0` when samePolarity is false.
+	matchCondPolarity := func(sc, fc uint16) (bool, bool) {
+		if sc == railIRNoVal || fc == railIRNoVal || int(sc) >= nNodes || int(fc) >= nNodes {
+			return false, false
+		}
+		if sc == fc {
+			return true, true
+		}
+		sn, fn := &f.nodes[sc], &f.nodes[fc]
+		if sn.dead || fn.dead {
+			return false, false
+		}
+		if fn.op == irI32Eqz && fn.arg0 == sc {
+			return true, false
+		}
+		if sn.op == irI32Eqz && sn.arg0 == fc {
+			return true, false
+		}
+		// Unwrap trivial x != 0 / x == 0 against bare value.
+		if sn.op == irI32Ne && ((sn.arg0 == fc && sn.arg1 != railIRNoVal && f.nodes[sn.arg1].op == irConstI32 && f.nodes[sn.arg1].imm64 == 0) ||
+			(sn.arg1 == fc && sn.arg0 != railIRNoVal && f.nodes[sn.arg0].op == irConstI32 && f.nodes[sn.arg0].imm64 == 0)) {
+			return true, true
+		}
+		if sn.op == irI32Eq && ((sn.arg0 == fc && sn.arg1 != railIRNoVal && f.nodes[sn.arg1].op == irConstI32 && f.nodes[sn.arg1].imm64 == 0) ||
+			(sn.arg1 == fc && sn.arg0 != railIRNoVal && f.nodes[sn.arg0].op == irConstI32 && f.nodes[sn.arg0].imm64 == 0)) {
+			return true, false
+		}
+		if fn.op == irI32Ne && ((fn.arg0 == sc && fn.arg1 != railIRNoVal && f.nodes[fn.arg1].op == irConstI32 && f.nodes[fn.arg1].imm64 == 0) ||
+			(fn.arg1 == sc && fn.arg0 != railIRNoVal && f.nodes[fn.arg0].op == irConstI32 && f.nodes[fn.arg0].imm64 == 0)) {
+			return true, true
+		}
+		if fn.op == irI32Eq && ((fn.arg0 == sc && fn.arg1 != railIRNoVal && f.nodes[fn.arg1].op == irConstI32 && f.nodes[fn.arg1].imm64 == 0) ||
+			(fn.arg1 == sc && fn.arg0 != railIRNoVal && f.nodes[fn.arg0].op == irConstI32 && f.nodes[fn.arg0].imm64 == 0)) {
+			return true, false
+		}
+		if isIntCmpOp(sn.op) && isIntCmpOp(fn.op) {
+			if sameVal(sn.arg0, fn.arg0) && sameVal(sn.arg1, fn.arg1) {
+				if sn.op == fn.op {
+					return true, true
+				}
+				if sn.op == invertIntCmpOp(fn.op) {
+					return true, false
+				}
+			}
+			if sameVal(sn.arg0, fn.arg1) && sameVal(sn.arg1, fn.arg0) {
+				sw := swapIntCmpOp(fn.op)
+				if sn.op == sw {
+					return true, true
+				}
+				if sn.op == invertIntCmpOp(sw) {
+					return true, false
+				}
+			}
+		}
+		return false, false
+	}
+
+	// Narrow single-use boolean compares combined via irI32And(cmp(select(c, t, f), y), c):
+	// when both operands of irI32And are 0/1 booleans, the AND is 0 whenever c==0,
+	// so inside the single-use compare we can specialize select(c, t, f) -> t (or f).
+	hasAndSelCand := false
+	for _, bid := range f.rpo {
+		for _, nid := range f.blocks[bid].nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op != irI32And || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
+				continue
+			}
+			a, b := &f.nodes[nd.arg0], &f.nodes[nd.arg1]
+			if a.op.isCompare() && b.op.isCompare() {
+				if (isIntCmpOp(a.op) && ((a.arg0 != railIRNoVal && f.nodes[a.arg0].op == irSelect) || (a.arg1 != railIRNoVal && f.nodes[a.arg1].op == irSelect))) ||
+					(isIntCmpOp(b.op) && ((b.arg0 != railIRNoVal && f.nodes[b.arg0].op == irSelect) || (b.arg1 != railIRNoVal && f.nodes[b.arg1].op == irSelect))) {
+					hasAndSelCand = true
+					break
+				}
+			}
+		}
+		if hasAndSelCand {
+			break
+		}
+	}
+	if hasAndSelCand {
+		mark := f.tmpArena.Mark()
+		uses := irArenaMake[uint16](f.tmpArena, nNodes)
+		addU := func(v uint16) {
+			if v != railIRNoVal && int(v) < nNodes && uses[v] < 2 {
+				uses[v]++
+			}
+		}
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			addU(b.termCond)
+			for _, pnid := range b.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				p := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < p.inCount; k++ {
+					addU(f.phiInputs[p.inStart+uint32(k)].val)
+				}
+			}
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() {
+					continue
+				}
+				switch nd.op {
+				case irCall, irCallIndirect:
+					for i := uint16(0); i < nd.arg1; i++ {
+						addU(f.extraArgs[nd.arg0+i])
+					}
+					if nd.op == irCallIndirect {
+						addU(nd.arg2)
+					}
+				case irSelect, irMemCopy, irMemFill:
+					addU(nd.arg0)
+					addU(nd.arg1)
+					addU(nd.arg2)
+				case irLoad, irStore:
+					addU(nd.arg0)
+					if nd.op == irStore {
+						addU(nd.arg1)
+					}
+					if nd.sub&irMemConstBaseFlag != 0 {
+						addU(nd.arg2)
+					}
+				case irPhi, irParam, irNop, irHostConstBase, irGlobalGet, irMemSize:
+				default:
+					addU(nd.arg0)
+					addU(nd.arg1)
+				}
+			}
+		}
+		tryNarrowAndCmp := func(cmpID, guardID uint16) {
+			if uses[cmpID] != 1 {
+				return
+			}
+			cn := &f.nodes[cmpID]
+			if cn.dead || !isIntCmpOp(cn.op) {
+				return
+			}
+			for side := 0; side < 2; side++ {
+				opv := cn.arg0
+				if side == 1 {
+					opv = cn.arg1
+				}
+				if opv == railIRNoVal || int(opv) >= nNodes {
+					continue
+				}
+				sn := &f.nodes[opv]
+				if sn.dead || sn.op != irSelect || sn.arg2 == railIRNoVal {
+					continue
+				}
+				if ok, samePol := matchCondPolarity(sn.arg2, guardID); ok {
+					repl := sn.arg0
+					if !samePol {
+						repl = sn.arg1
+					}
+					if side == 0 {
+						cn.arg0 = repl
+					} else {
+						cn.arg1 = repl
+					}
+					changed = true
+				}
+			}
+		}
+		for _, bid := range f.rpo {
+			for _, nid := range f.blocks[bid].nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op != irI32And || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
+					continue
+				}
+				a, b := &f.nodes[nd.arg0], &f.nodes[nd.arg1]
+				if a.op.isCompare() && b.op.isCompare() {
+					tryNarrowAndCmp(nd.arg0, nd.arg1)
+					tryNarrowAndCmp(nd.arg1, nd.arg0)
+				}
+			}
+		}
+		f.tmpArena.Rewind(mark)
+	}
+
+	type branchFact struct {
+		cond   uint16
+		isTrue bool
+	}
+	collectFacts := func(cond uint16, isTrue bool, dst *[8]branchFact) int {
+		n := 0
+		var work [8]branchFact
+		work[0] = branchFact{cond: cond, isTrue: isTrue}
+		wHead, wTail := 0, 1
+		for wHead < wTail && n < len(dst) {
+			cur := work[wHead]
+			wHead++
+			if cur.cond == railIRNoVal || int(cur.cond) >= nNodes || f.nodes[cur.cond].dead {
+				continue
+			}
+			dst[n] = cur
+			n++
+			cn := &f.nodes[cur.cond]
+			if cn.op == irI32Eqz && cn.arg0 != railIRNoVal {
+				if wTail < len(work) {
+					work[wTail] = branchFact{cond: cn.arg0, isTrue: !cur.isTrue}
+					wTail++
+				}
+			} else if cur.isTrue && cn.op == irI32And {
+				if cn.arg0 != railIRNoVal && wTail < len(work) {
+					work[wTail] = branchFact{cond: cn.arg0, isTrue: true}
+					wTail++
+				}
+				if cn.arg1 != railIRNoVal && wTail < len(work) {
+					work[wTail] = branchFact{cond: cn.arg1, isTrue: true}
+					wTail++
+				}
+			} else if !cur.isTrue && cn.op == irI32Or {
+				if cn.arg0 != railIRNoVal && wTail < len(work) {
+					work[wTail] = branchFact{cond: cn.arg0, isTrue: false}
+					wTail++
+				}
+				if cn.arg1 != railIRNoVal && wTail < len(work) {
+					work[wTail] = branchFact{cond: cn.arg1, isTrue: false}
+					wTail++
+				}
+			}
+		}
+		return n
+	}
+	resolveSelect := func(v uint16, facts *[8]branchFact, nFacts int) (uint16, bool) {
+		if v == railIRNoVal || int(v) >= nNodes {
+			return v, false
+		}
+		sn := &f.nodes[v]
+		if sn.dead || sn.op != irSelect || sn.arg2 == railIRNoVal || int(sn.arg2) >= nNodes {
+			return v, false
+		}
+		for i := 0; i < nFacts; i++ {
+			if ok, samePol := matchCondPolarity(sn.arg2, facts[i].cond); ok {
+				takeT := facts[i].isTrue
+				if !samePol {
+					takeT = !takeT
+				}
+				if takeT {
+					return sn.arg0, true
+				}
+				return sn.arg1, true
+			}
+		}
+		return v, false
+	}
+
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		if b.term != irTermBranch || b.termCond == railIRNoVal ||
@@ -411,14 +679,17 @@ func (f *irFunc) foldBranchCondSelectPhis() bool {
 		if int(cond) >= nNodes || f.nodes[cond].dead {
 			continue
 		}
-		condIsEqz := f.nodes[cond].op == irI32Eqz && f.nodes[cond].arg0 != railIRNoVal
-		condInner := f.nodes[cond].arg0
 		for edge := 0; edge < 2; edge++ {
 			succ := b.succ0
 			isTrue := true
 			if edge == 1 {
 				succ = b.succ1
 				isTrue = false
+			}
+			var facts [8]branchFact
+			nFacts := collectFacts(cond, isTrue, &facts)
+			if nFacts == 0 {
+				continue
 			}
 			sb := &f.blocks[succ]
 			for _, pnid := range sb.phis {
@@ -428,29 +699,100 @@ func (f *irFunc) foldBranchCondSelectPhis() bool {
 				p := &f.phis[f.nodes[pnid].arg0]
 				for k := uint16(0); k < p.inCount; k++ {
 					inp := &f.phiInputs[p.inStart+uint32(k)]
-					if inp.pred != bid || inp.val == railIRNoVal || int(inp.val) >= nNodes {
+					if inp.pred != bid {
 						continue
 					}
-					sn := &f.nodes[inp.val]
-					if sn.dead || sn.op != irSelect || sn.arg2 == railIRNoVal || int(sn.arg2) >= nNodes {
-						continue
-					}
-					takeT := false
-					matched := false
-					if sn.arg2 == cond {
-						matched, takeT = true, isTrue
-					} else if condIsEqz && sn.arg2 == condInner {
-						matched, takeT = true, !isTrue
-					} else if f.nodes[sn.arg2].op == irI32Eqz && f.nodes[sn.arg2].arg0 == cond {
-						matched, takeT = true, !isTrue
-					}
-					if matched {
-						if takeT {
-							inp.val = sn.arg0
-						} else {
-							inp.val = sn.arg1
-						}
+					if repl, ok := resolveSelect(inp.val, &facts, nFacts); ok {
+						inp.val = repl
 						changed = true
+					}
+				}
+			}
+			// If succ has bid as its sole predecessor, facts also hold throughout succ
+			// and along succ's outgoing edges (e.g. unrolled iterations or chained checks).
+			if succ != bid && len(sb.preds) == 1 && sb.preds[0] == bid {
+				for _, nid := range sb.nodes {
+					nd := &f.nodes[nid]
+					if nd.dead || nd.op.isConst() {
+						continue
+					}
+					switch nd.op {
+					case irCall, irCallIndirect:
+						for i := uint16(0); i < nd.arg1; i++ {
+							if repl, ok := resolveSelect(f.extraArgs[nd.arg0+i], &facts, nFacts); ok {
+								f.extraArgs[nd.arg0+i] = repl
+								changed = true
+							}
+						}
+						if nd.op == irCallIndirect {
+							if repl, ok := resolveSelect(nd.arg2, &facts, nFacts); ok {
+								nd.arg2 = repl
+								changed = true
+							}
+						}
+					case irSelect, irMemCopy, irMemFill:
+						if repl, ok := resolveSelect(nd.arg0, &facts, nFacts); ok {
+							nd.arg0 = repl
+							changed = true
+						}
+						if repl, ok := resolveSelect(nd.arg1, &facts, nFacts); ok {
+							nd.arg1 = repl
+							changed = true
+						}
+						if repl, ok := resolveSelect(nd.arg2, &facts, nFacts); ok {
+							nd.arg2 = repl
+							changed = true
+						}
+					case irLoad, irStore:
+						if repl, ok := resolveSelect(nd.arg0, &facts, nFacts); ok {
+							nd.arg0 = repl
+							changed = true
+						}
+						if nd.op == irStore {
+							if repl, ok := resolveSelect(nd.arg1, &facts, nFacts); ok {
+								nd.arg1 = repl
+								changed = true
+							}
+						}
+					case irPhi, irParam, irNop, irHostConstBase, irGlobalGet, irMemSize:
+					default:
+						if repl, ok := resolveSelect(nd.arg0, &facts, nFacts); ok {
+							nd.arg0 = repl
+							changed = true
+						}
+						if repl, ok := resolveSelect(nd.arg1, &facts, nFacts); ok {
+							nd.arg1 = repl
+							changed = true
+						}
+					}
+				}
+				if repl, ok := resolveSelect(sb.termCond, &facts, nFacts); ok {
+					sb.termCond = repl
+					changed = true
+				}
+				for outE := 0; outE < 2; outE++ {
+					s2 := sb.succ0
+					if outE == 1 {
+						s2 = sb.succ1
+					}
+					if s2 == railIRNoBlock || (outE == 1 && s2 == sb.succ0) {
+						continue
+					}
+					for _, pnid := range f.blocks[s2].phis {
+						if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+							continue
+						}
+						p := &f.phis[f.nodes[pnid].arg0]
+						for k := uint16(0); k < p.inCount; k++ {
+							inp := &f.phiInputs[p.inStart+uint32(k)]
+							if inp.pred != succ {
+								continue
+							}
+							if repl, ok := resolveSelect(inp.val, &facts, nFacts); ok {
+								inp.val = repl
+								changed = true
+							}
+						}
 					}
 				}
 			}
