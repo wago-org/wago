@@ -2747,11 +2747,11 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 	for i := 0; i < plan.nAcc; i++ {
 		if plan.accs[i].op >= rDagAccMinS {
-			a.MovGprToXmm(accYMM[i], accRegs[i], false)
+			a.VMovGprToXmm(accYMM[i], accRegs[i], false)
 		}
 	}
 	if usesIdx {
-		a.MovGprToXmm(nodeVReg[idxNodeIdx], idxReg, false)
+		a.VMovGprToXmm(nodeVReg[idxNodeIdx], idxReg, false)
 	}
 	if hasHoisted {
 		a.Push(RAX)
@@ -2763,14 +2763,14 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			vr := nodeVReg[i]
 			if nd.kind == rDagConst && nd.imm32 != 0 {
 				a.MovImm32(RAX, int32(nd.imm32))
-				a.MovGprToXmm(vr, RAX, false)
+				a.VMovGprToXmm(vr, RAX, false)
 			} else if nd.kind == rDagInv {
 				if nd.invReg != regNone {
-					a.MovGprToXmm(vr, nd.invReg, false)
+					a.VMovGprToXmm(vr, nd.invReg, false)
 				} else {
 					extraOff := int32(8 + 8*nSaved)
 					a.Load32(RAX, RSP, nd.invOff+extraOff)
-					a.MovGprToXmm(vr, RAX, false)
+					a.VMovGprToXmm(vr, RAX, false)
 				}
 			}
 		}
@@ -2785,12 +2785,10 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				if nd.imm32 == 0 {
 					a.YPxor(vr, vr, vr)
 				} else {
-					a.YPshufd(vr, vr, 0)
-					a.YInsertI128(vr, vr, vr, 1)
+					a.YPbroadcastd(vr, vr)
 				}
 			} else if nd.kind == rDagInv {
-				a.YPshufd(vr, vr, 0)
-				a.YInsertI128(vr, vr, vr, 1)
+				a.YPbroadcastd(vr, vr)
 			}
 		}
 	}
@@ -2826,25 +2824,44 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 	if usesIdx {
 		iv := nodeVReg[idxNodeIdx]
-		a.YPshufd(iv, iv, 0)
-		a.YInsertI128(iv, iv, iv, 1)
-		st32 := uint64(uint32(unitStep))
+		a.YPbroadcastd(iv, iv)
 		a.Push(RAX)
-		a.AluRI(5, RSP, 32, true)
-		for q := 0; q < 4; q++ {
-			lo := uint64(2*q) * st32
-			hi := uint64(2*q+1) * st32
-			a.MovImm64(RAX, (lo&0xFFFF_FFFF)|(hi<<32))
-			a.StoreRsp64(int32(q*8), RAX)
+		switch unitStep {
+		case 1, 2, 4, 8, -1:
+			a.MovImm64(RAX, 0x0706050403020100)
+			a.VMovGprToXmm(scratchYMM, RAX, true)
+			a.YPmovzxbd(scratchYMM, scratchYMM)
+			switch unitStep {
+			case 2:
+				a.YPslldImm(scratchYMM, scratchYMM, 1)
+			case 4:
+				a.YPslldImm(scratchYMM, scratchYMM, 2)
+			case 8:
+				a.YPslldImm(scratchYMM, scratchYMM, 3)
+			}
+			if unitStep == -1 {
+				a.YPsubd(iv, iv, scratchYMM)
+			} else {
+				a.YPaddd(iv, iv, scratchYMM)
+			}
+		default:
+			st32 := uint64(uint32(unitStep))
+			a.AluRI(5, RSP, 32, true)
+			for q := 0; q < 4; q++ {
+				lo := uint64(2*q) * st32
+				hi := uint64(2*q+1) * st32
+				a.MovImm64(RAX, (lo&0xFFFF_FFFF)|(hi<<32))
+				a.StoreRsp64(int32(q*8), RAX)
+			}
+			a.YMovdquLoadDisp(scratchYMM, RSP, 0)
+			a.YPaddd(iv, iv, scratchYMM)
+			a.AluRI(0, RSP, 32, true)
 		}
-		a.YMovdquLoadDisp(scratchYMM, RSP, 0)
-		a.YPaddd(iv, iv, scratchYMM)
 		if !step8OnStack {
 			a.MovImm32(RAX, int32(8*unitStep))
-			a.StoreRsp64(0, RAX)
-			a.YBroadcastDLoadDisp(step8YMM, RSP, 0)
+			a.VMovGprToXmm(step8YMM, RAX, false)
+			a.YPbroadcastd(step8YMM, step8YMM)
 		}
-		a.AluRI(0, RSP, 32, true)
 		a.Pop(RAX)
 		if step8OnStack {
 			a.Push(RAX)
@@ -2855,8 +2872,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	}
 	for i := 0; i < plan.nAcc; i++ {
 		if plan.accs[i].op >= rDagAccMinS {
-			a.YPshufd(accYMM[i], accYMM[i], 0)
-			a.YInsertI128(accYMM[i], accYMM[i], accYMM[i], 1)
+			a.YPbroadcastd(accYMM[i], accYMM[i])
 		} else if plan.accs[i].op == rDagAccAnd {
 			a.YPcmpeqd(accYMM[i], accYMM[i], accYMM[i])
 		} else {

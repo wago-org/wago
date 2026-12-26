@@ -577,6 +577,21 @@ func (a *Asm) YBroadcastDLoadDisp(dst, base Reg, disp int32) {
 func (a *Asm) YBroadcastDLoadIdx(dst, base, index Reg, disp int32) {
 	a.vex3MemIdxL(vexMap0F38, 1, 0x58, dst, 0, false, base, index, disp, 1)
 }
+func (a *Asm) VMovGprToXmm(dst, src Reg, is64 bool) {
+	a.vex3RRReservedWL(vexMap0F, 0b01, 0x6E, dst, src, is64, 0)
+}
+func (a *Asm) YPbroadcastd(dst, src Reg) {
+	a.vex3RRReservedL(vexMap0F38, 0b01, 0x58, dst, src, 1)
+}
+func (a *Asm) YPbroadcastq(dst, src Reg) {
+	a.vex3RRReservedL(vexMap0F38, 0b01, 0x59, dst, src, 1)
+}
+func (a *Asm) YPmovzxbd(dst, src Reg) {
+	a.vex3RRReservedL(vexMap0F38, 0b01, 0x31, dst, src, 1)
+}
+func (a *Asm) YPblendvb(dst, srcFalse, srcTrue, mask Reg) {
+	a.vex3RRIMapL(vexMap0F3A, 0b01, 0x4C, dst, srcFalse, srcTrue, byte(mask&15)<<4, 1)
+}
 func (a *Asm) VPshufd(dst, src Reg, imm byte) {
 	a.vex3RRReservedL(vexMap0F, 1, 0x70, dst, src, 0)
 	a.emit(imm)

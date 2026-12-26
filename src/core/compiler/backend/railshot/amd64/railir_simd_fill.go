@@ -828,7 +828,11 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		return -1
 	}
 
-	if scaleShift == 0 && absStep == 1 {
+	useOverlapTail := scaleShift == 0 && absStep >= 1 && absStep <= 32 && (absStep&(absStep-1)) == 0
+	if useOverlapTail {
+		if absStep > 1 && (!canSkipTail || plan.cmpOp != irI32Ne) {
+			a.AluRI(4, RAX, -int32(absStep), false) // round down to exact multiple of absStep
+		}
 		a.AluRI(7, RAX, 16, false) // cmp eax, 16
 		addBail(a.JccPlaceholder(condB))
 	} else if scaleShift == 0 {
@@ -984,7 +988,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 
 	// Step 6: 64B/iter AVX2 (or SSE2) fill loop, plus 16..63B overlapping XMM fast path.
 	jSmallFill := -1
-	if scaleShift == 0 && absStep == 1 {
+	if useOverlapTail {
 		a.AluRI(7, RAX, 64, false)
 		jSmallFill = a.JccPlaceholder(condB)
 	}
