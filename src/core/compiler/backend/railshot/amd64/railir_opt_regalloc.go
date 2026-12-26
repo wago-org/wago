@@ -7714,7 +7714,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		nd := &f.nodes[v]
 		w := valWeight[v]
-		if nd.op.isConst() || (nd.op == irGlobalGet && nd.sub != 0 && !nd.typ.isFloat()) {
+		isCheapRemat := nd.op.isConst() || (nd.op == irGlobalGet && nd.sub != 0 && !nd.typ.isFloat())
+		isRematGEP := false
+		if isCheapRemat {
 			// Constants and read-only globals are cheaper to rematerialize than spilling a mutable value.
 			w = (w + 1) / 2
 		} else if hasHighFanout && (nd.op == irI32Add || nd.op == irI32Sub || nd.op == irI64Add || nd.op == irI64Sub) &&
@@ -7723,6 +7725,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			// High-fanout base+const GEPs (e.g. shadow-stack frame slots) rematerialize
 			// via 1-insn LEA when evicted; discount their spill weight so mutable loop
 			// variables win registers over address offsets.
+			isRematGEP = true
 			w = (w + 3) / 4
 		}
 		if w == 0 {
@@ -7730,8 +7733,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		// Chaitin-Briggs / Wimmer-Franz spill-cost density in uint64 (no wraparound!).
 		// Dampen very short spans (+64) so 1-use temps do not evict hot loop variables.
+		// Cap span for Phis, params, high-fanout bases, and non-remat outer-loop-invariant
+		// values heavily used inside deeper loops so static distance does not crush them.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
-		if (nd.op == irPhi || (nd.op == irParam && w >= 4) || (hasHighFanout && gepBaseFanout[v] >= 3)) && span > 256 {
+		if (nd.op == irPhi || (nd.op == irParam && w >= 4) || (hasHighFanout && gepBaseFanout[v] >= 3) ||
+			(!isCheapRemat && !isRematGEP && effDepth[nd.block] <= 1 && w >= depthWeight(effDepth[nd.block]+2))) && span > 256 {
 			span = 256
 		}
 		density := (w * 1024) / span
