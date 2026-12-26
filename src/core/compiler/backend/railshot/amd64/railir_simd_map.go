@@ -2175,7 +2175,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			nUnseenGuardLoads++
 		}
 	}
-	if nSeenLoads+nUnseenGuardLoads != nLoads || (nSeenLoads == 0 && !usesIdx) {
+	if nSeenLoads*int(preUnroll)+nUnseenGuardLoads != nLoads || (nSeenLoads == 0 && !usesIdx) {
 		return plan, false
 	}
 
