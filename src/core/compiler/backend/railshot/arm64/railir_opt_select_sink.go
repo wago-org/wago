@@ -672,6 +672,16 @@ func (f *irFunc) splitColdTrapOrBranches() bool {
 	}
 
 	sunk := irArenaMake[bool](f.tmpArena, nNodes)
+	// Index loopEndBlk -> owning loop headers once in O(B) instead of scanning all blocks per split.
+	var loopEndHdrs map[uint16][]uint16
+	for bi := range f.blocks {
+		if eb := f.blocks[bi].loopEndBlk; eb != railIRNoBlock {
+			if loopEndHdrs == nil {
+				loopEndHdrs = make(map[uint16][]uint16, 8)
+			}
+			loopEndHdrs[eb] = append(loopEndHdrs[eb], uint16(bi))
+		}
+	}
 	changed := false
 	work := make([]uint16, 0, len(f.rpo))
 	work = append(work, f.rpo...)
@@ -800,10 +810,12 @@ func (f *irFunc) splitColdTrapOrBranches() bool {
 				}
 			}
 		}
-		for bi := range f.blocks {
-			if f.blocks[bi].loopEndBlk == bid {
+		if hdrs := loopEndHdrs[bid]; len(hdrs) > 0 {
+			for _, bi := range hdrs {
 				f.blocks[bi].loopEndBlk = midID
 			}
+			loopEndHdrs[midID] = hdrs
+			delete(loopEndHdrs, bid)
 		}
 
 		changed = true

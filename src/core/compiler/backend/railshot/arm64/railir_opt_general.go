@@ -2347,6 +2347,13 @@ func (f *irFunc) runLocalCSE() bool {
 		op   irOp
 		bits uint64
 	}
+	type constCanonEntry struct {
+		key  constCanonKey
+		val  uint16
+		used bool
+	}
+	var constStack [64]constCanonEntry
+	constCount := 0
 	var constCanon map[constCanonKey]uint16
 	canonArg := func(v uint16) uint16 {
 		v = resolve(v)
@@ -2355,11 +2362,34 @@ func (f *irFunc) runLocalCSE() bool {
 		}
 		if vn := &f.nodes[v]; vn.op.isConst() {
 			ck := constCanonKey{op: vn.op, bits: vn.imm64}
+			if constCanon == nil {
+				h := (ck.bits*0x9e3779b97f4a7c15 ^ uint64(ck.op)*0xbf58476d1ce4e5b9) & 63
+				for probe := uint64(0); probe < 64; probe++ {
+					slot := &constStack[(h+probe)&63]
+					if !slot.used {
+						if constCount < 48 {
+							slot.key = ck
+							slot.val = v
+							slot.used = true
+							constCount++
+							return v
+						}
+						constCanon = make(map[constCanonKey]uint16, 64)
+						for i := range constStack {
+							if constStack[i].used {
+								constCanon[constStack[i].key] = constStack[i].val
+							}
+						}
+						constCanon[ck] = v
+						return v
+					}
+					if slot.key == ck {
+						return slot.val
+					}
+				}
+			}
 			if c, ok := constCanon[ck]; ok {
 				return c
-			}
-			if constCanon == nil {
-				constCanon = make(map[constCanonKey]uint16, 16)
 			}
 			constCanon[ck] = v
 		}
@@ -2805,6 +2835,13 @@ func (f *irFunc) runDomGVN() bool {
 		op   irOp
 		bits uint64
 	}
+	type constCanonEntry struct {
+		key  constCanonKey
+		val  uint16
+		used bool
+	}
+	var constStack [64]constCanonEntry
+	constCount := 0
 	var constCanon map[constCanonKey]uint16
 	canonArg := func(v uint16) uint16 {
 		v = resolve(v)
@@ -2813,11 +2850,34 @@ func (f *irFunc) runDomGVN() bool {
 		}
 		if vn := &f.nodes[v]; vn.op.isConst() {
 			ck := constCanonKey{op: vn.op, bits: vn.imm64}
+			if constCanon == nil {
+				h := (ck.bits*0x9e3779b97f4a7c15 ^ uint64(ck.op)*0xbf58476d1ce4e5b9) & 63
+				for probe := uint64(0); probe < 64; probe++ {
+					slot := &constStack[(h+probe)&63]
+					if !slot.used {
+						if constCount < 48 {
+							slot.key = ck
+							slot.val = v
+							slot.used = true
+							constCount++
+							return v
+						}
+						constCanon = make(map[constCanonKey]uint16, 64)
+						for i := range constStack {
+							if constStack[i].used {
+								constCanon[constStack[i].key] = constStack[i].val
+							}
+						}
+						constCanon[ck] = v
+						return v
+					}
+					if slot.key == ck {
+						return slot.val
+					}
+				}
+			}
 			if c, ok := constCanon[ck]; ok {
 				return c
-			}
-			if constCanon == nil {
-				constCanon = make(map[constCanonKey]uint16, 16)
 			}
 			constCanon[ck] = v
 		}

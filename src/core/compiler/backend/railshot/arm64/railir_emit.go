@@ -10243,8 +10243,8 @@ func tryCompileRailIR(
 			return len(ir.rpo) > 2048 || len(ir.nodes) > 32768
 		}
 		return len(ir.rpo) > fastRPOCap || len(ir.nodes) > 4096 ||
-			(len(m.Code) >= 32 && len(ir.nodes) > 2048 && len(ir.rpo) > 128) ||
-			(ir.hasAnyCall && len(m.Code) >= 32 && (len(ir.rpo) > 96 || len(ir.nodes) > 1536))
+			(len(m.Code) >= 32 && len(ir.nodes) > 1536 && len(ir.rpo) > 96) ||
+			(ir.hasAnyCall && len(m.Code) >= 32 && (len(ir.rpo) > 64 || len(ir.nodes) > 1024))
 	}
 	fastTier := isFastTier()
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
@@ -10665,12 +10665,13 @@ func tryCompileRailIR(
 			}
 		}
 		ir.sinkColdExitPureNodes()
+		eagerHeavyOK := lazyCompile || len(m.Code) < 32 || len(ir.rpo) <= 64
 		if ir.unrollCountedLoops() {
 			ir.computeRPO()
 			ir.foldUnrolledConstants()
 			ir.runLocalCSE()
 			ir.runDCE()
-			if ir.unrollCountedLoops() {
+			if eagerHeavyOK && ir.unrollCountedLoops() {
 				ir.computeRPO()
 				ir.foldUnrolledConstants()
 				ir.runLocalCSE()
@@ -10680,7 +10681,9 @@ func tryCompileRailIR(
 		if ir.opFlags&irFlagBitwise != 0 {
 			ir.unrollPredicatedBitScanLoops([]int{2, 4})
 		}
-		ir.unrollSmallInnerLoops(4)
+		if eagerHeavyOK {
+			ir.unrollSmallInnerLoops(4)
+		}
 		postDirty := false
 		if ir.opFlags&irFlagSelect != 0 && ir.foldBranchCondSelectPhis() {
 			postDirty = true
@@ -10690,13 +10693,13 @@ func tryCompileRailIR(
 			postDirty = true
 		}
 		ir.dupTinyLoopLatches()
-		if ir.opFlags&irFlagSelect != 0 && ir.opFlags&irFlagFloat != 0 {
+		if eagerHeavyOK && ir.opFlags&irFlagSelect != 0 && ir.opFlags&irFlagFloat != 0 {
 			ir.sinkExpensiveSelectsToBranch()
 		}
 		if ir.dedupConstants() {
 			postDirty = true
 		}
-		if ir.splitColdTrapOrBranches() {
+		if eagerHeavyOK && ir.splitColdTrapOrBranches() {
 			postDirty = true
 		}
 		if ir.runLocalCSE() {

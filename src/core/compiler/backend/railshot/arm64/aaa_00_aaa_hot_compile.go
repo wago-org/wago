@@ -1922,7 +1922,9 @@ func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFu
 	}
 	// Propagate hintHasInlineLoopCall through small loop-called wrappers (e.g.
 	// operator/method wrappers calling core runtime helpers like add/mul/cmp).
-	if len(allHints) > 1 && len(allHints) < 256 {
+	// In eager compilation, cap at < 64 functions so large multi-function modules
+	// do not pull dozens of cold non-loop helpers out of Level 1.
+	if len(allHints) > 1 && len(allHints) < 64 {
 		propClassifier := wasm.NewModuleInstructionClassifier(m, true)
 		var propImm wasm.InstructionImmediate
 		propHop := func(maxCallerBytes, maxCalleeBytes int) {
