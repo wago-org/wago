@@ -10164,6 +10164,7 @@ func tryCompileRailIR(
 		if p1 || p2 {
 			idomValid = false
 			ir.computeRPO()
+			ir.rebuildPredsAndPrunePhis()
 			ir.mergeSinglePredBlocks()
 			if ir.ifConvertDiamonds(allowCondStore) {
 				ir.mergeSinglePredBlocks()

@@ -621,7 +621,11 @@ func (e *irEmitter) commitGP(nd *irNode, r Reg) {
 				e.raxVal = e.curEmitNode
 				return
 			}
-			e.f.a.StoreRsp64(e.spillOff(nd.homeSlot), r)
+			if nd.typ == mtI64 {
+				e.f.a.StoreRsp64(e.spillOff(nd.homeSlot), r)
+			} else {
+				e.f.a.StoreRsp32(e.spillOff(nd.homeSlot), r)
+			}
 			if r == RAX {
 				e.raxVal = e.curEmitNode
 			}
@@ -679,14 +683,27 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 		case dst.kind == irLocReg && src.kind == irLocConst:
 			e.loadImmGP(dst.reg, src.imm64, src.typ == mtI64)
 		case dst.kind == irLocSlot && src.kind == irLocReg:
-			a.StoreRsp64(e.spillOff(dst.slot), src.reg)
+			if dst.typ == mtI64 || src.typ == mtI64 {
+				a.StoreRsp64(e.spillOff(dst.slot), src.reg)
+			} else {
+				a.StoreRsp32(e.spillOff(dst.slot), src.reg)
+			}
 		case dst.kind == irLocSlot && src.kind == irLocSlot:
 			// Use RDX (not RAX!) so we never clobber emitParallelMoves's tmpReg (RAX)!
-			a.LoadRsp64(RDX, e.spillOff(src.slot))
-			a.StoreRsp64(e.spillOff(dst.slot), RDX)
+			if dst.typ == mtI64 || src.typ == mtI64 {
+				a.LoadRsp64(RDX, e.spillOff(src.slot))
+				a.StoreRsp64(e.spillOff(dst.slot), RDX)
+			} else {
+				a.LoadRsp32(RDX, e.spillOff(src.slot))
+				a.StoreRsp32(e.spillOff(dst.slot), RDX)
+			}
 		case dst.kind == irLocSlot && src.kind == irLocConst:
 			e.loadImmGP(RDX, src.imm64, src.typ == mtI64)
-			a.StoreRsp64(e.spillOff(dst.slot), RDX)
+			if dst.typ == mtI64 || src.typ == mtI64 {
+				a.StoreRsp64(e.spillOff(dst.slot), RDX)
+			} else {
+				a.StoreRsp32(e.spillOff(dst.slot), RDX)
+			}
 		case dst.kind == irLocReg && src.kind == irLocAltFP:
 			e.emitLoadAltFP(dst.reg, src.alt, dst.typ == mtI64 || src.typ == mtI64)
 		case dst.kind == irLocAltFP && src.kind == irLocReg:
@@ -695,11 +712,19 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 			e.loadImmGP(RDX, src.imm64, src.typ == mtI64)
 			e.emitStoreAltFP(dst.alt, RDX, src.typ == mtI64)
 		case dst.kind == irLocAltFP && src.kind == irLocSlot:
-			a.LoadRsp64(RDX, e.spillOff(src.slot))
+			if dst.typ == mtI64 || src.typ == mtI64 {
+				a.LoadRsp64(RDX, e.spillOff(src.slot))
+			} else {
+				a.LoadRsp32(RDX, e.spillOff(src.slot))
+			}
 			e.emitStoreAltFP(dst.alt, RDX, dst.typ == mtI64 || src.typ == mtI64)
 		case dst.kind == irLocSlot && src.kind == irLocAltFP:
 			e.emitLoadAltFP(RDX, src.alt, dst.typ == mtI64 || src.typ == mtI64)
-			a.StoreRsp64(e.spillOff(dst.slot), RDX)
+			if dst.typ == mtI64 || src.typ == mtI64 {
+				a.StoreRsp64(e.spillOff(dst.slot), RDX)
+			} else {
+				a.StoreRsp32(e.spillOff(dst.slot), RDX)
+			}
 		case dst.kind == irLocAltFP && src.kind == irLocAltFP:
 			e.emitLoadAltFP(RDX, src.alt, dst.typ == mtI64 || src.typ == mtI64)
 			e.emitStoreAltFP(dst.alt, RDX, dst.typ == mtI64 || src.typ == mtI64)
@@ -6902,6 +6927,7 @@ func tryCompileRailIR(
 			if p1 || p2 {
 				idomValid = false
 				ir.computeRPO()
+				ir.rebuildPredsAndPrunePhis()
 				ir.mergeSinglePredBlocks()
 				if ir.ifConvertDiamonds(allowCondStore) {
 					ir.mergeSinglePredBlocks()

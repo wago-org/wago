@@ -7573,24 +7573,62 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 		}
 		return v
 	}
-	matchShiftRight1 := func(v, phi uint16) bool {
+	matchShiftRight1 := func(v, phi uint16) (isShrU bool, ok bool) {
 		v = unwrapCopy(v)
 		if v == railIRNoVal || int(v) >= len(f.nodes) {
-			return false
+			return false, false
 		}
 		nd := &f.nodes[v]
 		if nd.dead || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
-			return false
+			return false, false
 		}
 		a0 := unwrapCopy(nd.arg0)
 		if a0 != phi {
-			return false
+			return false, false
 		}
 		if nd.op == irI32ShrU && isConstI32Val(nd.arg1, 1) {
-			return true
+			return true, true
 		}
 		if nd.op == irI32DivS && isConstI32Val(nd.arg1, 2) {
-			return true
+			return false, true
+		}
+		return false, false
+	}
+	matchNonZeroTest := func(condID uint16, wantTrue bool, target uint16) bool {
+		condID = unwrapCopy(condID)
+		for hops := 0; hops < 4 && condID != railIRNoVal && int(condID) < len(f.nodes); hops++ {
+			if condID == target {
+				return wantTrue
+			}
+			cn := &f.nodes[condID]
+			if cn.op == irI32Eqz && cn.arg0 != railIRNoVal {
+				condID = unwrapCopy(cn.arg0)
+				wantTrue = !wantTrue
+				continue
+			}
+			if cn.op == irI32Eq && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+				if isConstI32Val(cn.arg1, 0) {
+					condID = unwrapCopy(cn.arg0)
+					wantTrue = !wantTrue
+					continue
+				}
+				if isConstI32Val(cn.arg0, 0) {
+					condID = unwrapCopy(cn.arg1)
+					wantTrue = !wantTrue
+					continue
+				}
+			}
+			if cn.op == irI32Ne && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+				if isConstI32Val(cn.arg1, 0) {
+					condID = unwrapCopy(cn.arg0)
+					continue
+				}
+				if isConstI32Val(cn.arg0, 0) {
+					condID = unwrapCopy(cn.arg1)
+					continue
+				}
+			}
+			break
 		}
 		return false
 	}
@@ -7691,6 +7729,28 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 		return true
 	}
 
+	resolveEmptyJump := func(bid uint16) uint16 {
+		for hops := 0; hops < 4 && bid != railIRNoBlock && int(bid) < nBlocks; hops++ {
+			b := &f.blocks[bid]
+			if b.term == irTermJump && len(b.phis) == 0 && b.succ0 != bid && b.succ0 != railIRNoBlock {
+				empty := true
+				for _, nid := range b.nodes {
+					nd := &f.nodes[nid]
+					if !nd.dead && !nd.op.isConst() && nd.op != irNop {
+						empty = false
+						break
+					}
+				}
+				if empty {
+					bid = b.succ0
+					continue
+				}
+			}
+			break
+		}
+		return bid
+	}
+
 	rewrites := make(map[uint16]uint16, 4)
 	changed := false
 
@@ -7706,36 +7766,63 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 		p0, p1 := hdr.preds[0], hdr.preds[1]
 		r0, r1 := rpoIdx[p0], rpoIdx[p1]
 		var preID, latchID uint16 = railIRNoBlock, railIRNoBlock
-		if r0 >= 0 && r0 < hdrRPO && r1 > hdrRPO {
+		if r0 >= 0 && r0 < hdrRPO && r1 >= hdrRPO {
 			preID, latchID = p0, p1
-		} else if r1 >= 0 && r1 < hdrRPO && r0 > hdrRPO {
+		} else if r1 >= 0 && r1 < hdrRPO && r0 >= hdrRPO {
 			preID, latchID = p1, p0
 		}
-		if preID == railIRNoBlock || latchID == railIRNoBlock || latchID == hdrID {
+		if preID == railIRNoBlock || latchID == railIRNoBlock {
 			continue
 		}
-		latch := &f.blocks[latchID]
-		if len(latch.preds) != 1 || latch.preds[0] != hdrID || latch.term != irTermJump || latch.succ0 != hdrID || len(latch.phis) != 0 {
+
+		// Recognize 3 clean shapes:
+		//  shape 1 (top-tested 2-blk): hdr branches (cont->latch, exit->exitID), latch jumps -> hdr
+		//  shape 2 (bottom-tested 2-blk short-circuit): hdr branches (cont->latch, exit->exitID), latch branches (cont->hdr, exit->exitID)
+		//  shape 3 (bottom-tested 1-blk): hdr == latch, hdr branches (cont->hdr, exit->exitID)
+		shape := 0
+		var exitID uint16 = railIRNoBlock
+		contTrueHdr := false
+		contTrueLatch := false
+		if latchID == hdrID {
+			if (hdr.succ0 == hdrID) != (hdr.succ1 == hdrID) {
+				contTrueHdr = hdr.succ0 == hdrID
+				exitID = hdr.succ1
+				if !contTrueHdr {
+					exitID = hdr.succ0
+				}
+				shape = 3
+			}
+		} else {
+			latch := &f.blocks[latchID]
+			if len(latch.preds) == 1 && latch.preds[0] == hdrID && len(latch.phis) == 0 &&
+				(hdr.succ0 == latchID) != (hdr.succ1 == latchID) {
+				contTrueHdr = hdr.succ0 == latchID
+				exitID = hdr.succ1
+				if !contTrueHdr {
+					exitID = hdr.succ0
+				}
+				if latch.term == irTermJump && latch.succ0 == hdrID {
+					shape = 1
+				} else if latch.term == irTermBranch && latch.termCond != railIRNoVal &&
+					((latch.succ0 == hdrID && resolveEmptyJump(latch.succ1) == resolveEmptyJump(exitID)) ||
+						(latch.succ1 == hdrID && resolveEmptyJump(latch.succ0) == resolveEmptyJump(exitID))) {
+					contTrueLatch = latch.succ0 == hdrID
+					shape = 2
+				}
+			}
+		}
+		if shape == 0 || exitID == railIRNoBlock || exitID == hdrID || exitID == latchID {
 			continue
 		}
-		if (hdr.succ0 == latchID) == (hdr.succ1 == latchID) {
-			continue
-		}
-		contTrue := hdr.succ0 == latchID
-		exitID := hdr.succ1
-		if !contTrue {
-			exitID = hdr.succ0
-		}
-		if exitID == railIRNoBlock || exitID == hdrID || exitID == latchID {
-			continue
-		}
-		if !isPureBlock(hdrID) || !isPureBlock(latchID) {
+		if !isPureBlock(hdrID) || (latchID != hdrID && !isPureBlock(latchID)) {
 			continue
 		}
 
 		// Classify live header Phis: 1 or 2 shift-right-1 Phis + 1 accumulator Phi.
 		var shiftPhis [2]uint16
 		var shiftInits [2]uint16
+		var shiftNexts [2]uint16
+		var shiftIsShrU [2]bool
 		nShift := 0
 		var sPhi, sInit, sNext uint16 = railIRNoVal, railIRNoVal, railIRNoVal
 		badPhi := false
@@ -7769,13 +7856,15 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 				badPhi = true
 				break
 			}
-			if matchShiftRight1(bv, pnid) {
+			if isShrU, okS := matchShiftRight1(bv, pnid); okS {
 				if nShift >= 2 {
 					badPhi = true
 					break
 				}
 				shiftPhis[nShift] = pnid
 				shiftInits[nShift] = iv
+				shiftNexts[nShift] = unwrapCopy(bv)
+				shiftIsShrU[nShift] = isShrU
 				nShift++
 			} else if sPhi == railIRNoVal {
 				sPhi, sInit, sNext = pnid, iv, bv
@@ -7788,55 +7877,106 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 			continue
 		}
 
-		// Check loop continue condition: a > 0 (1 shift Phi) or (a > 0) && (b > 0) (2 shift Phis).
-		condID := unwrapCopy(hdr.termCond)
-		wantTrue := contTrue
-		for hops := 0; hops < 4 && condID != railIRNoVal && int(condID) < len(f.nodes); hops++ {
-			cn := &f.nodes[condID]
-			if cn.op == irI32Eqz && cn.arg0 != railIRNoVal {
-				condID = unwrapCopy(cn.arg0)
-				wantTrue = !wantTrue
+		// Validate loop continue condition according to shape.
+		needGt0Guard := false
+		if shape == 1 {
+			condID := unwrapCopy(hdr.termCond)
+			wantTrue := contTrueHdr
+			for hops := 0; hops < 4 && condID != railIRNoVal && int(condID) < len(f.nodes); hops++ {
+				cn := &f.nodes[condID]
+				if cn.op == irI32Eqz && cn.arg0 != railIRNoVal {
+					condID = unwrapCopy(cn.arg0)
+					wantTrue = !wantTrue
+					continue
+				}
+				if cn.op == irI32Eq && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+					if isConstI32Val(cn.arg1, 0) {
+						condID = unwrapCopy(cn.arg0)
+						wantTrue = !wantTrue
+						continue
+					}
+					if isConstI32Val(cn.arg0, 0) {
+						condID = unwrapCopy(cn.arg1)
+						wantTrue = !wantTrue
+						continue
+					}
+				}
+				if cn.op == irI32Ne && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+					if isConstI32Val(cn.arg1, 0) {
+						condID = unwrapCopy(cn.arg0)
+						continue
+					}
+					if isConstI32Val(cn.arg0, 0) {
+						condID = unwrapCopy(cn.arg1)
+						continue
+					}
+				}
+				break
+			}
+			if !wantTrue {
 				continue
 			}
-			if cn.op == irI32Eq && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
-				if isConstI32Val(cn.arg1, 0) {
-					condID = unwrapCopy(cn.arg0)
-					wantTrue = !wantTrue
+			if nShift == 1 {
+				if matchGt0(condID, shiftPhis[0]) {
+					needGt0Guard = true
+				} else if !(shiftIsShrU[0] && matchNonZeroTest(hdr.termCond, contTrueHdr, shiftPhis[0])) {
 					continue
 				}
-				if isConstI32Val(cn.arg0, 0) {
-					condID = unwrapCopy(cn.arg1)
-					wantTrue = !wantTrue
+			} else {
+				c0, c1, okA := splitBoolAnd(condID)
+				if !okA {
+					continue
+				}
+				if (matchGt0(c0, shiftPhis[0]) && matchGt0(c1, shiftPhis[1])) ||
+					(matchGt0(c0, shiftPhis[1]) && matchGt0(c1, shiftPhis[0])) {
+					needGt0Guard = true
+				} else if !(shiftIsShrU[0] && shiftIsShrU[1] &&
+					((matchNonZeroTest(c0, true, shiftPhis[0]) && matchNonZeroTest(c1, true, shiftPhis[1])) ||
+						(matchNonZeroTest(c0, true, shiftPhis[1]) && matchNonZeroTest(c1, true, shiftPhis[0])))) {
 					continue
 				}
 			}
-			if cn.op == irI32Ne && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
-				if isConstI32Val(cn.arg1, 0) {
-					condID = unwrapCopy(cn.arg0)
-					continue
-				}
-				if isConstI32Val(cn.arg0, 0) {
-					condID = unwrapCopy(cn.arg1)
-					continue
-				}
+		} else if shape == 2 {
+			// Bottom-tested 2-block short-circuit: requires 2 unsigned ShrU Phis
+			// where hdr tests shiftNexts[k] != 0 and latch tests shiftNexts[1-k] != 0,
+			// and sNext is computed in hdr (so it is valid on both exits).
+			if nShift != 2 || !shiftIsShrU[0] || !shiftIsShrU[1] || f.nodes[unwrapCopy(sNext)].block != hdrID {
+				continue
 			}
-			break
-		}
-		if !wantTrue {
-			continue
-		}
-		if nShift == 1 {
-			if !matchGt0(condID, shiftPhis[0]) {
+			latch := &f.blocks[latchID]
+			okCond := (matchNonZeroTest(hdr.termCond, contTrueHdr, shiftNexts[0]) && matchNonZeroTest(latch.termCond, contTrueLatch, shiftNexts[1])) ||
+				(matchNonZeroTest(hdr.termCond, contTrueHdr, shiftNexts[1]) && matchNonZeroTest(latch.termCond, contTrueLatch, shiftNexts[0]))
+			if !okCond {
 				continue
 			}
 		} else {
-			c0, c1, okA := splitBoolAnd(condID)
-			if !okA {
-				continue
-			}
-			if !((matchGt0(c0, shiftPhis[0]) && matchGt0(c1, shiftPhis[1])) ||
-				(matchGt0(c0, shiftPhis[1]) && matchGt0(c1, shiftPhis[0]))) {
-				continue
+			// shape 3: bottom-tested 1-block loop with unsigned ShrU Phis testing next != 0.
+			if nShift == 1 {
+				if !shiftIsShrU[0] || !matchNonZeroTest(hdr.termCond, contTrueHdr, shiftNexts[0]) {
+					continue
+				}
+			} else {
+				if !shiftIsShrU[0] || !shiftIsShrU[1] {
+					continue
+				}
+				condID := unwrapCopy(hdr.termCond)
+				wantTrue := contTrueHdr
+				if f.nodes[condID].op == irI32Eqz && f.nodes[condID].arg0 != railIRNoVal {
+					condID = unwrapCopy(f.nodes[condID].arg0)
+					wantTrue = !wantTrue
+				}
+				if !wantTrue {
+					continue
+				}
+				c0, c1, okA := splitBoolAnd(condID)
+				if !okA {
+					continue
+				}
+				okCond := (matchNonZeroTest(c0, true, shiftNexts[0]) && matchNonZeroTest(c1, true, shiftNexts[1])) ||
+					(matchNonZeroTest(c0, true, shiftNexts[1]) && matchNonZeroTest(c1, true, shiftNexts[0]))
+				if !okCond {
+					continue
+				}
 			}
 		}
 
@@ -7847,7 +7987,6 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 			}
 			b0, b1, okB := splitBoolAnd(bc)
 			if !okB {
-				// Also allow ((a & b) & 1).
 				bc = unwrapCopy(bc)
 				if bc != railIRNoVal && int(bc) < len(f.nodes) {
 					bn := &f.nodes[bc]
@@ -7874,23 +8013,35 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 			accXor      = 3
 		)
 		accKind := 0
-		sn := &f.nodes[unwrapCopy(sNext)]
+		snID := unwrapCopy(sNext)
+		sn := &f.nodes[snID]
 		if sn.dead {
 			continue
 		}
+		isNegS := func(v uint16) bool {
+			if v == railIRNoVal || int(v) >= len(f.nodes) {
+				return false
+			}
+			n := &f.nodes[v]
+			return !n.dead && n.op == irI32Sub && isConstI32Val(n.arg0, 0) && unwrapCopy(n.arg1) == sPhi
+		}
 		if sn.op == irSelect && sn.arg0 != railIRNoVal && sn.arg1 != railIRNoVal && sn.arg2 != railIRNoVal {
 			a0, a1, sc := unwrapCopy(sn.arg0), unwrapCopy(sn.arg1), unwrapCopy(sn.arg2)
-			isNegS := func(v uint16) bool {
-				if v == railIRNoVal || int(v) >= len(f.nodes) {
-					return false
-				}
-				n := &f.nodes[v]
-				return !n.dead && n.op == irI32Sub && isConstI32Val(n.arg0, 0) && unwrapCopy(n.arg1) == sPhi
-			}
 			if isNegS(a0) && a1 == sPhi && matchBitCond(sc) {
 				accKind = accSignFlip
 			} else if a0 == sPhi && isNegS(a1) && f.nodes[sc].op == irI32Eqz && matchBitCond(f.nodes[sc].arg0) {
 				accKind = accSignFlip
+			} else if nShift == 2 && a1 == sPhi {
+				// Nested LLVM select: select(select(0 - s, s, a&1), s, b&1)
+				inSel := &f.nodes[a0]
+				if !inSel.dead && inSel.op == irSelect && inSel.arg0 != railIRNoVal && inSel.arg1 != railIRNoVal && inSel.arg2 != railIRNoVal {
+					ia0, ia1, isc := unwrapCopy(inSel.arg0), unwrapCopy(inSel.arg1), unwrapCopy(inSel.arg2)
+					if isNegS(ia0) && ia1 == sPhi &&
+						((matchBit0(isc, shiftPhis[0]) && matchBit0(sc, shiftPhis[1])) ||
+							(matchBit0(isc, shiftPhis[1]) && matchBit0(sc, shiftPhis[0]))) {
+						accKind = accSignFlip
+					}
+				}
 			}
 		} else if sn.op == irI32Add && sn.arg0 != railIRNoVal && sn.arg1 != railIRNoVal {
 			if unwrapCopy(sn.arg0) == sPhi && matchBitCond(sn.arg1) {
@@ -7909,7 +8060,11 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 			continue
 		}
 
-		// Verify only sPhi escapes the loop.
+		// Verify only live-out accumulator (sPhi for shape 1, sNext for shape 2/3) escapes the loop.
+		allowedEscape := sPhi
+		if shape != 1 {
+			allowedEscape = sNext
+		}
 		escapeBad := false
 		for _, bid := range f.rpo {
 			if bid == hdrID || bid == latchID {
@@ -7919,7 +8074,7 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 			checkU := func(u uint16) {
 				if u != railIRNoVal && int(u) < len(f.nodes) {
 					ub := f.nodes[u].block
-					if (ub == hdrID || ub == latchID) && u != sPhi {
+					if (ub == hdrID || ub == latchID) && u != allowedEscape && u != snID {
 						escapeBad = true
 					}
 				}
@@ -7969,10 +8124,13 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 			f.nodes[nid].dead = true
 		}
 		hdr.nodes = hdr.nodes[:0]
-		for _, nid := range latch.nodes {
-			f.nodes[nid].dead = true
+		if latchID != hdrID {
+			latch := &f.blocks[latchID]
+			for _, nid := range latch.nodes {
+				f.nodes[nid].dead = true
+			}
+			latch.nodes = latch.nodes[:0]
 		}
-		latch.nodes = latch.nodes[:0]
 
 		emit := func(nd irNode) uint16 {
 			id := uint16(len(f.nodes))
@@ -7986,14 +8144,22 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 		zeroID := emit(irNode{op: irConstI32, typ: mtI32, imm64: 0, arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal, remat: true})
 		var xMasked uint16
 		if nShift == 1 {
-			gt0 := emit(irNode{op: irI32GtS, typ: mtI32, arg0: shiftInits[0], arg1: zeroID, arg2: railIRNoVal})
-			xMasked = emit(irNode{op: irSelect, typ: mtI32, arg0: shiftInits[0], arg1: zeroID, arg2: gt0})
+			if needGt0Guard {
+				gt0 := emit(irNode{op: irI32GtS, typ: mtI32, arg0: shiftInits[0], arg1: zeroID, arg2: railIRNoVal})
+				xMasked = emit(irNode{op: irSelect, typ: mtI32, arg0: shiftInits[0], arg1: zeroID, arg2: gt0})
+			} else {
+				xMasked = shiftInits[0]
+			}
 		} else {
-			gt0 := emit(irNode{op: irI32GtS, typ: mtI32, arg0: shiftInits[0], arg1: zeroID, arg2: railIRNoVal})
-			gt1 := emit(irNode{op: irI32GtS, typ: mtI32, arg0: shiftInits[1], arg1: zeroID, arg2: railIRNoVal})
-			both := emit(irNode{op: irI32And, typ: mtI32, arg0: gt0, arg1: gt1, arg2: railIRNoVal})
 			andAB := emit(irNode{op: irI32And, typ: mtI32, arg0: shiftInits[0], arg1: shiftInits[1], arg2: railIRNoVal})
-			xMasked = emit(irNode{op: irSelect, typ: mtI32, arg0: andAB, arg1: zeroID, arg2: both})
+			if needGt0Guard {
+				gt0 := emit(irNode{op: irI32GtS, typ: mtI32, arg0: shiftInits[0], arg1: zeroID, arg2: railIRNoVal})
+				gt1 := emit(irNode{op: irI32GtS, typ: mtI32, arg0: shiftInits[1], arg1: zeroID, arg2: railIRNoVal})
+				both := emit(irNode{op: irI32And, typ: mtI32, arg0: gt0, arg1: gt1, arg2: railIRNoVal})
+				xMasked = emit(irNode{op: irSelect, typ: mtI32, arg0: andAB, arg1: zeroID, arg2: both})
+			} else {
+				xMasked = andAB
+			}
 		}
 		popID := emit(irNode{op: irI32Popcnt, typ: mtI32, arg0: xMasked, arg1: railIRNoVal, arg2: railIRNoVal})
 		var resID uint16
@@ -8010,7 +8176,10 @@ func (f *irFunc) recognizeBitParityLoops() bool {
 			negS := emit(irNode{op: irI32Sub, typ: mtI32, arg0: zeroID, arg1: sInit, arg2: railIRNoVal})
 			resID = emit(irNode{op: irSelect, typ: mtI32, arg0: negS, arg1: sInit, arg2: parID})
 		}
-		rewrites[sPhi] = resID
+		rewrites[allowedEscape] = resID
+		if snID != allowedEscape {
+			rewrites[snID] = resID
+		}
 		hdr.isLoopHdr = false
 		hdr.preds = []uint16{preID}
 		hdr.term = irTermJump
