@@ -8652,6 +8652,22 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 
 	// Post-regalloc backedge/merge Phi-def coalescing to eliminate edge MOVs.
 	if !denseLiveness {
+		var realCSGP, realCSFP regMask
+		for i := range f.nodes {
+			nd := &f.nodes[i]
+			if nd.dead || nd.physReg == regNone || (i < len(f.fused) && f.fused[i]) {
+				continue
+			}
+			if nd.typ.isFloat() {
+				if calleeSavedFP.has(nd.physReg) {
+					realCSFP = realCSFP.add(nd.physReg)
+				}
+			} else if calleeSavedGP.has(nd.physReg) && !excludeGP.has(nd.physReg) {
+				realCSGP = realCSGP.add(nd.physReg)
+			}
+		}
+		f.usedCSGP = realCSGP
+		f.usedCSFP = realCSFP
 		f.computeLoopLiveMasks()
 		return nil
 	}
@@ -8670,6 +8686,26 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 		}
 		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+	}
+	// Recompute exact callee-saved register usage after evictions and coalescing
+	// so evicted/coalesced phantom registers are never saved/restored in prologues.
+	{
+		var realCSGP, realCSFP regMask
+		for i := range f.nodes {
+			nd := &f.nodes[i]
+			if nd.dead || nd.physReg == regNone || (i < len(f.fused) && f.fused[i]) {
+				continue
+			}
+			if nd.typ.isFloat() {
+				if calleeSavedFP.has(nd.physReg) {
+					realCSFP = realCSFP.add(nd.physReg)
+				}
+			} else if calleeSavedGP.has(nd.physReg) && !excludeGP.has(nd.physReg) {
+				realCSGP = realCSGP.add(nd.physReg)
+			}
+		}
+		f.usedCSGP = realCSGP
+		f.usedCSFP = realCSFP
 	}
 	f.assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP, hasSSE41, hasBMI2)
 	// Record exact live GP/FP register masks for candidate 1-block self-loop headers

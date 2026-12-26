@@ -16515,6 +16515,22 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 
 	if !denseLiveness {
+		var realCSGP, realCSFP regMask
+		for i := range f.nodes {
+			nd := &f.nodes[i]
+			if nd.dead || nd.physReg == regNone || (i < len(f.fused) && f.fused[i]) {
+				continue
+			}
+			if irIsFPBank(nd.typ) {
+				if calleeSavedFP.has(nd.physReg) {
+					realCSFP = realCSFP.add(nd.physReg)
+				}
+			} else if calleeSavedGP.has(nd.physReg) && !excludeGP.has(nd.physReg) {
+				realCSGP = realCSGP.add(nd.physReg)
+			}
+		}
+		f.usedCSGP = realCSGP
+		f.usedCSFP = realCSFP
 		return nil
 	}
 	// Post-regalloc backedge/merge Phi-def coalescing: when a block b computes a
@@ -16543,6 +16559,26 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 		}
 		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+	}
+	// Recompute exact callee-saved register usage after evictions and coalescing
+	// so evicted/coalesced phantom registers are never saved/restored in prologues.
+	{
+		var realCSGP, realCSFP regMask
+		for i := range f.nodes {
+			nd := &f.nodes[i]
+			if nd.dead || nd.physReg == regNone || (i < len(f.fused) && f.fused[i]) {
+				continue
+			}
+			if irIsFPBank(nd.typ) {
+				if calleeSavedFP.has(nd.physReg) {
+					realCSFP = realCSFP.add(nd.physReg)
+				}
+			} else if calleeSavedGP.has(nd.physReg) && !excludeGP.has(nd.physReg) {
+				realCSGP = realCSGP.add(nd.physReg)
+			}
+		}
+		f.usedCSGP = realCSGP
+		f.usedCSFP = realCSFP
 	}
 	if f.numSpillGP > 0 {
 		f.assignAltSpillHomes(rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, excludeGP, rematBaseGP, fpSpills, fpSpillVals, packCoalesced)
