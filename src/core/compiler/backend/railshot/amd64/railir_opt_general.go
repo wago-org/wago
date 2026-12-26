@@ -2380,6 +2380,28 @@ func (f *irFunc) runLocalCSE() bool {
 		val   uint16
 		epoch uint32
 	}
+	type constCanonKey struct {
+		op   irOp
+		bits uint64
+	}
+	var constCanon map[constCanonKey]uint16
+	canonArg := func(v uint16) uint16 {
+		v = resolve(v)
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return v
+		}
+		if vn := &f.nodes[v]; vn.op.isConst() {
+			ck := constCanonKey{op: vn.op, bits: vn.imm64}
+			if c, ok := constCanon[ck]; ok {
+				return c
+			}
+			if constCanon == nil {
+				constCanon = make(map[constCanonKey]uint16, 16)
+			}
+			constCanon[ck] = v
+		}
+		return v
+	}
 	var seenStack [128]cseSlot
 	seenTbl := seenStack[:]
 	var seenEpoch uint32
@@ -2548,9 +2570,9 @@ func (f *irFunc) runLocalCSE() bool {
 			if cseKind == 0 {
 				continue
 			}
-			a0 := resolve(nd.arg0)
-			a1 := resolve(nd.arg1)
-			a2 := resolve(nd.arg2)
+			a0 := canonArg(nd.arg0)
+			a1 := canonArg(nd.arg1)
+			a2 := canonArg(nd.arg2)
 			if cseKind == 2 && a0 > a1 {
 				a0, a1 = a1, a0
 			}
@@ -2800,6 +2822,28 @@ func (f *irFunc) runDomGVN() bool {
 		h ^= h >> 16
 		return h
 	}
+	type constCanonKey struct {
+		op   irOp
+		bits uint64
+	}
+	var constCanon map[constCanonKey]uint16
+	canonArg := func(v uint16) uint16 {
+		v = resolve(v)
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return v
+		}
+		if vn := &f.nodes[v]; vn.op.isConst() {
+			ck := constCanonKey{op: vn.op, bits: vn.imm64}
+			if c, ok := constCanon[ck]; ok {
+				return c
+			}
+			if constCanon == nil {
+				constCanon = make(map[constCanonKey]uint16, 16)
+			}
+			constCanon[ck] = v
+		}
+		return v
+	}
 	undo := irArenaCap[undoEntry](f.tmpArena, min(nNodes, 1024))
 	var callEpoch uint32
 
@@ -2840,9 +2884,9 @@ func (f *irFunc) runDomGVN() bool {
 			if !ok {
 				continue
 			}
-			a0 := resolve(nd.arg0)
-			a1 := resolve(nd.arg1)
-			a2 := resolve(nd.arg2)
+			a0 := canonArg(nd.arg0)
+			a1 := canonArg(nd.arg1)
+			a2 := canonArg(nd.arg2)
 			if comm && a0 > a1 {
 				a0, a1 = a1, a0
 			}
@@ -6217,6 +6261,41 @@ func (f *irFunc) peepholePow2RemZeroTest() bool {
 					} else if isZeroConst(nd.arg0, want64) {
 						if x, mask, is64, ok := pow2RemMask(nd.arg1); ok && is64 == want64 {
 							aID := emitMask(idx, x, mask, is64)
+							f.nodes[nid].arg1 = aID
+						}
+					} else {
+						// Exact signed power-of-2 remainder equality for positive c in [1, 2^k - 1]:
+						//   (x %s 2^k) == c  <==>  (x & (signBit | (2^k - 1))) == c
+						// Holds for all signed integers including negative values and INT_MIN.
+						tryPosRemEq := func(remArg, constArg uint16) (uint16, bool) {
+							if constArg == railIRNoVal || int(constArg) >= len(f.nodes) {
+								return 0, false
+							}
+							cn := &f.nodes[constArg]
+							var cVal uint64
+							if want64 {
+								if cn.op != irConstI64 || int64(cn.imm64) <= 0 {
+									return 0, false
+								}
+								cVal = cn.imm64
+							} else {
+								if cn.op != irConstI32 || int32(cn.imm64) <= 0 {
+									return 0, false
+								}
+								cVal = uint64(uint32(cn.imm64))
+							}
+							if x, mask, is64, ok := pow2RemMask(remArg); ok && is64 == want64 && cVal <= mask {
+								signMask := mask | (uint64(1) << 31)
+								if is64 {
+									signMask = mask | (uint64(1) << 63)
+								}
+								return emitMask(idx, x, signMask, is64), true
+							}
+							return 0, false
+						}
+						if aID, ok := tryPosRemEq(nd.arg0, nd.arg1); ok {
+							f.nodes[nid].arg0 = aID
+						} else if aID, ok := tryPosRemEq(nd.arg1, nd.arg0); ok {
 							f.nodes[nid].arg1 = aID
 						}
 					}
