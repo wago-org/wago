@@ -10003,13 +10003,17 @@ func tryCompileRailIR(
 	// register allocator beyond their bounded admission range. Use Level 1
 	// until those transforms can preserve the full graph's live ranges.
 	rpoCap := 2048
-	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) {
+	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) && (!ir.hasAnyLoop || len(body) > 8192 || len(ir.nodes) > 6144) {
 		rpoCap = 384
 	}
 	if !forceAll && !v6GCMode && len(ir.rpo) > rpoCap {
 		return nil, nil, 0, errRailIRFallback
 	}
-	fastTier := !forceAll && (len(ir.rpo) > 256 || len(ir.nodes) > 4096 || (len(m.Code) >= 32 && ir.hasAnyCall && len(ir.rpo) > 64))
+	fastRPOCap := 256
+	if len(m.Code) < 32 {
+		fastRPOCap = 512
+	}
+	fastTier := !forceAll && (len(ir.rpo) > fastRPOCap || len(ir.nodes) > 4096 || (len(m.Code) >= 32 && ir.hasAnyCall && len(ir.rpo) > 64))
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
 	// to Level 1 where v6AllocLoopDepth register-hoists AllocPtr/AllocLimit.
 	// Only defer when a struct.new actually occurs inside a loop!
@@ -10177,6 +10181,9 @@ func tryCompileRailIR(
 			ir.forwardDominatedLoads()
 			dceDirty = true
 		}
+	}
+	if fastTier && ifConverted && len(ir.rpo) <= fastRPOCap && len(ir.nodes) <= 4096 && !(len(m.Code) >= 32 && ir.hasAnyCall && len(ir.rpo) > 64) {
+		fastTier = false
 	}
 	if !fastTier {
 		if ir.opFlags&irFlagSelect != 0 && ir.foldConstSelectChainToLUT() {

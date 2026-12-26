@@ -32,12 +32,21 @@ type StartGlobalConst struct {
 // function != startLocal when BeforeFirstCall is true) is guaranteed to observe
 // the constant value.
 func ComputeStartGlobalConsts(m *wasm.Module, globalInitOnlyWriter []int32) ([]StartGlobalConst, []bool, int) {
-	if m == nil || m.Start == nil || len(globalInitOnlyWriter) == 0 {
+	if m == nil {
+		return nil, nil, -1
+	}
+	return ComputeStartGlobalConstsWithBodies(m, globalInitOnlyWriter, len(m.Code), func(i int) []byte {
+		return m.Code[i].BodyBytes
+	})
+}
+
+func ComputeStartGlobalConstsWithBodies(m *wasm.Module, globalInitOnlyWriter []int32, numFuncs int, bodyOf func(int) []byte) ([]StartGlobalConst, []bool, int) {
+	if m == nil || m.Start == nil || len(globalInitOnlyWriter) == 0 || numFuncs <= 0 {
 		return nil, nil, -1
 	}
 	impF := m.ImportedFuncCount()
 	startLocal := int(*m.Start) - impF
-	if startLocal < 0 || startLocal >= len(m.Code) {
+	if startLocal < 0 || startLocal >= numFuncs {
 		return nil, nil, -1
 	}
 	for _, ex := range m.Exports {
@@ -67,7 +76,7 @@ func ComputeStartGlobalConsts(m *wasm.Module, globalInitOnlyWriter []int32) ([]S
 	var prevOp byte
 	var prevBits uint64
 
-	r := wasm.NewReader(m.Code[startLocal].BodyBytes)
+	r := wasm.NewReader(bodyOf(startLocal))
 	for {
 		op, err := r.Byte()
 		if err != nil {
@@ -105,7 +114,7 @@ func ComputeStartGlobalConsts(m *wasm.Module, globalInitOnlyWriter []int32) ([]S
 				return nil, nil, -1
 			}
 			sawCall = true
-			if li := int(idx) - impF; li >= 0 && li < len(m.Code) {
+			if li := int(idx) - impF; li >= 0 && li < numFuncs {
 				startDirectCallees = append(startDirectCallees, li)
 			}
 			prevOp = 0
@@ -190,7 +199,7 @@ func ComputeStartGlobalConsts(m *wasm.Module, globalInitOnlyWriter []int32) ([]S
 
 	var startReachable []bool
 	if anyAfterCall {
-		nF := len(m.Code)
+		nF := numFuncs
 		startReachable = make([]bool, nF)
 		startReachable[startLocal] = true
 		queue := make([]int, 0, len(startDirectCallees)+8)
@@ -221,7 +230,7 @@ func ComputeStartGlobalConsts(m *wasm.Module, globalInitOnlyWriter []int32) ([]S
 		for len(queue) > 0 {
 			u := queue[0]
 			queue = queue[1:]
-			rr := wasm.NewReader(m.Code[u].BodyBytes)
+			rr := wasm.NewReader(bodyOf(u))
 			for {
 				op, err := rr.Byte()
 				if err != nil {

@@ -1220,6 +1220,10 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				}
 				continue
 			}
+			if ones, _ := b.knownBits32(cond, 4); ones != 0 {
+				b.pushVal(valTrue)
+				continue
+			}
 			// Fold redundant IEEE-754 quiet-NaN canonicalization emitted by LLVM/SIMDe:
 			//   select(f32.reinterpret_i32(i32.reinterpret_f32(y) | 0x7FC00000), y, y != y) -> y
 			// (and the f64 / y == y equivalents) when y is produced by an op whose hardware
@@ -2006,7 +2010,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// the same function (which get up to 10240 inline nodes).
 	maxInlineNodes := 3072
 	if b.loopDepth > 0 {
-		if len(b.m.Code) >= 256 {
+		if len(b.m.Code) >= 64 && len(b.m.Code[b.funcIdx].BodyBytes) > 8192 {
 			maxInlineNodes = 3072
 		} else {
 			maxInlineNodes = 10240
@@ -2015,7 +2019,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		maxInlineNodes = 1024
 	}
 	maxInlineBlocks := railIRMaxBlocks - 16
-	if len(b.m.Code) >= 256 {
+	if len(b.m.Code) >= 64 && (b.loopDepth == 0 || len(b.m.Code[b.funcIdx].BodyBytes) > 8192) {
 		maxInlineBlocks = 512
 	}
 	if b.inlineDepth < 4 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks {
@@ -2190,7 +2194,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// inline only the cheap guard and branch to `call callee(args)` on the cold path.
 	if !coldSite && b.allowInline &&
 		(b.loopDepth > 0 || b.inHotCaller || len(b.m.Code) < 256) &&
-		b.inlineDepth < 2 && b.inlineNodes < maxInlineNodes &&
+		b.inlineDepth < 3 && b.inlineNodes < maxInlineNodes &&
 		len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks &&
 		localIdx != b.funcIdx && len(b.m.Code[localIdx].BodyBytes) > 80 && len(b.m.Code[localIdx].BodyBytes) <= 2048 {
 		isRec := false
@@ -2999,6 +3003,14 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 				b.pushVal(id)
 				return nil
 			}
+			if ones, _ := b.knownBits32(a, 4); ones != 0 {
+				id, err := b.addConst(irConstI32, mtI32, 0)
+				if err != nil {
+					return err
+				}
+				b.pushVal(id)
+				return nil
+			}
 			// Fold i32.eqz(intCmp(x, y)) -> invertIntCmp(intCmp)(x, y) so branches
 			// on `lt_s; eqz; br_if` fuse directly into a single CMP + Jcc without
 			// materializing a boolean via SETcc + MOVZX + TEST.
@@ -3315,6 +3327,76 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 	return nil
 }
 
+// knownBits32 conservatively computes bitmasks of bits provably 1 (ones) and
+// provably 0 (zeros) in the 32-bit value v.
+func (b *irBuilder) knownBits32(v uint16, depth int) (ones, zeros uint32) {
+	if depth <= 0 || v == railIRNoVal || int(v) >= len(b.fn.nodes) {
+		return 0, 0
+	}
+	nd := &b.fn.nodes[v]
+	if nd.dead {
+		return 0, 0
+	}
+	switch nd.op {
+	case irConstI32:
+		c := uint32(nd.imm64)
+		return c, ^c
+	case irCopy:
+		return b.knownBits32(nd.arg0, depth-1)
+	case irI32Or:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		return o0 | o1, z0 & z1
+	case irI32And:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		return o0 & o1, z0 | z1
+	case irI32Xor:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		return (o0 & z1) | (z0 & o1), (o0 & o1) | (z0 & z1)
+	case irI32Shl:
+		if nd.arg1 != railIRNoVal && b.fn.nodes[nd.arg1].op == irConstI32 {
+			k := uint32(b.fn.nodes[nd.arg1].imm64) & 31
+			o0, z0 := b.knownBits32(nd.arg0, depth-1)
+			return o0 << k, (z0 << k) | ((uint32(1) << k) - 1)
+		}
+	case irI32ShrU:
+		if nd.arg1 != railIRNoVal && b.fn.nodes[nd.arg1].op == irConstI32 {
+			k := uint32(b.fn.nodes[nd.arg1].imm64) & 31
+			o0, z0 := b.knownBits32(nd.arg0, depth-1)
+			return o0 >> k, (z0 >> k) | ^(^uint32(0) >> k)
+		}
+	case irSelect:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		return o0 & o1, z0 & z1
+	case irI32Add, irI32Sub:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		return ((o0 & z1) | (z0 & o1)) & 1, ((o0 & o1) | (z0 & z1)) & 1
+	case irI32Mul:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		var ones uint32
+		if o0&o1&1 != 0 {
+			ones = 1
+		}
+		tz := bits.TrailingZeros32(^z0) + bits.TrailingZeros32(^z1)
+		var zeros uint32
+		if tz >= 32 {
+			zeros = 0xFFFFFFFF
+		} else if tz > 0 {
+			zeros = (uint32(1) << uint(tz)) - 1
+		}
+		return ones, zeros
+	case irI32Eqz, irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
+		irI64Eqz, irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
+		return 0, 0xFFFFFFFE
+	}
+	return 0, 0
+}
+
 func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (uint16, bool, error) {
 	ln := &b.fn.nodes[lhs]
 	rn := &b.fn.nodes[rhs]
@@ -3495,7 +3577,29 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 				return lhs, true, nil
 			}
 			// Distribute shr_u(select(c0, c1, cond), k) -> cond!=0 / cond==0 / const
-			// when both select arms are constants yielding 0/1 (or equal) results.
+			// when both select arms are constants yielding 0/1 (or equal) results,
+			// and distribute shr_u(..., 31) across nested selects and sign-bit xors.
+			if op == irI32ShrU && (c&31) == 31 && ln.op == irI32Xor && ln.arg0 != railIRNoVal && ln.arg1 != railIRNoVal {
+				var other uint16 = railIRNoVal
+				if b.fn.nodes[ln.arg1].op == irConstI32 && uint32(b.fn.nodes[ln.arg1].imm64) == 0x80000000 {
+					other = ln.arg0
+				} else if b.fn.nodes[ln.arg0].op == irConstI32 && uint32(b.fn.nodes[ln.arg0].imm64) == 0x80000000 {
+					other = ln.arg1
+				}
+				if other != railIRNoVal {
+					if s, okS, errS := b.tryFoldBinary(irI32ShrU, mtI32, other, rhs); errS != nil {
+						return railIRNoVal, false, errS
+					} else if okS {
+						sn := &b.fn.nodes[s]
+						if sn.op == irConstI32 {
+							id, err := b.addConst(irConstI32, mtI32, uint64(uint32(sn.imm64)^1))
+							return id, true, err
+						}
+						id, err := b.addGVNNode(irNode{op: irI32Eqz, typ: mtI32, arg0: s}, false)
+						return id, true, err
+					}
+				}
+			}
 			if op == irI32ShrU && ln.op == irSelect {
 				a0 := &b.fn.nodes[ln.arg0]
 				a1 := &b.fn.nodes[ln.arg1]
@@ -3523,22 +3627,43 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 						id, err := b.addGVNNode(irNode{op: irI32Eqz, typ: mtI32, arg0: ln.arg2}, false)
 						return id, true, err
 					}
-				} else if sh == 31 && a0.op == irSelect && a1.op == irSelect {
-					a0t, a0f := &b.fn.nodes[a0.arg0], &b.fn.nodes[a0.arg1]
-					a1t, a1f := &b.fn.nodes[a1.arg0], &b.fn.nodes[a1.arg1]
-					if a0t.op == irConstI32 && a0f.op == irConstI32 && a1t.op == irConstI32 && a1f.op == irConstI32 {
-						r0, ok0, err0 := b.tryFoldBinary(irI32ShrU, mtI32, ln.arg0, rhs)
-						if err0 != nil {
-							return railIRNoVal, false, err0
+				} else if sh == 31 && (a0.op == irSelect || a0.op == irConstI32 || a0.op == irI32Xor) &&
+					(a1.op == irSelect || a1.op == irConstI32 || a1.op == irI32Xor) {
+					r0, ok0, err0 := b.tryFoldBinary(irI32ShrU, mtI32, ln.arg0, rhs)
+					if err0 != nil {
+						return railIRNoVal, false, err0
+					}
+					r1, ok1, err1 := b.tryFoldBinary(irI32ShrU, mtI32, ln.arg1, rhs)
+					if err1 != nil {
+						return railIRNoVal, false, err1
+					}
+					if ok0 && ok1 {
+						if r0 == r1 {
+							return r0, true, nil
 						}
-						r1, ok1, err1 := b.tryFoldBinary(irI32ShrU, mtI32, ln.arg1, rhs)
-						if err1 != nil {
-							return railIRNoVal, false, err1
-						}
-						if ok0 && ok1 {
-							id, err := b.addNode(irNode{op: irSelect, typ: mtI32, arg0: r0, arg1: r1, arg2: ln.arg2})
+						cond := ln.arg2
+						if r1 == cond {
+							if b.fn.nodes[r0].op == irConstI32 {
+								if uint32(b.fn.nodes[r0].imm64) == 0 {
+									return r0, true, nil
+								}
+								return cond, true, nil
+							}
+							id, err := b.addGVNNode(irNode{op: irI32And, typ: mtI32, arg0: r0, arg1: cond}, true)
 							return id, true, err
 						}
+						if r0 == cond {
+							if b.fn.nodes[r1].op == irConstI32 {
+								if uint32(b.fn.nodes[r1].imm64) != 0 {
+									return r1, true, nil
+								}
+								return cond, true, nil
+							}
+							id, err := b.addGVNNode(irNode{op: irI32Or, typ: mtI32, arg0: cond, arg1: r1}, true)
+							return id, true, err
+						}
+						id, err := b.addNode(irNode{op: irSelect, typ: mtI32, arg0: r0, arg1: r1, arg2: cond})
+						return id, true, err
 					}
 				}
 			}

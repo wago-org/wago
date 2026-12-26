@@ -57,6 +57,9 @@ type LazyCompiler struct {
 	modGlobals           []moduleGlobalPin
 	privateGlobalOwner   []int32
 	globalInitOnlyWriter []int32
+	startGlobalConsts    []shared.StartGlobalConst
+	startReachable       []bool
+	startFuncIdx         int
 	modGlobalsReady      bool
 	compact             compactLazyCode
 	entry               []int
@@ -856,6 +859,51 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 				}
 			}
 		}
+		// Propagate hintHasInlineLoopCall through small loop-called wrappers (e.g.
+		// operator/method wrappers calling core runtime helpers like add/cmp/alloc).
+		if len(batch) > 1 {
+			var imm wasm.InstructionImmediate
+			propHop := func(maxCallerBytes, maxCalleeBytes int) {
+				var newlyMarked []int
+				for _, fIdx := range batch {
+					if !calleeHints[fIdx].flags.has(hintHasInlineLoopCall) || !calleeHints[fIdx].flags.has(hintHasCall) {
+						continue
+					}
+					body := lc.m.Code[fIdx].BodyBytes
+					if len(body) == 0 || len(body) > maxCallerBytes || bytes.IndexByte(body, 0x10) < 0 {
+						continue
+					}
+					r := wasm.NewReader(body)
+					for r.HasNext() {
+						op, err := r.Byte()
+						if err != nil {
+							break
+						}
+						if op == 0x10 {
+							idx, err := r.U32()
+							if err != nil {
+								break
+							}
+							li := int(idx) - lc.importedFuncs
+							if li >= 0 && li < n && !calleeHints[li].flags.has(hintHasInlineLoopCall) {
+								if maxCalleeBytes <= 0 || len(lc.compact.bodyBytes(lc.m, li)) <= maxCalleeBytes {
+									newlyMarked = append(newlyMarked, li)
+								}
+							}
+							continue
+						}
+						if lc.classifier.ClassifyInto(r, op, &imm) != nil {
+							break
+						}
+					}
+				}
+				for _, li := range newlyMarked {
+					calleeHints[li].flags.set(hintHasInlineLoopCall)
+				}
+			}
+			propHop(512, 4096)
+			propHop(2048, 512)
+		}
 		if !lc.modGlobalsReady {
 			if lc.nGlobals > 0 && lc.totalBodyBytes <= 512<<10 && len(batch)*2 < lc.numFuncs {
 				globalScores, lc.privateGlobalOwner = scanModuleGlobalScoresFast(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
@@ -872,6 +920,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 				sc.calleeSavedGP = lc.calleeSavedGP
 			}
 			lc.globalInitOnlyWriter = computeReadOnlyMutableGlobalsLazy(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
+			lc.startGlobalConsts, lc.startReachable, lc.startFuncIdx = shared.ComputeStartGlobalConstsWithBodies(lc.m, lc.globalInitOnlyWriter, lc.numFuncs, func(i int) []byte {
+				return lc.compact.bodyBytes(lc.m, i)
+			})
 			lc.modGlobalsReady = true
 		}
 		allowTail := buildfeatures.TailCall != 0 && lc.policy.EnabledOption(optTailLoopInline) &&
@@ -893,10 +944,16 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 			lc.privateGlobalOwner = singleFuncPrivateGlobalOwner(lc.m, lc.nGlobals)
 		}
 		lc.globalInitOnlyWriter = computeReadOnlyMutableGlobalsLazy(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
+		lc.startGlobalConsts, lc.startReachable, lc.startFuncIdx = shared.ComputeStartGlobalConstsWithBodies(lc.m, lc.globalInitOnlyWriter, lc.numFuncs, func(i int) []byte {
+			return lc.compact.bodyBytes(lc.m, i)
+		})
 		lc.modGlobalsReady = true
 	}
 	sc.privateGlobalOwner = lc.privateGlobalOwner
 	sc.globalInitOnlyWriter = lc.globalInitOnlyWriter
+	sc.startGlobalConsts = lc.startGlobalConsts
+	sc.startReachable = lc.startReachable
+	sc.startFuncIdx = lc.startFuncIdx
 	sc.adapterBacklinkKnown = true
 	sc.adapterBacklink = moduleHasTailCall
 
@@ -1328,10 +1385,46 @@ func computeReadOnlyMutableGlobalsLazy(m *wasm.Module, compact *compactLazyCode,
 	if rem <= 0 {
 		return nil
 	}
+	startLocal := -1
+	if m.Start != nil && m.ImportedFuncCount() == 0 {
+		sl := int(*m.Start)
+		if sl >= 0 && sl < numFuncs {
+			startOK := true
+			for _, ex := range m.Exports {
+				if ex.Index.Kind == wasm.ExternFunc && ex.Index.Index == uint32(sl) {
+					startOK = false
+					break
+				}
+			}
+			for _, elem := range m.Elements {
+				if elem.Kind.Kind != wasm.ElemFuncs {
+					startOK = false
+					break
+				}
+				for _, fIdx := range elem.Kind.Funcs {
+					if uint32(fIdx) == uint32(sl) {
+						startOK = false
+						break
+					}
+				}
+				if !startOK {
+					break
+				}
+			}
+			if startOK {
+				startLocal = sl
+			}
+		}
+	}
+	startCalled := false
 	var imm wasm.InstructionImmediate
 	for i := 0; i < numFuncs; i++ {
 		body := compact.bodyBytes(m, i)
-		if len(body) == 0 || bytes.IndexByte(body, 0x24) < 0 {
+		if len(body) == 0 {
+			continue
+		}
+		hasSet := bytes.IndexByte(body, 0x24) >= 0
+		if !hasSet && (startLocal < 0 || startCalled || (bytes.IndexByte(body, 0x10) < 0 && bytes.IndexByte(body, 0x12) < 0 && bytes.IndexByte(body, 0xd2) < 0)) {
 			continue
 		}
 		r := wasm.NewReader(body)
@@ -1345,17 +1438,41 @@ func computeReadOnlyMutableGlobalsLazy(m *wasm.Module, compact *compactLazyCode,
 				if err != nil {
 					return nil
 				}
-				if int(g) < nGlobals && writer[g] == -1 {
-					writer[g] = -2
-					rem--
-					if rem <= 0 {
-						return nil
+				if int(g) < nGlobals && writer[g] != -2 {
+					if startLocal >= 0 && !startCalled && i == startLocal {
+						if writer[g] == -1 {
+							writer[g] = int32(startLocal)
+						}
+					} else {
+						writer[g] = -2
+						rem--
+						if rem <= 0 {
+							return nil
+						}
 					}
+				}
+				continue
+			}
+			if startLocal >= 0 && !startCalled && (op == 0x10 || op == 0x12 || op == 0xd2) {
+				idx, err := r.U32()
+				if err != nil {
+					return nil
+				}
+				if idx == uint32(startLocal) {
+					startCalled = true
 				}
 				continue
 			}
 			if classifier.ClassifyInto(r, op, &imm) != nil {
 				return nil
+			}
+		}
+	}
+	if startCalled && startLocal >= 0 {
+		for g := range writer {
+			if writer[g] == int32(startLocal) {
+				writer[g] = -2
+				rem--
 			}
 		}
 	}
