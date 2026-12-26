@@ -2686,10 +2686,138 @@ func (f *irFunc) foldSelectBranches() bool {
 			f.nodes[nid].dead = true
 			changed = true
 		}
+		stripHigh32 := func(v uint16) uint16 {
+			v = resolveCopy(v)
+			if v == railIRNoVal || int(v) >= len(f.nodes) {
+				return v
+			}
+			vn := &f.nodes[v]
+			if vn.op == irI64Add && vn.arg0 != railIRNoVal && vn.arg1 != railIRNoVal {
+				if f.nodes[vn.arg1].op == irConstI64 && uint32(f.nodes[vn.arg1].imm64) == 0 {
+					return resolveCopy(vn.arg0)
+				}
+				if f.nodes[vn.arg0].op == irConstI64 && uint32(f.nodes[vn.arg0].imm64) == 0 {
+					return resolveCopy(vn.arg1)
+				}
+			} else if vn.op == irI64Sub && vn.arg0 != railIRNoVal && vn.arg1 != railIRNoVal {
+				if f.nodes[vn.arg1].op == irConstI64 && uint32(f.nodes[vn.arg1].imm64) == 0 {
+					return resolveCopy(vn.arg0)
+				}
+			}
+			return v
+		}
+		matchSignBitI64 := func(cID uint16, wantNeg bool) uint16 {
+			if cID == railIRNoVal || int(cID) >= len(f.nodes) {
+				return railIRNoVal
+			}
+			cn := &f.nodes[cID]
+			if cn.dead || cn.arg0 == railIRNoVal || cn.arg1 == railIRNoVal {
+				return railIRNoVal
+			}
+			ca0, ca1 := resolveCopy(cn.arg0), resolveCopy(cn.arg1)
+			if wantNeg {
+				if cn.op == irI64LtS && f.nodes[ca1].op == irConstI64 && f.nodes[ca1].imm64 == 0 {
+					return ca0
+				}
+				if cn.op == irI64GtS && f.nodes[ca0].op == irConstI64 && f.nodes[ca0].imm64 == 0 {
+					return ca1
+				}
+			} else {
+				if cn.op == irI64GeS && f.nodes[ca1].op == irConstI64 && f.nodes[ca1].imm64 == 0 {
+					return ca0
+				}
+				if cn.op == irI64LeS && f.nodes[ca0].op == irConstI64 && f.nodes[ca0].imm64 == 0 {
+					return ca1
+				}
+			}
+			return railIRNoVal
+		}
 		for _, bid := range f.rpo {
-			for _, nid := range f.blocks[bid].nodes {
+			b := &f.blocks[bid]
+			for ni := 0; ni < len(b.nodes); ni++ {
+				nid := b.nodes[ni]
 				nd := &f.nodes[nid]
-				if nd.dead || nd.typ != mtI32 {
+				if nd.dead {
+					continue
+				}
+				if nd.op == irI32WrapI64 && nd.arg0 != railIRNoVal {
+					s := resolveCopy(nd.arg0)
+					if s != railIRNoVal && int(s) < len(f.nodes) && f.nodes[s].op == irSelect &&
+						f.nodes[s].arg0 != railIRNoVal && f.nodes[s].arg1 != railIRNoVal {
+						sa, sb := stripHigh32(f.nodes[s].arg0), stripHigh32(f.nodes[s].arg1)
+						if sa == sb && sa != railIRNoVal {
+							nd.arg0 = sa
+							changed = true
+						}
+					} else if s2 := stripHigh32(s); s2 != s && s2 != railIRNoVal {
+						nd.arg0 = s2
+						changed = true
+					}
+					continue
+				}
+				if nd.op == irStore && (nd.sub&^irMemFlagMask) == irMemI32 && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].typ == mtI64 {
+					s := resolveCopy(nd.arg1)
+					if s != railIRNoVal && int(s) < len(f.nodes) && f.nodes[s].op == irSelect &&
+						f.nodes[s].arg0 != railIRNoVal && f.nodes[s].arg1 != railIRNoVal {
+						sa, sb := stripHigh32(f.nodes[s].arg0), stripHigh32(f.nodes[s].arg1)
+						if sa == sb && sa != railIRNoVal {
+							nd.arg1 = sa
+							changed = true
+						}
+					} else if s2 := stripHigh32(s); s2 != s && s2 != railIRNoVal {
+						nd.arg1 = s2
+						changed = true
+					}
+					continue
+				}
+				if nd.op == irSelect && nd.typ == mtI64 {
+					a0, a1, cond := resolveCopy(nd.arg0), resolveCopy(nd.arg1), resolveCopy(nd.arg2)
+					if a0 == railIRNoVal || a1 == railIRNoVal || cond == railIRNoVal {
+						continue
+					}
+					if a0 == a1 {
+						recordCopy(nid, a0)
+						continue
+					}
+					if f.nodes[a0].op == irConstI64 && f.nodes[a1].op == irConstI64 && len(f.nodes)+2 < railIRMaxNodes {
+						c0, c1 := f.nodes[a0].imm64, f.nodes[a1].imm64
+						if c0 == c1 {
+							nd.op = irConstI64
+							nd.arg0, nd.arg1, nd.arg2 = railIRNoVal, railIRNoVal, railIRNoVal
+							nd.imm64 = c0
+							nd.remat = true
+							changed = true
+							continue
+						}
+						var xSign uint16 = railIRNoVal
+						if c0 == 1 && c1 == 0 {
+							xSign = matchSignBitI64(cond, true)
+						} else if c0 == 0 && c1 == 1 {
+							xSign = matchSignBitI64(cond, false)
+						}
+						if xSign != railIRNoVal {
+							c63 := uint16(len(f.nodes))
+							f.nodes = append(f.nodes, irNode{
+								op: irConstI64, typ: mtI64, imm64: 63, remat: true,
+								arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+								block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+							})
+							b.nodes = append(b.nodes, 0)
+							copy(b.nodes[ni+1:], b.nodes[ni:])
+							b.nodes[ni] = c63
+							ni++
+							nd = &f.nodes[nid]
+							nd.op = irI64ShrU
+							nd.arg0 = xSign
+							nd.arg1 = c63
+							nd.arg2 = railIRNoVal
+							changed = true
+							continue
+						}
+					}
+					continue
+				}
+				if nd.typ != mtI32 {
 					continue
 				}
 				switch nd.op {
