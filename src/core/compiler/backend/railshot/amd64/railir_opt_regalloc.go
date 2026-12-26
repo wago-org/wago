@@ -7987,7 +7987,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			return true
 		}
 		canReuseRegHole := func(r Reg, iv *irInterval) bool {
-			if !denseLiveness || iv.isConst {
+			if !denseLiveness {
+				return false
+			}
+			if iv.isConst && valToCross[iv.val] != railIRNoVal {
 				return false
 			}
 			ivBlk := f.nodes[iv.val].block
@@ -8141,28 +8144,46 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 				return regNone
 			}
-			if pick == regNone {
-				pick = tryPool(callerPool)
-				if pick == regNone {
-					pick = tryPool(calleePool)
-				}
-			}
-			// Hole-aware register reuse: before spilling or evicting, check if any
-			// active register is held only by intervals that have a true liveness
-			// hole over [iv.start, iv.end] (e.g. outer-loop Phis dead inside an inner loop).
-			if pick == regNone && denseLiveness && !iv.isConst {
-				tryHolePool := func(pool []Reg) Reg {
-					for _, r := range pool {
-						if usedMask.has(r) && (!iv.crossCall || !clob.has(r)) && canReuseRegHole(r, iv) {
-							return r
-						}
-					}
+			tryHolePool := func(pool []Reg) Reg {
+				if !denseLiveness {
 					return regNone
 				}
+				for _, r := range pool {
+					if usedMask.has(r) && (!iv.crossCall || !clob.has(r)) && canReuseRegHole(r, iv) {
+						return r
+					}
+				}
+				return regNone
+			}
+			if pick == regNone {
+				pick = tryPool(callerPool)
+			}
+			// Prefer an already-saved free callee-saved register (0 extra prologue cost),
+			// then a dead liveness hole in an already-used caller-saved register (0 extra
+			// prologue cost & 0 extra clobbers), before allocating a brand-new CS register.
+			if pick == regNone {
+				curCS := f.usedCSGP
+				if isFloat {
+					curCS = f.usedCSFP
+				}
+				for _, r := range calleePool {
+					if curCS.has(r) && !usedMask.has(r) && (!iv.crossCall || !clob.has(r)) {
+						pick = r
+						break
+					}
+				}
+			}
+			if pick == regNone {
 				if r := tryHolePool(callerPool); r != regNone {
 					pick = r
 					pickedHole = true
-				} else if r := tryHolePool(calleePool); r != regNone {
+				}
+			}
+			if pick == regNone {
+				pick = tryPool(calleePool)
+			}
+			if pick == regNone {
+				if r := tryHolePool(calleePool); r != regNone {
 					pick = r
 					pickedHole = true
 				}

@@ -6160,6 +6160,85 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	// 5. Emit prologue (or fast-path shrink-wrapped prefix) and RPO basic blocks.
 	ir.sinkColdPostLoopBlocksForLayout()
 	e.computeUsesAndFusions()
+	// Strip callee-saved registers that were only held by nodes eliminated via
+	// post-regalloc fusion (e.g. loads folded into AVX memory operands) or pruned
+	// unreachable blocks, then recompute frame offsets before prologue emission.
+	if ir.usedCSGP != 0 || ir.usedCSFP != 0 {
+		var realCSGP, realCSFP regMask
+		markCS := func(nid uint16) {
+			nd := &ir.nodes[nid]
+			if nd.dead || nd.remat || (int(nid) < len(e.fused) && e.fused[nid]) {
+				return
+			}
+			if nd.physReg != regNone {
+				if nd.typ.isFloat() {
+					if ir.usedCSFP.has(nd.physReg) {
+						realCSFP = realCSFP.add(nd.physReg)
+					}
+				} else if ir.usedCSGP.has(nd.physReg) {
+					realCSGP = realCSGP.add(nd.physReg)
+				}
+			}
+			if int(nid) < len(ir.altHomes) {
+				if ah := ir.altHomes[nid]; ah.kind != irAltNone {
+					if ah.kind == irAltHi32 {
+						if ir.usedCSGP.has(ah.reg) {
+							realCSGP = realCSGP.add(ah.reg)
+						}
+					} else if ir.usedCSFP.has(ah.reg) {
+						realCSFP = realCSFP.add(ah.reg)
+					}
+				}
+			}
+		}
+		for i := 0; i < np && i < len(ir.nodes); i++ {
+			if ir.nodes[i].op == irParam {
+				markCS(uint16(i))
+			}
+		}
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			for _, pnid := range b.phis {
+				markCS(pnid)
+			}
+			for _, nid := range b.nodes {
+				markCS(nid)
+			}
+		}
+		if realCSGP != ir.usedCSGP || realCSFP != ir.usedCSFP {
+			ir.usedCSGP = realCSGP
+			ir.usedCSFP = realCSFP
+			f.calleeSaveGP = realCSGP
+			f.calleeSaveFP = realCSFP
+			f.calleeSaveBytes = 0
+			if totalCS := realCSGP.count() + realCSFP.count(); totalCS > 0 {
+				f.calleeSaveBytes = align16(8 * totalCS)
+			}
+			e.spillBase = int32(f.calleeSaveBytes)
+			e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*(ir.numSpillGP+ir.numSpillFP+ir.numGapSlots)))
+			rawFrame := int(e.callSaveBase) + 8*ir.callSaveSlots
+			if e.wrapperABI {
+				e.wrapperResPtrOff = int32(rawFrame)
+				rawFrame += 8
+			}
+			if hasIndirectCall {
+				e.indirectTargetOff = int32(rawFrame)
+				rawFrame += 8
+			}
+			if maxWrapperCallArgs > 0 {
+				e.wrapperCallBufOff = int32(rawFrame)
+				rawFrame += 8 * maxWrapperCallArgs
+			}
+			if e.simdSaveOff >= 0 {
+				e.simdSaveOff = int32(rawFrame)
+				rawFrame += 64
+			}
+			e.frameSize = 0
+			if rawFrame > 0 || (f.makesCalls && !e.shrinkWrapCalls) || e.wrapperABI {
+				e.frameSize = int32(align16(rawFrame) + 8)
+			}
+		}
+	}
 	for i := range ir.blocks {
 		ir.blocks[i].loopScalarOff = -1
 	}

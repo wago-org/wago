@@ -9339,6 +9339,93 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	// 5. Emit prologue (or fast-path shrink-wrapped prefix) and RPO basic blocks.
 	ir.sinkColdPostLoopBlocksForLayout()
 	e.computeUsesAndFusions()
+	// Strip callee-saved registers that were only held by nodes eliminated via
+	// post-regalloc fusion or pruned unreachable blocks, then recompute frame offsets.
+	if ir.usedCSGP != 0 || ir.usedCSFP != 0 {
+		var realCSGP, realCSFP regMask
+		markCS := func(nid uint16) {
+			nd := &ir.nodes[nid]
+			if nd.dead || nd.remat || (int(nid) < len(e.fused) && e.fused[nid]) {
+				return
+			}
+			if nd.physReg != regNone {
+				if nd.typ.isFloat() || nd.typ == mtV128 {
+					if ir.usedCSFP.has(nd.physReg) {
+						realCSFP = realCSFP.add(nd.physReg)
+					}
+				} else if ir.usedCSGP.has(nd.physReg) {
+					realCSGP = realCSGP.add(nd.physReg)
+				}
+			}
+			if int(nid) < len(ir.altHomes) {
+				if ah := ir.altHomes[nid]; ah.kind != irAltNone {
+					if ah.kind == irAltHi32 {
+						if ir.usedCSGP.has(ah.reg) {
+							realCSGP = realCSGP.add(ah.reg)
+						}
+					} else if ir.usedCSFP.has(ah.reg) {
+						realCSFP = realCSFP.add(ah.reg)
+					}
+				}
+			}
+		}
+		for i := 0; i < np && i < len(ir.nodes); i++ {
+			if ir.nodes[i].op == irParam {
+				markCS(uint16(i))
+			}
+		}
+		for _, bid := range ir.rpo {
+			b := &ir.blocks[bid]
+			for _, pnid := range b.phis {
+				markCS(pnid)
+			}
+			for _, nid := range b.nodes {
+				markCS(nid)
+			}
+		}
+		if realCSGP != ir.usedCSGP || realCSFP != ir.usedCSFP {
+			ir.usedCSGP = realCSGP
+			ir.usedCSFP = realCSFP
+			f.calleeSaveGP = realCSGP
+			f.calleeSaveFP = realCSFP
+			f.calleeSaveBytes = 0
+			if totalCS := realCSGP.count() + realCSFP.count(); totalCS > 0 {
+				f.calleeSaveBytes = align16(8 * totalCS)
+			}
+			e.spillBase = int32(f.calleeSaveBytes)
+			if ir.hasV128 {
+				e.callSaveBase = int32(align16(int(e.spillBase)+8*ir.numSpillGP) + 16*(ir.numSpillFP+ir.numGapSlots))
+			} else {
+				e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*(ir.numSpillGP+ir.numSpillFP+ir.numGapSlots)))
+			}
+			nextOff := int(e.callSaveBase) + 8*ir.callSaveSlots
+			if e.wrapperABI {
+				e.wrapperResPtrOff = int32(nextOff)
+				nextOff += 8
+			}
+			if hasWrapperCall {
+				e.wrapperArgBase = int32(align16(nextOff))
+				e.wrapperResOff = e.wrapperArgBase + int32(maxWrapperArgs)*8
+				nextOff = int(e.wrapperResOff) + 8
+			}
+			if ir.hasGCAlloc {
+				e.coldSaveBase = int32(align16(nextOff))
+				nextOff = int(e.coldSaveBase) + 368
+			}
+			if f.gcFrameRoots != nil && ir.hasGCAlloc {
+				if minLocalBytes := len(f.gcFrameRoots.Locals) * 8; minLocalBytes > nextOff {
+					nextOff = minLocalBytes
+				}
+			}
+			e.frameSize = int32(align16(nextOff))
+			if f.gcFrameRoots != nil && ir.hasGCAlloc {
+				if e.frameSize < 8 {
+					e.frameSize = 16
+				}
+				f.gcFrameRoots.FrameBytes = uint32(e.frameSize)
+			}
+		}
+	}
 	sw := e.planFastPathShrinkWrap(hasRefBarrier)
 	if sw != nil {
 		e.emitFastPathShrinkWrap(sw, emitStandardPrologue)
