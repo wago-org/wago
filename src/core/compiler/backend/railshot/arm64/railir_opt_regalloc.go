@@ -8338,6 +8338,157 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 						reassocChanged = true
 					}
 				}
+				// Bit-exact modular shift distribution in innermost call-free loops:
+				//   ((var + inv) << k) -> ((var << k) + (inv << k)_hoisted)  (and sub, k in {1,2,3}).
+				// Hoists inv<<k out of the loop, enables CSE on var<<k across sibling
+				// arrays, and unlocks scaled-load folding & NEON map/reduce vectorization.
+				type shKey struct {
+					val uint16
+					sh  uint8
+				}
+				var hoistedSh map[shKey]uint16
+				for _, bid := range natBlks {
+					if alwaysTraps[bid] {
+						continue
+					}
+					var localSh map[shKey]uint16
+					var origNodes []uint16
+					var newNodes []uint16
+					b := &f.blocks[bid]
+					for ni := 0; ni < len(b.nodes); ni++ {
+						nid := b.nodes[ni]
+						nd := &f.nodes[nid]
+						if nd.dead || nd.op != irI32Shl || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal || len(f.nodes) >= railIRMaxNodes-4 {
+							if newNodes != nil {
+								newNodes = append(newNodes, nid)
+							}
+							continue
+						}
+						kn := &f.nodes[nd.arg1]
+						if kn.op != irConstI32 {
+							if newNodes != nil {
+								newNodes = append(newNodes, nid)
+							}
+							continue
+						}
+						sh := uint8(uint32(kn.imm64) & 31)
+						if sh < 1 || sh > 3 {
+							if newNodes != nil {
+								newNodes = append(newNodes, nid)
+							}
+							continue
+						}
+						an := &f.nodes[nd.arg0]
+						if an.dead || (an.op != irI32Add && an.op != irI32Sub) || an.arg0 == railIRNoVal || an.arg1 == railIRNoVal {
+							if newNodes != nil {
+								newNodes = append(newNodes, nid)
+							}
+							continue
+						}
+						a0, a1 := an.arg0, an.arg1
+						n0, n1 := &f.nodes[a0], &f.nodes[a1]
+						isConst0 := n0.op == irConstI32
+						isConst1 := n1.op == irConstI32
+						inv0 := isConst0 || (!n0.op.isConst() && n0.block != hdrID && !dominates(hdrID, n0.block) && dominates(n0.block, preID))
+						inv1 := isConst1 || (!n1.op.isConst() && n1.block != hdrID && !dominates(hdrID, n1.block) && dominates(n1.block, preID))
+						var invID, varID uint16
+						invIsConst := false
+						varOnLHS := true
+						if inv1 && !inv0 && !n0.op.isConst() {
+							invID, varID, invIsConst, varOnLHS = a1, a0, isConst1, true
+						} else if inv0 && !inv1 && !n1.op.isConst() {
+							invID, varID, invIsConst, varOnLHS = a0, a1, isConst0, false
+						} else {
+							if newNodes != nil {
+								newNodes = append(newNodes, nid)
+							}
+							continue
+						}
+						var shInv uint16
+						if invIsConst {
+							shiftedC := uint32(f.nodes[invID].imm64) << sh
+							shInv = uint16(len(f.nodes))
+							f.nodes = append(f.nodes, irNode{
+								op: irConstI32, typ: mtI32, imm64: uint64(shiftedC),
+								arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+								block: bid, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+							})
+							if newNodes == nil {
+								origNodes = b.nodes
+								newNodes = make([]uint16, 0, len(origNodes)+4)
+								newNodes = append(newNodes, origNodes[:ni]...)
+							}
+							newNodes = append(newNodes, shInv)
+						} else {
+							hk := shKey{val: invID, sh: sh}
+							var exists bool
+							shInv, exists = hoistedSh[hk]
+							if !exists {
+								if len(hoistedSh) >= 6 || len(f.nodes) >= railIRMaxNodes-4 {
+									if newNodes != nil {
+										newNodes = append(newNodes, nid)
+									}
+									continue
+								}
+								cID := uint16(len(f.nodes))
+								f.nodes = append(f.nodes, irNode{
+									op: irConstI32, typ: mtI32, imm64: uint64(sh),
+									arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+									block: preID, remat: true, physReg: regNone, homeSlot: railIRNoSlot,
+								})
+								f.blocks[preID].nodes = append(f.blocks[preID].nodes, cID)
+								shInv = uint16(len(f.nodes))
+								f.nodes = append(f.nodes, irNode{
+									op: irI32Shl, typ: mtI32,
+									arg0: invID, arg1: cID, arg2: railIRNoVal,
+									block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+								})
+								f.blocks[preID].nodes = append(f.blocks[preID].nodes, shInv)
+								if hoistedSh == nil {
+									hoistedSh = make(map[shKey]uint16, 6)
+								}
+								hoistedSh[hk] = shInv
+							}
+						}
+						lk := shKey{val: varID, sh: sh}
+						shVar, hasLocal := localSh[lk]
+						if !hasLocal {
+							shVar = uint16(len(f.nodes))
+							f.nodes = append(f.nodes, irNode{
+								op: irI32Shl, typ: mtI32,
+								arg0: varID, arg1: f.nodes[nid].arg1, arg2: railIRNoVal,
+								block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+							})
+							if localSh == nil {
+								localSh = make(map[shKey]uint16, 4)
+							}
+							localSh[lk] = shVar
+							if newNodes == nil {
+								origNodes = b.nodes
+								newNodes = make([]uint16, 0, len(origNodes)+4)
+								newNodes = append(newNodes, origNodes[:ni]...)
+							}
+							newNodes = append(newNodes, shVar)
+						}
+						nd = &f.nodes[nid]
+						an = &f.nodes[nd.arg0]
+						nd.op = an.op
+						if an.op == irI32Add || varOnLHS {
+							nd.arg0 = shVar
+							nd.arg1 = shInv
+						} else {
+							nd.arg0 = shInv
+							nd.arg1 = shVar
+						}
+						if newNodes != nil {
+							newNodes = append(newNodes, nid)
+						}
+						reassocChanged = true
+					}
+					if newNodes != nil {
+						b.nodes = newNodes
+					}
+				}
 			}
 		}
 		// Hoist loop-invariant host base addresses (X26 + UXTW(addr)) and static table
