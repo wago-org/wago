@@ -6713,10 +6713,18 @@ func tryCompileRailIR(
 	}
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	if !forceAll {
+		hasLoop := hints.flags.has(hintHasLoop)
 		if hints.flags.has(hintModuleEH|hintHasTailCall) ||
-			(len(body) < 32 && !hints.flags.has(hintHasLoop|hintHasCall)) ||
 			len(body) > 98304 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
+		}
+		if !hasLoop {
+			if !hints.flags.has(hintHasCall) && len(body) < 80 && nLocals <= 10 {
+				return nil, nil, 0, errRailIRFallback
+			}
+			if len(m.Code) >= 32 && !hostAdapter && !hints.flags.has(hintCallsSelf) && hints.inlineCallSiteCount() <= 1 {
+				return nil, nil, 0, errRailIRFallback
+			}
 		}
 	} else if hints.flags.has(hintModuleEH) || len(body) > 98304 || nLocals > railIRMaxLocals {
 		return nil, nil, 0, errRailIRFallback
@@ -6762,7 +6770,7 @@ func tryCompileRailIR(
 		reuseIR = sc.railIR
 	}
 	allowInline := sc == nil || sc.policy.EnabledOption(optInline)
-	inHotCaller := hints != nil && hints.inlineCallSiteCount() > 0 && len(body) <= 8192
+	inHotCaller := hints != nil && len(body) <= 8192 && (len(m.Code) <= 32 && hints.inlineCallSiteCount() > 0 || hints.inlineCallSiteCount() >= 2 && len(body) <= 1024)
 	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, inHotCaller, calleeClobbers, globalInitOnlyWriter, startGlobalConsts, startReachable, startFuncIdx, immTable, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err

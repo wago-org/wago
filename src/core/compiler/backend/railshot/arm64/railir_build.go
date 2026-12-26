@@ -2651,12 +2651,15 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	maxInlineNodes := 3072
 	if b.loopDepth > 0 {
 		maxInlineNodes = 10240
-	} else if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
-		maxInlineNodes = 2048
+	} else if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 || len(b.m.Code) >= 32 {
+		maxInlineNodes = 1024
 	}
 	maxInlineBlocks := railIRMaxBlocks - 16
 	if !b.v6GCMode {
 		maxInlineBlocks = 2560
+		if len(b.m.Code) >= 64 && b.loopDepth == 0 && !b.inHotCaller {
+			maxInlineBlocks = 512
+		}
 	}
 	if b.inlineDepth < 4 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks {
 		c := &b.m.Code[localIdx]
@@ -2673,7 +2676,15 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 			isRec = false
 		}
 		maxInlineBytes := 256
-		if !regABI && b.loopDepth > 0 && b.inlineDepth == 0 {
+		if b.inlineDepth >= 3 {
+			maxInlineBytes = 48
+		} else if b.loopDepth == 0 && !b.inHotCaller && len(b.m.Code) >= 32 {
+			if b.inlineDepth == 0 {
+				maxInlineBytes = 64
+			} else {
+				maxInlineBytes = 0
+			}
+		} else if !regABI && b.loopDepth > 0 && b.inlineDepth == 0 {
 			maxInlineBytes = 2048
 		} else if b.loopDepth >= 2 {
 			maxInlineBytes = 640
@@ -2861,7 +2872,11 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// Partial inlining (guarded fast-path outlining): for a larger callee whose
 	// top-level body is `if (pure_guard(args)) { slow_body } [else { fast }] epilogue`,
 	// inline only the cheap guard and branch to `call callee(args)` on the cold path.
-	if !coldSite && !b.v6GCMode && b.allowInline && b.inlineDepth < 4 && b.inlineNodes < maxInlineNodes &&
+	// Restrict to hot call sites (inside loops, loop-called helpers, or small modules)
+	// so cold depth-0 setup paths in large multi-function modules do not bloat CFG blocks.
+	if !coldSite && !b.v6GCMode && b.allowInline &&
+		(b.loopDepth > 0 || b.inHotCaller || len(b.m.Code) < 32) &&
+		b.inlineDepth < 2 && b.inlineNodes < maxInlineNodes &&
 		len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks &&
 		localIdx != b.funcIdx && len(b.m.Code[localIdx].BodyBytes) > 80 && len(b.m.Code[localIdx].BodyBytes) <= 2048 {
 		isRec := false
