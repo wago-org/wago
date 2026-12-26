@@ -17,28 +17,47 @@ import (
 // loop (1..4 contiguous f64/f32/i32 stores fed by a pure DAG of loads,
 // invariants, constants, and arithmetic) eligible for a 128-bit NEON pre-loop.
 type neonMapPlan struct {
-	elemTyp  machineType // mtF64, mtF32, mtI32
-	elemSz   uint32      // 8, 4, 4
-	lanes     uint32 // 2, 4, 4
-	step      uint32 // step of stepping Phis (elemSz, preUnroll*elemSz, or 1 if scaled)
-	preUnroll uint32 // 1, 2, or 4 (when source Wasm loop was pre-unrolled)
-	scaled    bool   // true if step==1 and addresses use phi<<log2(elemSz)
-	condPhi  int         // index into stepPhis
-	cmpOp    irOp        // normalized continue cond: irI32Ne, irI32LtU, irI32LtS
-	limNode  uint16      // limit node or railIRNoVal (for != 0)
-	stepPhis [4]neonMapStepPhi
-	nStep    int
-	bases    [4]neonMapBase
-	nBases   int
-	stores   [4]neonMapStore
-	nStores  int
-	ops      []neonMapOp // topological order of DAG ops
+	elemTyp   machineType // mtF64, mtF32, mtI32
+	elemSz    uint32      // 8, 4, 4
+	lanes     uint32      // 2, 4, 4
+	step      uint32      // step of stepping Phis (elemSz, preUnroll*elemSz, or 1 if scaled)
+	preUnroll uint32      // 1, 2, or 4 (when source Wasm loop was pre-unrolled)
+	scaled    bool        // true if step==1 and addresses use phi<<log2(elemSz)
+	condPhi   int         // index into stepPhis
+	cmpOp     irOp        // normalized continue cond: irI32Ne, irI32LtU, irI32LtS
+	limNode   uint16      // limit node or railIRNoVal (for != 0)
+	stepPhis  [4]neonMapStepPhi
+	nStep     int
+	accPhis   [2]neonMapAccPhi
+	nAccs     int
+	delayPhis [2]neonMapDelayPhi
+	nDelays   int
+	bases     [4]neonMapBase
+	nBases    int
+	stores    [4]neonMapStore
+	nStores   int
+	ops       []neonMapOp // topological order of DAG ops
 }
 
 type neonMapStepPhi struct {
 	id     uint16
 	nextID uint16
 	reg    Reg
+}
+
+type neonMapAccPhi struct {
+	id      uint16
+	nextID  uint16
+	deltaID uint16
+	deltaOp int
+	reg     Reg
+}
+
+type neonMapDelayPhi struct {
+	id    uint16
+	srcID uint16
+	srcOp int
+	reg   Reg
 }
 
 type neonMapBase struct {
@@ -85,8 +104,16 @@ const (
 	nmOpCmpGeS
 	nmOpCmpGtU
 	nmOpCmpGeU
+	nmOpBoolEq
+	nmOpBoolNe
+	nmOpBoolEqz
+	nmOpBoolGtS
+	nmOpBoolGeS
+	nmOpBoolGtU
+	nmOpBoolGeU
 	nmOpSelect
 	nmOpRamp
+	nmOpDelayShift
 )
 
 type neonMapOp struct {
@@ -124,7 +151,11 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		return plan, false
 	}
 
-	// Collect all live stepping mtI32 Phis (all must share the same positive constant step).
+	// Collect all live stepping mtI32 Phis (all must share the same positive constant step),
+	// plus optional non-stepping mtI32 candidate Phis (1-lane delay or additive sum-reduction).
+	var candPhiIDs [4]uint16
+	var candBackIDs [4]uint16
+	nCands := 0
 	for _, pnid := range b.phis {
 		pnd := &f.nodes[pnid]
 		if pnd.dead || pnd.op != irPhi {
@@ -143,22 +174,31 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		if bv == pnid {
 			continue
 		}
-		if plan.nStep >= len(plan.stepPhis) || pnd.typ != mtI32 || bv == railIRNoVal {
+		if pnd.typ != mtI32 || bv == railIRNoVal || int(bv) >= len(f.nodes) {
 			return plan, false
 		}
 		bn := &f.nodes[bv]
-		if bn.dead || bn.op != irI32Add {
+		if bn.dead || bn.block != hdrID {
 			return plan, false
 		}
 		var st uint32
-		if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 {
-			st = uint32(f.nodes[bn.arg1].imm64)
-		} else if bn.arg1 == pnid && f.nodes[bn.arg0].op == irConstI32 {
-			st = uint32(f.nodes[bn.arg0].imm64)
-		} else {
-			return plan, false
+		if bn.op == irI32Add {
+			if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 {
+				st = uint32(f.nodes[bn.arg1].imm64)
+			} else if bn.arg1 == pnid && f.nodes[bn.arg0].op == irConstI32 {
+				st = uint32(f.nodes[bn.arg0].imm64)
+			}
 		}
-		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 {
+		if st == 0 {
+			if nCands >= len(candPhiIDs) {
+				return plan, false
+			}
+			candPhiIDs[nCands] = pnid
+			candBackIDs[nCands] = bv
+			nCands++
+			continue
+		}
+		if plan.nStep >= len(plan.stepPhis) || (st != 1 && st != 2 && st != 4 && st != 8 && st != 16) {
 			return plan, false
 		}
 		if plan.nStep == 0 {
@@ -171,6 +211,176 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 	}
 	if plan.nStep == 0 {
 		return plan, false
+	}
+
+	// Partition non-stepping header Phis into 1-lane delay Phis (prev_next = cur,
+	// pure feed-forward expression) and additive sum-reduction Phis (acc_next = acc + delta).
+	if nCands > 0 {
+		isCandPhi := func(nid uint16) bool {
+			for ci := 0; ci < nCands; ci++ {
+				if candPhiIDs[ci] == nid {
+					return true
+				}
+			}
+			return false
+		}
+		isStepPhiID := func(nid uint16) bool {
+			for i := 0; i < plan.nStep; i++ {
+				if plan.stepPhis[i].id == nid {
+					return true
+				}
+			}
+			return false
+		}
+		var seenBuf [48]uint16
+		nSeen := 0
+		var reachesCandPhi func(nid uint16, depth int) bool
+		reachesCandPhi = func(nid uint16, depth int) bool {
+			if depth > 24 || nid == railIRNoVal || int(nid) >= len(f.nodes) {
+				return true
+			}
+			if isCandPhi(nid) {
+				return true
+			}
+			for i := 0; i < nSeen; i++ {
+				if seenBuf[i] == nid {
+					return false
+				}
+			}
+			if nSeen >= len(seenBuf) {
+				return true
+			}
+			seenBuf[nSeen] = nid
+			nSeen++
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() || nd.block != hdrID || isStepPhiID(nid) {
+				return false
+			}
+			if nd.op == irPhi {
+				return true
+			}
+			args, nA, extra := f.nodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				if reachesCandPhi(args[i], depth+1) {
+					return true
+				}
+			}
+			for _, av := range extra {
+				if reachesCandPhi(av, depth+1) {
+					return true
+				}
+			}
+			return false
+		}
+		for ci := 0; ci < nCands; ci++ {
+			nSeen = 0
+			if !reachesCandPhi(candBackIDs[ci], 0) {
+				if plan.nDelays >= len(plan.delayPhis) {
+					return plan, false
+				}
+				plan.delayPhis[plan.nDelays] = neonMapDelayPhi{
+					id:    candPhiIDs[ci],
+					srcID: candBackIDs[ci],
+					srcOp: -1,
+					reg:   f.nodes[candPhiIDs[ci]].physReg,
+				}
+				plan.nDelays++
+			} else {
+				if plan.nAccs >= len(plan.accPhis) {
+					return plan, false
+				}
+				plan.accPhis[plan.nAccs] = neonMapAccPhi{
+					id:      candPhiIDs[ci],
+					nextID:  candBackIDs[ci],
+					deltaID: candBackIDs[ci],
+					deltaOp: -1,
+					reg:     f.nodes[candPhiIDs[ci]].physReg,
+				}
+				plan.nAccs++
+			}
+		}
+		// Validate each accumulator Phi is an exact additive recurrence `acc + delta` (mod 2^32).
+		for ai := 0; ai < plan.nAccs; ai++ {
+			accID := plan.accPhis[ai].id
+			var checkAccLinear func(nid uint16, depth int) (usesAcc bool, ok bool)
+			checkAccLinear = func(nid uint16, depth int) (bool, bool) {
+				if depth > 24 || nid == railIRNoVal || int(nid) >= len(f.nodes) {
+					return false, false
+				}
+				if nid == accID {
+					return true, true
+				}
+				for aj := 0; aj < plan.nAccs; aj++ {
+					if aj != ai && nid == plan.accPhis[aj].id {
+						return false, false
+					}
+				}
+				nd := &f.nodes[nid]
+				if nd.dead {
+					return false, false
+				}
+				if nd.op.isConst() || nd.block != hdrID || isStepPhiID(nid) {
+					return false, true
+				}
+				for di := 0; di < plan.nDelays; di++ {
+					if nid == plan.delayPhis[di].id {
+						return false, true
+					}
+				}
+				if nd.op == irCopy && nd.arg0 != railIRNoVal {
+					return checkAccLinear(nd.arg0, depth+1)
+				}
+				if nd.op == irLoad {
+					return false, true
+				}
+				switch nd.op {
+				case irI32Add:
+					u0, ok0 := checkAccLinear(nd.arg0, depth+1)
+					u1, ok1 := checkAccLinear(nd.arg1, depth+1)
+					return u0 || u1, ok0 && ok1 && !(u0 && u1)
+				case irI32Sub:
+					u0, ok0 := checkAccLinear(nd.arg0, depth+1)
+					u1, ok1 := checkAccLinear(nd.arg1, depth+1)
+					return u0, ok0 && ok1 && !u1
+				case irSelect:
+					u0, ok0 := checkAccLinear(nd.arg0, depth+1)
+					u1, ok1 := checkAccLinear(nd.arg1, depth+1)
+					u2, ok2 := checkAccLinear(nd.arg2, depth+1)
+					return u0, ok0 && ok1 && ok2 && !u2 && u0 == u1
+				case irPhi:
+					return false, false
+				default:
+					args, nA, extra := f.nodeArgs(nd)
+					for i := 0; i < nA; i++ {
+						u, ok := checkAccLinear(args[i], depth+1)
+						if !ok || u {
+							return false, false
+						}
+					}
+					for _, av := range extra {
+						u, ok := checkAccLinear(av, depth+1)
+						if !ok || u {
+							return false, false
+						}
+					}
+					return false, true
+				}
+			}
+			if u, ok := checkAccLinear(plan.accPhis[ai].deltaID, 0); !ok || !u {
+				return plan, false
+			}
+			if an := &f.nodes[plan.accPhis[ai].deltaID]; an.op == irI32Add {
+				if an.arg0 == accID && an.arg1 != railIRNoVal && an.arg1 != accID {
+					if u1, ok1 := checkAccLinear(an.arg1, 0); ok1 && !u1 {
+						plan.accPhis[ai].deltaID = an.arg1
+					}
+				} else if an.arg1 == accID && an.arg0 != railIRNoVal && an.arg0 != accID {
+					if u0, ok0 := checkAccLinear(an.arg0, 0); ok0 && !u0 {
+						plan.accPhis[ai].deltaID = an.arg0
+					}
+				}
+			}
+		}
 	}
 
 	// Match exit condition on one of the stepping Phis:
@@ -253,62 +463,10 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		return plan, false
 	}
 
-	// Ensure no non-stepping value defined in hdrID escapes to outside the loop.
-	isStepOrNext := func(v uint16) bool {
-		for i := 0; i < plan.nStep; i++ {
-			if v == plan.stepPhis[i].id || v == plan.stepPhis[i].nextID {
-				return true
-			}
-		}
-		return false
-	}
-	for _, bid := range f.rpo {
-		if bid == hdrID {
-			continue
-		}
-		ob := &f.blocks[bid]
-		checkUse := func(v uint16) bool {
-			if v == railIRNoVal || int(v) >= len(f.nodes) {
-				return true
-			}
-			vn := &f.nodes[v]
-			if vn.dead || vn.op.isConst() || vn.block != hdrID {
-				return true
-			}
-			return isStepOrNext(v)
-		}
-		if !checkUse(ob.termCond) {
-			return plan, false
-		}
-		for _, pnid := range ob.phis {
-			if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
-				continue
-			}
-			pd := &f.phis[f.nodes[pnid].arg0]
-			for k := uint16(0); k < pd.inCount; k++ {
-				if !checkUse(f.phiInputs[pd.inStart+uint32(k)].val) {
-					return plan, false
-				}
-			}
-		}
-		for _, nid := range ob.nodes {
-			nd := &f.nodes[nid]
-			if nd.dead || nd.op.isConst() {
-				continue
-			}
-			args, nA, extra := f.nodeArgs(nd)
-			for i := 0; i < nA; i++ {
-				if !checkUse(args[i]) {
-					return plan, false
-				}
-			}
-			for _, av := range extra {
-				if !checkUse(av) {
-					return plan, false
-				}
-			}
-		}
-	}
+	// Note: tryEmitNeonMapPreLoop always leaves >= 1 full scalar iteration
+	// remaining before falling into hdrID, so any non-Phi value defined in hdrID
+	// (and any updated step/acc/delay Phi) is recomputed fresh by the final
+	// scalar iteration before loop exit.
 
 	// Collect stores and verify no calls/traps/other side effects in loop.
 	var storeNodes [4]uint16
@@ -362,6 +520,14 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		}
 	}
 	if nStores == 0 {
+		if plan.nAccs == 0 {
+			return plan, false
+		}
+		plan.elemTyp = mtI32
+		plan.elemSz = 4
+		plan.lanes = 4
+	}
+	if (plan.nAccs > 0 || plan.nDelays > 0) && (plan.elemTyp != mtI32 || plan.elemSz != 4) {
 		return plan, false
 	}
 	plan.preUnroll = 1
@@ -369,7 +535,7 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		plan.scaled = false
 	} else if plan.step == 1 {
 		plan.scaled = true
-	} else if (nStores == 2 || nStores == 4) && plan.step == uint32(nStores)*plan.elemSz && plan.lanes%uint32(nStores) == 0 {
+	} else if (nStores == 2 || nStores == 4) && plan.nAccs == 0 && plan.nDelays == 0 && plan.step == uint32(nStores)*plan.elemSz && plan.lanes%uint32(nStores) == 0 {
 		plan.scaled = false
 		plan.preUnroll = uint32(nStores)
 	} else {
@@ -525,13 +691,39 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 	}
 
 	nodeToOp := make(map[uint16]int, 32)
+	activeAccZero := uint16(railIRNoVal)
 	var buildDAG func(v uint16, depth int) (int, bool)
 	buildDAG = func(v uint16, depth int) (int, bool) {
 		if depth > 24 || v == railIRNoVal || int(v) >= len(f.nodes) {
 			return -1, false
 		}
+		if activeAccZero != railIRNoVal && v == activeAccZero {
+			for i, op := range plan.ops {
+				if op.kind == nmOpConst && op.imm64 == 0 {
+					return i, true
+				}
+			}
+			if len(plan.ops) >= 64 {
+				return -1, false
+			}
+			idx := len(plan.ops)
+			plan.ops = append(plan.ops, neonMapOp{kind: nmOpConst, nodeID: railIRNoVal, imm64: 0, arg0: -1, arg1: -1, arg2: -1})
+			return idx, true
+		}
 		if idx, exists := nodeToOp[v]; exists {
 			return idx, true
+		}
+		for di := 0; di < plan.nDelays; di++ {
+			if v == plan.delayPhis[di].id {
+				sr, okS := buildDAG(plan.delayPhis[di].srcID, depth+1)
+				if !okS || len(plan.ops) >= 64 {
+					return -1, false
+				}
+				idx := len(plan.ops)
+				plan.ops = append(plan.ops, neonMapOp{kind: nmOpDelayShift, nodeID: v, imm64: uint64(di), arg0: sr, arg1: -1, arg2: -1})
+				nodeToOp[v] = idx
+				return idx, true
+			}
 		}
 		nd := &f.nodes[v]
 		if nd.dead || nd.typ != plan.elemTyp {
@@ -539,6 +731,14 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		}
 		if nd.op == irCopy {
 			return buildDAG(nd.arg0, depth+1)
+		}
+		if activeAccZero != railIRNoVal && nd.op == irI32Add {
+			if nd.arg0 == activeAccZero {
+				return buildDAG(nd.arg1, depth+1)
+			}
+			if nd.arg1 == activeAccZero {
+				return buildDAG(nd.arg0, depth+1)
+			}
 		}
 		if nd.op.isConst() {
 			for i, op := range plan.ops {
@@ -668,6 +868,44 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 					return -1, false
 				}
 				kind, imm = nmOpUmulh, uint64(nd.sub)
+			case irI32Eq:
+				kind = nmOpBoolEq
+			case irI32Ne:
+				kind = nmOpBoolNe
+			case irI32Eqz:
+				kind, isUnary = nmOpBoolEqz, true
+			case irI32GtS:
+				kind = nmOpBoolGtS
+			case irI32GeS:
+				kind = nmOpBoolGeS
+			case irI32GtU:
+				kind = nmOpBoolGtU
+			case irI32GeU:
+				kind = nmOpBoolGeU
+			case irI32LtS, irI32LeS, irI32LtU, irI32LeU:
+				a0, ok0 := buildDAG(nd.arg1, depth+1)
+				if !ok0 {
+					return -1, false
+				}
+				a1, ok1 := buildDAG(nd.arg0, depth+1)
+				if !ok1 || len(plan.ops) >= 64 {
+					return -1, false
+				}
+				var bk neonMapOpKind
+				switch nd.op {
+				case irI32LtS:
+					bk = nmOpBoolGtS
+				case irI32LeS:
+					bk = nmOpBoolGeS
+				case irI32LtU:
+					bk = nmOpBoolGtU
+				case irI32LeU:
+					bk = nmOpBoolGeU
+				}
+				idx := len(plan.ops)
+				plan.ops = append(plan.ops, neonMapOp{kind: bk, nodeID: v, arg0: a0, arg1: a1, arg2: -1})
+				nodeToOp[v] = idx
+				return idx, true
 			case irSelect:
 				if nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal || nd.arg2 == railIRNoVal {
 					return -1, false
@@ -808,7 +1046,7 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 				return -1, false
 			}
 		}
-		if len(plan.ops) >= 48 {
+		if len(plan.ops) >= 64 {
 			return -1, false
 		}
 		idx := len(plan.ops)
@@ -830,6 +1068,22 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		plan.stores[i] = neonMapStore{nodeID: storeNodes[i], baseIdx: bi, off: off, valOp: valOp}
 	}
 	plan.nStores = nStores
+	for ai := 0; ai < plan.nAccs; ai++ {
+		activeAccZero = plan.accPhis[ai].id
+		dOp, okD := buildDAG(plan.accPhis[ai].deltaID, 0)
+		activeAccZero = railIRNoVal
+		if !okD {
+			return plan, false
+		}
+		plan.accPhis[ai].deltaOp = dOp
+	}
+	for di := 0; di < plan.nDelays; di++ {
+		sOp, okS := buildDAG(plan.delayPhis[di].srcID, 0)
+		if !okS {
+			return plan, false
+		}
+		plan.delayPhis[di].srcOp = sOp
+	}
 
 	// Merge any base[j] whose invNode is outer-block (base[i].invNode +/- const)
 	// with the same stepIdx. Since base[i].invNode is directly used in hdrID, its
@@ -1198,6 +1452,20 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		}
 		plan.stepPhis[i].reg = r
 	}
+	for ai := 0; ai < plan.nAccs; ai++ {
+		r := e.ir.nodes[plan.accPhis[ai].id].physReg
+		if isBadGP(r) {
+			return -1
+		}
+		plan.accPhis[ai].reg = r
+	}
+	for di := 0; di < plan.nDelays; di++ {
+		r := e.ir.nodes[plan.delayPhis[di].id].physReg
+		if isBadGP(r) {
+			return -1
+		}
+		plan.delayPhis[di].reg = r
+	}
 	var limReg Reg = regNone
 	var limConst uint32
 	limIsConst := false
@@ -1323,6 +1591,22 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 			return -1
 		}
 	}
+	var accRegs [2]Reg
+	for ai := 0; ai < plan.nAccs; ai++ {
+		r, okA := allocFP()
+		if !okA {
+			return -1
+		}
+		accRegs[ai] = r
+	}
+	var delayRegs [2]Reg
+	for di := 0; di < plan.nDelays; di++ {
+		r, okD := allocFP()
+		if !okD {
+			return -1
+		}
+		delayRegs[di] = r
+	}
 
 	lastUse := make([]int, nOps)
 	for i := range lastUse {
@@ -1341,6 +1625,12 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	}
 	for si := 0; si < plan.nStores; si++ {
 		lastUse[plan.stores[si].valOp] = nOps + si
+	}
+	for ai := 0; ai < plan.nAccs; ai++ {
+		lastUse[plan.accPhis[ai].deltaOp] = nOps + plan.nStores + ai
+	}
+	for di := 0; di < plan.nDelays; di++ {
+		lastUse[plan.delayPhis[di].srcOp] = nOps + plan.nStores + plan.nAccs + di
 	}
 
 	vTmp := regNone
@@ -1509,8 +1799,8 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		}
 	}
 
-	a.CmpImm32(X17, chunkStep)
-	addBail(a.Bcond(a64.CondLS))
+	a.CmpImm32(X17, chunkStep+plan.step)
+	addBail(a.Bcond(a64.CondCC))
 	a.SubImm32(X17, X17, plan.step)
 	totalShift := uint8(0)
 	for s := chunkStep; s > 1; s >>= 1 {
@@ -1649,6 +1939,12 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		a.MovImm32(X16, int32(s*plan.lanes))
 		a.NeonDupGprS(rampStepReg, X16)
 	}
+	for ai := 0; ai < plan.nAccs; ai++ {
+		a.NeonDupGprS(accRegs[ai], a64.ZR)
+	}
+	for di := 0; di < plan.nDelays; di++ {
+		a.NeonDupGprS(delayRegs[di], plan.delayPhis[di].reg)
+	}
 
 	// 6. Emit the 128-bit NEON vector loop (1x or 2x unrolled).
 	vecAddr := func(baseR Reg, disp int32, align int32) (Reg, int32) {
@@ -1688,7 +1984,8 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 					a.NeonUxtlSfromH(dst, dst)
 				}
 			default:
-				a.LdrQ(dst, baseRegs[op.baseIdx], disp)
+				br, d := vecAddr(baseRegs[op.baseIdx], disp, 16)
+				a.LdrQ(dst, br, d)
 			}
 		case nmOpAdd:
 			if plan.elemTyp == mtI32 {
@@ -1769,12 +2066,40 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 			a.NeonCmhiS(dst, r0, r1)
 		case nmOpCmpGeU:
 			a.NeonCmhsS(dst, r0, r1)
+		case nmOpBoolEq:
+			a.NeonCmeqS(dst, r0, r1)
+			a.NeonUshrS(dst, dst, 31)
+		case nmOpBoolNe:
+			a.NeonCmeqS(dst, r0, r1)
+			a.NeonNot16b(dst, dst)
+			a.NeonUshrS(dst, dst, 31)
+		case nmOpBoolEqz:
+			a.NeonCmeqZero(dst, r0, 4)
+			a.NeonUshrS(dst, dst, 31)
+		case nmOpBoolGtS:
+			a.NeonCmgtS(dst, r0, r1)
+			a.NeonUshrS(dst, dst, 31)
+		case nmOpBoolGeS:
+			a.NeonCmgeS(dst, r0, r1)
+			a.NeonUshrS(dst, dst, 31)
+		case nmOpBoolGtU:
+			a.NeonCmhiS(dst, r0, r1)
+			a.NeonUshrS(dst, dst, 31)
+		case nmOpBoolGeU:
+			a.NeonCmhsS(dst, r0, r1)
+			a.NeonUshrS(dst, dst, 31)
 		case nmOpSelect:
 			a.NeonOrr16b(dst, r2, r2)
 			a.NeonBsl16b(dst, r0, r1)
 		case nmOpRamp:
 			if dispAdd != 0 {
 				a.NeonAddS(dst, rampRegs[op.imm64], rampStepReg)
+			}
+		case nmOpDelayShift:
+			if dispAdd == 0 {
+				a.NeonExt16b(dst, delayRegs[op.imm64], r0, 12)
+			} else {
+				a.NeonExt16b(dst, regs0[op.arg0], r0, 12)
 			}
 		}
 	}
@@ -1791,7 +2116,8 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 			br, d := vecAddr(baseR, disp, 8)
 			a.StrD(br, d, vTmp)
 		default:
-			a.StrQ(baseR, disp, src)
+			br, d := vecAddr(baseR, disp, 16)
+			a.StrQ(br, d, src)
 		}
 	}
 
@@ -1851,6 +2177,20 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		}
 	}
 
+	for ai := 0; ai < plan.nAccs; ai++ {
+		a.NeonAddS(accRegs[ai], accRegs[ai], regs0[plan.accPhis[ai].deltaOp])
+		if unroll == 2 {
+			a.NeonAddS(accRegs[ai], accRegs[ai], regs1[plan.accPhis[ai].deltaOp])
+		}
+	}
+	for di := 0; di < plan.nDelays; di++ {
+		if unroll == 2 {
+			a.NeonMov16b(delayRegs[di], regs1[plan.delayPhis[di].srcOp])
+		} else {
+			a.NeonMov16b(delayRegs[di], regs0[plan.delayPhis[di].srcOp])
+		}
+	}
+
 	for bi := 0; bi < plan.nBases; bi++ {
 		a.AddImm64(baseRegs[bi], baseRegs[bi], chunkBytes)
 	}
@@ -1866,6 +2206,15 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	a.SubImm64(X17, X17, 1)
 	cbnzAt := a.Cbnz64(X17)
 	a.PatchBranch19(cbnzAt, vecLoopOff)
+
+	for ai := 0; ai < plan.nAccs; ai++ {
+		a.NeonAddvS(accRegs[ai], accRegs[ai])
+		a.NeonUmovS(X16, accRegs[ai], 0)
+		a.Add32(plan.accPhis[ai].reg, plan.accPhis[ai].reg, X16)
+	}
+	for di := 0; di < plan.nDelays; di++ {
+		a.NeonUmovS(plan.delayPhis[di].reg, delayRegs[di], 3)
+	}
 
 	scalarOff := a.Len()
 	for i := 0; i < nBail; i++ {
