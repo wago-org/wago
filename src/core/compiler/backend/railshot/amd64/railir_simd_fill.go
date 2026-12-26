@@ -455,7 +455,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		stSub := st.sub &^ irMemFlagMask
 		stScale := (st.sub & irMemScaleMask) >> irMemScaleShift
 		isConstBase := (stFlags &^ irMemScaleMask) == irMemConstBaseFlag
-		if (stFlags != 0 && !isConstBase) || st.arg1 == railIRNoVal {
+		if ((stFlags &^ irMemScaleMask) != 0 && !isConstBase) || st.arg1 == railIRNoVal {
 			return plan, false
 		}
 		elemSz := int64(irMemSizeBytes(stSub))
@@ -489,6 +489,18 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 				baseConst = 0
 			} else {
 				baseConst = st.imm32
+			}
+		} else if stScale != 0 {
+			wantScale := int64(1) << stScale
+			if addrStep*wantScale != elemSz {
+				return plan, false
+			}
+			if st.arg0 == targetID {
+				baseConst = st.imm32
+			} else if isCountDn && ptrPhiID == railIRNoVal && st.arg0 == idxPhiID {
+				baseConst = st.imm32 + uint32(elemSz)
+			} else {
+				return plan, false
 			}
 		} else {
 			var okAddr bool
@@ -539,6 +551,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	if elemSz != 1 && elemSz != 2 && elemSz != 4 && elemSz != 8 {
 		return plan, false
 	}
+	st0Scale := (st0.sub & irMemScaleMask) >> irMemScaleShift
 	iterBytes := int64(nStores) * elemSz
 	addrTarget := idxPhiID
 	if ptrPhiID != railIRNoVal {
@@ -546,6 +559,10 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			return plan, false
 		}
 		addrTarget = ptrPhiID
+	} else if st0Scale != 0 {
+		if absStep*(int64(1)<<st0Scale) != iterBytes {
+			return plan, false
+		}
 	} else if iterBytes != absStep {
 		return plan, false
 	}
@@ -571,9 +588,14 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		var bn uint16 = railIRNoVal
 		var bc uint32
 		var okA bool
-		if stFlags == 0 {
+		if stFlags == 0 && st0Scale == 0 {
 			bn, bc, okA = f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, st.imm32)
-		} else if stFlags == irMemConstBaseFlag && st.arg2 != railIRNoVal && int(st.arg2) < len(f.nodes) && f.nodes[st.arg2].op == irHostConstBase {
+		} else if (stFlags&^irMemScaleMask) == 0 && st0Scale != 0 {
+			stScale := (st.sub & irMemScaleMask) >> irMemScaleShift
+			if stScale == st0Scale && st.arg0 == addrTarget {
+				bc, okA = st.imm32, true
+			}
+		} else if stFlags == irMemConstBaseFlag && st0Scale == 0 && st.arg2 != railIRNoVal && int(st.arg2) < len(f.nodes) && f.nodes[st.arg2].op == irHostConstBase {
 			hbOff := f.nodes[st.arg2].imm32
 			bn, bc, okA = f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, hbOff)
 		}

@@ -348,7 +348,8 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 	stFlags := st.sub & irMemFlagMask
 	stSub := st.sub &^ irMemFlagMask
 	isConstBase := stFlags == irMemConstBaseFlag || stFlags == (irMemConstBaseFlag|irMemScaledIdxFlag)
-	if (stFlags != 0 && !isConstBase) || st.arg1 == railIRNoVal {
+	isPlainScaled := stFlags == irMemScaledIdxFlag
+	if (stFlags != 0 && !isConstBase && !isPlainScaled) || st.arg1 == railIRNoVal {
 		return plan, false
 	}
 	elemSz := int64(irMemSizeBytes(stSub))
@@ -475,6 +476,17 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 				baseConst = 0
 			} else {
 				baseConst = st.imm32
+			}
+		} else if isPlainScaled {
+			if absStep != 1 {
+				return plan, false
+			}
+			if st.arg0 == targetID {
+				baseConst = st.imm32
+			} else if isCountDn && ptrPhiID == railIRNoVal && st.arg0 == idxPhiID {
+				baseConst = st.imm32 + uint32(elemSz)
+			} else {
+				return plan, false
 			}
 		} else {
 			var okAddr bool

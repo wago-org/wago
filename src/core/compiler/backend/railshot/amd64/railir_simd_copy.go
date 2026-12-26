@@ -291,14 +291,14 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		ldSub := ld.sub &^ irMemFlagMask
 		ldScale := (ld.sub & irMemScaleMask) >> irMemScaleShift
 		ldConstBase := (ldFlags &^ irMemScaleMask) == irMemConstBaseFlag
-		if ldFlags != 0 && !ldConstBase {
+		if (ldFlags&^irMemScaleMask) != 0 && !ldConstBase {
 			return plan, false
 		}
 		stFlags := st.sub & irMemFlagMask
 		stSub := st.sub &^ irMemFlagMask
 		stScale := (st.sub & irMemScaleMask) >> irMemScaleShift
 		stConstBase := (stFlags &^ irMemScaleMask) == irMemConstBaseFlag
-		if stFlags != 0 && !stConstBase {
+		if (stFlags&^irMemScaleMask) != 0 && !stConstBase {
 			return plan, false
 		}
 		sz := int64(irMemSizeBytes(stSub))
@@ -422,6 +422,12 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 				return railIRNoVal, railIRNoVal, hb.imm32, true
 			}
 			return railIRNoVal, nd.arg2, bc, true
+		}
+		if scale != 0 {
+			if nd.arg0 == targetID && step*(int64(1)<<scale) == elemSz {
+				return railIRNoVal, railIRNoVal, nd.imm32, true
+			}
+			return railIRNoVal, railIRNoVal, 0, false
 		}
 		bn, bc, okA := f.matchSIMDConstFillAddr(nd.arg0, targetID, hdrID, bodyID, elemSz, step, nd.imm32)
 		return bn, railIRNoVal, bc, okA

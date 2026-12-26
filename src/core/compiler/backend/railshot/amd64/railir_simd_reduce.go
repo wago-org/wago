@@ -370,7 +370,7 @@ func (f *irFunc) matchSIMDReduceLoop(hdrID uint16) (simdReducePlan, bool) {
 		fl := ld.sub & irMemFlagMask
 		sc := (ld.sub & irMemScaleMask) >> irMemScaleShift
 		isCB := (fl &^ irMemScaleMask) == irMemConstBaseFlag
-		if fl != 0 && !isCB {
+		if (fl&^irMemScaleMask) != 0 && !isCB {
 			return railIRNoVal, railIRNoVal, 0, false
 		}
 		if isCB {
@@ -389,6 +389,12 @@ func (f *irFunc) matchSIMDReduceLoop(hdrID uint16) (simdReducePlan, bool) {
 				bc = 0
 			}
 			return railIRNoVal, ld.arg2, bc, true
+		}
+		if sc != 0 {
+			if ld.arg0 == targetPhi && idxPhi.step*(int64(1)<<sc) == elemSz {
+				return railIRNoVal, railIRNoVal, ld.imm32, true
+			}
+			return railIRNoVal, railIRNoVal, 0, false
 		}
 		bn, bc, okA := f.matchSIMDConstFillAddr(ld.arg0, targetPhi, hdrID, bodyID, elemSz, idxPhi.step, ld.imm32)
 		return bn, railIRNoVal, bc, okA
