@@ -617,9 +617,6 @@ func (e *irEmitter) canSkipScalarTail(hdrID, condBlk uint16, loopBlks []uint16, 
 	if exitBlk == railIRNoBlock || exitBlk == hdrID {
 		return railIRNoBlock, false
 	}
-	if e.hasEdgeMoves(condBlk, exitBlk) {
-		return railIRNoBlock, false
-	}
 	inLoop := func(bid uint16) bool {
 		for _, lb := range loopBlks {
 			if lb == bid {
@@ -701,6 +698,25 @@ func (e *irEmitter) canSkipScalarTail(hdrID, condBlk uint16, loopBlks []uint16, 
 		}
 	}
 	return exitBlk, true
+}
+
+// emitSkipScalarTailExit branches to exitBlk when ZF==1 (all iterations were
+// completed by the SIMD pre-loop), emitting any condBlk->exitBlk Phi edge moves
+// inline along the exit path so back-to-back loops skip scalar tails too.
+func (e *irEmitter) emitSkipScalarTailExit(condBlk, exitBlk uint16) {
+	a := e.f.a
+	if !e.hasEdgeMoves(condBlk, exitBlk) {
+		jExit := a.JccPlaceholder(condE)
+		e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
+		return
+	}
+	jNotDone := a.JccPlaceholder(condNE)
+	e.raxVal, e.rdxVal, e.zfVal = railIRNoVal, railIRNoVal, railIRNoVal
+	e.emitEdgeMoves(condBlk, exitBlk)
+	e.raxVal, e.rdxVal, e.zfVal = railIRNoVal, railIRNoVal, railIRNoVal
+	jExit := a.JmpPlaceholder()
+	e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
+	a.PatchRel32(jNotDone, a.Len())
 }
 
 // tryEmitSIMDCopyPreLoop emits a 32B/iter AVX2 (or 16B/iter SSE2) forward copy
@@ -1050,8 +1066,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		} else {
 			a.Cmp32(condReg, limReg)
 		}
-		jExit := a.JccPlaceholder(condE)
-		e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
+		e.emitSkipScalarTailExit(hdrID, exitBlk)
 		jScalar := a.JmpPlaceholder()
 		bailTarget := a.Len()
 		for i := 0; i < nBail; i++ {

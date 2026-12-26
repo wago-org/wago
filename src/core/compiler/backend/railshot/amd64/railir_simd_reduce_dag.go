@@ -2969,9 +2969,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			a.YPsrlqImm(scratch1YMM, r0, 32)
 			a.YPmuludq(scratch1YMM, scratch1YMM, r1)
 			a.YPsrlqImm(scratchYMM, scratchYMM, 32)
-			a.YPsrlqImm(scratch1YMM, scratch1YMM, 32)
-			a.YPsllqImm(scratch1YMM, scratch1YMM, 32)
-			a.YPor(dst, scratchYMM, scratch1YMM)
+			a.YPblendd(dst, scratchYMM, scratch1YMM, 0xAA)
 			if nd.shImm > 0 {
 				a.YPsrldImm(dst, dst, nd.shImm)
 			}
@@ -2995,9 +2993,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			a.YPsrlqImm(scratch1YMM, r0, 32)
 			a.YPmuldq(scratch1YMM, scratch1YMM, rM)
 			a.YPsrlqImm(scratchYMM, scratchYMM, 32)
-			a.YPsrlqImm(scratch1YMM, scratch1YMM, 32)
-			a.YPsllqImm(scratch1YMM, scratch1YMM, 32)
-			a.YPor(scratchYMM, scratchYMM, scratch1YMM)
+			a.YPblendd(scratchYMM, scratchYMM, scratch1YMM, 0xAA)
 			if nd.imm32 != 0 {
 				a.YPaddd(scratchYMM, scratchYMM, r0)
 			}
@@ -3018,9 +3014,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			a.YPsrlqImm(scratch1YMM, r0, 32)
 			a.YPmuludq(scratch1YMM, scratch1YMM, rM)
 			a.YPsrlqImm(scratchYMM, scratchYMM, 32)
-			a.YPsrlqImm(scratch1YMM, scratch1YMM, 32)
-			a.YPsllqImm(scratch1YMM, scratch1YMM, 32)
-			a.YPor(scratchYMM, scratchYMM, scratch1YMM)
+			a.YPblendd(scratchYMM, scratchYMM, scratch1YMM, 0xAA)
 			if nd.imm32 != 0 {
 				a.YPsubd(scratch1YMM, r0, scratchYMM)
 				a.YPsrldImm(scratch1YMM, scratch1YMM, 1)
@@ -3359,8 +3353,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		} else {
 			a.Cmp32(idxReg, limReg)
 		}
-		jExit := a.JccPlaceholder(condE)
-		e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
+		e.emitSkipScalarTailExit(plan.condBlk, exitBlk)
 		jScalar := a.JmpPlaceholder()
 		bailOff := a.Len()
 		for i := 0; i < nBail; i++ {

@@ -1099,8 +1099,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		} else {
 			a.Cmp32(idxReg, limReg)
 		}
-		jExit := a.JccPlaceholder(condE)
-		e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
+		e.emitSkipScalarTailExit(hdrID, exitBlk)
 	}
 
 	scalarOff := a.Len()

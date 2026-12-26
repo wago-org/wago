@@ -592,6 +592,9 @@ func (a *Asm) YPmovzxbd(dst, src Reg) {
 func (a *Asm) YPblendvb(dst, srcFalse, srcTrue, mask Reg) {
 	a.vex3RRIMapL(vexMap0F3A, 0b01, 0x4C, dst, srcFalse, srcTrue, byte(mask&15)<<4, 1)
 }
+func (a *Asm) YPblendd(dst, src1, src2 Reg, imm byte) {
+	a.vex3RRIMapL(vexMap0F3A, 0b01, 0x02, dst, src1, src2, imm, 1)
+}
 func (a *Asm) VPshufd(dst, src Reg, imm byte) {
 	a.vex3RRReservedL(vexMap0F, 1, 0x70, dst, src, 0)
 	a.emit(imm)

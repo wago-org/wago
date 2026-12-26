@@ -5038,14 +5038,14 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			a.YPsradImm(vd, getArg(n.arg0, cTmp0), n.shiftImm)
 		case mapUmulh:
 			r0, r1 := getArg(n.arg0, cTmp0), getArg(n.arg1, cTmp1)
-			sh := byte(32) + n.shiftImm
 			a.YPmuludq(scratch0, r0, r1)
-			a.YPsrlqImm(scratch0, scratch0, sh)
+			a.YPsrlqImm(scratch0, scratch0, 32)
 			a.YPsrlqImm(scratch1, r0, 32)
 			a.YPmuludq(scratch1, scratch1, r1)
-			a.YPsrlqImm(scratch1, scratch1, sh)
-			a.YPsllqImm(scratch1, scratch1, 32)
-			a.YPor(vd, scratch0, scratch1)
+			a.YPblendd(vd, scratch0, scratch1, 0xAA)
+			if n.shiftImm > 0 {
+				a.YPsrldImm(vd, vd, n.shiftImm)
+			}
 		case mapDivSPow2:
 			r0 := getArg(n.arg0, cTmp0)
 			sh := n.shiftImm
@@ -5070,9 +5070,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			a.YPsrlqImm(scratch0, scratch0, 32)
 			a.YPsrlqImm(scratch1, r0, 32)
 			a.YPmuldq(scratch1, scratch1, rMag)
-			a.YPsrlqImm(scratch1, scratch1, 32)
-			a.YPsllqImm(scratch1, scratch1, 32)
-			a.YPor(scratch0, scratch0, scratch1)
+			a.YPblendd(scratch0, scratch0, scratch1, 0xAA)
 			if addN {
 				a.YPaddd(scratch0, scratch0, r0)
 			}
@@ -5095,9 +5093,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			a.YPsrlqImm(scratch0, scratch0, 32)
 			a.YPsrlqImm(scratch1, r0, 32)
 			a.YPmuludq(scratch1, scratch1, rMag)
-			a.YPsrlqImm(scratch1, scratch1, 32)
-			a.YPsllqImm(scratch1, scratch1, 32)
-			a.YPor(scratch0, scratch0, scratch1)
+			a.YPblendd(scratch0, scratch0, scratch1, 0xAA)
 			if addN {
 				a.YPsubd(scratch1, r0, scratch0)
 				a.YPsrldImm(scratch1, scratch1, 1)
@@ -5305,8 +5301,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		} else {
 			a.Cmp32(condReg, limReg)
 		}
-		jExit := a.JccPlaceholder(condE)
-		e.branchPatches = append(e.branchPatches, irBranchPatch{at: jExit, target: exitBlk, stubIdx: -1})
+		e.emitSkipScalarTailExit(plan.condBlk, exitBlk)
 		jScalar := a.JmpPlaceholder()
 		bailTarget := a.Len()
 		for i := 0; i < nBail; i++ {
