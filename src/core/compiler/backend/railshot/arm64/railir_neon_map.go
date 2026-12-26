@@ -470,20 +470,51 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 	}
 
 	decomposeMemNode := func(nd *irNode) (baseIdx int, totalOff int64, ok bool) {
-		if nd.sub&irMemScaledIdxFlag != 0 {
-			return -1, 0, false
-		}
+		isScaled := nd.sub&irMemScaledIdxFlag != 0
 		extraOff := int64(nd.imm32)
+		invFromArg2 := uint16(railIRNoVal)
 		if nd.sub&irMemConstBaseFlag != 0 {
-			if nd.arg2 == railIRNoVal || int(nd.arg2) >= len(f.nodes) || f.nodes[nd.arg2].op != irHostConstBase {
+			if nd.arg2 == railIRNoVal || int(nd.arg2) >= len(f.nodes) {
 				return -1, 0, false
 			}
-			// irHostConstBase already folds the constant offset; nd.imm32 is unused.
-			extraOff = int64(f.nodes[nd.arg2].imm32)
+			a2 := &f.nodes[nd.arg2]
+			if a2.op == irHostConstBase {
+				// irHostConstBase already folds the constant offset; nd.imm32 is unused.
+				extraOff = int64(a2.imm32)
+			} else if a2.op == irHostBase && a2.block != hdrID {
+				invFromArg2 = nd.arg2
+			} else {
+				return -1, 0, false
+			}
 		}
-		si, inv, off, okExpr := matchAddrExpr(nd.arg0, 0)
-		if !okExpr {
-			return -1, 0, false
+		var si int
+		var inv uint16
+		var off int64
+		if isScaled {
+			if !plan.scaled || uint32(irMemSizeBytes(nd.sub&^irMemFlagMask)) != plan.elemSz {
+				return -1, 0, false
+			}
+			cur := nd.arg0
+			for hops := 0; hops < 4 && cur != railIRNoVal && f.nodes[cur].op == irCopy; hops++ {
+				cur = f.nodes[cur].arg0
+			}
+			si = findStepPhi(cur)
+			if si < 0 {
+				return -1, 0, false
+			}
+			inv = invFromArg2
+		} else {
+			var okExpr bool
+			si, inv, off, okExpr = matchAddrExpr(nd.arg0, 0)
+			if !okExpr {
+				return -1, 0, false
+			}
+			if invFromArg2 != railIRNoVal {
+				if inv != railIRNoVal {
+					return -1, 0, false
+				}
+				inv = invFromArg2
+			}
 		}
 		total := off + extraOff
 		if total < -0x40000000 || total > 0x7FFFFFFF {
@@ -1507,7 +1538,14 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 			a.MovReg32(dst, sr)
 		}
 		if bs.invNode != railIRNoVal {
-			a.Add32(dst, dst, e.ir.nodes[bs.invNode].physReg)
+			invNd := &e.ir.nodes[bs.invNode]
+			if invNd.op == irHostBase {
+				a.Add64(dst, dst, invNd.physReg)
+				a.Sub64(dst, dst, linMemReg)
+				a.MovReg32(dst, dst)
+			} else {
+				a.Add32(dst, dst, invNd.physReg)
+			}
 		}
 	}
 	for bi := 0; bi < plan.nBases; bi++ {
