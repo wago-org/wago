@@ -11420,34 +11420,30 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 				// in emitStandardEntry before any block-0 instruction runs, so placing an
 				// irHostBase between two irParams would let linear-scan regalloc expire an
 				// earlier irParam before a later irParam and assign them the same register.
-				// Defer irParam host-bases until right after all leading irParams.
+				// Defer irParam host-bases until right after the last irParam in entry.nodes.
+				lastParamIdx := -1
+				for idx, nid := range entry.nodes {
+					if f.nodes[nid].op == irParam {
+						lastParamIdx = idx
+					}
+				}
 				newEntry := make([]uint16, 0, len(entry.nodes)+nProm)
 				var paramHBs [4]uint16
 				nParamHBs := 0
-				flushedParamHBs := false
-				for _, nid := range entry.nodes {
+				for idx, nid := range entry.nodes {
+					newEntry = append(newEntry, nid)
 					if f.nodes[nid].op == irParam {
-						newEntry = append(newEntry, nid)
 						if pi := findParam(nid); pi >= 0 && promoted[pi] != 0 {
 							paramHBs[nParamHBs] = promoted[pi]
 							nParamHBs++
 						}
-						continue
-					}
-					if !flushedParamHBs {
-						for k := 0; k < nParamHBs; k++ {
-							newEntry = append(newEntry, paramHBs[k])
+						if idx == lastParamIdx {
+							for k := 0; k < nParamHBs; k++ {
+								newEntry = append(newEntry, paramHBs[k])
+							}
 						}
-						flushedParamHBs = true
-					}
-					newEntry = append(newEntry, nid)
-					if pi := findParam(nid); pi >= 0 && promoted[pi] != 0 {
+					} else if pi := findParam(nid); pi >= 0 && promoted[pi] != 0 {
 						newEntry = append(newEntry, promoted[pi])
-					}
-				}
-				if !flushedParamHBs {
-					for k := 0; k < nParamHBs; k++ {
-						newEntry = append(newEntry, paramHBs[k])
 					}
 				}
 				entry.nodes = newEntry
