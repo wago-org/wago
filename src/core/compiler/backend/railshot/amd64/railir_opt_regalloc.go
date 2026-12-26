@@ -8598,6 +8598,38 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		return !noDemoteGlobal[val]
 	}
 
+	// Precompute per-call-site weighted save/restore cost: trap-only panic/abort
+	// call blocks (coldTrap) execute at most once on trap so cost 0.
+	var csCallWeight []uint64
+	if len(f.callSites) > 0 {
+		coldTrap := irArenaMake[bool](f.tmpArena, nBlocks)
+		for ri := len(f.rpo) - 1; ri >= 0; ri-- {
+			bid := f.rpo[ri]
+			b := &f.blocks[bid]
+			switch b.term {
+			case irTermTrap:
+				coldTrap[bid] = true
+			case irTermJump:
+				if b.succ0 != railIRNoBlock && coldTrap[b.succ0] {
+					coldTrap[bid] = true
+				}
+			case irTermBranch:
+				if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock && coldTrap[b.succ0] && coldTrap[b.succ1] {
+					coldTrap[bid] = true
+				}
+			}
+		}
+		csCallWeight = irArenaMakeNoZero[uint64](f.tmpArena, len(f.callSites))
+		for ci, cs := range f.callSites {
+			cb := f.nodes[cs.nodeID].block
+			if coldTrap[cb] {
+				csCallWeight[ci] = 0
+			} else {
+				csCallWeight[ci] = 2 * depthWeight(cs.loopDepth)
+			}
+		}
+	}
+
 	allocateBank := func(isFloat bool, callerPool, calleePool []Reg) {
 		type activeItem struct {
 			ivIdx       int
@@ -8947,7 +8979,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					if isFloat {
 						cMask = cs.clobFP
 					}
-					wCall := 2 * depthWeight(cs.loopDepth)
+					wCall := csCallWeight[ci]
+					if wCall == 0 {
+						continue
+					}
 					for m := uint32(cMask); m != 0; m &= m - 1 {
 						r := bits.TrailingZeros32(m)
 						callCostByReg[r] += wCall
