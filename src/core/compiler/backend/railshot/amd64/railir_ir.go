@@ -361,6 +361,7 @@ type irBlock struct {
 	loopScalarOff int
 	loopLiveGP    regMask // GP regs live during loop header block (populated at end of runRegAlloc)
 	loopLiveFP    regMask // FP/XMM regs (including altHomes) live during loop header block
+	loopEntryFP   regMask // FP/XMM regs (including altHomes) live at entry to loop header block
 }
 
 type irInterval struct {

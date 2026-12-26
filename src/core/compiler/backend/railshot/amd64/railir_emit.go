@@ -5667,7 +5667,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			b := &ir.blocks[bid]
 			if b.isLoopHdr && b.term == irTermBranch && (b.succ0 == bid || b.succ1 == bid) {
 				e.simdSaveOff = int32(rawFrame)
-				rawFrame += 48
+				rawFrame += 64
 				break
 			}
 		}

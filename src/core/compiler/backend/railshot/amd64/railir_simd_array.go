@@ -26,11 +26,12 @@ func (f *irFunc) isSIMDArrayVectorizable(hdrID uint16) bool {
 	if (b.succ0 == hdrID) == (b.succ1 == hdrID) {
 		return false
 	}
-	if len(b.nodes) < 6 || len(b.nodes) > 128 {
+	if len(b.nodes) < 6 || len(b.nodes) > 384 {
 		return false
 	}
-	var step uint32
-	nStep := 0
+	var rawSteps [5]uint32
+	nRaw := 0
+	var maxStep uint32
 	for _, pnid := range b.phis {
 		pnd := &f.nodes[pnid]
 		if pnd.dead {
@@ -64,22 +65,44 @@ func (f *irFunc) isSIMDArrayVectorizable(hdrID uint16) bool {
 		} else {
 			return false
 		}
-		if st != 4 && st != 8 && st != 16 {
+		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 {
 			return false
 		}
-		if nStep == 0 {
-			step = st
-		} else if step != st {
+		if nRaw >= len(rawSteps) {
 			return false
 		}
-		nStep++
+		rawSteps[nRaw] = st
+		nRaw++
+		if st > maxStep {
+			maxStep = st
+		}
+	}
+	if nRaw == 0 || (maxStep != 4 && maxStep != 8 && maxStep != 16) {
+		return false
+	}
+	step := maxStep
+	nStep := 0
+	var cntStep uint32
+	for i := 0; i < nRaw; i++ {
+		if rawSteps[i] == step {
+			nStep++
+		} else {
+			if cntStep != 0 {
+				return false
+			}
+			cntStep = rawSteps[i]
+		}
 	}
 	if nStep == 0 || nStep > 4 {
+		return false
+	}
+	if cntStep != 0 && !((step == 16 && (cntStep == 2 || cntStep == 4)) || (cntStep == 1 && (step == 8 || step == 4))) {
 		return false
 	}
 	nStores := 0
 	var storeSub uint8
 	hasF64Op := false
+	hasF32Op := false
 	hasSelect := false
 	for _, nid := range b.nodes {
 		nd := &f.nodes[nid]
@@ -88,23 +111,39 @@ func (f *irFunc) isSIMDArrayVectorizable(hdrID uint16) bool {
 		}
 		switch nd.op {
 		case irStore:
-			if nd.sub != irMemI32 && nd.sub != irMemF64 {
+			fl := nd.sub & irMemFlagMask
+			if fl != 0 && fl != irMemHostBaseFlag {
+				return false
+			}
+			sub := nd.sub &^ irMemFlagMask
+			if sub != irMemI32 && sub != irMemF32 && sub != irMemF64 {
 				return false
 			}
 			if nStores == 0 {
-				storeSub = nd.sub
-			} else if storeSub != nd.sub {
+				storeSub = sub
+			} else if storeSub != sub {
 				return false
 			}
 			nStores++
 		case irLoad:
-			if nd.sub != irMemI32 && nd.sub != irMemF64 {
+			fl := nd.sub & irMemFlagMask
+			if fl != 0 && fl != irMemHostBaseFlag {
 				return false
 			}
-		case irI32Add, irI32Sub, irI32Ne, irI32Eq, irI32LtU, irI32Eqz:
+			sub := nd.sub &^ irMemFlagMask
+			if sub != irMemI32 && sub != irMemF32 && sub != irMemF64 {
+				return false
+			}
+		case irI32Add, irI32Sub, irI32Ne, irI32Eq, irI32LtU, irI32Eqz, irHostBase:
+		case irI32LtS:
+			if nid != b.termCond {
+				hasSelect = true
+			}
 		case irF64Add, irF64Sub, irF64Mul, irF64Div, irF64Neg:
 			hasF64Op = true
-		case irSelect, irI32LtS, irI32LeS, irI32GtS, irI32GeS:
+		case irF32Add, irF32Sub, irF32Mul, irF32Div, irF32Neg:
+			hasF32Op = true
+		case irSelect, irI32LeS, irI32GtS, irI32GeS:
 			hasSelect = true
 		default:
 			return false
@@ -114,7 +153,12 @@ func (f *irFunc) isSIMDArrayVectorizable(hdrID uint16) bool {
 		return hasSelect && ((nStores == 1 && step == 4) || (nStores == 2 && step == 8) || (nStores == 4 && step == 16))
 	}
 	if storeSub == irMemF64 {
-		return hasF64Op && !hasSelect && ((nStores == 1 && step == 8) || (nStores == 2 && step == 16))
+		return hasF64Op && !hasF32Op && !hasSelect &&
+			(((nStores == 1 || nStores == 2) && step == 8) || ((nStores == 2 || nStores == 4) && step == 16))
+	}
+	if storeSub == irMemF32 {
+		return hasF32Op && !hasF64Op && !hasSelect &&
+			(((nStores == 1 || nStores == 2) && step == 4) || ((nStores == 4 || nStores == 8) && step == 16))
 	}
 	return false
 }
@@ -139,7 +183,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 	if backTrue == backFalse {
 		return -1
 	}
-	if len(b.nodes) < 6 || len(b.nodes) > 128 {
+	if len(b.nodes) < 6 || len(b.nodes) > 384 {
 		return -1
 	}
 	gpM, fpM := e.collectEdgeMoves(bid, bid)
@@ -151,10 +195,11 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		id     uint16
 		nextID uint16
 		reg    Reg
+		st     uint32
 	}
-	var stepPhis [4]stepPhi
-	nStep := 0
-	var step uint32
+	var rawPhis [5]stepPhi
+	nRaw := 0
+	var maxStep uint32
 	for _, pnid := range b.phis {
 		pnd := &e.ir.nodes[pnid]
 		if pnd.dead {
@@ -173,7 +218,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		if bv == pnid {
 			continue
 		}
-		if nStep >= len(stepPhis) || pnd.typ != mtI32 || pnd.physReg == regNone || bv == railIRNoVal {
+		if pnd.typ != mtI32 || pnd.physReg == regNone || bv == railIRNoVal {
 			return -1
 		}
 		r := pnd.physReg
@@ -192,19 +237,63 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		} else {
 			return -1
 		}
-		if st != 4 && st != 8 && st != 16 {
+		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 {
 			return -1
 		}
-		if nStep == 0 {
-			step = st
-		} else if step != st {
+		if nRaw >= len(rawPhis) {
 			return -1
 		}
-		stepPhis[nStep] = stepPhi{id: pnid, nextID: bv, reg: r}
-		nStep++
+		rawPhis[nRaw] = stepPhi{id: pnid, nextID: bv, reg: r, st: st}
+		nRaw++
+		if st > maxStep {
+			maxStep = st
+		}
+	}
+	if nRaw == 0 || (maxStep != 4 && maxStep != 8 && maxStep != 16) {
+		return -1
+	}
+	var stepPhis [4]stepPhi
+	nStep := 0
+	step := maxStep
+	var cntPhi stepPhi
+	var cntStep uint32
+	for i := 0; i < nRaw; i++ {
+		if rawPhis[i].st == step {
+			if nStep >= len(stepPhis) {
+				return -1
+			}
+			stepPhis[nStep] = rawPhis[i]
+			nStep++
+		} else {
+			if cntStep != 0 {
+				return -1
+			}
+			cntStep = rawPhis[i].st
+			cntPhi = rawPhis[i]
+		}
 	}
 	if nStep == 0 {
 		return -1
+	}
+	hasCntPhi := cntStep != 0
+	var cntByteShift byte
+	if hasCntPhi {
+		if cntStep == 4 && step == 16 {
+			cntByteShift = 2
+		} else if cntStep == 2 && step == 16 {
+			cntByteShift = 3
+		} else if cntStep == 1 && step == 8 {
+			cntByteShift = 3
+		} else if cntStep == 1 && step == 4 {
+			cntByteShift = 2
+		} else {
+			return -1
+		}
+		for i := 0; i < nStep; i++ {
+			if stepPhis[i].reg == cntPhi.reg {
+				return -1
+			}
+		}
 	}
 
 	jReg := regNone
@@ -216,6 +305,12 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		return -1
 	}
 	findStepPhiByNext := func(nid uint16) Reg {
+		if hasCntPhi {
+			if cntPhi.nextID == nid {
+				return cntPhi.reg
+			}
+			return regNone
+		}
 		for i := 0; i < nStep; i++ {
 			if stepPhis[i].nextID == nid {
 				return stepPhis[i].reg
@@ -223,27 +318,41 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		}
 		return regNone
 	}
-	isSafeInvGP := func(v uint16) (Reg, bool) {
+	isSafeInvGPOrSlot := func(v uint16) (Reg, int16, bool) {
 		if v == railIRNoVal || int(v) >= len(e.ir.nodes) {
-			return regNone, false
+			return regNone, railIRNoSlot, false
 		}
 		vn := &e.ir.nodes[v]
-		if vn.dead || vn.block == bid || vn.physReg == regNone || vn.typ.isFloat() {
-			return regNone, false
+		if vn.dead || vn.block == bid || vn.typ.isFloat() {
+			return regNone, railIRNoSlot, false
 		}
-		r := vn.physReg
-		if r == RAX || r == RDX || r == RBX || r == RSP {
-			return regNone, false
-		}
-		for i := 0; i < nStep; i++ {
-			if stepPhis[i].reg == r {
-				return regNone, false
+		if vn.physReg != regNone {
+			r := vn.physReg
+			if r == RAX || r == RDX || r == RBX || r == RSP {
+				return regNone, railIRNoSlot, false
 			}
+			if hasCntPhi && r == cntPhi.reg {
+				return regNone, railIRNoSlot, false
+			}
+			for i := 0; i < nStep; i++ {
+				if stepPhis[i].reg == r {
+					return regNone, railIRNoSlot, false
+				}
+			}
+			return r, railIRNoSlot, true
 		}
-		return r, true
+		if vn.homeSlot != railIRNoSlot {
+			return regNone, vn.homeSlot, true
+		}
+		return regNone, railIRNoSlot, false
+	}
+	isSafeInvGP := func(v uint16) (Reg, bool) {
+		r, _, ok := isSafeInvGPOrSlot(v)
+		return r, ok && r != regNone
 	}
 
 	condIsLtU := false
+	condIsLtS := false
 	switch {
 	case backTrue && findStepPhiByNext(b.termCond) != regNone:
 		jReg = findStepPhiByNext(b.termCond)
@@ -251,8 +360,9 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 	case condNd.op == irI32Eqz && backFalse && findStepPhiByNext(condNd.arg0) != regNone:
 		jReg = findStepPhiByNext(condNd.arg0)
 		hasLimitConst, limitConst = true, 0
-	case (condNd.op == irI32Ne && backTrue) || (condNd.op == irI32Eq && backFalse) || (condNd.op == irI32LtU && backTrue):
+	case (condNd.op == irI32Ne && backTrue) || (condNd.op == irI32Eq && backFalse) || (condNd.op == irI32LtU && backTrue) || (condNd.op == irI32LtS && backTrue):
 		condIsLtU = condNd.op == irI32LtU && backTrue
+		condIsLtS = condNd.op == irI32LtS && backTrue
 		jReg = findStepPhiByNext(condNd.arg0)
 		if jReg == regNone {
 			return -1
@@ -272,7 +382,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		return -1
 	}
 
-	var stores [4]uint16
+	var stores [8]uint16
 	nStores := 0
 	totalLoads := 0
 	for _, nid := range b.nodes {
@@ -301,7 +411,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 	}
 
 	type loadSet struct {
-		ids [32]uint16
+		ids [64]uint16
 		n   int
 	}
 	addLoadID := func(ls *loadSet, id uint16) bool {
@@ -325,11 +435,12 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 	type linAddr struct {
 		phiReg  Reg
 		invBase Reg
+		invSlot int16
 		addOff  uint32
 		memOff  uint32
 	}
 	linAddrShiftedBy := func(la, lb linAddr, delta uint32) bool {
-		if la.phiReg != lb.phiReg || la.invBase != lb.invBase {
+		if la.phiReg != lb.phiReg || la.invBase != lb.invBase || la.invSlot != lb.invSlot {
 			return false
 		}
 		if la.addOff == lb.addOff && uint64(la.memOff)+uint64(delta) == uint64(lb.memOff) {
@@ -348,17 +459,17 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		}
 		return regNone
 	}
-	var matchAdd func(v uint16, addOff uint32, depth int) (Reg, Reg, uint32, bool)
-	matchAdd = func(v uint16, addOff uint32, depth int) (Reg, Reg, uint32, bool) {
+	var matchAdd func(v uint16, addOff uint32, depth int) (Reg, Reg, int16, uint32, bool)
+	matchAdd = func(v uint16, addOff uint32, depth int) (Reg, Reg, int16, uint32, bool) {
 		if depth > 4 || v == railIRNoVal || int(v) >= len(e.ir.nodes) {
-			return regNone, regNone, 0, false
+			return regNone, regNone, railIRNoSlot, 0, false
 		}
 		if pr := findStepPhiReg(v); pr != regNone {
-			return pr, regNone, addOff, true
+			return pr, regNone, railIRNoSlot, addOff, true
 		}
 		vn := &e.ir.nodes[v]
 		if vn.dead || vn.op != irI32Add {
-			return regNone, regNone, 0, false
+			return regNone, regNone, railIRNoSlot, 0, false
 		}
 		a0, a1 := vn.arg0, vn.arg1
 		if e.ir.nodes[a1].op == irConstI32 {
@@ -368,33 +479,43 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 			return matchAdd(a1, addOff+uint32(e.ir.nodes[a0].imm64), depth+1)
 		}
 		if pr := findStepPhiReg(a0); pr != regNone {
-			if ib, ok := isSafeInvGP(a1); ok {
-				return pr, ib, addOff, true
+			if ib, islot, ok := isSafeInvGPOrSlot(a1); ok {
+				return pr, ib, islot, addOff, true
 			}
 		}
 		if pr := findStepPhiReg(a1); pr != regNone {
-			if ib, ok := isSafeInvGP(a0); ok {
-				return pr, ib, addOff, true
+			if ib, islot, ok := isSafeInvGPOrSlot(a0); ok {
+				return pr, ib, islot, addOff, true
 			}
 		}
-		return regNone, regNone, 0, false
+		return regNone, regNone, railIRNoSlot, 0, false
 	}
 	matchAddr := func(v uint16, memOff uint32) (linAddr, bool) {
-		pr, ib, ao, ok := matchAdd(v, 0, 0)
+		if v != railIRNoVal && int(v) < len(e.ir.nodes) && e.ir.nodes[v].op == irHostBase {
+			v = e.ir.nodes[v].arg0
+		}
+		pr, ib, islot, ao, ok := matchAdd(v, 0, 0)
 		if !ok {
 			return linAddr{}, false
 		}
-		return linAddr{phiReg: pr, invBase: ib, addOff: ao, memOff: memOff}, true
+		return linAddr{phiReg: pr, invBase: ib, invSlot: islot, addOff: ao, memOff: memOff}, true
+	}
+	memFlagsOK := func(sub uint8) bool {
+		fl := sub & irMemFlagMask
+		return fl == 0 || fl == irMemHostBaseFlag
 	}
 
 	// Use exact per-loop-header live GP/FP register masks computed at end of runRegAlloc.
 	usedGP := uint32(b.loopLiveGP)
-	usedFP := uint32(b.loopLiveFP)
+	usedFP := uint32(b.loopEntryFP)
 	if limitReg != regNone {
 		usedGP |= 1 << uint(limitReg)
 	}
 	for i := 0; i < nStep; i++ {
 		usedGP |= 1 << uint(stepPhis[i].reg)
+	}
+	if hasCntPhi {
+		usedGP |= 1 << uint(cntPhi.reg)
 	}
 
 	var freeXMM [16]Reg
@@ -420,14 +541,17 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 			nFreeGP++
 		}
 	}
-	baseLiveGP := uint32(1<<uint(RAX) | 1<<uint(RCX) | 1<<uint(RDX) | 1<<uint(RBX) | 1<<uint(RBP) | 1<<uint(RSP))
+	baseLiveGP := uint32(1<<uint(RAX) | 1<<uint(RDX) | 1<<uint(RBX) | 1<<uint(RBP) | 1<<uint(RSP))
 	if limitReg != regNone {
 		baseLiveGP |= 1 << uint(limitReg)
 	}
 	for i := 0; i < nStep; i++ {
 		baseLiveGP |= 1 << uint(stepPhis[i].reg)
 	}
-	borrowGP := func(need int, extraLive uint32) (regs [6]Reg, borrowed [6]Reg, nBorrowed int, ok bool) {
+	if hasCntPhi {
+		baseLiveGP |= 1 << uint(cntPhi.reg)
+	}
+	borrowGP := func(need int, extraLive uint32) (regs [8]Reg, borrowed [8]Reg, nBorrowed int, ok bool) {
 		if need > len(regs) {
 			return regs, borrowed, 0, false
 		}
@@ -435,13 +559,16 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		var picked uint32
 		for i := 0; i < nFreeGP && got < need; i++ {
 			r := freeGP[i]
+			if extraLive&(1<<uint(r)) != 0 {
+				continue
+			}
 			regs[got] = r
 			picked |= 1 << uint(r)
 			got++
 		}
 		if got < need && e.simdSaveOff >= 0 {
 			forbid := baseLiveGP | extraLive | picked
-			borrowPool := [...]Reg{R8, R9, R10, R11, RDI, RSI, R12, R13, R14, R15}
+			borrowPool := [...]Reg{RCX, R8, R9, R10, R11, RDI, RSI, R12, R13, R14, R15}
 			for _, r := range borrowPool {
 				if got >= need {
 					break
@@ -457,7 +584,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		}
 		return regs, borrowed, nBorrowed, got == need
 	}
-	isBorrowedReg := func(r Reg, borrowed [6]Reg, nBorrowed int) bool {
+	isBorrowedReg := func(r Reg, borrowed [8]Reg, nBorrowed int) bool {
 		for i := 0; i < nBorrowed; i++ {
 			if borrowed[i] == r {
 				return true
@@ -466,36 +593,196 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		return false
 	}
 
-	// Helper: compute rem = (limit - jReg) in RAX, require rem >= vecAlign + step (leaves >=1 scalar iter),
-	// and round vecBytes = (rem - step) & ^(vecAlign-1) into RAX.
+	// Helper: compute vecBytes into RAX (aligned to vecAlign in {16, 32}, leaving >=1 scalar iter).
 	emitRemAndVecBytes := func(a *a64.Asm, vecAlign int32) int {
-		if hasLimitConst {
-			if limitConst == 0 {
-				a.XorSelf32(RAX)
-			} else {
-				a.MovImm32(RAX, int32(limitConst))
-			}
-		} else {
-			a.MovRegReg32(RAX, limitReg)
+		var skipJumps [6]int
+		nSkip := 0
+		addSkip := func(j int) {
+			skipJumps[nSkip] = j
+			nSkip++
 		}
-		a.AluRR(0x29, RAX, jReg, false) // SUB EAX, jReg
-		skipLtU := -1
-		if condIsLtU {
-			// For bottom-tested jNext <u limit: CF=1 iff jReg >u limit.
-			skipLtU = a.JccPlaceholder(condB)
+		if condIsLtS {
+			if hasLimitConst {
+				if limitConst == 0 {
+					a.XorSelf32(RAX)
+				} else {
+					a.MovImm32(RAX, int32(limitConst))
+				}
+			} else {
+				a.MovRegReg32(RAX, limitReg)
+			}
+			a.AluRR(0x39, RAX, jReg, false) // CMP EAX, jReg (signed)
+			addSkip(a.JccPlaceholder(condLE))
+			a.AluRR(0x29, RAX, jReg, false) // SUB EAX, jReg (diff >= 1)
+		} else if condIsLtU {
+			// Bottom-tested jNext = (j + stepOfJ) <u limit:
+			stepOfJ := step
+			if hasCntPhi {
+				stepOfJ = cntStep
+			}
+			a.LeaDispW(RDX, jReg, int32(stepOfJ), false) // EDX = jNext (32-bit wrap)
+			if hasLimitConst {
+				if limitConst == 0 {
+					a.XorSelf32(RAX)
+				} else {
+					a.MovImm32(RAX, int32(limitConst))
+				}
+			} else {
+				a.MovRegReg32(RAX, limitReg)
+			}
+			a.AluRR(0x29, RAX, RDX, false) // SUB EAX, EDX
+			addSkip(a.JccPlaceholder(condBE)) // limit <=u jNext
+			if hasCntPhi {
+				// RAX = diff >= 1; nIter = diff / cntStep leaves >= 1 scalar tail iter.
+				// Round down to multiple of (vecAlign/16) vector iters when step==16, etc.
+				if cntStep == 4 && step == 16 {
+					a.ShiftImm(5, RAX, 2, false) // nIter = diff >> 2
+					if vecAlign == 32 {
+						a.AluRI(4, RAX, -2, false) // multiple of 2 iters = 32B
+					}
+					a.TestSelf(RAX, false)
+					addSkip(a.JccPlaceholder(condE))
+					a.TestImm(RAX, 0xF0000000, false)
+					addSkip(a.JccPlaceholder(condNE))
+					a.ShiftImm(4, RAX, 4, false) // vecBytes = nIter << 4
+				} else if cntStep == 2 && step == 16 {
+					a.ShiftImm(5, RAX, 1, false)
+					if vecAlign == 32 {
+						a.AluRI(4, RAX, -2, false)
+					}
+					a.TestSelf(RAX, false)
+					addSkip(a.JccPlaceholder(condE))
+					a.TestImm(RAX, 0xF0000000, false)
+					addSkip(a.JccPlaceholder(condNE))
+					a.ShiftImm(4, RAX, 4, false)
+				} else if cntStep == 1 && step == 8 {
+					mask := int32(-2)
+					if vecAlign == 32 {
+						mask = -4
+					}
+					a.AluRI(4, RAX, mask, false)
+					a.TestSelf(RAX, false)
+					addSkip(a.JccPlaceholder(condE))
+					a.TestImm(RAX, 0xE0000000, false)
+					addSkip(a.JccPlaceholder(condNE))
+					a.ShiftImm(4, RAX, 3, false)
+				} else { // cntStep == 1 && step == 4
+					mask := int32(-4)
+					if vecAlign == 32 {
+						mask = -8
+					}
+					a.AluRI(4, RAX, mask, false)
+					a.TestSelf(RAX, false)
+					addSkip(a.JccPlaceholder(condE))
+					a.TestImm(RAX, 0xC0000000, false)
+					addSkip(a.JccPlaceholder(condNE))
+					a.ShiftImm(4, RAX, 2, false)
+				}
+				okJmp := a.JmpPlaceholder()
+				skipOff := a.Len()
+				for si := 0; si < nSkip; si++ {
+					a.PatchRel32(skipJumps[si], skipOff)
+				}
+				skipAll := a.JmpPlaceholder()
+				a.PatchRel32(okJmp, a.Len())
+				return skipAll
+			}
+			a.AluRI(4, RAX, -vecAlign, false)
+			a.TestSelf(RAX, false)
+			addSkip(a.JccPlaceholder(condE))
+			okJmp := a.JmpPlaceholder()
+			skipOff := a.Len()
+			for si := 0; si < nSkip; si++ {
+				a.PatchRel32(skipJumps[si], skipOff)
+			}
+			skipAll := a.JmpPlaceholder()
+			a.PatchRel32(okJmp, a.Len())
+			return skipAll
+		} else {
+			if hasLimitConst {
+				if limitConst == 0 {
+					a.XorSelf32(RAX)
+				} else {
+					a.MovImm32(RAX, int32(limitConst))
+				}
+			} else {
+				a.MovRegReg32(RAX, limitReg)
+			}
+			a.AluRR(0x29, RAX, jReg, false) // SUB EAX, jReg
+		}
+		if hasCntPhi {
+			if !condIsLtS && cntStep > 1 {
+				a.TestImm(RAX, cntStep-1, false)
+				addSkip(a.JccPlaceholder(condNE))
+			}
+			a.AluRI(5, RAX, 1, false)
+			addSkip(a.JccPlaceholder(condB))
+			if cntStep == 4 && step == 16 {
+				a.ShiftImm(5, RAX, 2, false)
+				if vecAlign == 32 {
+					a.AluRI(4, RAX, -2, false)
+				}
+				a.TestSelf(RAX, false)
+				addSkip(a.JccPlaceholder(condE))
+				a.TestImm(RAX, 0xF0000000, false)
+				addSkip(a.JccPlaceholder(condNE))
+				a.ShiftImm(4, RAX, 4, false)
+			} else if cntStep == 2 && step == 16 {
+				a.ShiftImm(5, RAX, 1, false)
+				if vecAlign == 32 {
+					a.AluRI(4, RAX, -2, false)
+				}
+				a.TestSelf(RAX, false)
+				addSkip(a.JccPlaceholder(condE))
+				a.TestImm(RAX, 0xF0000000, false)
+				addSkip(a.JccPlaceholder(condNE))
+				a.ShiftImm(4, RAX, 4, false)
+			} else if cntStep == 1 && step == 8 {
+				mask := int32(-2)
+				if vecAlign == 32 {
+					mask = -4
+				}
+				a.AluRI(4, RAX, mask, false)
+				a.TestSelf(RAX, false)
+				addSkip(a.JccPlaceholder(condE))
+				a.TestImm(RAX, 0xE0000000, false)
+				addSkip(a.JccPlaceholder(condNE))
+				a.ShiftImm(4, RAX, 3, false)
+			} else {
+				mask := int32(-4)
+				if vecAlign == 32 {
+					mask = -8
+				}
+				a.AluRI(4, RAX, mask, false)
+				a.TestSelf(RAX, false)
+				addSkip(a.JccPlaceholder(condE))
+				a.TestImm(RAX, 0xC0000000, false)
+				addSkip(a.JccPlaceholder(condNE))
+				a.ShiftImm(4, RAX, 2, false)
+			}
+			okJmp := a.JmpPlaceholder()
+			skipOff := a.Len()
+			for si := 0; si < nSkip; si++ {
+				a.PatchRel32(skipJumps[si], skipOff)
+			}
+			skipAll := a.JmpPlaceholder()
+			a.PatchRel32(okJmp, a.Len())
+			return skipAll
+		}
+		if !condIsLtS && step > 1 {
+			a.TestImm(RAX, step-1, false)
+			addSkip(a.JccPlaceholder(condNE))
 		}
 		a.AluRI(5, RAX, int32(step), false)
-		skipUnder := a.JccPlaceholder(condB) // rem < step (also catches jReg == limit)
-		a.AluRI(4, RAX, -vecAlign, false)    // AND EAX, ~(vecAlign-1)
-		a.AluRI(7, RAX, 0, false)            // CMP EAX, 0
-		skipZero := a.JccPlaceholder(condE)
+		addSkip(a.JccPlaceholder(condB))
+		a.AluRI(4, RAX, -vecAlign, false)
+		a.TestSelf(RAX, false)
+		addSkip(a.JccPlaceholder(condE))
 		okJmp := a.JmpPlaceholder()
 		skipOff := a.Len()
-		if skipLtU >= 0 {
-			a.PatchRel32(skipLtU, skipOff)
+		for si := 0; si < nSkip; si++ {
+			a.PatchRel32(skipJumps[si], skipOff)
 		}
-		a.PatchRel32(skipUnder, skipOff)
-		a.PatchRel32(skipZero, skipOff)
 		skipAll := a.JmpPlaceholder()
 		a.PatchRel32(okJmp, a.Len())
 		return skipAll
@@ -504,6 +791,9 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 	emitComputeAddr32 := func(a *a64.Asm, dst Reg, la linAddr) {
 		if la.invBase != regNone {
 			a.LeaScaledW(dst, la.invBase, la.phiReg, 0, int32(la.addOff), false)
+		} else if la.invSlot != railIRNoSlot {
+			a.LoadRsp32(dst, e.spillOff(la.invSlot))
+			a.LeaScaledW(dst, dst, la.phiReg, 0, int32(la.addOff), false)
 		} else if la.addOff != 0 {
 			a.LeaDispW(dst, la.phiReg, int32(la.addOff), false)
 		} else {
@@ -551,6 +841,11 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 	advanceAllStepPhis := func(a *a64.Asm, vecBytesReg Reg) {
 		for i := 0; i < nStep; i++ {
 			a.AluRR(0x01, stepPhis[i].reg, vecBytesReg, false)
+		}
+		if hasCntPhi {
+			a.MovRegReg32(RDX, vecBytesReg)
+			a.ShiftImm(5, RDX, cntByteShift, false)
+			a.AluRR(0x01, cntPhi.reg, RDX, false)
 		}
 	}
 
@@ -1008,79 +1303,150 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 	}
 
 	// =========================================================================
-	// Pattern 2: General f64x2 Elementwise DAG (1x step=8 or 2x step=16)
-	//   dst[j] = F(loads from src_g[j + off], loop-invariant f64s)
-	//   using pure bit-exact IEEE-754 SSE2 ops (ADDPD/SUBPD/MULPD/DIVPD/XORPD).
+	// Pattern 2: General f64x2/f64x4 & f32x4/f32x8 Elementwise DAG (1 or 2 outputs)
+	//   dst_o[j] = F_o(loads from src_g[j + off], loop-invariant floats)
+	//   using pure bit-exact IEEE-754 AVX2/SSE2 ops (ADD/SUB/MUL/DIV/XOR).
 	// =========================================================================
-	if (nStores == 1 && step == 8) || (nStores == 2 && step == 16) {
-		st0 := &e.ir.nodes[stores[0]]
-		if st0.sub == irMemF64 {
-			dstA, okDst := matchAddr(st0.arg0, st0.imm32)
-			val0 := st0.arg1
-			val1 := uint16(railIRNoVal)
-			okPair := okDst
-			if okPair && nStores == 2 {
-				st1 := &e.ir.nodes[stores[1]]
-				if st1.sub != irMemF64 {
+	if st0 := &e.ir.nodes[stores[0]]; memFlagsOK(st0.sub) &&
+		(((st0.sub&^irMemFlagMask) == irMemF64 && (((nStores == 1 || nStores == 2) && step == 8) || ((nStores == 2 || nStores == 4) && step == 16))) ||
+			((st0.sub&^irMemFlagMask) == irMemF32 && (((nStores == 1 || nStores == 2) && step == 4) || ((nStores == 4 || nStores == 8) && step == 16)))) {
+		isF64 := (st0.sub &^ irMemFlagMask) == irMemF64
+		wantMem := uint8(irMemF64)
+		wantTyp := mtF64
+		wantConst := irConstF64
+		elemSz := uint32(8)
+		if !isF64 {
+			wantMem = irMemF32
+			wantTyp = mtF32
+			wantConst = irConstF32
+			elemSz = 4
+		}
+		lanes := int(step / elemSz)
+		nOut := nStores / lanes
+		var dstA [2]linAddr
+		var laneVals [2][4]uint16
+		okPair := nStores == nOut*lanes && (nOut == 1 || nOut == 2) && lanes >= 1 && lanes <= 4
+		if okPair {
+			var sAddrs [8]linAddr
+			var sVals [8]uint16
+			for si := 0; si < nStores; si++ {
+				sti := &e.ir.nodes[stores[si]]
+				if (sti.sub&^irMemFlagMask) != wantMem || !memFlagsOK(sti.sub) {
 					okPair = false
-				} else {
-					dstA1, okDst1 := matchAddr(st1.arg0, st1.imm32)
-					val1 = st1.arg1
-					if !okDst1 {
-						okPair = false
-					} else if linAddrShiftedBy(dstA, dstA1, 8) {
-					} else if linAddrShiftedBy(dstA1, dstA, 8) {
-						dstA = dstA1
-						val0, val1 = val1, val0
-					} else {
+					break
+				}
+				ai, okAi := matchAddr(sti.arg0, sti.imm32)
+				if !okAi {
+					okPair = false
+					break
+				}
+				sAddrs[si], sVals[si] = ai, sti.arg1
+			}
+			if okPair {
+				var usedStore [8]bool
+				for o := 0; o < nOut && okPair; o++ {
+					foundBase := false
+					for bi := 0; bi < nStores && !foundBase; bi++ {
+						if usedStore[bi] {
+							continue
+						}
+						var ordered [4]uint16
+						var picked [4]int
+						ordered[0] = sVals[bi]
+						picked[0] = bi
+						allMatch := true
+						for lane := 1; lane < lanes; lane++ {
+							delta := uint32(lane) * elemSz
+							hit := -1
+							for sj := 0; sj < nStores; sj++ {
+								if !usedStore[sj] && sj != bi && linAddrShiftedBy(sAddrs[bi], sAddrs[sj], delta) {
+									hit = sj
+									break
+								}
+							}
+							if hit < 0 {
+								allMatch = false
+								break
+							}
+							ordered[lane] = sVals[hit]
+							picked[lane] = hit
+						}
+						if allMatch {
+							for lane := 0; lane < lanes; lane++ {
+								usedStore[picked[lane]] = true
+							}
+							dstA[o] = sAddrs[bi]
+							laneVals[o] = ordered
+							foundBase = true
+						}
+					}
+					if !foundBase {
 						okPair = false
 					}
-					if okPair {
-						var isShifted func(aID, bID uint16, depth int) bool
-						isShifted = func(aID, bID uint16, depth int) bool {
-							if depth > 24 || aID == railIRNoVal || bID == railIRNoVal {
-								return false
-							}
-							an, bn := &e.ir.nodes[aID], &e.ir.nodes[bID]
-							if an.dead || bn.dead {
-								return false
-							}
-							if aID == bID {
-								return an.block != bid || an.op == irConstF64
-							}
-							if an.op == irConstF64 && bn.op == irConstF64 {
-								return an.imm64 == bn.imm64
-							}
-							if an.op != bn.op {
-								return false
-							}
-							switch an.op {
-							case irLoad:
-								if an.sub != irMemF64 || bn.sub != irMemF64 {
-									return false
-								}
-								la, okA := matchAddr(an.arg0, an.imm32)
-								lb, okB := matchAddr(bn.arg0, bn.imm32)
-								return okA && okB && linAddrShiftedBy(la, lb, 8)
-							case irF64Neg:
-								return isShifted(an.arg0, bn.arg0, depth+1)
-							case irF64Sub, irF64Div:
-								return isShifted(an.arg0, bn.arg0, depth+1) && isShifted(an.arg1, bn.arg1, depth+1)
-							case irF64Add, irF64Mul:
-								if isShifted(an.arg0, bn.arg0, depth+1) && isShifted(an.arg1, bn.arg1, depth+1) {
-									return true
-								}
-								return isShifted(an.arg0, bn.arg1, depth+1) && isShifted(an.arg1, bn.arg0, depth+1)
-							default:
-								return false
-							}
+				}
+				if okPair && nOut == 2 && dstA[0].phiReg == dstA[1].phiReg && dstA[0].invBase == dstA[1].invBase && dstA[0].invSlot == dstA[1].invSlot {
+					okPair = false
+				}
+			}
+			if okPair && lanes > 1 {
+				var isShifted func(aID, bID uint16, depth int) bool
+				isShifted = func(aID, bID uint16, depth int) bool {
+					if depth > 24 || aID == railIRNoVal || bID == railIRNoVal {
+						return false
+					}
+					an, bn := &e.ir.nodes[aID], &e.ir.nodes[bID]
+					if an.dead || bn.dead {
+						return false
+					}
+					if aID == bID {
+						return an.block != bid || an.op == wantConst
+					}
+					if an.op == wantConst && bn.op == wantConst {
+						return an.imm64 == bn.imm64
+					}
+					if an.op != bn.op {
+						return false
+					}
+					switch an.op {
+					case irLoad:
+						if (an.sub&^irMemFlagMask) != wantMem || !memFlagsOK(an.sub) ||
+							(bn.sub&^irMemFlagMask) != wantMem || !memFlagsOK(bn.sub) {
+							return false
 						}
-						okPair = isShifted(val0, val1, 0)
+						la, okA := matchAddr(an.arg0, an.imm32)
+						lb, okB := matchAddr(bn.arg0, bn.imm32)
+						return okA && okB && linAddrShiftedBy(la, lb, elemSz)
+					case irF64Neg, irF32Neg:
+						if (isF64 && an.op != irF64Neg) || (!isF64 && an.op != irF32Neg) {
+							return false
+						}
+						return isShifted(an.arg0, bn.arg0, depth+1)
+					case irF64Sub, irF64Div, irF32Sub, irF32Div:
+						if (isF64 && an.op != irF64Sub && an.op != irF64Div) || (!isF64 && an.op != irF32Sub && an.op != irF32Div) {
+							return false
+						}
+						return isShifted(an.arg0, bn.arg0, depth+1) && isShifted(an.arg1, bn.arg1, depth+1)
+					case irF64Add, irF64Mul, irF32Add, irF32Mul:
+						if (isF64 && an.op != irF64Add && an.op != irF64Mul) || (!isF64 && an.op != irF32Add && an.op != irF32Mul) {
+							return false
+						}
+						if isShifted(an.arg0, bn.arg0, depth+1) && isShifted(an.arg1, bn.arg1, depth+1) {
+							return true
+						}
+						return isShifted(an.arg0, bn.arg1, depth+1) && isShifted(an.arg1, bn.arg0, depth+1)
+					default:
+						return false
+					}
+				}
+				for o := 0; o < nOut && okPair; o++ {
+					for lane := 1; lane < lanes && okPair; lane++ {
+						okPair = isShifted(laneVals[o][lane-1], laneVals[o][lane], 0)
 					}
 				}
 			}
+		}
 
-			if okPair {
+		if okPair {
 				type dagKind uint8
 				const (
 					dagConst dagKind = iota
@@ -1108,6 +1474,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 				type baseGroup struct {
 					phiReg    Reg
 					invBase   Reg
+					invSlot   int16
 					refAddOff uint32
 					minRelAdd int64
 					maxRelAdd int64
@@ -1117,24 +1484,28 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 					eaSpan    uint32
 					ptrReg    Reg
 				}
-				var nodes [48]dagNode
+				var nodes [64]dagNode
 				nNodes := 0
-				var groups [4]baseGroup
-				groups[0] = baseGroup{phiReg: dstA.phiReg, invBase: dstA.invBase, refAddOff: dstA.addOff}
-				nGroups := 1
+				var groups [8]baseGroup
+				for o := 0; o < nOut; o++ {
+					groups[o] = baseGroup{phiReg: dstA[o].phiReg, invBase: dstA[o].invBase, invSlot: dstA[o].invSlot, refAddOff: dstA[o].addOff}
+				}
+				nGroups := nOut
 				dagOK := true
 				hasNeg := false
 				var matchedLoads loadSet
 
 				findOrAddGroup := func(la linAddr) (int8, bool) {
-					if la.phiReg == dstA.phiReg && la.invBase == dstA.invBase {
-						if la == dstA {
-							return 0, true
+					for o := 0; o < nOut; o++ {
+						if la.phiReg == dstA[o].phiReg && la.invBase == dstA[o].invBase && la.invSlot == dstA[o].invSlot {
+							if la == dstA[o] {
+								return int8(o), true
+							}
+							return -1, false
 						}
-						return -1, false
 					}
-					for g := 1; g < nGroups; g++ {
-						if groups[g].phiReg == la.phiReg && groups[g].invBase == la.invBase {
+					for g := nOut; g < nGroups; g++ {
+						if groups[g].phiReg == la.phiReg && groups[g].invBase == la.invBase && groups[g].invSlot == la.invSlot {
 							rel := int64(int32(la.addOff - groups[g].refAddOff))
 							if rel < groups[g].minRelAdd {
 								groups[g].minRelAdd = rel
@@ -1149,7 +1520,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 						return -1, false
 					}
 					g := nGroups
-					groups[g] = baseGroup{phiReg: la.phiReg, invBase: la.invBase, refAddOff: la.addOff}
+					groups[g] = baseGroup{phiReg: la.phiReg, invBase: la.invBase, invSlot: la.invSlot, refAddOff: la.addOff}
 					nGroups++
 					return int8(g), true
 				}
@@ -1166,11 +1537,11 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 						}
 					}
 					nd := &e.ir.nodes[nid]
-					if nd.dead || nd.typ != mtF64 {
+					if nd.dead || nd.typ != wantTyp {
 						dagOK = false
 						return -1
 					}
-					if nd.op == irConstF64 {
+					if nd.op == wantConst {
 						for i := 0; i < nNodes; i++ {
 							if nodes[i].kind == dagConst && nodes[i].imm64 == nd.imm64 {
 								return int8(i)
@@ -1205,7 +1576,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 						return int8(idx)
 					}
 					if nd.op == irLoad {
-						if nd.sub != irMemF64 {
+						if (nd.sub&^irMemFlagMask) != wantMem || !memFlagsOK(nd.sub) {
 							dagOK = false
 							return -1
 						}
@@ -1241,21 +1612,40 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 						return int8(idx)
 					}
 					var k dagKind
-					switch nd.op {
-					case irF64Add:
-						k = dagAdd
-					case irF64Sub:
-						k = dagSub
-					case irF64Mul:
-						k = dagMul
-					case irF64Div:
-						k = dagDiv
-					case irF64Neg:
-						k = dagNeg
-						hasNeg = true
-					default:
-						dagOK = false
-						return -1
+					if isF64 {
+						switch nd.op {
+						case irF64Add:
+							k = dagAdd
+						case irF64Sub:
+							k = dagSub
+						case irF64Mul:
+							k = dagMul
+						case irF64Div:
+							k = dagDiv
+						case irF64Neg:
+							k = dagNeg
+							hasNeg = true
+						default:
+							dagOK = false
+							return -1
+						}
+					} else {
+						switch nd.op {
+						case irF32Add:
+							k = dagAdd
+						case irF32Sub:
+							k = dagSub
+						case irF32Mul:
+							k = dagMul
+						case irF32Div:
+							k = dagDiv
+						case irF32Neg:
+							k = dagNeg
+							hasNeg = true
+						default:
+							dagOK = false
+							return -1
+						}
 					}
 					a0 := buildDAG(nd.arg0, depth+1)
 					a1 := int8(-1)
@@ -1272,10 +1662,14 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 					return int8(idx)
 				}
 
-				rootIdx := buildDAG(val0, 0)
-				if dagOK && nStores == 2 && val1 != railIRNoVal {
-					var markVal1Loads func(nid uint16, depth int)
-					markVal1Loads = func(nid uint16, depth int) {
+				var rootIdx [2]int8
+				rootIdx[0] = buildDAG(laneVals[0][0], 0)
+				if dagOK && nOut == 2 {
+					rootIdx[1] = buildDAG(laneVals[1][0], 0)
+				}
+				if dagOK && lanes > 1 {
+					var markLaneLoads func(nid uint16, depth int)
+					markLaneLoads = func(nid uint16, depth int) {
 						if !dagOK || depth > 24 || nid == railIRNoVal || int(nid) >= len(e.ir.nodes) {
 							return
 						}
@@ -1289,17 +1683,24 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 							}
 							return
 						}
-						markVal1Loads(nd.arg0, depth+1)
-						if nd.op != irF64Neg {
-							markVal1Loads(nd.arg1, depth+1)
+						markLaneLoads(nd.arg0, depth+1)
+						if nd.op != irF64Neg && nd.op != irF32Neg {
+							markLaneLoads(nd.arg1, depth+1)
 						}
 					}
-					markVal1Loads(val1, 0)
+					for o := 0; o < nOut && dagOK; o++ {
+						for lane := 1; lane < lanes && dagOK; lane++ {
+							if laneVals[o][lane] != railIRNoVal {
+								markLaneLoads(laneVals[o][lane], 0)
+							}
+						}
+					}
 				}
-				if !dagOK || rootIdx < 0 || nNodes < 2 || matchedLoads.n != totalLoads {
+				rootsOK := rootIdx[0] >= 0 && (nOut == 1 || rootIdx[1] >= 0)
+				if !dagOK || !rootsOK || nNodes < 2 || matchedLoads.n != totalLoads {
 					dagOK = false
 				}
-				for g := 1; dagOK && g < nGroups; g++ {
+				for g := nOut; dagOK && g < nGroups; g++ {
 					addSpan := uint64(groups[g].maxRelAdd - groups[g].minRelAdd)
 					if addSpan > 1<<20 {
 						dagOK = false
@@ -1347,10 +1748,12 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 							}
 						}
 					}
-					nodes[rootIdx].uses++
+					for o := 0; o < nOut; o++ {
+						nodes[rootIdx[o]].uses++
+					}
 
 					// Dry-run XMM allocation for 2-address SSE2 ops (dst = op(dst, src)).
-					var nodeVReg [48]Reg
+					var nodeVReg [64]Reg
 					var negMaskReg Reg = regNone
 					pool := freeXMM[:nFreeXMM]
 					popV := func() (Reg, bool) {
@@ -1381,7 +1784,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 							nodeVReg[i] = r
 						}
 					}
-					var remUses [48]int16
+					var remUses [64]int16
 					for i := 0; i < nNodes; i++ {
 						remUses[i] = nodes[i].uses
 					}
@@ -1435,24 +1838,57 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 					}
 
 					if dagOK {
+						// Assign ptrRegs to groups. If a group has a unique register-resident invBase
+						// not used by any other group (or baseLiveGP), it can safely reuse that invBase
+						// register as its own ptrReg (saved/restored via borrowed) because emitComputeAddr32
+						// reads invBase and writes dst in one LEA instruction.
 						var extraLive uint32
+						var invUseCnt [16]int
 						for g := 0; g < nGroups; g++ {
 							if groups[g].invBase != regNone {
+								invUseCnt[groups[g].invBase]++
 								extraLive |= 1 << uint(groups[g].invBase)
 							}
 							if groups[g].phiReg != regNone {
 								extraLive |= 1 << uint(groups[g].phiReg)
 							}
 						}
-						gpRegs, borrowed, nBorrowed, okGP := borrowGP(nGroups, extraLive)
-						if !okGP {
+						var borrowed [8]Reg
+						nBorrowed := 0
+						var needIdx [8]int
+						nNeed := 0
+						if e.simdSaveOff >= 0 {
+							for g := 0; g < nGroups; g++ {
+								ib := groups[g].invBase
+								if ib != regNone && invUseCnt[ib] == 1 && (baseLiveGP&(1<<uint(ib))) == 0 {
+									groups[g].ptrReg = ib
+									borrowed[nBorrowed] = ib
+									nBorrowed++
+								} else {
+									needIdx[nNeed] = g
+									nNeed++
+								}
+							}
+						} else {
+							for g := 0; g < nGroups; g++ {
+								needIdx[nNeed] = g
+								nNeed++
+							}
+						}
+						gpRegs, b2, nb2, okGP := borrowGP(nNeed, extraLive)
+						if !okGP || nBorrowed+nb2 > len(borrowed) {
 							dagOK = false
 						}
 						if dagOK {
-							for g := 0; g < nGroups; g++ {
-								groups[g].ptrReg = gpRegs[g]
-								if !isBorrowedReg(gpRegs[g], borrowed, nBorrowed) {
-									e.ir.simdClobGP = e.ir.simdClobGP.add(gpRegs[g])
+							for i := 0; i < nb2; i++ {
+								borrowed[nBorrowed] = b2[i]
+								nBorrowed++
+							}
+							for i := 0; i < nNeed; i++ {
+								g := needIdx[i]
+								groups[g].ptrReg = gpRegs[i]
+								if !isBorrowedReg(gpRegs[i], borrowed, nBorrowed) {
+									e.ir.simdClobGP = e.ir.simdClobGP.add(gpRegs[i])
 								}
 							}
 							for i := 0; i < nNodes; i++ {
@@ -1474,47 +1910,71 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 							}
 							var skips []int
 
-							// Guard dst for 32-bit wrap and current Wasm memory length.
-							dstPtr := groups[0].ptrReg
-							skips = append(skips, emitMemRangeGuard(a, dstA, 0, 0, dstPtr)...)
-
-							// Guard every source group for 32-bit wrap, current Wasm memory length, and 64-bit disjointness vs dst.
-							for g := 1; g < nGroups; g++ {
-								gBase := linAddr{
-									phiReg:  groups[g].phiReg,
-									invBase: groups[g].invBase,
-									addOff:  groups[g].minAddOff,
-									memOff:  uint32(groups[g].minEAOff),
+							// Guard all output groups first, then every source group, checking 64-bit disjointness
+							// of every output group against every other group.
+							for o := 0; o < nOut; o++ {
+								skips = append(skips, emitMemRangeGuard(a, dstA[o], 0, 0, groups[o].ptrReg)...)
+							}
+							emitDisjoint := func(dstPtr, otherPtr Reg, otherSpan uint32) {
+								a.MovReg64(RDX, otherPtr)
+								if otherSpan != 0 {
+									a.AluRI(0, RDX, int32(otherSpan), true)
 								}
-								eaSpan := groups[g].eaSpan
-								pReg := groups[g].ptrReg
-								skips = append(skips, emitMemRangeGuard(a, gBase, groups[g].addSpan, eaSpan, pReg)...)
-								// 64-bit disjointness: pReg + eaSpan + vecBytes <= dstPtr || dstPtr + vecBytes <= pReg.
-								// Note RDX still holds pReg + eaSpan + vecBytes from emitMemRangeGuard!
+								a.Add64(RDX, RAX)
 								a.Cmp64(RDX, dstPtr)
 								ok1 := a.JccPlaceholder(condBE)
 								a.MovReg64(RDX, dstPtr)
 								a.Add64(RDX, RAX)
-								a.Cmp64(RDX, pReg)
+								a.Cmp64(RDX, otherPtr)
 								ok2 := a.JccPlaceholder(condBE)
 								skips = append(skips, a.JmpPlaceholder())
 								doneG := a.Len()
 								a.PatchRel32(ok1, doneG)
 								a.PatchRel32(ok2, doneG)
 							}
+							if nOut == 2 {
+								emitDisjoint(groups[0].ptrReg, groups[1].ptrReg, 0)
+							}
+							for g := nOut; g < nGroups; g++ {
+								gBase := linAddr{
+									phiReg:  groups[g].phiReg,
+									invBase: groups[g].invBase,
+									invSlot: groups[g].invSlot,
+									addOff:  groups[g].minAddOff,
+									memOff:  uint32(groups[g].minEAOff),
+								}
+								eaSpan := groups[g].eaSpan
+								pReg := groups[g].ptrReg
+								skips = append(skips, emitMemRangeGuard(a, gBase, groups[g].addSpan, eaSpan, pReg)...)
+								for o := 0; o < nOut; o++ {
+									emitDisjoint(groups[o].ptrReg, pReg, eaSpan)
+								}
+							}
 
-							// Splat invariant f64 leaves and optional neg sign-bit mask.
+							// Splat invariant float leaves and optional neg sign-bit mask.
 							// Do all 128-bit SSE2 loads/UNPCKLPD BEFORE any 256-bit VEX ops to avoid AVX-SSE stalls.
 							if hasNeg {
-								e.loadImmFP(negMaskReg, 0x8000_0000_0000_0000, true)
+								if isF64 {
+									e.loadImmFP(negMaskReg, 0x8000_0000_0000_0000, true)
+								} else {
+									e.loadImmFP(negMaskReg, 0x8000_0000_8000_0000, true)
+								}
 								a.SseRR(0x66, 0x14, negMaskReg, negMaskReg, false) // UNPCKLPD
 							}
 							for i := 0; i < nNodes; i++ {
 								if nodes[i].kind == dagConst {
-									e.loadImmFP(nodeVReg[i], nodes[i].imm64, true)
+									if isF64 {
+										e.loadImmFP(nodeVReg[i], nodes[i].imm64, true)
+									} else {
+										u32 := uint64(uint32(nodes[i].imm64))
+										e.loadImmFP(nodeVReg[i], u32|(u32<<32), true)
+									}
 									a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
 								} else if nodes[i].kind == dagInvFP {
-									a.FMov(nodeVReg[i], nodes[i].invReg, true)
+									a.FMov(nodeVReg[i], nodes[i].invReg, isF64)
+									if !isF64 {
+										a.SseRR(0x00, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPS
+									}
 									a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
 								}
 							}
@@ -1535,7 +1995,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 							}
 							advanceAllStepPhis(a, RAX)
 
-							// Emit 256-bit AVX2 f64x4 or 128-bit SSE2 f64x2 DAG vector loop!
+							// Emit 256-bit AVX2 (f64x4/f32x8) or 128-bit SSE2 (f64x2/f32x4) DAG vector loop!
 							loopTop := a.Len()
 							if useAVX2 {
 								for i := 0; i < nNodes; i++ {
@@ -1547,18 +2007,20 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 										disp := int32(n.loadOff)
 										a.YMovdquLoadDisp(vd, groups[g].ptrReg, disp)
 									case dagAdd:
-										a.YFPackedAdd(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], true)
+										a.YFPackedAdd(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
 									case dagMul:
-										a.YFPackedMul(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], true)
+										a.YFPackedMul(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
 									case dagSub:
-										a.YFPackedSub(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], true)
+										a.YFPackedSub(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
 									case dagDiv:
-										a.YFPackedDiv(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], true)
+										a.YFPackedDiv(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
 									case dagNeg:
 										a.YPxor(vd, nodeVReg[n.arg0], negMaskReg)
 									}
 								}
-								a.YMovdquStoreDisp(dstPtr, 0, nodeVReg[rootIdx])
+								for o := 0; o < nOut; o++ {
+									a.YMovdquStoreDisp(groups[o].ptrReg, 0, nodeVReg[rootIdx[o]])
+								}
 								for g := 0; g < nGroups; g++ {
 									a.AluRI(0, groups[g].ptrReg, 32, true)
 								}
@@ -1567,6 +2029,10 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 								a.PatchRel32(brLoop, loopTop)
 								a.VZeroUpper()
 							} else {
+								ssePfx := byte(0x66)
+								if !isF64 {
+									ssePfx = 0x00
+								}
 								for i := 0; i < nNodes; i++ {
 									n := &nodes[i]
 									vd := nodeVReg[i]
@@ -1576,38 +2042,40 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 										disp := int32(n.loadOff)
 										a.MovdquLoadDisp(vd, groups[g].ptrReg, disp)
 									case dagAdd, dagMul:
-										op := byte(0x58) // ADDPD
+										op := byte(0x58) // ADDPD / ADDPS
 										if n.kind == dagMul {
-											op = 0x59 // MULPD
+											op = 0x59 // MULPD / MULPS
 										}
 										r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
 										if vd == r0 {
-											a.SseRR(0x66, op, vd, r1, false)
+											a.SseRR(ssePfx, op, vd, r1, false)
 										} else if vd == r1 {
-											a.SseRR(0x66, op, vd, r0, false)
+											a.SseRR(ssePfx, op, vd, r0, false)
 										} else {
 											a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
-											a.SseRR(0x66, op, vd, r1, false)
+											a.SseRR(ssePfx, op, vd, r1, false)
 										}
 									case dagSub, dagDiv:
-										op := byte(0x5C) // SUBPD
+										op := byte(0x5C) // SUBPD / SUBPS
 										if n.kind == dagDiv {
-											op = 0x5E // DIVPD
+											op = 0x5E // DIVPD / DIVPS
 										}
 										r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
 										if vd != r0 {
 											a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
 										}
-										a.SseRR(0x66, op, vd, r1, false)
+										a.SseRR(ssePfx, op, vd, r1, false)
 									case dagNeg:
 										r0 := nodeVReg[n.arg0]
 										if vd != r0 {
 											a.SseRR(0x66, 0x6F, vd, r0, false)
 										}
-										a.SseRR(0x66, 0x57, vd, negMaskReg, false) // XORPD vd, signMask
+										a.SseRR(ssePfx, 0x57, vd, negMaskReg, false) // XORPD / XORPS
 									}
 								}
-								a.MovdquStoreDisp(dstPtr, 0, nodeVReg[rootIdx])
+								for o := 0; o < nOut; o++ {
+									a.MovdquStoreDisp(groups[o].ptrReg, 0, nodeVReg[rootIdx[o]])
+								}
 								for g := 0; g < nGroups; g++ {
 									a.AluRI(0, groups[g].ptrReg, 16, true)
 								}
@@ -1628,7 +2096,6 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 					}
 				}
 			}
-		}
 	}
 
 	return -1
