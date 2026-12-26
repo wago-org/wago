@@ -6855,6 +6855,9 @@ func tryCompileRailIR(
 		if ir.dedupConstants() {
 			ir.runDCE()
 		}
+		if ir.splitColdTrapOrBranches() {
+			ir.runDCE()
+		}
 		ir.runLocalCSE()
 		ir.runDomGVN()
 		ir.foldFPNaNOrCompares()

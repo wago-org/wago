@@ -2976,6 +2976,277 @@ func (f *irFunc) foldRangeCheckBranches() bool {
 	return changed
 }
 
+// splitColdTrapOrBranches splits cold trap-guarded OR-branches
+// `if (a | b) goto trapBlk else contBlk` (where trapBlk always traps, has no
+// phis, and at least one operand is a compare or boolean OR/AND) into
+// consecutive macro-fused compare-and-branch checks:
+//
+//	origBlk: if (a) goto trapBlk else midBlk
+//	midBlk:  if (b) goto trapBlk else contBlk
+//
+// Because bitwise OR of two i32 values is non-zero iff at least one operand is
+// non-zero, this is exact for all i32 operands. Sinking pure single-use
+// operands of `b` into midBlk eliminates setcc/movzbl/or/test chains on amd64
+// and exposes individual checks to foldRangeCheckBranches, foldDominatedBranches,
+// and hoistPureLoopBoundsChecks.
+func (f *irFunc) splitColdTrapOrBranches() bool {
+	if len(f.blocks) < 2 || len(f.rpo) < 2 || len(f.blocks) >= railIRMaxBlocks-16 {
+		return false
+	}
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+
+	alwaysTraps := irArenaMake[bool](f.tmpArena, len(f.blocks))
+	hasAnyTrap := false
+	for ri := len(f.rpo) - 1; ri >= 0; ri-- {
+		bid := f.rpo[ri]
+		b := &f.blocks[bid]
+		switch b.term {
+		case irTermTrap:
+			alwaysTraps[bid] = true
+			hasAnyTrap = true
+		case irTermJump:
+			if b.succ0 != railIRNoBlock && alwaysTraps[b.succ0] {
+				alwaysTraps[bid] = true
+			}
+		case irTermBranch:
+			if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock && alwaysTraps[b.succ0] && alwaysTraps[b.succ1] {
+				alwaysTraps[bid] = true
+			}
+		}
+	}
+	if !hasAnyTrap {
+		return false
+	}
+
+	isBoolOrCmp := func(v uint16) bool {
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return false
+		}
+		op := f.nodes[v].op
+		return op.isCompare() || op == irI32Or || op == irI32And
+	}
+
+	hasLivePhi := func(bid uint16) bool {
+		for _, pnid := range f.blocks[bid].phis {
+			if !f.nodes[pnid].dead {
+				return true
+			}
+		}
+		return false
+	}
+
+	hasCand := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.term != irTermBranch || b.termCond == railIRNoVal || b.succ0 == b.succ1 {
+			continue
+		}
+		if b.succ0 == railIRNoBlock || b.succ1 == railIRNoBlock {
+			continue
+		}
+		if !alwaysTraps[b.succ0] || alwaysTraps[b.succ1] || hasLivePhi(b.succ0) {
+			continue
+		}
+		cn := &f.nodes[b.termCond]
+		if !cn.dead && cn.op == irI32Or && cn.block == bid && cn.arg0 != cn.arg1 &&
+			(isBoolOrCmp(cn.arg0) || isBoolOrCmp(cn.arg1)) {
+			hasCand = true
+			break
+		}
+	}
+	if !hasCand {
+		return false
+	}
+
+	nNodes := len(f.nodes)
+	uses := irArenaMake[int32](f.tmpArena, nNodes)
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.termCond != railIRNoVal && int(b.termCond) < nNodes {
+			uses[b.termCond]++
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op == irPhi {
+				continue
+			}
+			args, nA, extra := f.nodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				if args[i] != railIRNoVal && int(args[i]) < nNodes {
+					uses[args[i]]++
+				}
+			}
+			for _, arg := range extra {
+				if arg != railIRNoVal && int(arg) < nNodes {
+					uses[arg]++
+				}
+			}
+		}
+		for _, pid := range b.phis {
+			pnd := &f.nodes[pid]
+			if pnd.dead || pnd.op != irPhi {
+				continue
+			}
+			pd := &f.phis[pnd.arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				v := f.phiInputs[pd.inStart+uint32(k)].val
+				if v != railIRNoVal && int(v) < nNodes {
+					uses[v]++
+				}
+			}
+		}
+	}
+
+	sunk := irArenaMake[bool](f.tmpArena, nNodes)
+	changed := false
+	work := make([]uint16, 0, len(f.rpo))
+	work = append(work, f.rpo...)
+	for wi := 0; wi < len(work) && len(f.blocks) < railIRMaxBlocks-16; wi++ {
+		bid := work[wi]
+		b := &f.blocks[bid]
+		if b.term != irTermBranch || b.termCond == railIRNoVal || b.succ0 == b.succ1 {
+			continue
+		}
+		trapID, contID := b.succ0, b.succ1
+		if trapID == railIRNoBlock || contID == railIRNoBlock || int(trapID) >= len(alwaysTraps) {
+			continue
+		}
+		contIsTrap := int(contID) < len(alwaysTraps) && alwaysTraps[contID]
+		if !alwaysTraps[trapID] || contIsTrap || hasLivePhi(trapID) {
+			continue
+		}
+		orID := b.termCond
+		if int(orID) >= nNodes || uses[orID] != 1 {
+			continue
+		}
+		orn := &f.nodes[orID]
+		if orn.dead || orn.op != irI32Or || orn.block != bid || orn.arg0 == railIRNoVal || orn.arg1 == railIRNoVal || orn.arg0 == orn.arg1 {
+			continue
+		}
+		aID, bID := orn.arg0, orn.arg1
+		if !isBoolOrCmp(aID) && !isBoolOrCmp(bID) {
+			continue
+		}
+
+		var sunkList [16]uint16
+		nSunk := 0
+		if int(bID) < nNodes {
+			bn := &f.nodes[bID]
+			if !bn.dead && bn.block == bid && bn.op.isPure() && bn.op != irPhi && bn.op != irParam && !bn.op.isConst() && uses[bID] == 1 {
+				sunk[bID] = true
+				sunkList[nSunk] = bID
+				nSunk++
+			}
+		}
+		if nSunk > 0 {
+			for i := len(b.nodes) - 1; i >= 0 && nSunk < len(sunkList); i-- {
+				nid := b.nodes[i]
+				if nid == orID || nid == aID || int(nid) >= nNodes || sunk[nid] {
+					continue
+				}
+				nd := &f.nodes[nid]
+				if nd.dead || !nd.op.isPure() || nd.op == irPhi || nd.op == irParam || nd.op.isConst() {
+					continue
+				}
+				sunkUses := int32(0)
+				for si := 0; si < nSunk; si++ {
+					sn := &f.nodes[sunkList[si]]
+					args, nA, extra := f.nodeArgs(sn)
+					for k := 0; k < nA; k++ {
+						if args[k] == nid {
+							sunkUses++
+						}
+					}
+					for _, arg := range extra {
+						if arg == nid {
+							sunkUses++
+						}
+					}
+				}
+				if sunkUses > 0 && sunkUses == uses[nid] {
+					sunk[nid] = true
+					sunkList[nSunk] = nid
+					nSunk++
+				}
+			}
+		}
+
+		midID := uint16(len(f.blocks))
+		midNodes := irArenaCap[uint16](f.arena, nSunk)
+		kept := b.nodes[:0]
+		for _, nid := range b.nodes {
+			if nid == orID {
+				continue
+			}
+			if int(nid) < nNodes && sunk[nid] {
+				f.nodes[nid].block = midID
+				midNodes = append(midNodes, nid)
+				continue
+			}
+			kept = append(kept, nid)
+		}
+		b.nodes = kept
+		for si := 0; si < nSunk; si++ {
+			sunk[sunkList[si]] = false
+		}
+		orn.dead = true
+		uses[orID] = 0
+
+		f.blocks = append(f.blocks, irBlock{
+			id:         midID,
+			preds:      []uint16{bid},
+			nodes:      midNodes,
+			term:       irTermBranch,
+			termCond:   bID,
+			succ0:      trapID,
+			succ1:      contID,
+			loopDepth:  b.loopDepth,
+			loopEndBlk: railIRNoBlock,
+		})
+		b = &f.blocks[bid]
+		b.termCond = aID
+		b.succ1 = midID
+
+		f.blocks[trapID].preds = append(f.blocks[trapID].preds, midID)
+		cBlk := &f.blocks[contID]
+		for pi := range cBlk.preds {
+			if cBlk.preds[pi] == bid {
+				cBlk.preds[pi] = midID
+				break
+			}
+		}
+		for _, pnid := range cBlk.phis {
+			if f.nodes[pnid].dead {
+				continue
+			}
+			p := &f.phis[f.nodes[pnid].arg0]
+			for k := uint16(0); k < p.inCount; k++ {
+				if f.phiInputs[p.inStart+uint32(k)].pred == bid {
+					f.phiInputs[p.inStart+uint32(k)].pred = midID
+				}
+			}
+		}
+		for bi := range f.blocks {
+			if f.blocks[bi].loopEndBlk == bid {
+				f.blocks[bi].loopEndBlk = midID
+			}
+		}
+
+		changed = true
+		if int(aID) < nNodes && f.nodes[aID].op == irI32Or {
+			work = append(work, bid)
+		}
+		if int(bID) < nNodes && f.nodes[bID].op == irI32Or {
+			work = append(work, midID)
+		}
+	}
+	if changed {
+		f.computeRPO()
+	}
+	return changed
+}
+
 // combineAdjacentByteLoads fuses same-block pairs of adjacent i32.load8_u loads
 // combined via `(load8_u(p) << 8) | load8_u(p+1)` (big-endian) or
 // `(load8_u(p+1) << 8) | load8_u(p)` (little-endian) into a single i32.load16_u
