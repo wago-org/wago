@@ -10,6 +10,7 @@
 package amd64
 
 import (
+	"bytes"
 	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -34,10 +35,10 @@ func isWave0LeafAMD64(h funcHints) bool {
 // buildModuleSCCWavesAMD64 partitions module functions into deterministic Tarjan
 // SCC topological waves so callers in wave w > 0 can consume exact transitive
 // GP and FP clobber summaries from callees in strictly earlier waves (< w).
-func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters []bool, inlineTargets inlineTargetTable) (waveGroups [][]int, funcWave []uint32, callsImport []bool) {
+func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters []bool, inlineTargets inlineTargetTable) (waveGroups [][]int, funcWave []uint32, callsImport []bool, initClobbers []irCalleeClobber) {
 	n := len(m.Code)
 	if !waveClobberSummaryEnabledAMD64 || n <= 1 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	hasLeaf, hasCaller := false, false
 	for i := 0; i < n; i++ {
@@ -54,7 +55,7 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 		}
 	}
 	if !hasLeaf || !hasCaller {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	if n >= 24 {
 		var w0, w1 []int
@@ -74,21 +75,26 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 			}
 		}
 		if len(w0) == 0 || len(w1) == 0 {
-			return nil, nil, nil
+			return nil, nil, nil, nil
 		}
-		return [][]int{w0, w1}, funcWave, callsImport
+		return [][]int{w0, w1}, funcWave, callsImport, nil
 	}
 	imported := m.ImportedFuncCount()
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	edges := make([][]int, n)
 	callsImport = make([]bool, n)
+	ownWrittenGlobals := make([]uint64, n)
+	ownWritesHigh := make([]bool, n)
+	scanFailed := make([]bool, n)
 	for i := 0; i < n; i++ {
 		h := allHints[i]
-		if !h.flags.has(hintHasCall) || h.flags.has(hintModuleEH|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall() {
-			continue
-		}
+		needCalls := h.flags.has(hintHasCall) && !h.flags.has(hintModuleEH|hintHasTailCall) && !h.hasNonDirectCall() && !h.hasUnsupportedDynamicCall()
 		body := m.Code[i].BodyBytes
 		if len(body) == 0 {
+			continue
+		}
+		needGlobals := bytes.IndexByte(body, 0x24) >= 0
+		if !needCalls && !needGlobals {
 			continue
 		}
 		r := wasm.NewReader(body)
@@ -97,11 +103,26 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 		for r.HasNext() {
 			op, err := r.Byte()
 			if err != nil {
+				scanFailed[i] = true
 				break
+			}
+			if op == 0x24 { // global.set
+				g, err := r.U32()
+				if err != nil {
+					scanFailed[i] = true
+					break
+				}
+				if g < 64 {
+					ownWrittenGlobals[i] |= 1 << g
+				} else {
+					ownWritesHigh[i] = true
+				}
+				continue
 			}
 			if op == 0x10 { // call
 				idx, err := r.U32()
 				if err != nil {
+					scanFailed[i] = true
 					break
 				}
 				local := int(idx) - imported
@@ -122,6 +143,7 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 				continue
 			}
 			if classifier.ClassifyInto(r, op, &imm) != nil {
+				scanFailed[i] = true
 				break
 			}
 		}
@@ -131,7 +153,98 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 	}
 	waves, numWaves := shared.ComputeSCCWaves(n, edges)
 	if numWaves <= 1 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
+	}
+	// Compute exact transitive writtenGlobals (including recursive SCCs) from
+	// the Wasm call graph in topological wave order.
+	initClobbers = make([]irCalleeClobber, n)
+	waveLists := make([][]int, numWaves)
+	for i := 0; i < n; i++ {
+		waveLists[waves[i]] = append(waveLists[waves[i]], i)
+	}
+	wgArr := make([]uint64, n)
+	whArr := make([]bool, n)
+	okArr := make([]bool, n)
+	for w := uint32(0); w < numWaves; w++ {
+		wl := waveLists[w]
+		hasIntra := false
+		for _, i := range wl {
+			h := allHints[i]
+			if scanFailed[i] || callsImport[i] || h.flags.has(hintModuleEH|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall() {
+				continue
+			}
+			wg := ownWrittenGlobals[i]
+			wh := ownWritesHigh[i]
+			ok := true
+			for _, tgt := range edges[i] {
+				if waves[tgt] > w {
+					ok = false
+					break
+				}
+				if waves[tgt] == w {
+					hasIntra = true
+					continue
+				}
+				if !initClobbers[tgt].globalsValid {
+					ok = false
+					break
+				}
+				wg |= initClobbers[tgt].writtenGlobals
+				if initClobbers[tgt].writesHighGlobal {
+					wh = true
+				}
+			}
+			if ok {
+				wgArr[i] = wg
+				whArr[i] = wh
+				okArr[i] = true
+			}
+		}
+		if hasIntra {
+			const maxFixedPoint = 16
+			converged := false
+			for iter := 0; iter < maxFixedPoint; iter++ {
+				changed := false
+				for _, i := range wl {
+					if !okArr[i] {
+						continue
+					}
+					for _, tgt := range edges[i] {
+						if waves[tgt] != w {
+							continue
+						}
+						if !okArr[tgt] {
+							okArr[i] = false
+							changed = true
+							break
+						}
+						nwg := wgArr[i] | wgArr[tgt]
+						nwh := whArr[i] || whArr[tgt]
+						if nwg != wgArr[i] || nwh != whArr[i] {
+							wgArr[i] = nwg
+							whArr[i] = nwh
+							changed = true
+						}
+					}
+				}
+				if !changed {
+					converged = true
+					break
+				}
+			}
+			if !converged {
+				for _, i := range wl {
+					okArr[i] = false
+				}
+			}
+		}
+		for _, i := range wl {
+			if okArr[i] {
+				initClobbers[i].writtenGlobals = wgArr[i]
+				initClobbers[i].writesHighGlobal = whArr[i]
+				initClobbers[i].globalsValid = true
+			}
+		}
 	}
 	const maxWaves = 8
 	if numWaves > maxWaves {
@@ -161,7 +274,7 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 		}
 		groups[waves[i]] = append(groups[waves[i]], i)
 	}
-	return groups, waves, callsImport
+	return groups, waves, callsImport, initClobbers
 }
 
 // computeAMD64RailIRClobbers computes the exact conservative GP and FP register
@@ -249,7 +362,7 @@ func recordAMD64ClobberSummaryInto(i int, rl []callReloc, h funcHints, hasImport
 	}
 	if !railIRClobber.valid {
 		// Preserve any pre-computed static summary (e.g. pure int leaf or writtenGlobals) if present.
-		if (readFrom[i].valid || readFrom[i].globalsValid) && len(rl) == 0 {
+		if readFrom[i].valid || readFrom[i].globalsValid {
 			writeTo[i] = readFrom[i]
 		}
 		return
@@ -260,15 +373,28 @@ func recordAMD64ClobberSummaryInto(i int, rl []callReloc, h funcHints, hasImport
 	gValid := readFrom[i].globalsValid
 	for _, r := range rl {
 		if r.gcStub != 0 || !r.internal {
+			if readFrom[i].globalsValid {
+				writeTo[i].writtenGlobals = readFrom[i].writtenGlobals
+				writeTo[i].writesHighGlobal = readFrom[i].writesHighGlobal
+				writeTo[i].globalsValid = true
+			}
 			return
 		}
 		tgt := int(r.target)
 		if tgt < 0 || tgt >= len(readFrom) || funcWave[tgt] >= myWave || !readFrom[tgt].valid {
+			if readFrom[i].globalsValid {
+				writeTo[i].writtenGlobals = readFrom[i].writtenGlobals
+				writeTo[i].writesHighGlobal = readFrom[i].writesHighGlobal
+				writeTo[i].globalsValid = true
+			}
 			return
 		}
 		cgp |= readFrom[tgt].gp
 		cfp |= readFrom[tgt].fp
-		if gValid && readFrom[tgt].globalsValid {
+		if !gValid {
+			continue
+		}
+		if readFrom[tgt].globalsValid {
 			wg |= readFrom[tgt].writtenGlobals
 			if readFrom[tgt].writesHighGlobal {
 				wh = true

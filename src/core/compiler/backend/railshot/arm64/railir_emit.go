@@ -9987,7 +9987,7 @@ func tryCompileRailIR(
 	if sc != nil && len(sc.privateGlobalOwner) > 0 {
 		ir.promotePrivateGlobals(funcIdx, sc.privateGlobalOwner, modGlobals)
 	}
-	ir.forwardLocalGlobals()
+	ir.forwardLocalGlobals(calleeClobbers)
 	if ir.mergeSinglePredBlocks() {
 		idomValid = false
 		if switched {

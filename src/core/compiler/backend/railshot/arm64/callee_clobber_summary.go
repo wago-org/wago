@@ -220,14 +220,20 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 		return nil, nil, nil
 	}
 	// Compute exact transitive writtenGlobals purely from the Wasm call graph
-	// in topological wave order, independent of native instruction scanning.
+	// in topological wave order, including self-recursive and mutually-recursive
+	// SCCs within each wave (independent of native instruction scanning).
 	initClobbers = make([]calleeClobberSummary, n)
 	waveLists := make([][]int, numWaves)
 	for i := 0; i < n; i++ {
 		waveLists[waves[i]] = append(waveLists[waves[i]], i)
 	}
+	wgArr := make([]uint64, n)
+	whArr := make([]bool, n)
+	okArr := make([]bool, n)
 	for w := uint32(0); w < numWaves; w++ {
-		for _, i := range waveLists[w] {
+		wl := waveLists[w]
+		hasIntra := false
+		for _, i := range wl {
 			h := allHints[i]
 			if scanFailed[i] || h.flags.has(hintHasNonDirectCall|hintCallsImport|hintModuleEH) || h.hasTailTransfer() {
 				continue
@@ -236,7 +242,15 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 			wh := ownWritesHigh[i]
 			ok := true
 			for _, tgt := range edges[i] {
-				if waves[tgt] >= w || !initClobbers[tgt].globalsValid {
+				if waves[tgt] > w {
+					ok = false
+					break
+				}
+				if waves[tgt] == w {
+					hasIntra = true
+					continue
+				}
+				if !initClobbers[tgt].globalsValid {
 					ok = false
 					break
 				}
@@ -246,8 +260,53 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 				}
 			}
 			if ok {
-				initClobbers[i].writtenGlobals = wg
-				initClobbers[i].writesHighGlobal = wh
+				wgArr[i] = wg
+				whArr[i] = wh
+				okArr[i] = true
+			}
+		}
+		if hasIntra {
+			const maxFixedPoint = 16
+			converged := false
+			for iter := 0; iter < maxFixedPoint; iter++ {
+				changed := false
+				for _, i := range wl {
+					if !okArr[i] {
+						continue
+					}
+					for _, tgt := range edges[i] {
+						if waves[tgt] != w {
+							continue
+						}
+						if !okArr[tgt] {
+							okArr[i] = false
+							changed = true
+							break
+						}
+						nwg := wgArr[i] | wgArr[tgt]
+						nwh := whArr[i] || whArr[tgt]
+						if nwg != wgArr[i] || nwh != whArr[i] {
+							wgArr[i] = nwg
+							whArr[i] = nwh
+							changed = true
+						}
+					}
+				}
+				if !changed {
+					converged = true
+					break
+				}
+			}
+			if !converged {
+				for _, i := range wl {
+					okArr[i] = false
+				}
+			}
+		}
+		for _, i := range wl {
+			if okArr[i] {
+				initClobbers[i].writtenGlobals = wgArr[i]
+				initClobbers[i].writesHighGlobal = whArr[i]
 				initClobbers[i].globalsValid = true
 			}
 		}

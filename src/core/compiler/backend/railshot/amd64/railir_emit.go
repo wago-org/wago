@@ -6590,7 +6590,7 @@ func tryCompileRailIR(
 		ir.computeRPO()
 		ir.runDCE()
 	}
-	ir.forwardLocalGlobals()
+	ir.forwardLocalGlobals(calleeClobbers)
 	if ir.mergeSinglePredBlocks() {
 		idomValid = false
 		if switched {

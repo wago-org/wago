@@ -2488,9 +2488,17 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var funcWave []uint32
 	var callsImport []bool
 	if waveClobberSummaryEnabledAMD64 && !policy.CompactNative {
-		waveGroups, funcWave, callsImport = buildModuleSCCWavesAMD64(m, allHints, hostAdapters, inlineTargets)
+		var initClobbers []irCalleeClobber
+		waveGroups, funcWave, callsImport, initClobbers = buildModuleSCCWavesAMD64(m, allHints, hostAdapters, inlineTargets)
 		if len(waveGroups) > 1 && calleeClobbers == nil {
 			calleeClobbers = make([]irCalleeClobber, n)
+		}
+		for i := range initClobbers {
+			if initClobbers[i].globalsValid && !calleeClobbers[i].globalsValid {
+				calleeClobbers[i].writtenGlobals = initClobbers[i].writtenGlobals
+				calleeClobbers[i].writesHighGlobal = initClobbers[i].writesHighGlobal
+				calleeClobbers[i].globalsValid = true
+			}
 		}
 	}
 	var waveClobberOut []irCalleeClobber

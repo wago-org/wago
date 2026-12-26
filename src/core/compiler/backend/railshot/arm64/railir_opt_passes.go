@@ -3899,11 +3899,51 @@ func (f *irFunc) promotePrivateGlobals(funcIdx int, privateGlobalOwner []int32, 
 
 // forwardLocalGlobals eliminates same-block redundant irGlobalGet instructions
 // that follow an irGlobalSet or earlier irGlobalGet of the same global with no
-// intervening call.
-func (f *irFunc) forwardLocalGlobals() {
+// intervening write to that global (using exact calleeClobbers.writtenGlobals
+// across direct calls), and propagates function-invariant entry globals.
+func (f *irFunc) forwardLocalGlobals(calleeClobbers []calleeClobberSummary) {
+	var funcWritten uint64
+	funcWritesHigh := false
+	for _, bid := range f.rpo {
+		for _, nid := range f.blocks[bid].nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			switch nd.op {
+			case irGlobalSet:
+				if nd.imm32 < 64 {
+					funcWritten |= 1 << nd.imm32
+				} else {
+					funcWritesHigh = true
+				}
+			case irCall:
+				tgt := int(nd.imm32)
+				if tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].globalsValid {
+					funcWritten |= calleeClobbers[tgt].writtenGlobals
+					if calleeClobbers[tgt].writesHighGlobal {
+						funcWritesHigh = true
+					}
+				} else {
+					funcWritten = ^uint64(0)
+					funcWritesHigh = true
+				}
+			case irCallIndirect:
+				funcWritten = ^uint64(0)
+				funcWritesHigh = true
+			}
+		}
+	}
+	isFuncInvariantGlobal := func(g uint32) bool {
+		if g < 64 {
+			return (funcWritten & (1 << g)) == 0
+		}
+		return !funcWritesHigh
+	}
 	var remap map[uint16]uint16
 	var known map[uint32]uint16
 	var entryImm map[uint32]uint16
+	entryMutCount := 0
 	entryBid := uint16(railIRNoBlock)
 	if len(f.rpo) > 0 {
 		entryBid = f.rpo[0]
@@ -3925,7 +3965,27 @@ func (f *irFunc) forwardLocalGlobals() {
 				continue
 			}
 			switch nd.op {
-			case irCall, irCallIndirect:
+			case irCall:
+				tgt := int(nd.imm32)
+				hasSummary := tgt >= 0 && tgt < len(calleeClobbers) && calleeClobbers[tgt].globalsValid
+				var cwg uint64
+				var cwh bool
+				if hasSummary {
+					cwg = calleeClobbers[tgt].writtenGlobals
+					cwh = calleeClobbers[tgt].writesHighGlobal
+				}
+				for g, v := range known {
+					if int(v) < len(f.nodes) && f.nodes[v].op == irGlobalGet && f.nodes[v].sub == 1 {
+						continue
+					}
+					if hasSummary {
+						if (g < 64 && (cwg&(1<<g)) == 0) || (g >= 64 && !cwh) {
+							continue
+						}
+					}
+					delete(known, g)
+				}
+			case irCallIndirect:
 				for g, v := range known {
 					if int(v) >= len(f.nodes) || f.nodes[v].op != irGlobalGet || f.nodes[v].sub != 1 {
 						delete(known, g)
@@ -3948,11 +4008,16 @@ func (f *irFunc) forwardLocalGlobals() {
 						known = make(map[uint32]uint16, 8)
 					}
 					known[nd.imm32] = nid
-					if bid == entryBid && nd.sub == 1 {
+					if bid == entryBid && (nd.sub == 1 || (entryMutCount < 6 && isFuncInvariantGlobal(nd.imm32))) {
 						if entryImm == nil {
 							entryImm = make(map[uint32]uint16, 8)
 						}
-						entryImm[nd.imm32] = nid
+						if _, exists := entryImm[nd.imm32]; !exists {
+							entryImm[nd.imm32] = nid
+							if nd.sub != 1 {
+								entryMutCount++
+							}
+						}
 					}
 				}
 			}
