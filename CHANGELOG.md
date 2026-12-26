@@ -10,6 +10,10 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 - Support signal-based guard-page bounds checks (`BoundsChecksSignalsBased`) for WebAssembly Threads and shared linear memories across Darwin, Linux, and Windows (`arm64` & `amd64`, Big Go & TinyGo), eliding software bounds checks on guarded 64 KiB shared memory 0.
 
+### Changed
+
+- Speed up `f32` and `f64` WasmGC `array.get` and `array.set` on ARM64 by reading local operands in place, checking each index once in loops, and using scaled loads and stores.
+
 ## [v0.1.0-beta.19] - 2026-12-23
 
 ### Added
