@@ -7166,6 +7166,11 @@ func tryCompileRailIR(
 			ir.runDCE()
 			dceDirty = false
 		}
+		if ir.convertCmpChainToSwitch() {
+			idomValid = false
+			ir.runDCE()
+			dceDirty = false
+		}
 		if ir.rotateTopTestedLoops(idomValid) {
 			idomValid = false
 			if ir.foldConstCmpSelectAndBranches() {
