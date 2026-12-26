@@ -10464,7 +10464,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		f.usedCSGP = realCSGP
 		f.usedCSFP = realCSFP
 	}
-	if len(f.rpo) <= 256 {
+	if (f.numSpillGP > 0 || f.numSpillFP > 0) && (len(f.rpo) <= 256 || (f.lazyCompile && len(f.rpo) <= 2048)) {
 		f.assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP, hasSSE41, hasBMI2)
 	}
 	// Record exact live GP/FP register masks for candidate 1-block self-loop headers

@@ -19369,8 +19369,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// (e.g. evicted by a call or high-pressure block elsewhere) is used inside a
 	// loop that has unused registers across the entire loop, hoist a single reload
 	// onto the loop entry edge(s) via a self-looping header Phi.
+	var lentBlkGP []regMask
 	if f.hasAnyLoop && (f.numSpillGP > 0 || f.numSpillFP > 0) {
-		lentBlkGP := irArenaMake[regMask](f.tmpArena, nBlocks)
+		lentBlkGP = irArenaMake[regMask](f.tmpArena, nBlocks)
 		lentBlkFP := irArenaMake[regMask](f.tmpArena, nBlocks)
 		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP)
 		if f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, false) {
@@ -19400,8 +19401,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		f.usedCSGP = realCSGP
 		f.usedCSFP = realCSFP
 	}
-	if f.numSpillGP > 0 && len(f.rpo) <= 256 {
-		f.assignAltSpillHomes(rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, excludeGP, rematBaseGP, fpSpills, fpSpillVals, bypassPairsGP, bypassPairsFP, packCoalesced)
+	if f.numSpillGP > 0 && (len(f.rpo) <= 256 || (f.lazyCompile && len(f.rpo) <= 2048)) {
+		f.assignAltSpillHomes(rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, excludeGP, rematBaseGP, lentBlkGP, fpSpills, fpSpillVals, bypassPairsGP, bypassPairsFP, packCoalesced)
 	}
 	return nil
 }
