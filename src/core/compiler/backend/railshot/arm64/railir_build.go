@@ -2549,7 +2549,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 }
 
 func sigFitsRailIRWrapperABI(ft *wasm.CompType) bool {
-	if ft == nil || len(ft.Results) > 1 || len(ft.Params) > 64 {
+	if ft == nil || len(ft.Results) > 1 || len(ft.Params) > 256 {
 		return false
 	}
 	for _, pt := range ft.Params {
