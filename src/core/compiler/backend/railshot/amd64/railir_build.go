@@ -1880,12 +1880,16 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// the same function (which get up to 10240 inline nodes).
 	maxInlineNodes := 3072
 	if b.loopDepth > 0 {
-		maxInlineNodes = 10240
+		if len(b.m.Code) >= 64 {
+			maxInlineNodes = 3072
+		} else {
+			maxInlineNodes = 10240
+		}
 	} else if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 || len(b.m.Code) >= 32 {
 		maxInlineNodes = 1024
 	}
 	maxInlineBlocks := railIRMaxBlocks - 16
-	if len(b.m.Code) >= 64 && b.loopDepth == 0 && !b.inHotCaller {
+	if len(b.m.Code) >= 64 {
 		maxInlineBlocks = 512
 	}
 	if b.inlineDepth < 4 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks {

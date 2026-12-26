@@ -12831,6 +12831,12 @@ func (f *irFunc) splitOuterLoopGaps() {
 	reachEpoch := irArenaMake[uint32](f.tmpArena, nBlocks)
 	var curReach uint32
 	bfsQ := irArenaCap[uint16](f.tmpArena, max(64, nBlocks))
+	phiBlocks := irArenaCap[uint16](f.tmpArena, max(16, nBlocks/4))
+	for _, bid := range f.rpo {
+		if len(f.blocks[bid].phis) > 0 {
+			phiBlocks = append(phiBlocks, bid)
+		}
+	}
 	var inLoopEpoch, usedOuterEpoch, candEpoch, blockedEpoch []uint32
 	var curNodeEpoch uint32
 	candList := make([]uint16, 0, 32)
@@ -13124,7 +13130,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 			}
 		}
 		// Check Phi inputs whose predecessor is reachable from exitBlk.
-		for _, bid := range f.rpo {
+		for _, bid := range phiBlocks {
 			b := &f.blocks[bid]
 			for _, nid := range b.phis {
 				if f.nodes[nid].dead {

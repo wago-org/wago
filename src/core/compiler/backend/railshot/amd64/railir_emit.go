@@ -6722,7 +6722,7 @@ func tryCompileRailIR(
 			if !hints.flags.has(hintHasCall) && len(body) < 80 && nLocals <= 10 {
 				return nil, nil, 0, errRailIRFallback
 			}
-			if len(m.Code) >= 32 && !hostAdapter && !hints.flags.has(hintCallsSelf) && hints.inlineCallSiteCount() <= 1 {
+			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) && hints.inlineCallSiteCount() <= 1 && (!hostAdapter || len(body) < 512) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
