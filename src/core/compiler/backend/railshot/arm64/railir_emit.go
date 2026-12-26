@@ -10105,6 +10105,9 @@ func tryCompileRailIR(
 	// register allocator beyond their bounded admission range. Use Level 1
 	// until those transforms can preserve the full graph's live ranges.
 	rpoCap := 2048
+	if len(m.Code) < 32 && ir.hasAnyLoop && len(ir.tableTargets) >= 32 {
+		rpoCap = railIRMaxBlocks
+	}
 	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) {
 		if len(m.Code) >= 256 && ir.hasAnyCall && (!ir.hasAnyLoop || len(body) > 4096) {
 			rpoCap = 256
@@ -10454,6 +10457,9 @@ func tryCompileRailIR(
 		}
 		if ir.opFlags&irFlagDivRem != 0 {
 			ir.lowerLoopConstDivRem()
+			dceDirty = true
+		}
+		if ir.opFlags&irFlagMem != 0 && ir.opFlags&irFlagSelect != 0 && ir.forwardLoopPhiArrayLoads(memMinBytes) {
 			dceDirty = true
 		}
 		if ir.opFlags&irFlagMem != 0 {

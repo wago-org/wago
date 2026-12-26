@@ -914,17 +914,190 @@ func (f *irFunc) foldSelectBranches() bool {
 			if (sn.op == irI32Eqz && sn.arg0 == bc) || (bn.op == irI32Eqz && bn.arg0 == sc) {
 				return false, true
 			}
+			swapCmp := func(op irOp) irOp {
+				switch op {
+				case irI32LtS:
+					return irI32GtS
+				case irI32GtS:
+					return irI32LtS
+				case irI32LeS:
+					return irI32GeS
+				case irI32GeS:
+					return irI32LeS
+				case irI32LtU:
+					return irI32GtU
+				case irI32GtU:
+					return irI32LtU
+				case irI32LeU:
+					return irI32GeU
+				case irI32GeU:
+					return irI32LeU
+				case irI64LtS:
+					return irI64GtS
+				case irI64GtS:
+					return irI64LtS
+				case irI64LeS:
+					return irI64GeS
+				case irI64GeS:
+					return irI64LeS
+				case irI64LtU:
+					return irI64GtU
+				case irI64GtU:
+					return irI64LtU
+				case irI64LeU:
+					return irI64GeU
+				case irI64GeU:
+					return irI64LeU
+				}
+				return op
+			}
 			if sn.op >= irI32Eq && sn.op <= irI64GeU && bn.op >= irI32Eq && bn.op <= irI64GeU {
 				sameArgs := sn.arg0 == bn.arg0 && sn.arg1 == bn.arg1
-				swapArgs := sn.arg0 == bn.arg1 && sn.arg1 == bn.arg0 && (sn.op == irI32Eq || sn.op == irI32Ne || sn.op == irI64Eq || sn.op == irI64Ne)
-				if sameArgs || swapArgs {
+				swapArgs := sn.arg0 == bn.arg1 && sn.arg1 == bn.arg0
+				if sameArgs {
 					if sn.op == bn.op {
 						return true, false
 					}
 					if invertIntCmpOp(sn.op) == bn.op {
 						return false, true
 					}
+				} else if swapArgs {
+					sop := swapCmp(sn.op)
+					if sop == bn.op {
+						return true, false
+					}
+					if invertIntCmpOp(sop) == bn.op {
+						return false, true
+					}
 				}
+			}
+			// Canonicalize integer constant comparisons (including ±1 equivalent
+			// bounds like `x <s 1` vs `!(x >s 0)` and `eqz(x)` vs `x <u 1`).
+			type canonCmp struct {
+				ok     bool
+				is64   bool
+				domain uint8 // 1: eq(bound), 2: lt_s(bound), 3: lt_u(bound)
+				neg    bool
+				lhs    uint16
+				bound  uint64
+			}
+			canon := func(n *irNode) canonCmp {
+				if n.op == irI32Eqz && n.arg0 != railIRNoVal {
+					return canonCmp{ok: true, is64: false, domain: 1, neg: false, lhs: n.arg0, bound: 0}
+				}
+				if n.op == irI64Eqz && n.arg0 != railIRNoVal {
+					return canonCmp{ok: true, is64: true, domain: 1, neg: false, lhs: n.arg0, bound: 0}
+				}
+				if n.op < irI32Eq || n.op > irI64GeU || n.arg0 == railIRNoVal || n.arg1 == railIRNoVal {
+					return canonCmp{}
+				}
+				is64 := n.op >= irI64Eq
+				constOp := irConstI32
+				if is64 {
+					constOp = irConstI64
+				}
+				op := n.op
+				lhs := n.arg0
+				var k uint64
+				if f.nodes[n.arg1].op == constOp {
+					k = f.nodes[n.arg1].imm64
+				} else if f.nodes[n.arg0].op == constOp {
+					lhs = n.arg1
+					k = f.nodes[n.arg0].imm64
+					op = swapCmp(op)
+				} else {
+					return canonCmp{}
+				}
+				if !is64 {
+					k = uint64(uint32(k))
+				}
+				switch op {
+				case irI32Eq, irI64Eq:
+					return canonCmp{ok: true, is64: is64, domain: 1, neg: false, lhs: lhs, bound: k}
+				case irI32Ne, irI64Ne:
+					return canonCmp{ok: true, is64: is64, domain: 1, neg: true, lhs: lhs, bound: k}
+				case irI32LtS, irI32GeS, irI32LeS, irI32GtS:
+					ks := int64(int32(k))
+					const minS, maxS = -1 << 31, 1<<31 - 1
+					switch op {
+					case irI32LtS:
+						if ks > minS {
+							return canonCmp{ok: true, is64: false, domain: 2, neg: false, lhs: lhs, bound: uint64(ks)}
+						}
+					case irI32GeS:
+						if ks > minS {
+							return canonCmp{ok: true, is64: false, domain: 2, neg: true, lhs: lhs, bound: uint64(ks)}
+						}
+					case irI32LeS:
+						if ks < maxS {
+							return canonCmp{ok: true, is64: false, domain: 2, neg: false, lhs: lhs, bound: uint64(ks + 1)}
+						}
+					case irI32GtS:
+						if ks < maxS {
+							return canonCmp{ok: true, is64: false, domain: 2, neg: true, lhs: lhs, bound: uint64(ks + 1)}
+						}
+					}
+				case irI64LtS, irI64GeS, irI64LeS, irI64GtS:
+					ks := int64(k)
+					const minS, maxS = -1 << 63, 1<<63 - 1
+					switch op {
+					case irI64LtS:
+						if ks > minS {
+							return canonCmp{ok: true, is64: true, domain: 2, neg: false, lhs: lhs, bound: uint64(ks)}
+						}
+					case irI64GeS:
+						if ks > minS {
+							return canonCmp{ok: true, is64: true, domain: 2, neg: true, lhs: lhs, bound: uint64(ks)}
+						}
+					case irI64LeS:
+						if ks < maxS {
+							return canonCmp{ok: true, is64: true, domain: 2, neg: false, lhs: lhs, bound: uint64(ks + 1)}
+						}
+					case irI64GtS:
+						if ks < maxS {
+							return canonCmp{ok: true, is64: true, domain: 2, neg: true, lhs: lhs, bound: uint64(ks + 1)}
+						}
+					}
+				case irI32LtU, irI32GeU, irI32LeU, irI32GtU, irI64LtU, irI64GeU, irI64LeU, irI64GtU:
+					maxU := ^uint64(0)
+					if !is64 {
+						maxU = 0xffffffff
+					}
+					switch op {
+					case irI32LtU, irI64LtU:
+						if k == 1 {
+							return canonCmp{ok: true, is64: is64, domain: 1, neg: false, lhs: lhs, bound: 0}
+						} else if k > 1 {
+							return canonCmp{ok: true, is64: is64, domain: 3, neg: false, lhs: lhs, bound: k}
+						}
+					case irI32GeU, irI64GeU:
+						if k == 1 {
+							return canonCmp{ok: true, is64: is64, domain: 1, neg: true, lhs: lhs, bound: 0}
+						} else if k > 1 {
+							return canonCmp{ok: true, is64: is64, domain: 3, neg: true, lhs: lhs, bound: k}
+						}
+					case irI32LeU, irI64LeU:
+						if k == 0 {
+							return canonCmp{ok: true, is64: is64, domain: 1, neg: false, lhs: lhs, bound: 0}
+						} else if k < maxU {
+							return canonCmp{ok: true, is64: is64, domain: 3, neg: false, lhs: lhs, bound: k + 1}
+						}
+					case irI32GtU, irI64GtU:
+						if k == 0 {
+							return canonCmp{ok: true, is64: is64, domain: 1, neg: true, lhs: lhs, bound: 0}
+						} else if k < maxU {
+							return canonCmp{ok: true, is64: is64, domain: 3, neg: true, lhs: lhs, bound: k + 1}
+						}
+					}
+				}
+				return canonCmp{}
+			}
+			cs, cb := canon(sn), canon(bn)
+			if cs.ok && cb.ok && cs.is64 == cb.is64 && cs.domain == cb.domain && cs.lhs == cb.lhs && cs.bound == cb.bound {
+				if cs.neg == cb.neg {
+					return true, false
+				}
+				return false, true
 			}
 			return false, false
 		}

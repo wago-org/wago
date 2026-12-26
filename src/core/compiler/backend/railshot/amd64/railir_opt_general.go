@@ -1770,6 +1770,372 @@ func (f *irFunc) promotePartialRedundantLoads(idomValid bool) bool {
 	return anyChanged
 }
 
+// forwardLoopPhiArrayLoads eliminates loop-carried L1 reloads of the form
+// `best = phi(init, select(cond, cand, best)); ... a[best] ... a[cand] ...`
+// in pure read-only 1-block loops (such as argmax/argmin scans) by introducing
+// a register-carried shadow phi `bestVal = phi(a[init], select(cond, a[cand], bestVal))`.
+func (f *irFunc) forwardLoopPhiArrayLoads(memMinBytes uint64) bool {
+	if len(f.nodes)+16 >= railIRMaxNodes {
+		return false
+	}
+	memElemBytes := func(mk uint8) uint64 {
+		switch mk {
+		case irMemI8U, irMemI8S:
+			return 1
+		case irMemI16U, irMemI16S:
+			return 2
+		case irMemI32, irMemF32, irMemI32U, irMemI32S:
+			return 4
+		case irMemI64, irMemF64:
+			return 8
+		}
+		return 0
+	}
+	type scaledLoad struct {
+		nid      uint16
+		pos      int
+		typ      machineType
+		memKind  uint8
+		idx      uint16
+		shift    uint8
+		base     uint16
+		addOff   uint32
+		immOff   uint32
+		totalOff uint64
+	}
+	parseLoad := func(nid uint16, pos int) (scaledLoad, bool) {
+		nd := &f.nodes[nid]
+		if nd.dead || nd.op != irLoad || nd.arg0 == railIRNoVal || nd.sub&irMemConstBaseFlag != 0 {
+			return scaledLoad{}, false
+		}
+		mk := nd.sub &^ irMemFlagMask
+		if memElemBytes(mk) == 0 {
+			return scaledLoad{}, false
+		}
+		unwrapScale := func(v uint16) (uint16, uint8) {
+			if v == railIRNoVal || int(v) >= len(f.nodes) || f.nodes[v].dead {
+				return v, 0
+			}
+			vn := &f.nodes[v]
+			if vn.op == irI32Shl && vn.arg0 != railIRNoVal && vn.arg1 != railIRNoVal && f.nodes[vn.arg1].op == irConstI32 {
+				sh := uint32(f.nodes[vn.arg1].imm64) & 31
+				if sh >= 1 && sh <= 3 {
+					return vn.arg0, uint8(sh)
+				}
+			}
+			return v, 0
+		}
+		cur := nd.arg0
+		var addOff uint32
+		var base uint16 = railIRNoVal
+		if cur != railIRNoVal && int(cur) < len(f.nodes) && !f.nodes[cur].dead && f.nodes[cur].op == irI32Add {
+			an := &f.nodes[cur]
+			if an.arg0 != railIRNoVal && an.arg1 != railIRNoVal {
+				if f.nodes[an.arg1].op == irConstI32 {
+					addOff = uint32(f.nodes[an.arg1].imm64)
+					cur = an.arg0
+				} else if f.nodes[an.arg0].op == irConstI32 {
+					addOff = uint32(f.nodes[an.arg0].imm64)
+					cur = an.arg1
+				}
+			}
+		}
+		idx, sh := unwrapScale(cur)
+		if sh == 0 && cur != railIRNoVal && int(cur) < len(f.nodes) && !f.nodes[cur].dead && f.nodes[cur].op == irI32Add {
+			an := &f.nodes[cur]
+			if an.arg0 != railIRNoVal && an.arg1 != railIRNoVal {
+				if i0, s0 := unwrapScale(an.arg0); s0 != 0 {
+					idx, sh, base = i0, s0, an.arg1
+				} else if i1, s1 := unwrapScale(an.arg1); s1 != 0 {
+					idx, sh, base = i1, s1, an.arg0
+				}
+			}
+		}
+		return scaledLoad{
+			nid:      nid,
+			pos:      pos,
+			typ:      nd.typ,
+			memKind:  mk,
+			idx:      idx,
+			shift:    sh,
+			base:     base,
+			addOff:   addOff,
+			immOff:   nd.imm32,
+			totalOff: uint64(addOff) + uint64(nd.imm32),
+		}, true
+	}
+
+	anyChanged := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.term != irTermBranch || (b.succ0 != bid && b.succ1 != bid) || len(b.preds) != 2 || len(b.phis) < 2 {
+			continue
+		}
+		preID := b.preds[0]
+		if preID == bid {
+			preID = b.preds[1]
+		}
+		if preID == bid || preID == railIRNoBlock {
+			continue
+		}
+		// Require a pure read-only loop body (no stores, calls, memory.grow, atomics).
+		readOnly := true
+		firstTrapPos := len(b.nodes)
+		var loads []scaledLoad
+		for pos, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead {
+				continue
+			}
+			switch nd.op {
+			case irStore, irMemCopy, irMemFill, irMemVecAddI32, irMemGrow, irCall, irCallIndirect:
+				readOnly = false
+			case irLoad:
+				if sl, ok := parseLoad(nid, pos); ok {
+					loads = append(loads, sl)
+				}
+			case irGlobalSet, irI32DivS, irI32DivU, irI32RemS, irI32RemU,
+				irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+				irUnreachable, irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
+				irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U:
+				if pos < firstTrapPos {
+					firstTrapPos = pos
+				}
+			}
+			if !readOnly {
+				break
+			}
+		}
+		if !readOnly || len(loads) < 2 {
+			continue
+		}
+		pb := &f.blocks[preID]
+		preDedicated := pb.term == irTermJump && pb.succ0 == bid
+
+		// Match phis updated via `select(cond, cand, phi)` or `select(cond, phi, cand)`.
+		nPhis := len(b.phis)
+		for pi := 0; pi < nPhis; pi++ {
+			if len(f.nodes)+8 >= railIRMaxNodes {
+				return anyChanged
+			}
+			pid := b.phis[pi]
+			pnd := &f.nodes[pid]
+			if pnd.dead || pnd.op != irPhi || pnd.typ != mtI32 {
+				continue
+			}
+			pd := &f.phis[pnd.arg0]
+			if pd.inCount != 2 {
+				continue
+			}
+			in0, in1 := f.phiInputs[pd.inStart], f.phiInputs[pd.inStart+1]
+			var initVal, backVal uint16
+			if in0.pred == preID && in1.pred == bid {
+				initVal, backVal = in0.val, in1.val
+			} else if in1.pred == preID && in0.pred == bid {
+				initVal, backVal = in1.val, in0.val
+			} else {
+				continue
+			}
+			if initVal == railIRNoVal || backVal == railIRNoVal || int(backVal) >= len(f.nodes) {
+				continue
+			}
+			sel := &f.nodes[backVal]
+			if sel.dead || sel.op != irSelect || sel.block != bid || sel.arg0 == railIRNoVal || sel.arg1 == railIRNoVal || sel.arg2 == railIRNoVal {
+				continue
+			}
+			var cand uint16
+			candOnTrue := false
+			if sel.arg1 == pid && sel.arg0 != pid {
+				cand = sel.arg0
+				candOnTrue = true
+			} else if sel.arg0 == pid && sel.arg1 != pid {
+				cand = sel.arg1
+				candOnTrue = false
+			} else {
+				continue
+			}
+			selCond := sel.arg2
+
+			// Find a load L1 indexed by pid and matching load L2 indexed by cand.
+			for i := range loads {
+				l1 := loads[i]
+				if l1.idx != pid || f.nodes[l1.nid].dead || f.nodes[l1.nid].op != irLoad {
+					continue
+				}
+				if l1.base != railIRNoVal && f.nodes[l1.base].block == bid {
+					continue
+				}
+				var l2 *scaledLoad
+				for j := range loads {
+					if i == j {
+						continue
+					}
+					c := &loads[j]
+					if c.idx != cand || c.typ != l1.typ || c.memKind != l1.memKind || c.shift != l1.shift || c.base != l1.base {
+						continue
+					}
+					if f.nodes[c.nid].dead || f.nodes[c.nid].op != irLoad {
+						continue
+					}
+					if l1.base == railIRNoVal {
+						if l1.totalOff != c.totalOff || l1.totalOff >= (1<<32) {
+							continue
+						}
+					} else {
+						if l1.addOff != c.addOff || l1.immOff != c.immOff {
+							continue
+						}
+					}
+					l2 = c
+					break
+				}
+				if l2 == nil {
+					continue
+				}
+				// Verify trap-safety of hoisting L1(initVal) into preheader P.
+				provablySafe := false
+				if l1.base == railIRNoVal && f.nodes[initVal].op == irConstI32 {
+					elem := memElemBytes(l1.memKind)
+					initIdx := uint32(f.nodes[initVal].imm64)
+					scaled := initIdx << l1.shift
+					addr32 := scaled + l1.addOff
+					if uint64(addr32)+uint64(l1.immOff)+elem <= memMinBytes {
+						provablySafe = true
+					}
+				}
+				if !provablySafe && (!preDedicated || l1.pos > firstTrapPos) {
+					continue
+				}
+
+				// Emit init address + initLoad at the end of preheader P.
+				var initAddr uint16
+				if l1.base == railIRNoVal && f.nodes[initVal].op == irConstI32 {
+					initIdx := uint32(f.nodes[initVal].imm64)
+					addr32 := (initIdx << l1.shift) + l1.addOff
+					initAddr = uint16(len(f.nodes))
+					f.nodes = append(f.nodes, irNode{
+						op: irConstI32, typ: mtI32, imm64: uint64(addr32), remat: true,
+						arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+						block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+					})
+					pb.nodes = append(pb.nodes, initAddr)
+				} else {
+					curA := initVal
+					if l1.shift != 0 {
+						cSh := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstI32, typ: mtI32, imm64: uint64(l1.shift), remat: true,
+							arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+							block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						pb.nodes = append(pb.nodes, cSh)
+						shN := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irI32Shl, typ: mtI32, arg0: curA, arg1: cSh, arg2: railIRNoVal,
+							block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						pb.nodes = append(pb.nodes, shN)
+						curA = shN
+					}
+					if l1.base != railIRNoVal {
+						addB := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irI32Add, typ: mtI32, arg0: l1.base, arg1: curA, arg2: railIRNoVal,
+							block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						pb.nodes = append(pb.nodes, addB)
+						curA = addB
+					}
+					if l1.addOff != 0 {
+						cOff := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irConstI32, typ: mtI32, imm64: uint64(l1.addOff), remat: true,
+							arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+							block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						pb.nodes = append(pb.nodes, cOff)
+						addO := uint16(len(f.nodes))
+						f.nodes = append(f.nodes, irNode{
+							op: irI32Add, typ: mtI32, arg0: curA, arg1: cOff, arg2: railIRNoVal,
+							block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+						})
+						pb.nodes = append(pb.nodes, addO)
+						curA = addO
+					}
+					initAddr = curA
+				}
+				initLoad := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, irNode{
+					op: irLoad, typ: l1.typ, sub: l1.memKind, imm32: l1.immOff,
+					arg0: initAddr, arg1: railIRNoVal, arg2: railIRNoVal,
+					block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+				})
+				pb.nodes = append(pb.nodes, initLoad)
+
+				// Create shadow phi `valPhi` and backedge select `valSel` in H.
+				valPhi := uint16(len(f.nodes))
+				valSel := valPhi + 1
+				phiIdx := uint16(len(f.phis))
+				inStart := uint32(len(f.phiInputs))
+				f.phiInputs = append(f.phiInputs,
+					irPhiInput{pred: preID, val: initLoad},
+					irPhiInput{pred: bid, val: valSel},
+				)
+				f.nodes = append(f.nodes, irNode{
+					op: irPhi, typ: l1.typ, arg0: phiIdx, arg1: railIRNoVal, arg2: railIRNoVal,
+					block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+				})
+				f.phis = append(f.phis, irPhiDesc{
+					valID: valPhi, block: bid, inStart: inStart, inCount: 2,
+				})
+				b.phis = append(b.phis, valPhi)
+
+				selArg0, selArg1 := valPhi, l2.nid
+				if candOnTrue {
+					selArg0, selArg1 = l2.nid, valPhi
+				}
+				f.nodes = append(f.nodes, irNode{
+					op: irSelect, typ: l1.typ, arg0: selArg0, arg1: selArg1, arg2: selCond,
+					block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+				})
+				b.nodes = append(b.nodes, valSel)
+
+				// Replace L1 with valPhi directly inside the loop body (and keep an
+				// irCopy fallback for any uses outside the loop; DCE deletes it if unused).
+				remapL1 := func(v uint16) uint16 {
+					if v == l1.nid {
+						return valPhi
+					}
+					return v
+				}
+				for _, bnid := range b.nodes {
+					if bnid == l1.nid {
+						continue
+					}
+					bnd := &f.nodes[bnid]
+					if !bnd.dead && !bnd.op.isConst() {
+						f.remapNodeArgs(bnd, remapL1)
+					}
+				}
+				if b.termCond == l1.nid {
+					b.termCond = valPhi
+				}
+				l1nd := &f.nodes[l1.nid]
+				l1nd.op = irCopy
+				l1nd.sub = 0
+				l1nd.imm32 = 0
+				l1nd.arg0 = valPhi
+				l1nd.arg1 = railIRNoVal
+				l1nd.arg2 = railIRNoVal
+				f.opFlags |= irFlagSelect
+				anyChanged = true
+				break
+			}
+		}
+	}
+	return anyChanged
+}
+
 // peepholeBswap32 folds canonical 32-bit byte-swap idioms (rotate+mask or
 // 4-way shift+mask) into a single irI32Bswap instruction (BSWAP r32).
 func (f *irFunc) peepholeBswap32() {

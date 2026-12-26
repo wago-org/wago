@@ -1126,6 +1126,10 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			if !visit(nd.arg0) || !visit(nd.arg1) {
 				return false
 			}
+		case irI32Umulh, irI32Smulh:
+			if nd.sub >= 32 || !visit(nd.arg0) || !visit(nd.arg1) {
+				return false
+			}
 		case irI32Shl, irI32ShrS, irI32ShrU:
 			if f.nodes[nd.arg1].op != irConstI32 {
 				return false
@@ -2238,6 +2242,26 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 				a.NeonSubS(vr, dagReg[nd.arg0], dagReg[nd.arg1])
 			case irI32Mul:
 				a.NeonMulS(vr, dagReg[nd.arg0], dagReg[nd.arg1])
+			case irI32Umulh:
+				sh := uint8(32 + nd.sub)
+				r0, r1 := dagReg[nd.arg0], dagReg[nd.arg1]
+				a.NeonUmullDfromS(vTmp0, r0, r1)
+				a.NeonUmull2DfromS(vTmp1, r0, r1)
+				a.NeonUshrD(vTmp0, vTmp0, sh)
+				a.NeonUshrD(vTmp1, vTmp1, sh)
+				a.NeonXtnSfromD(vTmp0, vTmp0)
+				a.NeonXtn2SfromD(vTmp0, vTmp1)
+				a.Orr16b(vr, vTmp0, vTmp0)
+			case irI32Smulh:
+				sh := uint8(32 + nd.sub)
+				r0, r1 := dagReg[nd.arg0], dagReg[nd.arg1]
+				a.NeonSmullDfromS(vTmp0, r0, r1)
+				a.NeonSmull2DfromS(vTmp1, r0, r1)
+				a.NeonSshrD(vTmp0, vTmp0, sh)
+				a.NeonSshrD(vTmp1, vTmp1, sh)
+				a.NeonXtnSfromD(vTmp0, vTmp0)
+				a.NeonXtn2SfromD(vTmp0, vTmp1)
+				a.Orr16b(vr, vTmp0, vTmp0)
 			case irI32And:
 				a.NeonAnd16b(vr, dagReg[nd.arg0], dagReg[nd.arg1])
 			case irI32Or:
