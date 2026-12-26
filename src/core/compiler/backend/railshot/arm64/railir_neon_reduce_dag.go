@@ -1094,6 +1094,25 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		}
 	}
 
+	// Also detect unconditional neonRedSum of a single-use irI32Mul(a, b) so we
+	// fuse `mul + add` into a single NEON `mla vAcc.4s, vA.4s, vB.4s` instruction!
+	fusedMlaAcc := make(map[int]uint16)
+	for i := 0; i < plan.nAcc; i++ {
+		acc := plan.accs[i]
+		if acc.op != neonRedSum || acc.condRoot != railIRNoVal {
+			continue
+		}
+		eid := acc.exprRoot
+		if !inDAGSet[eid] || isPersistentDAG(eid) || skipDAG[eid] || dagUseCnt[eid] != 1 {
+			continue
+		}
+		end := &f.nodes[eid]
+		if end.op == irI32Mul && end.arg0 != railIRNoVal && end.arg1 != railIRNoVal {
+			fusedMlaAcc[i] = eid
+			skipDAG[eid] = true
+		}
+	}
+
 	// Compute last-use step index for every transient DAG node.
 	lastUse := make(map[uint16]int, len(plan.dagOrder))
 	for stepIdx, nid := range plan.dagOrder {
@@ -1122,7 +1141,15 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 	}
 	accUseStep := len(plan.dagOrder)
 	for i := 0; i < plan.nAcc; i++ {
-		if !isPersistentDAG(plan.accs[i].exprRoot) {
+		if mid, ok := fusedMlaAcc[i]; ok {
+			mnd := &f.nodes[mid]
+			if !isPersistentDAG(mnd.arg0) {
+				lastUse[mnd.arg0] = accUseStep
+			}
+			if !isPersistentDAG(mnd.arg1) {
+				lastUse[mnd.arg1] = accUseStep
+			}
+		} else if !isPersistentDAG(plan.accs[i].exprRoot) {
 			lastUse[plan.accs[i].exprRoot] = accUseStep
 		}
 		if plan.accs[i].exprRoot2 != railIRNoVal && !isPersistentDAG(plan.accs[i].exprRoot2) {
@@ -1813,7 +1840,10 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			if acc.condRoot == railIRNoVal {
 				switch acc.op {
 				case neonRedSum:
-					if rawMaskCmp[acc.exprRoot] {
+					if mid, ok := fusedMlaAcc[i]; ok {
+						mnd := &f.nodes[mid]
+						a.NeonMlaS(va, dagReg[mnd.arg0], dagReg[mnd.arg1])
+					} else if rawMaskCmp[acc.exprRoot] {
 						a.NeonSubS(va, va, ve)
 					} else {
 						a.NeonAddS(va, va, ve)

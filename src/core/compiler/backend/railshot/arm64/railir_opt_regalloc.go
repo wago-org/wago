@@ -16447,10 +16447,53 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			hostBaseDemoted[nd.arg0] = true
 		}
 	}
+	var noDemoteGlobal []bool
 	canDemoteHost := func(val uint16, vIV *irInterval) bool {
 		vNd := &f.nodes[val]
 		if vNd.op == irGlobalGet && vNd.sub != 0 && !irIsFPBank(vNd.typ) && valWeight[val] <= 2 {
-			return true
+			if noDemoteGlobal == nil {
+				noDemoteGlobal = irArenaMake[bool](f.tmpArena, nNodes)
+				for pi := range f.phis {
+					p := &f.phis[pi]
+					if f.nodes[p.valID].dead {
+						continue
+					}
+					for k := uint16(0); k < p.inCount; k++ {
+						src := f.phiInputs[p.inStart+uint32(k)].val
+						if src != railIRNoVal && int(src) < nNodes {
+							noDemoteGlobal[src] = true
+						}
+					}
+				}
+				for _, bid := range f.rpo {
+					for _, nid := range f.blocks[bid].nodes {
+						nd := &f.nodes[nid]
+						if nd.dead {
+							continue
+						}
+						switch nd.op {
+						case irCopy, irSpillGap:
+							if nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
+								noDemoteGlobal[nd.arg0] = true
+							}
+						case irCall, irCallIndirect:
+							for k := uint16(0); k < nd.arg1; k++ {
+								if v := f.extraArgs[nd.arg0+k]; v != railIRNoVal && int(v) < nNodes {
+									noDemoteGlobal[v] = true
+								}
+							}
+							if nd.op == irCallIndirect && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes {
+								noDemoteGlobal[nd.arg2] = true
+							}
+						case irLoad, irStore:
+							if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes {
+								noDemoteGlobal[nd.arg2] = true
+							}
+						}
+					}
+				}
+			}
+			return !noDemoteGlobal[val]
 		}
 		if noDemoteHost != nil && noDemoteHost[val] {
 			return false

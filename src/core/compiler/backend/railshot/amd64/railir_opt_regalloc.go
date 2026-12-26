@@ -8222,13 +8222,19 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						setCur(nd.arg0)
 						setCur(nd.arg1)
 						setCur(nd.arg2)
-					case irParam, irGlobalGet, irMemSize, irReloadGap, irUnreachable, irNop:
+					case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 					case irLoad:
 						setCur(nd.arg0)
+						if nd.sub&irMemConstBaseFlag != 0 {
+							setCur(nd.arg2)
+						}
 					case irStore:
 						setCur(nd.arg0)
 						setCur(nd.arg1)
-					case irCopy, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+						if nd.sub&irMemConstBaseFlag != 0 {
+							setCur(nd.arg2)
+						}
+					case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 						irI64Clz, irI64Ctz, irI64Popcnt,
 						irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 						irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -8551,14 +8557,14 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	phiCoalesced := irArenaMake[bool](f.tmpArena, nNodes)
 	holeShared := irArenaMake[bool](f.tmpArena, nNodes)
 
-	var isPhiInput []bool
+	var noDemoteGlobal []bool
 	canDemoteGlobalGet := func(val uint16) bool {
 		vNd := &f.nodes[val]
 		if vNd.op != irGlobalGet || vNd.sub == 0 || vNd.typ.isFloat() || valWeight[val] > 2 {
 			return false
 		}
-		if isPhiInput == nil {
-			isPhiInput = irArenaMake[bool](f.tmpArena, nNodes)
+		if noDemoteGlobal == nil {
+			noDemoteGlobal = irArenaMake[bool](f.tmpArena, nNodes)
 			for pi := range f.phis {
 				p := &f.phis[pi]
 				if f.nodes[p.valID].dead {
@@ -8567,12 +8573,39 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				for k := uint16(0); k < p.inCount; k++ {
 					src := f.phiInputs[p.inStart+uint32(k)].val
 					if src != railIRNoVal && int(src) < nNodes {
-						isPhiInput[src] = true
+						noDemoteGlobal[src] = true
+					}
+				}
+			}
+			for _, bid := range f.rpo {
+				for _, nid := range f.blocks[bid].nodes {
+					nd := &f.nodes[nid]
+					if nd.dead {
+						continue
+					}
+					switch nd.op {
+					case irCopy, irSpillGap:
+						if nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
+							noDemoteGlobal[nd.arg0] = true
+						}
+					case irCall, irCallIndirect:
+						for k := uint16(0); k < nd.arg1; k++ {
+							if v := f.extraArgs[nd.arg0+k]; v != railIRNoVal && int(v) < nNodes {
+								noDemoteGlobal[v] = true
+							}
+						}
+						if nd.op == irCallIndirect && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes {
+							noDemoteGlobal[nd.arg2] = true
+						}
+					case irLoad, irStore:
+						if nd.sub&irMemConstBaseFlag != 0 && nd.arg2 != railIRNoVal && int(nd.arg2) < nNodes {
+							noDemoteGlobal[nd.arg2] = true
+						}
 					}
 				}
 			}
 		}
-		return !isPhiInput[val]
+		return !noDemoteGlobal[val]
 	}
 
 	allocateBank := func(isFloat bool, callerPool, calleePool []Reg) {

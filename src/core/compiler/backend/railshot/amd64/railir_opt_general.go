@@ -3567,6 +3567,431 @@ func (f *irFunc) combineAdjacentByteLoads() bool {
 	return changed
 }
 
+// peepholeKnownBits performs an O(N) optimistic fixed-point known-bits analysis
+// over sealed i32 SSA values (including loop Phis, e.g., odd tagged ints
+// `phi(1, phi + 2)` or aligned pointers `phi(0, phi + 8)`). Once a true fixed
+// point is reached, it folds provably constant bitwise/compare/eqz/select ops
+// and constant branch conditions.
+func (f *irFunc) peepholeKnownBits() bool {
+	nNodes := len(f.nodes)
+	if nNodes < 4 || len(f.phis) == 0 || nNodes >= railIRMaxNodes-32 {
+		return false
+	}
+	hasI32Phi := false
+	for i := range f.phis {
+		p := &f.phis[i]
+		if p.typ == mtI32 && p.valID != railIRNoVal && int(p.valID) < nNodes && !f.nodes[p.valID].dead {
+			hasI32Phi = true
+			break
+		}
+	}
+	if !hasI32Phi {
+		return false
+	}
+
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	ones := irArenaMake[uint32](f.tmpArena, nNodes)
+	zeros := irArenaMake[uint32](f.tmpArena, nNodes)
+	vis := irArenaMake[uint8](f.tmpArena, nNodes)
+
+	for i := 0; i < nNodes; i++ {
+		nd := &f.nodes[i]
+		if !nd.dead && nd.op == irConstI32 {
+			c := uint32(nd.imm64)
+			ones[i] = c
+			zeros[i] = ^c
+			vis[i] = 1
+		}
+	}
+
+	const maxPasses = 8
+	converged := false
+	for pass := 0; pass < maxPasses; pass++ {
+		changed := false
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			for _, pnid := range b.phis {
+				nd := &f.nodes[pnid]
+				if nd.dead || nd.typ != mtI32 {
+					continue
+				}
+				p := &f.phis[nd.arg0]
+				if p.inCount == 0 {
+					continue
+				}
+				o := ^uint32(0)
+				z := ^uint32(0)
+				hasVis := false
+				for k := uint16(0); k < p.inCount; k++ {
+					iv := f.phiInputs[p.inStart+uint32(k)].val
+					if iv == pnid {
+						continue
+					}
+					if iv == railIRNoVal || int(iv) >= nNodes {
+						o, z = 0, 0
+						hasVis = true
+						break
+					}
+					if vis[iv] == 0 {
+						continue
+					}
+					o &= ones[iv]
+					z &= zeros[iv]
+					hasVis = true
+				}
+				if hasVis && (vis[pnid] == 0 || ones[pnid] != o || zeros[pnid] != z) {
+					vis[pnid] = 1
+					ones[pnid] = o
+					zeros[pnid] = z
+					changed = true
+				}
+			}
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.typ != mtI32 {
+					continue
+				}
+				var o, z uint32
+				ready := true
+				switch nd.op {
+				case irConstI32:
+					c := uint32(nd.imm64)
+					o, z = c, ^c
+				case irCopy:
+					if nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
+						if vis[nd.arg0] == 0 {
+							ready = false
+						} else {
+							o, z = ones[nd.arg0], zeros[nd.arg0]
+						}
+					}
+				case irLoad:
+					switch nd.sub &^ irMemFlagMask {
+					case irMemI8U:
+						z = 0xFFFFFF00
+					case irMemI16U:
+						z = 0xFFFF0000
+					}
+				case irI32Or:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+						if vis[nd.arg0] == 0 || vis[nd.arg1] == 0 {
+							ready = false
+						} else {
+							o = ones[nd.arg0] | ones[nd.arg1]
+							z = zeros[nd.arg0] & zeros[nd.arg1]
+						}
+					}
+				case irI32And:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+						if vis[nd.arg0] == 0 || vis[nd.arg1] == 0 {
+							ready = false
+						} else {
+							o = ones[nd.arg0] & ones[nd.arg1]
+							z = zeros[nd.arg0] | zeros[nd.arg1]
+						}
+					}
+				case irI32Xor:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+						if vis[nd.arg0] == 0 || vis[nd.arg1] == 0 {
+							ready = false
+						} else {
+							o0, z0 := ones[nd.arg0], zeros[nd.arg0]
+							o1, z1 := ones[nd.arg1], zeros[nd.arg1]
+							o = (o0 & z1) | (z0 & o1)
+							z = (o0 & o1) | (z0 & z1)
+						}
+					}
+				case irI32Shl:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+						if vis[nd.arg0] == 0 {
+							ready = false
+						} else {
+							k := uint32(f.nodes[nd.arg1].imm64) & 31
+							o = ones[nd.arg0] << k
+							z = (zeros[nd.arg0] << k) | ((uint32(1) << k) - 1)
+						}
+					}
+				case irI32ShrU:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+						if vis[nd.arg0] == 0 {
+							ready = false
+						} else {
+							k := uint32(f.nodes[nd.arg1].imm64) & 31
+							o = ones[nd.arg0] >> k
+							z = (zeros[nd.arg0] >> k) | ^(^uint32(0) >> k)
+						}
+					}
+				case irI32ShrS:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+						if vis[nd.arg0] == 0 {
+							ready = false
+						} else {
+							k := uint32(f.nodes[nd.arg1].imm64) & 31
+							o0, z0 := ones[nd.arg0], zeros[nd.arg0]
+							topMask := ^(^uint32(0) >> k)
+							o = o0 >> k
+							if o0&(1<<31) != 0 {
+								o |= topMask
+							}
+							z = z0 >> k
+							if z0&(1<<31) != 0 {
+								z |= topMask
+							}
+						}
+					}
+				case irI32Add:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+						if vis[nd.arg0] == 0 || vis[nd.arg1] == 0 {
+							ready = false
+						} else {
+							o0, z0 := ones[nd.arg0], zeros[nd.arg0]
+							o1, z1 := ones[nd.arg1], zeros[nd.arg1]
+							k := bits.TrailingZeros32((^z0) & (^z1))
+							var mask uint32
+							if k >= 31 {
+								mask = 0xFFFFFFFF
+							} else {
+								mask = (uint32(2) << uint(k)) - 1
+							}
+							o = ((o0 & z1) | (z0 & o1)) & mask
+							z = ((o0 & o1) | (z0 & z1)) & mask
+						}
+					}
+				case irI32Sub:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+						if vis[nd.arg0] == 0 || vis[nd.arg1] == 0 {
+							ready = false
+						} else {
+							o0, z0 := ones[nd.arg0], zeros[nd.arg0]
+							o1, z1 := ones[nd.arg1], zeros[nd.arg1]
+							k := bits.TrailingZeros32((^o0) & (^z1))
+							var mask uint32
+							if k >= 31 {
+								mask = 0xFFFFFFFF
+							} else {
+								mask = (uint32(2) << uint(k)) - 1
+							}
+							o = ((o0 & z1) | (z0 & o1)) & mask
+							z = ((o0 & o1) | (z0 & z1)) & mask
+						}
+					}
+				case irI32Mul:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+						if vis[nd.arg0] == 0 || vis[nd.arg1] == 0 {
+							ready = false
+						} else {
+							o0, z0 := ones[nd.arg0], zeros[nd.arg0]
+							o1, z1 := ones[nd.arg1], zeros[nd.arg1]
+							if o0&o1&1 != 0 {
+								o = 1
+							}
+							tz := bits.TrailingZeros32(^z0) + bits.TrailingZeros32(^z1)
+							if tz >= 32 {
+								z = 0xFFFFFFFF
+							} else if tz > 0 {
+								z = (uint32(1) << uint(tz)) - 1
+							}
+						}
+					}
+				case irSelect:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+						if vis[nd.arg0] == 0 || vis[nd.arg1] == 0 {
+							ready = false
+						} else if nd.arg2 != railIRNoVal && vis[nd.arg2] != 0 && ones[nd.arg2] != 0 {
+							o, z = ones[nd.arg0], zeros[nd.arg0]
+						} else if nd.arg2 != railIRNoVal && vis[nd.arg2] != 0 && zeros[nd.arg2] == 0xFFFFFFFF {
+							o, z = ones[nd.arg1], zeros[nd.arg1]
+						} else {
+							o = ones[nd.arg0] & ones[nd.arg1]
+							z = zeros[nd.arg0] & zeros[nd.arg1]
+						}
+					}
+				case irI32Eqz:
+					if nd.arg0 != railIRNoVal && vis[nd.arg0] != 0 {
+						if ones[nd.arg0] != 0 {
+							o, z = 0, 0xFFFFFFFF
+						} else if zeros[nd.arg0] == 0xFFFFFFFF {
+							o, z = 1, 0xFFFFFFFE
+						} else {
+							o, z = 0, 0xFFFFFFFE
+						}
+					} else {
+						o, z = 0, 0xFFFFFFFE
+					}
+				case irI32Eq:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && vis[nd.arg0] != 0 && vis[nd.arg1] != 0 {
+						o0, z0 := ones[nd.arg0], zeros[nd.arg0]
+						o1, z1 := ones[nd.arg1], zeros[nd.arg1]
+						if (o0&z1)|(z0&o1) != 0 {
+							o, z = 0, 0xFFFFFFFF
+						} else if o0 == o1 && z0 == z1 && (o0|z0) == 0xFFFFFFFF {
+							o, z = 1, 0xFFFFFFFE
+						} else {
+							o, z = 0, 0xFFFFFFFE
+						}
+					} else {
+						o, z = 0, 0xFFFFFFFE
+					}
+				case irI32Ne:
+					if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && vis[nd.arg0] != 0 && vis[nd.arg1] != 0 {
+						o0, z0 := ones[nd.arg0], zeros[nd.arg0]
+						o1, z1 := ones[nd.arg1], zeros[nd.arg1]
+						if (o0&z1)|(z0&o1) != 0 {
+							o, z = 1, 0xFFFFFFFE
+						} else if o0 == o1 && z0 == z1 && (o0|z0) == 0xFFFFFFFF {
+							o, z = 0, 0xFFFFFFFF
+						} else {
+							o, z = 0, 0xFFFFFFFE
+						}
+					} else {
+						o, z = 0, 0xFFFFFFFE
+					}
+				case irI32Clz, irI32Ctz, irI32Popcnt:
+					z = 0xFFFFFFC0
+				default:
+					if nd.op == irI64Eqz || (nd.op >= irI32Eq && nd.op <= irI64GeU) || (nd.op >= irF32Eq && nd.op <= irF64Ge) {
+						z = 0xFFFFFFFE
+					}
+				}
+				if ready && (vis[nid] == 0 || ones[nid] != o || zeros[nid] != z) {
+					vis[nid] = 1
+					ones[nid] = o
+					zeros[nid] = z
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			converged = true
+			break
+		}
+	}
+	if !converged {
+		return false
+	}
+
+	folded := false
+	setConst := func(nd *irNode, c uint32) {
+		nd.op = irConstI32
+		nd.imm64 = uint64(c)
+		nd.arg0 = railIRNoVal
+		nd.arg1 = railIRNoVal
+		nd.arg2 = railIRNoVal
+		nd.sub = 0
+		folded = true
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op == irConstI32 {
+				continue
+			}
+			if nd.typ == mtI32 && vis[nid] != 0 && (ones[nid]&zeros[nid]) == 0 && (ones[nid]|zeros[nid]) == 0xFFFFFFFF && nd.op.isPure() {
+				setConst(nd, ones[nid])
+				continue
+			}
+			switch nd.op {
+			case irI32Eqz:
+				if nd.arg0 != railIRNoVal && vis[nd.arg0] != 0 && (ones[nd.arg0]&zeros[nd.arg0]) == 0 {
+					if ones[nd.arg0] != 0 {
+						setConst(nd, 0)
+					} else if zeros[nd.arg0] == 0xFFFFFFFF {
+						setConst(nd, 1)
+					}
+				}
+			case irI32Eq, irI32Ne:
+				if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && vis[nd.arg0] != 0 && vis[nd.arg1] != 0 &&
+					(ones[nd.arg0]&zeros[nd.arg0]) == 0 && (ones[nd.arg1]&zeros[nd.arg1]) == 0 {
+					o0, z0 := ones[nd.arg0], zeros[nd.arg0]
+					o1, z1 := ones[nd.arg1], zeros[nd.arg1]
+					if (o0&z1)|(z0&o1) != 0 {
+						if nd.op == irI32Eq {
+							setConst(nd, 0)
+						} else {
+							setConst(nd, 1)
+						}
+					} else if o0 == o1 && z0 == z1 && (o0|z0) == 0xFFFFFFFF {
+						if nd.op == irI32Eq {
+							setConst(nd, 1)
+						} else {
+							setConst(nd, 0)
+						}
+					}
+				}
+			case irSelect:
+				if nd.arg2 != railIRNoVal && vis[nd.arg2] != 0 && (ones[nd.arg2]&zeros[nd.arg2]) == 0 {
+					if ones[nd.arg2] != 0 {
+						nd.op = irCopy
+						nd.arg1 = railIRNoVal
+						nd.arg2 = railIRNoVal
+						folded = true
+					} else if zeros[nd.arg2] == 0xFFFFFFFF {
+						nd.op = irCopy
+						nd.arg0 = nd.arg1
+						nd.arg1 = railIRNoVal
+						nd.arg2 = railIRNoVal
+						folded = true
+					}
+				}
+			case irI32And:
+				if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+					var other uint16 = railIRNoVal
+					var c uint32
+					if f.nodes[nd.arg1].op == irConstI32 && vis[nd.arg0] != 0 {
+						other, c = nd.arg0, uint32(f.nodes[nd.arg1].imm64)
+					} else if f.nodes[nd.arg0].op == irConstI32 && vis[nd.arg1] != 0 {
+						other, c = nd.arg1, uint32(f.nodes[nd.arg0].imm64)
+					}
+					if other != railIRNoVal && (ones[other]&zeros[other]) == 0 && ((^c)&^zeros[other]) == 0 {
+						nd.op = irCopy
+						nd.arg0 = other
+						nd.arg1 = railIRNoVal
+						folded = true
+					}
+				}
+			case irI32Or:
+				if nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+					var other uint16 = railIRNoVal
+					var c uint32
+					if f.nodes[nd.arg1].op == irConstI32 && vis[nd.arg0] != 0 {
+						other, c = nd.arg0, uint32(f.nodes[nd.arg1].imm64)
+					} else if f.nodes[nd.arg0].op == irConstI32 && vis[nd.arg1] != 0 {
+						other, c = nd.arg1, uint32(f.nodes[nd.arg0].imm64)
+					}
+					if other != railIRNoVal && (ones[other]&zeros[other]) == 0 && (c&^ones[other]) == 0 {
+						nd.op = irCopy
+						nd.arg0 = other
+						nd.arg1 = railIRNoVal
+						folded = true
+					}
+				}
+			}
+		}
+		if b.term == irTermBranch && b.termCond != railIRNoVal && int(b.termCond) < nNodes &&
+			f.nodes[b.termCond].op != irConstI32 && vis[b.termCond] != 0 && (ones[b.termCond]&zeros[b.termCond]) == 0 &&
+			len(f.nodes) < railIRMaxNodes {
+			if ones[b.termCond] != 0 || zeros[b.termCond] == 0xFFFFFFFF {
+				var cv uint64
+				if ones[b.termCond] != 0 {
+					cv = 1
+				}
+				cid := uint16(len(f.nodes))
+				f.nodes = append(f.nodes, irNode{
+					op: irConstI32, typ: mtI32, imm64: cv,
+					arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+					block: bid, physReg: regNone, homeSlot: railIRNoSlot,
+				})
+				b.nodes = append(b.nodes, cid)
+				b.termCond = cid
+				folded = true
+			}
+		}
+	}
+	return folded
+}
+
 // peepholeKnownNonNeg proves non-negativity (bit 31 == 0) for i32 SSA values
 // and strength-reduces signed operations on known non-negative operands:
 //   - div_s(x, 2^k)  -> shr_u(x, k)

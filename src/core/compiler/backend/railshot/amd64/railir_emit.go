@@ -6878,6 +6878,18 @@ func tryCompileRailIR(
 			dceDirty = true
 		}
 	}
+	if ir.peepholeKnownBits() {
+		dceDirty = true
+		if ir.threadConstBranchEdges(false) {
+			idomValid = false
+			if ir.mergeSinglePredBlocks() {
+				idomValid = false
+			}
+			if fastTier && len(ir.rpo) <= fastRPOCap && len(ir.nodes) <= 4096 && !(len(m.Code) >= 128 && ir.hasAnyCall && len(ir.rpo) > 96) {
+				fastTier = false
+			}
+		}
+	}
 	if !fastTier && ir.peepholeKnownNonNeg() {
 		dceDirty = true
 		if ir.threadConstBranchEdges(false) {

@@ -33,13 +33,13 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	if off := e.tryEmitNeonConstFillPreLoop(bid); off >= 0 {
 		return off
 	}
-	if off := e.tryEmitNeonArrayPreLoop(bid); off >= 0 {
+	if off := e.tryEmitNeonReduceDAGPreLoop(bid); off >= 0 {
 		return off
 	}
 	if off := e.tryEmitNeonMapPreLoop(bid); off >= 0 {
 		return off
 	}
-	if off := e.tryEmitNeonReduceDAGPreLoop(bid); off >= 0 {
+	if off := e.tryEmitNeonArrayPreLoop(bid); off >= 0 {
 		return off
 	}
 	b := &e.ir.blocks[bid]
