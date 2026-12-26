@@ -7236,7 +7236,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 	}
 }
 
-func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI, hasSSE41, hasBMI2, guardMode bool) error {
+func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, calleeClobbers []irCalleeClobber, calleeSavedABI, hasSSE41, hasBMI2, guardMode, fastTier bool) error {
 	raTmpMark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(raTmpMark)
 	// 1. Assign linear program positions in RPO order.
@@ -7349,6 +7349,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		crossToVal = append(crossToVal, v)
 		return c
 	}
+	crossUses := irArenaCap[uint32](f.tmpArena, max(64, nNodes/2))
+	phiLiveOuts := irArenaCap[uint32](f.tmpArena, max(32, len(f.phiInputs)))
 	var scanCrossUse func(bid uint16, v uint16)
 	scanCrossUse = func(bid uint16, v uint16) {
 		if v == railIRNoVal || int(v) >= nNodes {
@@ -7363,7 +7365,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			return
 		}
 		if f.nodes[v].block != bid {
-			addCross(v)
+			if c := addCross(v); c != railIRNoVal {
+				crossUses = append(crossUses, uint32(bid)<<16|uint32(c))
+			}
 		}
 	}
 	for _, bid := range f.rpo {
@@ -7376,7 +7380,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			for i := uint16(0); i < p.inCount; i++ {
 				inp := f.phiInputs[p.inStart+uint32(i)]
 				if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
-					addCross(inp.val)
+					if c := addCross(inp.val); c != railIRNoVal {
+						phiLiveOuts = append(phiLiveOuts, uint32(inp.pred)<<16|uint32(c))
+					}
 				}
 			}
 		}
@@ -7439,7 +7445,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	}
 	const maxDenseLivenessWords = 16384
 	bsLen := nBlocks * crossWords
-	denseLiveness := bsLen <= maxDenseLivenessWords && len(f.callSites)*words <= maxDenseLivenessWords
+	denseLiveness := !fastTier && nCross > 0 && bsLen <= maxDenseLivenessWords && len(f.callSites)*words <= maxDenseLivenessWords
 	allocU64 := func(buf *[]uint64, n int) []uint64 {
 		if cap(*buf) < n {
 			*buf = irArenaMake[uint64](f.arena, n)
@@ -7466,103 +7472,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			db := f.nodes[v].block
 			blkDef[int(db)*crossWords+c/64] |= 1 << (uint(c) & 63)
 		}
-		setCrossBit := func(arr []uint64, bid uint16, v uint16) {
-			if v == railIRNoVal || int(v) >= nNodes {
-				return
-			}
-			c := valToCross[v]
-			if c == railIRNoVal {
-				return
-			}
-			arr[int(bid)*crossWords+int(c)/64] |= 1 << (c & 63)
+		for _, u := range crossUses {
+			bid := int(u >> 16)
+			c := int(u & 0xFFFF)
+			blkUse[bid*crossWords+c>>6] |= 1 << (uint(c) & 63)
 		}
-		var markUse func(bid uint16, v uint16)
-		markUse = func(bid uint16, v uint16) {
-			if v == railIRNoVal || int(v) >= nNodes {
-				return
-			}
-			if int(v) < len(f.fused) && f.fused[v] {
-				fn := &f.nodes[v]
-				markUse(bid, fn.arg0)
-				if fn.arg1 != railIRNoVal && fn.op != irI32Eqz && fn.op != irI64Eqz {
-					markUse(bid, fn.arg1)
-				}
-				return
-			}
-			if f.nodes[v].block != bid {
-				setCrossBit(blkUse, bid, v)
-			}
-		}
-
-		for _, bid := range f.rpo {
-			b := &f.blocks[bid]
-			for _, nid := range b.nodes {
-				nd := &f.nodes[nid]
-				if nd.dead || nd.op.isConst() || (int(nid) < len(f.fused) && f.fused[nid]) {
-					continue
-				}
-				switch nd.op {
-				case irCall, irCallIndirect:
-					for i := uint16(0); i < nd.arg1; i++ {
-						markUse(bid, f.extraArgs[nd.arg0+i])
-					}
-				case irSelect, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32:
-					markUse(bid, nd.arg0)
-					markUse(bid, nd.arg1)
-					markUse(bid, nd.arg2)
-				case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
-				case irLoad:
-					markUse(bid, nd.arg0)
-					if nd.sub&irMemConstBaseFlag != 0 {
-						markUse(bid, nd.arg2)
-					}
-				case irStore:
-					markUse(bid, nd.arg0)
-					markUse(bid, nd.arg1)
-					if nd.sub&irMemConstBaseFlag != 0 {
-						markUse(bid, nd.arg2)
-					}
-				case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
-					irI64Clz, irI64Ctz, irI64Popcnt,
-					irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
-					irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
-					irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
-					irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
-					irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
-					irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
-					irI32TruncSatF32S, irI32TruncSatF32U, irI32TruncSatF64S, irI32TruncSatF64U,
-					irI64TruncSatF32S, irI64TruncSatF32U, irI64TruncSatF64S, irI64TruncSatF64U,
-					irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
-					irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
-					irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
-					markUse(bid, nd.arg0)
-				default:
-					markUse(bid, nd.arg0)
-					if nd.arg1 != railIRNoVal {
-						markUse(bid, nd.arg1)
-					}
-				}
-			}
-			if b.termCond != railIRNoVal {
-				markUse(bid, b.termCond)
-			}
-		}
-
-		// Pre-populate liveOut[pred] with Phi inputs on edges pred -> succ.
-		for _, bid := range f.rpo {
-			b := &f.blocks[bid]
-			for _, nid := range b.phis {
-				if f.nodes[nid].dead {
-					continue
-				}
-				p := &f.phis[f.nodes[nid].arg0]
-				for i := uint16(0); i < p.inCount; i++ {
-					inp := f.phiInputs[p.inStart+uint32(i)]
-					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
-						setCrossBit(liveOut, inp.pred, inp.val)
-					}
-				}
-			}
+		for _, u := range phiLiveOuts {
+			pred := int(u >> 16)
+			c := int(u & 0xFFFF)
+			liveOut[pred*crossWords+c>>6] |= 1 << (uint(c) & 63)
 		}
 
 		// Fixed-point backward liveness in reverse RPO order.
@@ -7593,8 +7511,14 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					addSucc(b.succ1)
 				case irTermBrTable:
 					addSucc(b.succ0)
+					prevT := b.succ0
 					for k := uint32(0); k < b.tableCount; k++ {
-						addSucc(f.tableTargets[b.tableStart+k])
+						t := f.tableTargets[b.tableStart+k]
+						if t == prevT || t == b.succ0 {
+							continue
+						}
+						prevT = t
+						addSucc(t)
 					}
 				}
 				for w := 0; w < crossWords; w++ {
@@ -7611,7 +7535,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 	} // end if denseLiveness
 
-	// Build exact conservative live intervals [ivStart, ivEnd].
+	// Build exact conservative live intervals [ivStart, ivEnd], loop-depth-weighted
+	// use/def frequencies, lastRealUse, and ABI register hints in a single RPO pass.
 	f.raStart = irArenaMakeNoZero[int32](f.tmpArena, nNodes)
 	f.raEnd = irArenaMakeNoZero[int32](f.tmpArena, nNodes)
 	defer func() {
@@ -7633,43 +7558,137 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		ivEnd[i] = nd.pos
 	}
-	var extend func(v uint16, p int32)
-	extend = func(v uint16, p int32) {
+	depthWeight := func(d uint8) uint64 {
+		if d > 6 {
+			d = 6
+		}
+		return uint64(1) << (5 * uint(d)) // 1, 32, 1024, 32768, 1M, 33M, 1B (never overflows uint64!)
+	}
+	if cap(f.raWeight) < nNodes {
+		f.raWeight = irArenaMake[uint64](f.tmpArena, nNodes)
+	} else {
+		f.raWeight = f.raWeight[:nNodes]
+		clear(f.raWeight)
+	}
+	valWeight := f.raWeight
+	if cap(f.raLastUse) < nNodes {
+		f.raLastUse = irArenaMakeNoZero[int32](f.tmpArena, nNodes)
+	} else {
+		f.raLastUse = f.raLastUse[:nNodes]
+	}
+	lastRealUse := f.raLastUse
+	for i := range lastRealUse {
+		lastRealUse[i] = -1
+	}
+	if cap(f.raHintReg) < nNodes {
+		f.raHintReg = irArenaMakeNoZero[Reg](f.tmpArena, nNodes)
+	} else {
+		f.raHintReg = f.raHintReg[:nNodes]
+	}
+	hintRegOf := f.raHintReg
+	for i := range hintRegOf {
+		hintRegOf[i] = regNone
+	}
+	gpP, fpP := 0, 0
+	for i := 0; i < nNodes && i < f.nParams; i++ {
+		nd := &f.nodes[i]
+		if nd.op != irParam {
+			break
+		}
+		if nd.typ.isFloat() {
+			if fpP >= 2 && fpP < len(fpArgRegs) {
+				hintRegOf[i] = fpArgRegs[fpP]
+			}
+			fpP++
+		} else {
+			if gpP >= 3 && gpP < len(intArgRegs) {
+				hintRegOf[i] = intArgRegs[gpP]
+			}
+			gpP++
+		}
+	}
+	effDepth := irArenaMake[uint8](f.tmpArena, nBlocks)
+	if f.hasAnyLoop {
+		var stack []uint16
+		for _, hdrID := range f.rpo {
+			hdr := &f.blocks[hdrID]
+			if !hdr.isLoopHdr {
+				continue
+			}
+			d := hdr.loopDepth
+			hdrRPO := rpoIdx[hdrID]
+			stack = stack[:0]
+			for _, p := range hdr.preds {
+				if rpoIdx[p] >= hdrRPO && f.blocks[p].loopDepth >= d {
+					if effDepth[p] < d {
+						effDepth[p] = d
+						stack = append(stack, p)
+					}
+				}
+			}
+			if len(stack) > 0 && effDepth[hdrID] < d {
+				effDepth[hdrID] = d
+			}
+			for len(stack) > 0 {
+				cur := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if cur == hdrID {
+					continue
+				}
+				for _, p := range f.blocks[cur].preds {
+					if rpoIdx[p] >= hdrRPO && f.blocks[p].loopDepth >= d && effDepth[p] < d {
+						effDepth[p] = d
+						stack = append(stack, p)
+					}
+				}
+			}
+		}
+	}
+	for ci := range f.callSites {
+		f.callSites[ci].loopDepth = effDepth[f.nodes[f.callSites[ci].nodeID].block]
+	}
+
+	var useOp func(v uint16, p int32, w uint64)
+	useOp = func(v uint16, p int32, w uint64) {
 		if v == railIRNoVal || int(v) >= nNodes {
 			return
 		}
 		if int(v) < len(f.fused) && f.fused[v] {
 			fn := &f.nodes[v]
-			extend(fn.arg0, p)
+			useOp(fn.arg0, p, w)
 			if fn.arg1 != railIRNoVal && fn.op != irI32Eqz && fn.op != irI64Eqz {
-				extend(fn.arg1, p)
+				useOp(fn.arg1, p, w)
 			}
 			return
 		}
-		if ivStart[v] < 0 {
-			return
+		valWeight[v] += w
+		if p > lastRealUse[v] {
+			lastRealUse[v] = p
 		}
-		if p > ivEnd[v] {
+		if ivStart[v] >= 0 && p > ivEnd[v] {
 			ivEnd[v] = p
 		}
 	}
 
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
+		w := depthWeight(effDepth[bid])
+		if b.isLoopHdr && effDepth[bid] > 0 {
+			w *= 4
+		}
 		if denseLiveness {
 			bo := int(bid) * crossWords
-			// Any value in liveOut[b] is live through b.endPos; any value in liveIn[b] is live at b.startPos.
 			bEnd := b.endPos
 			bStart := b.startPos
-			for w := 0; w < crossWords; w++ {
-				wBase := w * 64
-				for m := liveOut[bo+w]; m != 0; m &= m - 1 {
+			for ww := 0; ww < crossWords; ww++ {
+				wBase := ww * 64
+				for m := liveOut[bo+ww]; m != 0; m &= m - 1 {
 					v := crossToVal[wBase+bits.TrailingZeros64(m)]
 					if ivStart[v] >= 0 && bEnd > ivEnd[v] {
 						ivEnd[v] = bEnd
 					}
 				}
-				for m := liveIn[bo+w]; m != 0; m &= m - 1 {
+				for m := liveIn[bo+ww]; m != 0; m &= m - 1 {
 					v := crossToVal[wBase+bits.TrailingZeros64(m)]
 					if ivStart[v] >= 0 {
 						if bStart < ivStart[v] {
@@ -7681,49 +7700,79 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					}
 				}
 			}
-		} else {
-			for _, nid := range b.phis {
-				if f.nodes[nid].dead {
-					continue
-				}
+		}
+		for _, nid := range b.phis {
+			if !f.nodes[nid].dead {
+				valWeight[nid] += w * 2
 				p := &f.phis[f.nodes[nid].arg0]
 				for i := uint16(0); i < p.inCount; i++ {
 					inp := f.phiInputs[p.inStart+uint32(i)]
 					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
-						extend(inp.val, f.blocks[inp.pred].endPos)
+						useOp(inp.val, f.blocks[inp.pred].endPos, depthWeight(effDepth[inp.pred]))
 					}
 				}
 			}
 		}
 		if b.termCond != railIRNoVal {
-			extend(b.termCond, b.endPos)
+			useOp(b.termCond, b.endPos, w)
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nd.op.isConst() || (int(nid) < len(f.fused) && f.fused[nid]) {
+			if nd.dead || (nd.op.isConst() && nd.remat) || (int(nid) < len(f.fused) && f.fused[nid]) {
+				continue
+			}
+			valWeight[nid] += w
+			if nd.op.isConst() {
 				continue
 			}
 			usePos := nd.pos
 			switch nd.op {
 			case irCall, irCallIndirect:
 				for i := uint16(0); i < nd.arg1; i++ {
-					extend(f.extraArgs[nd.arg0+i], usePos)
+					useOp(f.extraArgs[nd.arg0+i], usePos, w)
+				}
+				nArgs := nd.arg1
+				if nd.op == irCallIndirect {
+					nArgs--
+				}
+				gpA, fpA := 0, 0
+				for j := uint16(0); j < nArgs; j++ {
+					av := f.extraArgs[nd.arg0+j]
+					if int(av) >= nNodes || f.nodes[av].op.isConst() {
+						if int(av) < nNodes && f.nodes[av].typ.isFloat() {
+							fpA++
+						} else {
+							gpA++
+						}
+						continue
+					}
+					if f.nodes[av].typ.isFloat() {
+						if fpA >= 2 && fpA < len(fpArgRegs) && hintRegOf[av] == regNone {
+							hintRegOf[av] = fpArgRegs[fpA]
+						}
+						fpA++
+					} else {
+						if gpA >= 3 && gpA < len(intArgRegs) && hintRegOf[av] == regNone {
+							hintRegOf[av] = intArgRegs[gpA]
+						}
+						gpA++
+					}
 				}
 			case irSelect, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32:
-				extend(nd.arg0, usePos)
-				extend(nd.arg1, usePos)
-				extend(nd.arg2, usePos)
+				useOp(nd.arg0, usePos, w)
+				useOp(nd.arg1, usePos, w)
+				useOp(nd.arg2, usePos, w)
 			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop:
 			case irLoad:
-				extend(nd.arg0, usePos)
+				useOp(nd.arg0, usePos, w)
 				if nd.sub&irMemConstBaseFlag != 0 {
-					extend(nd.arg2, usePos)
+					useOp(nd.arg2, usePos, w)
 				}
 			case irStore:
-				extend(nd.arg0, usePos)
-				extend(nd.arg1, usePos)
+				useOp(nd.arg0, usePos, w)
+				useOp(nd.arg1, usePos, w)
 				if nd.sub&irMemConstBaseFlag != 0 {
-					extend(nd.arg2, usePos)
+					useOp(nd.arg2, usePos, w)
 				}
 			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
 				irI64Clz, irI64Ctz, irI64Popcnt,
@@ -7738,16 +7787,16 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				irF32ConvertI32S, irF32ConvertI32U, irF32ConvertI64S, irF32ConvertI64U,
 				irF32DemoteF64, irF64ConvertI32S, irF64ConvertI32U, irF64ConvertI64S, irF64ConvertI64U,
 				irF64PromoteF32, irI32ReinterpretF32, irI64ReinterpretF64, irF32ReinterpretI32, irF64ReinterpretI64:
-				extend(nd.arg0, usePos)
+				useOp(nd.arg0, usePos, w)
 			default:
-				extend(nd.arg0, usePos)
+				useOp(nd.arg0, usePos, w)
 				if nd.arg1 != railIRNoVal {
-					extend(nd.arg1, usePos)
+					useOp(nd.arg1, usePos, w)
 				}
 			}
 		}
 	}
-	if !denseLiveness {
+	if !denseLiveness && f.hasAnyLoop {
 		type loopSpan struct {
 			startPos int32
 			endPos   int32
@@ -7874,231 +7923,6 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 		}
 		f.tmpArena.Rewind(spanMark)
-	}
-
-	// Compute loop-depth-weighted use/def frequency for each value so linear-scan
-	// eviction keeps hot inner-loop values in registers and spills cold outer values.
-	depthWeight := func(d uint8) uint64 {
-		if d > 6 {
-			d = 6
-		}
-		return uint64(1) << (5 * uint(d)) // 1, 32, 1024, 32768, 1M, 33M, 1B (never overflows uint64!)
-	}
-	if cap(f.raWeight) < nNodes {
-		f.raWeight = irArenaMake[uint64](f.tmpArena, nNodes)
-	} else {
-		f.raWeight = f.raWeight[:nNodes]
-		clear(f.raWeight)
-	}
-	valWeight := f.raWeight
-	var addW func(v uint16, w uint64)
-	addW = func(v uint16, w uint64) {
-		if v == railIRNoVal || int(v) >= nNodes {
-			return
-		}
-		if int(v) < len(f.fused) && f.fused[v] {
-			fn := &f.nodes[v]
-			addW(fn.arg0, w)
-			if fn.arg1 != railIRNoVal && fn.op != irI32Eqz && fn.op != irI64Eqz {
-				addW(fn.arg1, w)
-			}
-			return
-		}
-		valWeight[v] += w
-	}
-	if cap(f.raLastUse) < nNodes {
-		f.raLastUse = irArenaMakeNoZero[int32](f.tmpArena, nNodes)
-	} else {
-		f.raLastUse = f.raLastUse[:nNodes]
-	}
-	lastRealUse := f.raLastUse
-	for i := range lastRealUse {
-		lastRealUse[i] = -1
-	}
-	var noteUse func(v uint16, pos int32)
-	noteUse = func(v uint16, pos int32) {
-		if v == railIRNoVal || int(v) >= nNodes {
-			return
-		}
-		if int(v) < len(f.fused) && f.fused[v] {
-			fn := &f.nodes[v]
-			noteUse(fn.arg0, pos)
-			if fn.arg1 != railIRNoVal && fn.op != irI32Eqz && fn.op != irI64Eqz {
-				noteUse(fn.arg1, pos)
-			}
-			return
-		}
-		if pos > lastRealUse[v] {
-			lastRealUse[v] = pos
-		}
-	}
-	// Compute exact natural-loop effective depth (effDepth[bid]): blocks inside
-	// a loop that can only reach return/trap/outer-exit without ever reaching a
-	// backedge execute at most once per outer iteration.
-	effDepth := irArenaMake[uint8](f.tmpArena, nBlocks)
-	if f.hasAnyLoop {
-		var stack []uint16
-		for _, hdrID := range f.rpo {
-			hdr := &f.blocks[hdrID]
-			if !hdr.isLoopHdr {
-				continue
-			}
-			d := hdr.loopDepth
-			hdrRPO := rpoIdx[hdrID]
-			stack = stack[:0]
-			for _, p := range hdr.preds {
-				if rpoIdx[p] >= hdrRPO && f.blocks[p].loopDepth >= d {
-					if effDepth[p] < d {
-						effDepth[p] = d
-						stack = append(stack, p)
-					}
-				}
-			}
-			if len(stack) > 0 && effDepth[hdrID] < d {
-				effDepth[hdrID] = d
-			}
-			for len(stack) > 0 {
-				cur := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if cur == hdrID {
-					continue
-				}
-				for _, p := range f.blocks[cur].preds {
-					if rpoIdx[p] >= hdrRPO && f.blocks[p].loopDepth >= d && effDepth[p] < d {
-						effDepth[p] = d
-						stack = append(stack, p)
-					}
-				}
-			}
-		}
-	}
-	for ci := range f.callSites {
-		f.callSites[ci].loopDepth = effDepth[f.nodes[f.callSites[ci].nodeID].block]
-	}
-	for _, bid := range f.rpo {
-		b := &f.blocks[bid]
-		w := depthWeight(effDepth[bid])
-		if b.isLoopHdr && effDepth[bid] > 0 {
-			w *= 4
-		}
-		for _, nid := range b.phis {
-			if !f.nodes[nid].dead {
-				addW(nid, w*2)
-				p := &f.phis[f.nodes[nid].arg0]
-				for i := uint16(0); i < p.inCount; i++ {
-					inp := f.phiInputs[p.inStart+uint32(i)]
-					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
-						addW(inp.val, depthWeight(effDepth[inp.pred]))
-						noteUse(inp.val, f.blocks[inp.pred].endPos)
-					}
-				}
-			}
-		}
-		if b.termCond != railIRNoVal {
-			addW(b.termCond, w)
-			noteUse(b.termCond, b.endPos)
-		}
-		for _, nid := range b.nodes {
-			nd := &f.nodes[nid]
-			if nd.dead || (nd.op.isConst() && nd.remat) || (int(nid) < len(f.fused) && f.fused[nid]) {
-				continue
-			}
-			addW(nid, w)
-			upos := nd.pos
-			switch nd.op {
-			case irCall, irCallIndirect:
-				for i := uint16(0); i < nd.arg1; i++ {
-					av := f.extraArgs[nd.arg0+i]
-					addW(av, w)
-					noteUse(av, upos)
-				}
-			case irSelect, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32:
-				addW(nd.arg0, w)
-				addW(nd.arg1, w)
-				addW(nd.arg2, w)
-				noteUse(nd.arg0, upos)
-				noteUse(nd.arg1, upos)
-				noteUse(nd.arg2, upos)
-			case irParam, irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable, irNop,
-				irConstI32, irConstI64, irConstF32, irConstF64:
-			default:
-				addW(nd.arg0, w)
-				noteUse(nd.arg0, upos)
-				if nd.arg1 != railIRNoVal && nd.op != irLoad && nd.op != irGlobalSet && nd.op != irSpillGap {
-					addW(nd.arg1, w)
-					noteUse(nd.arg1, upos)
-				}
-				if (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0 {
-					addW(nd.arg2, w)
-					noteUse(nd.arg2, upos)
-				}
-			}
-		}
-	}
-
-	// Build ABI register hints for incoming params (X2..X7 / V2..V7) and call arguments
-	// to eliminate unnecessary entry/call-staging MOV instructions.
-	if cap(f.raHintReg) < nNodes {
-		f.raHintReg = irArenaMakeNoZero[Reg](f.tmpArena, nNodes)
-	} else {
-		f.raHintReg = f.raHintReg[:nNodes]
-	}
-	hintRegOf := f.raHintReg
-	for i := range hintRegOf {
-		hintRegOf[i] = regNone
-	}
-	gpP, fpP := 0, 0
-	for i := 0; i < nNodes && i < f.nParams; i++ {
-		nd := &f.nodes[i]
-		if nd.op != irParam {
-			break
-		}
-		if nd.typ.isFloat() {
-			if fpP >= 2 && fpP < len(fpArgRegs) {
-				hintRegOf[i] = fpArgRegs[fpP]
-			}
-			fpP++
-		} else {
-			if gpP >= 3 && gpP < len(intArgRegs) {
-				hintRegOf[i] = intArgRegs[gpP]
-			}
-			gpP++
-		}
-	}
-	for _, bid := range f.rpo {
-		for _, nid := range f.blocks[bid].nodes {
-			nd := &f.nodes[nid]
-			if nd.dead || (nd.op != irCall && nd.op != irCallIndirect) {
-				continue
-			}
-			nArgs := nd.arg1
-			if nd.op == irCallIndirect {
-				nArgs--
-			}
-			gpA, fpA := 0, 0
-			for j := uint16(0); j < nArgs; j++ {
-				av := f.extraArgs[nd.arg0+j]
-				if int(av) >= nNodes || f.nodes[av].op.isConst() {
-					if int(av) < nNodes && f.nodes[av].typ.isFloat() {
-						fpA++
-					} else {
-						gpA++
-					}
-					continue
-				}
-				if f.nodes[av].typ.isFloat() {
-					if fpA >= 2 && fpA < len(fpArgRegs) && hintRegOf[av] == regNone {
-						hintRegOf[av] = fpArgRegs[fpA]
-					}
-					fpA++
-				} else {
-					if gpA >= 3 && gpA < len(intArgRegs) && hintRegOf[av] == regNone {
-						hintRegOf[av] = intArgRegs[gpA]
-					}
-					gpA++
-				}
-			}
-		}
 	}
 
 	// Compute exact per-callsite live-across value lists (sparse sorted []uint16)
@@ -9271,34 +9095,34 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	reclaimEvictedSpills(true, fpCallerRegs, csFP, &fpSpills, &fpSpillVals)
 
 	// Record live caller-saved registers that must be saved/restored around each call site
-	// by walking sparse set bits of csLive (O(callSites * livePerCall)).
+	// by walking sparse set bits of csLive (or O(N log C) interval scan when !denseLiveness).
 	if len(f.callSites) > 0 {
-		for ci := range f.callSites {
-			cs := &f.callSites[ci]
-			callNd := &f.nodes[cs.nodeID]
-			callReg := callNd.physReg
-			callFloat := callNd.typ.isFloat()
-			noteCSLive := func(v uint16) {
-				vNd := &f.nodes[v]
-				r := vNd.physReg
-				if r == regNone {
-					return
-				}
-				vFloat := vNd.typ.isFloat()
-				if callReg == r && callFloat == vFloat {
-					return
-				}
-				if vFloat {
-					if cs.clobFP.has(r) {
-						cs.saveFP = cs.saveFP.add(r)
+		if denseLiveness {
+			for ci := range f.callSites {
+				cs := &f.callSites[ci]
+				callNd := &f.nodes[cs.nodeID]
+				callReg := callNd.physReg
+				callFloat := callNd.typ.isFloat()
+				noteCSLive := func(v uint16) {
+					vNd := &f.nodes[v]
+					r := vNd.physReg
+					if r == regNone {
+						return
 					}
-				} else {
-					if cs.clobGP.has(r) {
-						cs.saveGP = cs.saveGP.add(r)
+					vFloat := vNd.typ.isFloat()
+					if callReg == r && callFloat == vFloat {
+						return
+					}
+					if vFloat {
+						if cs.clobFP.has(r) {
+							cs.saveFP = cs.saveFP.add(r)
+						}
+					} else {
+						if cs.clobGP.has(r) {
+							cs.saveGP = cs.saveGP.add(r)
+						}
 					}
 				}
-			}
-			if denseLiveness {
 				for _, v := range csLiveVals[csLiveOff[ci]:csLiveEnd[ci]] {
 					noteCSLive(v)
 				}
@@ -9307,17 +9131,49 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						noteCSLive(v)
 					}
 				}
-			} else {
-				for idx := range f.intervals {
-					iv := &f.intervals[idx]
-					if iv.start >= cs.pos {
-						break
+			}
+		} else {
+			nCS := len(f.callSites)
+			for idx := range f.intervals {
+				iv := &f.intervals[idx]
+				if !iv.crossCall {
+					continue
+				}
+				vNd := &f.nodes[iv.val]
+				r := vNd.physReg
+				if r == regNone {
+					continue
+				}
+				lo, hi := 0, nCS
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					if f.callSites[mid].pos <= iv.start {
+						lo = mid + 1
+					} else {
+						hi = mid
 					}
-					if iv.end > cs.pos {
-						noteCSLive(iv.val)
+				}
+				vFloat := vNd.typ.isFloat()
+				for ci := lo; ci < nCS && f.callSites[ci].pos < iv.end; ci++ {
+					cs := &f.callSites[ci]
+					callNd := &f.nodes[cs.nodeID]
+					if callNd.physReg == r && callNd.typ.isFloat() == vFloat {
+						continue
+					}
+					if vFloat {
+						if cs.clobFP.has(r) {
+							cs.saveFP = cs.saveFP.add(r)
+						}
+					} else {
+						if cs.clobGP.has(r) {
+							cs.saveGP = cs.saveGP.add(r)
+						}
 					}
 				}
 			}
+		}
+		for ci := range f.callSites {
+			cs := &f.callSites[ci]
 			n := cs.saveGP.count() + cs.saveFP.count()
 			if n > 0 {
 				if n > f.callSaveSlots {
@@ -9863,7 +9719,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		f.computeLoopLiveMasks()
 		return nil
 	}
-	f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx)
+	if len(f.phis) > 0 {
+		f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx)
+	}
 
 	// Fill register holes for block-local spilled values before loop promotions.
 	if f.numSpillGP > 0 || f.numSpillFP > 0 {
@@ -9878,7 +9736,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 		if f.numSpillGP > 0 || f.numSpillFP > 0 {
 			if f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, false) {
-				f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx)
+				if len(f.phis) > 0 {
+		f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx)
+	}
 			}
 			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, true)
 		}
@@ -11213,9 +11073,11 @@ func (f *irFunc) lendLoopRegisters(
 	}
 	lentAny := false
 
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
 	var csByNode []int32
 	if len(f.callSites) > 0 {
-		csByNode = make([]int32, nOrigNodes)
+		csByNode = irArenaMakeNoZero[int32](f.tmpArena, nOrigNodes)
 		for i := range csByNode {
 			csByNode[i] = -1
 		}
@@ -11226,10 +11088,10 @@ func (f *irFunc) lendLoopRegisters(
 		}
 	}
 
-	inLoop := make([]bool, nBlocks)
+	inLoop := irArenaMake[bool](f.tmpArena, nBlocks)
 	var loopBlks []uint16
 	var exitBlks []uint16
-	exitSeen := make([]uint32, nBlocks)
+	exitSeen := irArenaMake[uint32](f.tmpArena, nBlocks)
 	var exitEpoch uint32
 
 	var liveBuf [64]uint64
@@ -11386,24 +11248,26 @@ func (f *irFunc) lendLoopRegisters(
 		_ = hasSubLoop
 
 		hasSpillInLoop := false
-		for _, pnid := range hdr.phis {
-			pnd := &f.nodes[pnid]
-			if !pnd.dead && pnd.physReg == regNone && pnd.homeSlot != railIRNoSlot {
-				hasSpillInLoop = true
-				break
+		if !invOnly {
+			for _, pnid := range hdr.phis {
+				pnd := &f.nodes[pnid]
+				if !pnd.dead && pnd.physReg == regNone && pnd.homeSlot != railIRNoSlot {
+					hasSpillInLoop = true
+					break
+				}
 			}
-		}
-		if !hasSpillInLoop {
-			for _, bid := range loopBlks {
-				for _, nid := range f.blocks[bid].nodes {
-					nd := &f.nodes[nid]
-					if !nd.dead && !nd.remat && !nd.op.isConst() && nd.physReg == regNone && nd.homeSlot != railIRNoSlot && !(int(nid) < len(f.fused) && f.fused[nid]) {
-						hasSpillInLoop = true
+			if !hasSpillInLoop {
+				for _, bid := range loopBlks {
+					for _, nid := range f.blocks[bid].nodes {
+						nd := &f.nodes[nid]
+						if !nd.dead && !nd.remat && !nd.op.isConst() && nd.physReg == regNone && nd.homeSlot != railIRNoSlot && !(int(nid) < len(f.fused) && f.fused[nid]) {
+							hasSpillInLoop = true
+							break
+						}
+					}
+					if hasSpillInLoop {
 						break
 					}
-				}
-				if hasSpillInLoop {
-					break
 				}
 			}
 		}
@@ -11467,7 +11331,7 @@ func (f *irFunc) lendLoopRegisters(
 				}
 			}
 		}
-		if !hasSpillInLoop && len(invUseCount) == 0 {
+		if (invOnly && len(invUseCount) == 0) || (!invOnly && !hasSpillInLoop) {
 			for _, bid := range loopBlks {
 				inLoop[bid] = false
 			}

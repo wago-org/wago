@@ -1963,8 +1963,8 @@ func computeModuleHintsWithGrowCallsScratch(m *wasm.Module, nGlobals, importedFu
 				allHints[li].flags.set(hintHasInlineLoopCall)
 			}
 		}
-		propHop(512, 4096)
-		propHop(2048, 512)
+		propHop(384, 1536)
+		propHop(1024, 384)
 	}
 	moduleSIMD := false
 	for i := range allHints {

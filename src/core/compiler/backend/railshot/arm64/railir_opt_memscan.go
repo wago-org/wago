@@ -46,7 +46,9 @@ func (f *irFunc) reversePriorityEncoderSelects() bool {
 		return false
 	}
 
-	useCnt := make([]uint16, nNodes)
+	peMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(peMark)
+	useCnt := irArenaMake[uint16](f.tmpArena, nNodes)
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		for _, pnid := range b.phis {
@@ -965,7 +967,9 @@ func (f *irFunc) lowerContiguousMemVecAdds() bool {
 		cnt := 0
 		for _, nid := range f.blocks[bid].nodes {
 			nd := &f.nodes[nid]
-			if !nd.dead && nd.op == irStore && (nd.sub&^irMemFlagMask) == irMemI32 {
+			if !nd.dead && nd.op == irStore && (nd.sub&^irMemFlagMask) == irMemI32 &&
+				nd.arg1 != railIRNoVal && int(nd.arg1) < nNodes &&
+				(f.nodes[nd.arg1].op == irI32Add || f.nodes[nd.arg1].op == irI32Sub) {
 				cnt++
 				if cnt >= 4 {
 					hasCand = true

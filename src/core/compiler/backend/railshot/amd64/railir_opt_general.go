@@ -3380,15 +3380,22 @@ func (f *irFunc) combineAdjacentByteLoads() bool {
 	}
 	nNodes := len(f.nodes)
 	// Quick pre-scan: only compute use counts if the function has any i32.load8_u.
-	hasByteLoad := false
+	hasByteLoad, hasOr := false, false
 	for i := 0; i < nNodes; i++ {
 		nd := &f.nodes[i]
-		if !nd.dead && nd.op == irLoad && nd.typ == mtI32 && nd.sub == irMemI8U {
+		if nd.dead {
+			continue
+		}
+		if nd.op == irLoad && nd.typ == mtI32 && nd.sub == irMemI8U {
 			hasByteLoad = true
+		} else if nd.op == irI32Or {
+			hasOr = true
+		}
+		if hasByteLoad && hasOr {
 			break
 		}
 	}
-	if !hasByteLoad {
+	if !hasByteLoad || !hasOr {
 		return false
 	}
 	cMark := f.tmpArena.Mark()
@@ -3605,7 +3612,10 @@ func (f *irFunc) peepholeKnownBits() bool {
 		}
 	}
 
-	const maxPasses = 8
+	maxPasses := 1
+	if f.hasAnyLoop {
+		maxPasses = 6
+	}
 	converged := false
 	for pass := 0; pass < maxPasses; pass++ {
 		changed := false
@@ -3862,7 +3872,7 @@ func (f *irFunc) peepholeKnownBits() bool {
 				}
 			}
 		}
-		if !changed {
+		if !changed || !f.hasAnyLoop {
 			converged = true
 			break
 		}

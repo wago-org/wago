@@ -20,6 +20,16 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 	if !f.hasAnyLoop || len(f.rpo) < 3 || len(f.blocks) >= railIRMaxBlocks-16 || len(f.nodes) >= railIRMaxNodes-64 {
 		return false
 	}
+	hasTrap := false
+	for _, bid := range f.rpo {
+		if f.blocks[bid].term == irTermTrap {
+			hasTrap = true
+			break
+		}
+	}
+	if !hasTrap {
+		return false
+	}
 	nBlocks := len(f.blocks)
 	mark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(mark)
@@ -30,13 +40,19 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 	for ri, bid := range f.rpo {
 		rpoIdx[bid] = ri
 	}
-	idom := irArenaMakeNoZero[int](f.tmpArena, nBlocks)
-	for i := range idom {
-		idom[i] = -1
-	}
-	if idomValid && len(f.raIdom) >= nBlocks && len(f.raRPOIdx) >= nBlocks {
-		copy(idom, f.raIdom[:nBlocks])
-	} else {
+	var idom []int
+	ensureIdom := func() {
+		if idom != nil {
+			return
+		}
+		idom = irArenaMakeNoZero[int](f.tmpArena, nBlocks)
+		for i := range idom {
+			idom[i] = -1
+		}
+		if idomValid && len(f.raIdom) >= nBlocks && len(f.raRPOIdx) >= nBlocks {
+			copy(idom, f.raIdom[:nBlocks])
+			return
+		}
 		idom[f.rpo[0]] = int(f.rpo[0])
 		intersect := func(b1, b2 int) int {
 			for b1 != b2 {
@@ -83,6 +99,7 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 		if ra < 0 || rb < 0 || ra > rb {
 			return false
 		}
+		ensureIdom()
 		cur := b
 		for rpoIdx[cur] > ra {
 			d := idom[cur]
@@ -118,7 +135,7 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 	hoistedAny := false
 
 	// Snapshot f.rpo since we may append preheader check blocks.
-	rpoSnap := make([]uint16, len(f.rpo))
+	rpoSnap := irArenaMakeNoZero[uint16](f.tmpArena, len(f.rpo))
 	copy(rpoSnap, f.rpo)
 
 	for _, hdrID := range rpoSnap {
@@ -217,6 +234,22 @@ func (f *irFunc) hoistPureLoopBoundsChecks(idomValid bool) bool {
 			}
 		}
 		if !pureLoop {
+			continue
+		}
+		hasLoopTrapBr := false
+		for _, bid := range natBlks {
+			if bid == latchID {
+				continue
+			}
+			b := &f.blocks[bid]
+			if b.term == irTermBranch && b.termCond != railIRNoVal &&
+				((isTrapBlock(b.succ0) && inLoop[b.succ1] == epoch) ||
+					(isTrapBlock(b.succ1) && inLoop[b.succ0] == epoch)) {
+				hasLoopTrapBr = true
+				break
+			}
+		}
+		if !hasLoopTrapBr {
 			continue
 		}
 

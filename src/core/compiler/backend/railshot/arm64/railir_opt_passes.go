@@ -1371,7 +1371,11 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 			}
 			if !hasCand && b.loopDepth > 0 && (nd.op == irLoad || nd.op == irStore) && (nd.sub&irMemFlagMask) == 0 && nd.imm32 == 0 &&
 				nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) && f.nodes[nd.arg0].op == irI32Add {
-				hasCand = true
+				an := &f.nodes[nd.arg0]
+				if (an.arg0 != railIRNoVal && int(an.arg0) < len(f.nodes) && f.nodes[an.arg0].op == irI32Shl) ||
+					(an.arg1 != railIRNoVal && int(an.arg1) < len(f.nodes) && f.nodes[an.arg1].op == irI32Shl) {
+					hasCand = true
+				}
 			}
 		}
 	}
@@ -3075,7 +3079,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 	origNBlocks := len(f.blocks)
 	var useBlkEpoch []uint32
 	var curUseEp uint32
-	candBlks := make([]uint16, 0, 16)
+	candBlks := irArenaCap[uint16](f.tmpArena, 16)
 	unrolledAny := false
 
 	for _, hdrID := range rpoSnap {
@@ -3142,7 +3146,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				}
 			}
 		}
-		if f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID) {
+		if hasMemOp && (f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID)) {
 			continue
 		}
 		effFactor := factor

@@ -391,7 +391,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 	origNBlocks := len(f.blocks)
 	var useBlkEpoch []uint32
 	var curUseEp uint32
-	candBlks := make([]uint16, 0, 16)
+	candBlks := irArenaCap[uint16](f.tmpArena, 16)
 	unrolledAny := false
 
 	for _, hdrID := range rpoSnap {
@@ -458,7 +458,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				}
 			}
 		}
-		if f.isSIMDArrayVectorizable(hdrID) || f.isSIMDConstFillLoop(hdrID) || f.isSIMDCopyLoop(hdrID) || f.isSIMDReduceLoop(hdrID) || f.isSIMDReduceDAGLoop(hdrID) || f.isSIMDMapLoop(hdrID) {
+		if hasMemOp && (f.isSIMDArrayVectorizable(hdrID) || f.isSIMDConstFillLoop(hdrID) || f.isSIMDCopyLoop(hdrID) || f.isSIMDReduceLoop(hdrID) || f.isSIMDReduceDAGLoop(hdrID) || f.isSIMDMapLoop(hdrID)) {
 			continue
 		}
 		effFactor := factor
