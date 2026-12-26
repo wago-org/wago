@@ -7005,7 +7005,36 @@ func (f *irFunc) reassociateLoopAdds() bool {
 		a   uint16
 		b   uint16
 	}
+	type invConstKey struct {
+		pre uint16
+		a   uint16
+		c   uint32
+	}
 	var hoistedInvAdd map[invAddKey]uint16
+	var hoistedInvConst map[invConstKey]uint16
+	hoistInvPlusConst := func(preID, inv uint16, c uint32) uint16 {
+		key := invConstKey{pre: preID, a: inv, c: c}
+		if sumID, ok := hoistedInvConst[key]; ok {
+			return sumID
+		}
+		cID := uint16(len(f.nodes))
+		f.nodes = append(f.nodes, irNode{
+			op: irConstI32, typ: mtI32, arg0: railIRNoVal, arg1: railIRNoVal, arg2: railIRNoVal,
+			imm64: uint64(c), block: preID, physReg: regNone, homeSlot: railIRNoSlot,
+		})
+		f.blocks[preID].nodes = append(f.blocks[preID].nodes, cID)
+		sumID := uint16(len(f.nodes))
+		f.nodes = append(f.nodes, irNode{
+			op: irI32Add, typ: mtI32, arg0: inv, arg1: cID, arg2: railIRNoVal, block: preID,
+			physReg: regNone, homeSlot: railIRNoSlot,
+		})
+		f.blocks[preID].nodes = append(f.blocks[preID].nodes, sumID)
+		if hoistedInvConst == nil {
+			hoistedInvConst = make(map[invConstKey]uint16, 8)
+		}
+		hoistedInvConst[key] = sumID
+		return sumID
+	}
 	changed := false
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
@@ -7031,9 +7060,8 @@ func (f *irFunc) reassociateLoopAdds() bool {
 				}
 				continue
 			}
-			// Reassociate (v + inv1) + inv2 -> v + hoist(inv1 + inv2) into preID
-			// so multi-offset 2D array addresses expose a single invariant base reg
-			// for AVX2/NEON map vectorization and SIB folding.
+			// Reassociate (v + inv1) + inv2 -> v + hoist(inv1 + inv2) and
+			// (inv1 - v) + inv2 -> hoist(inv1 + inv2) - v into preID.
 			if preID != railIRNoBlock && nd.op == irI32Add && len(f.nodes) < railIRMaxNodes-16 {
 				var inv2, inner uint16 = railIRNoVal, railIRNoVal
 				if isInvNonConst(nd.arg1) && !f.nodes[nd.arg0].op.isConst() {
@@ -7043,12 +7071,17 @@ func (f *irFunc) reassociateLoopAdds() bool {
 				}
 				if inv2 != railIRNoVal && int(inner) < len(f.nodes) {
 					inNd := &f.nodes[inner]
-					if !inNd.dead && inNd.op == irI32Add && inNd.arg0 != railIRNoVal && inNd.arg1 != railIRNoVal {
+					if !inNd.dead && (inNd.op == irI32Add || inNd.op == irI32Sub) && inNd.arg0 != railIRNoVal && inNd.arg1 != railIRNoVal {
 						var inv1, varID uint16 = railIRNoVal, railIRNoVal
-						if isInvNonConst(inNd.arg1) && f.blocks[f.nodes[inNd.arg0].block].loopDepth >= bDepth {
-							inv1, varID = inNd.arg1, inNd.arg0
+						isSubVar := false
+						if inNd.op == irI32Add {
+							if isInvNonConst(inNd.arg1) && f.blocks[f.nodes[inNd.arg0].block].loopDepth >= bDepth {
+								inv1, varID = inNd.arg1, inNd.arg0
+							} else if isInvNonConst(inNd.arg0) && f.blocks[f.nodes[inNd.arg1].block].loopDepth >= bDepth {
+								inv1, varID = inNd.arg0, inNd.arg1
+							}
 						} else if isInvNonConst(inNd.arg0) && f.blocks[f.nodes[inNd.arg1].block].loopDepth >= bDepth {
-							inv1, varID = inNd.arg0, inNd.arg1
+							inv1, varID, isSubVar = inNd.arg0, inNd.arg1, true
 						}
 						if inv1 != railIRNoVal {
 							ka, kb := inv1, inv2
@@ -7070,8 +7103,14 @@ func (f *irFunc) reassociateLoopAdds() bool {
 								hoistedInvAdd[key] = sumID
 								nd = &f.nodes[nid]
 							}
-							nd.arg0 = varID
-							nd.arg1 = sumID
+							if isSubVar {
+								nd.op = irI32Sub
+								nd.arg0 = sumID
+								nd.arg1 = varID
+							} else {
+								nd.arg0 = varID
+								nd.arg1 = sumID
+							}
 							if newNodes != nil {
 								newNodes = append(newNodes, nid)
 							}
@@ -7110,6 +7149,41 @@ func (f *irFunc) reassociateLoopAdds() bool {
 					newNodes = append(newNodes, nid)
 				}
 				continue
+			}
+			// Reassociate (inv - var) + C -> (inv + C) - var and (inv + var) + C -> (inv + C) + var,
+			// hoisting (inv + C) into preID.
+			if preID != railIRNoBlock && c2 != 0 && len(f.nodes) < railIRMaxNodes-16 {
+				var inv1, varID uint16 = railIRNoVal, railIRNoVal
+				isSubVar := false
+				if inNd.op == irI32Sub {
+					if isInvNonConst(inNd.arg0) && f.blocks[f.nodes[inNd.arg1].block].loopDepth >= bDepth {
+						inv1, varID, isSubVar = inNd.arg0, inNd.arg1, true
+					}
+				} else {
+					if isInvNonConst(inNd.arg0) && f.blocks[f.nodes[inNd.arg1].block].loopDepth >= bDepth {
+						inv1, varID = inNd.arg0, inNd.arg1
+					} else if isInvNonConst(inNd.arg1) && f.blocks[f.nodes[inNd.arg0].block].loopDepth >= bDepth {
+						inv1, varID = inNd.arg1, inNd.arg0
+					}
+				}
+				if inv1 != railIRNoVal {
+					sumID := hoistInvPlusConst(preID, inv1, c2)
+					nd = &f.nodes[nid]
+					if isSubVar {
+						nd.op = irI32Sub
+						nd.arg0 = sumID
+						nd.arg1 = varID
+					} else {
+						nd.op = irI32Add
+						nd.arg0 = varID
+						nd.arg1 = sumID
+					}
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					changed = true
+					continue
+				}
 			}
 			var xID uint16 = railIRNoVal
 			var c1 uint32

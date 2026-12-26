@@ -10545,6 +10545,9 @@ func tryCompileRailIR(
 			ir.runDCE()
 		}
 		ir.scheduleTermCondEarly()
+		if ir.hasAnyLoop {
+			ir.splitInnerLoopMultiPredExits()
+		}
 		ir.sinkColdPostLoopBlocksForLayout()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
