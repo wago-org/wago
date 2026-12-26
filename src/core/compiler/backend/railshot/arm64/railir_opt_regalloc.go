@@ -10130,7 +10130,7 @@ func (f *irFunc) reduceLoopMulIVs(
 	hdr := &f.blocks[hdrID]
 	pre := &f.blocks[preID]
 	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 ||
-		f.isNeonIndexedCopyLoop(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID) {
+		f.isNeonArrayVectorizable(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID) {
 		return
 	}
 	// Only strength-reduce innermost loops so added recurrence Phis never stay
@@ -10806,7 +10806,7 @@ func (f *irFunc) promoteLoopHostPtrIVs(
 	dominates func(a, b uint16) bool,
 ) {
 	hdr := &f.blocks[hdrID]
-	if len(hdr.phis) == 0 || len(f.nodes) >= railIRMaxNodes-32 || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID) {
+	if len(hdr.phis) == 0 || len(f.nodes) >= railIRMaxNodes-32 || f.isNeonArrayVectorizable(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID) {
 		return
 	}
 	tmpMark := f.tmpArena.Mark()

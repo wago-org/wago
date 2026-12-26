@@ -1592,10 +1592,10 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 					if bound.step == 1 {
 						addBail(a.Bcond(a64.CondEQ))
 					} else if bound.step == 2 {
-						a.LsrImm(X1, X1, 1, false)
+						a.LsrImm(X1, X1, 1, true)
 						addBail(a.Cbz32(X1))
 					} else { // bound.step == 16
-						a.LsrImm(X1, X1, 4, false)
+						a.LsrImm(X1, X1, 4, true)
 						addBail(a.Cbz32(X1))
 					}
 				}
@@ -1604,7 +1604,7 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 					return -1
 				}
 				addBail(a.Bcond(a64.CondNE))
-				a.LslImm(X17, X1, 4, false) // W17 = kBytes
+				a.LslImm(X17, X1, 4, true) // W17 = kBytes
 
 				// 2. Verify 32-bit Wasm pointer(s) + baseOff + kBytes won't wrap uint32.
 				ptrAPhi := phis[ptrAIdx]
