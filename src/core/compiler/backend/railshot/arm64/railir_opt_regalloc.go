@@ -18411,14 +18411,16 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// loop that has unused registers across the entire loop, hoist a single reload
 	// onto the loop entry edge(s) via a self-looping header Phi.
 	if f.hasAnyLoop {
-		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+		lentBlkGP := irArenaMake[regMask](f.tmpArena, nBlocks)
+		lentBlkFP := irArenaMake[regMask](f.tmpArena, nBlocks)
+		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP)
 		if f.numSpillGP > 0 || f.numSpillFP > 0 {
-			if f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, false) {
+			if f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, false) {
 				if len(f.phis) > 0 {
-		f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP)
-	}
+					f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP)
+				}
 			}
-			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, true)
+			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, true)
 		}
 	}
 	// Recompute exact callee-saved register usage after evictions and coalescing
@@ -18794,6 +18796,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 	liveIn, liveOut []uint64, crossToVal []uint16, words int, rpoIdx []int, effDepth []uint8,
 	gpCallerRegs, csGP, fpCallerRegs, csFP []Reg,
 	calleeSavedGP, calleeSavedFP regMask,
+	promoGP, promoFP []regMask,
 ) {
 	nOrigNodes := len(f.nodes)
 	nBlocks := len(f.blocks)
@@ -18854,8 +18857,6 @@ func (f *irFunc) promoteSpilledLoopValues(
 	})
 
 	inLoop := irArenaMake[bool](f.tmpArena, nBlocks)
-	promoGP := irArenaMake[regMask](f.tmpArena, nBlocks)
-	promoFP := irArenaMake[regMask](f.tmpArena, nBlocks)
 	loopBlks := irArenaCap[uint16](f.tmpArena, min(nBlocks, 256))
 	loopCalls := irArenaCap[int](f.tmpArena, 64)
 	freeGP := irArenaCap[Reg](f.tmpArena, 32)
@@ -19878,6 +19879,7 @@ func (f *irFunc) splitInnerLoopMultiPredExits() {
 			trampID := uint16(len(f.blocks))
 			extDepth := f.blocks[sp.ext].loopDepth
 			f.blocks = append(f.blocks, irBlock{
+				id:         trampID,
 				preds:      []uint16{sp.src},
 				term:       irTermJump,
 				succ0:      sp.ext,
@@ -19927,6 +19929,7 @@ func (f *irFunc) lendLoopRegisters(
 	rpoIdx []int,
 	gpCallerRegs, csGP, fpCallerRegs, csFP []Reg,
 	calleeSavedGP, calleeSavedFP regMask,
+	lentBlkGP, lentBlkFP []regMask,
 	invOnly bool,
 ) bool {
 	promotedPhi := false
@@ -19969,9 +19972,6 @@ func (f *irFunc) lendLoopRegisters(
 		}
 		return liveIn[int(bid)*words+int(c)/64]&(uint64(1)<<(uint(c)%64)) != 0
 	}
-
-	lentBlkGP := irArenaMake[regMask](f.tmpArena, nBlocks)
-	lentBlkFP := irArenaMake[regMask](f.tmpArena, nBlocks)
 
 	type lendHdr struct {
 		ri    int
@@ -20295,6 +20295,11 @@ func (f *irFunc) lendLoopRegisters(
 		}
 		for _, bid := range loopBlks {
 			b := &f.blocks[bid]
+			for _, pnid := range b.phis {
+				if !f.nodes[pnid].dead {
+					markValReg(pnid, &touchedGP, &touchedFP)
+				}
+			}
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
 				if nd.dead {
@@ -20397,6 +20402,9 @@ func (f *irFunc) lendLoopRegisters(
 				case irCall, irCallIndirect:
 					for k := uint16(0); k < nd.arg1; k++ {
 						noteUse(bid, uPos, f.extraArgs[nd.arg0+k], false)
+					}
+					if nd.op == irCallIndirect {
+						noteUse(bid, uPos, nd.arg2, false)
 					}
 				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					noteUse(bid, uPos, nd.arg0, false)
@@ -20628,6 +20636,22 @@ func (f *irFunc) lendLoopRegisters(
 						lentBlkGP[bid] = lentBlkGP[bid].add(lc.r)
 					}
 				}
+				if preID != railIRNoBlock && int(preID) < len(lentBlkGP) {
+					if isFloat {
+						lentBlkFP[preID] = lentBlkFP[preID].add(lc.r)
+					} else {
+						lentBlkGP[preID] = lentBlkGP[preID].add(lc.r)
+					}
+				}
+				for _, ext := range exitBlks {
+					if int(ext) < len(lentBlkGP) {
+						if isFloat {
+							lentBlkFP[ext] = lentBlkFP[ext].add(lc.r)
+						} else {
+							lentBlkGP[ext] = lentBlkGP[ext].add(lc.r)
+						}
+					}
+				}
 				if csMask.has(lc.r) {
 					if isFloat {
 						f.usedCSFP = f.usedCSFP.add(lc.r)
@@ -20656,6 +20680,9 @@ func (f *irFunc) lendLoopRegisters(
 					if len(f.fused) > 0 {
 						f.fused = append(f.fused, false)
 					}
+					if len(f.raUseCount) > 0 {
+						f.raUseCount = append(f.raUseCount, 0)
+					}
 					f.blocks[preID].nodes = append(f.blocks[preID].nodes, spID)
 					// Prepend irReloadGap(gapSlot -> lc.r) at start of each exit block where lc.owner is live.
 					for _, ext := range exitBlks {
@@ -20677,6 +20704,9 @@ func (f *irFunc) lendLoopRegisters(
 						})
 						if len(f.fused) > 0 {
 							f.fused = append(f.fused, false)
+						}
+						if len(f.raUseCount) > 0 {
+							f.raUseCount = append(f.raUseCount, 0)
 						}
 						eb := &f.blocks[ext]
 						eb.nodes = append(eb.nodes, 0)
@@ -20700,6 +20730,9 @@ func (f *irFunc) lendLoopRegisters(
 					})
 					if len(f.fused) > 0 {
 						f.fused = append(f.fused, false)
+					}
+					if len(f.raUseCount) > 0 {
+						f.raUseCount = append(f.raUseCount, 2)
 					}
 					f.blocks[preID].nodes = append(f.blocks[preID].nodes, copyID)
 					if invRemap == nil {

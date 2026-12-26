@@ -1196,6 +1196,17 @@ func (e *irEmitter) emitEdgeMoves(pred, succ uint16) {
 
 func (e *irEmitter) computeUsesAndFusions() {
 	n := len(e.ir.nodes)
+	if len(e.ir.raUseCount) < n {
+		if cap(e.ir.raUseCount) < n {
+			grow := make([]uint16, n)
+			copy(grow, e.ir.raUseCount)
+			e.ir.raUseCount = grow
+		} else {
+			oldLen := len(e.ir.raUseCount)
+			e.ir.raUseCount = e.ir.raUseCount[:n]
+			clear(e.ir.raUseCount[oldLen:])
+		}
+	}
 	e.useCount = e.ir.raUseCount
 	e.fused = e.ir.fused
 	// Mark immediately-preceding single-use producers fused into their consumers:

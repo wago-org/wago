@@ -2842,7 +2842,9 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			return -1
 		}
 		if nd.op == irCopy && nd.arg0 != railIRNoVal {
-			return buildVal(nd.arg0)
+			if inLoop(nd.block) || e.ir.nodes[nd.arg0].op.isConst() {
+				return buildVal(nd.arg0)
+			}
 		}
 		if plan.rampMask != 0 {
 			for ivk := 0; ivk < plan.nIVs; ivk++ {

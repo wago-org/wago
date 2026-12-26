@@ -121,12 +121,9 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 		}
 		return v
 	}
-	regOf := func(orig, canon uint16) Reg {
-		if orig != railIRNoVal && int(orig) < len(ir.nodes) && ir.nodes[orig].physReg != regNone {
+	regOf := func(orig uint16) Reg {
+		if orig != railIRNoVal && int(orig) < len(ir.nodes) {
 			return ir.nodes[orig].physReg
-		}
-		if canon != railIRNoVal && int(canon) < len(ir.nodes) {
-			return ir.nodes[canon].physReg
 		}
 		return regNone
 	}
@@ -148,39 +145,38 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 		}
 		if sub&irMemHostBaseFlag != 0 {
 			hbID := addrID
-			hb := &ir.nodes[unwrapCopy(hbID)]
-			if hb.op != irHostBase || hb.arg0 == railIRNoVal {
+			hb := &ir.nodes[hbID]
+			if hb.op != irHostBase || hb.arg0 == railIRNoVal || (!hb.remat && hb.block != b.id) {
 				return
 			}
 			u := unwrapCopy(hb.arg0)
-			b0, r0, off, viaAdd = u, regOf(hb.arg0, u), imm32, imm32 != 0
-			if hb.block == b.id && e.useCount[hbID] == 1 {
+			b0, r0, off, viaAdd = u, regOf(hb.arg0), imm32, imm32 != 0
+			if hb.block == b.id && int(hbID) < len(e.useCount) && e.useCount[hbID] == 1 {
 				addID = hbID
 			}
 			return
 		}
 		if imm32 != 0 {
 			u := unwrapCopy(addrID)
-			b0, r0, off = u, regOf(addrID, u), imm32
+			b0, r0, off = u, regOf(addrID), imm32
 			return
 		}
 		an := &ir.nodes[addrID]
 		if an.op == irI32Add && an.block == b.id && !an.dead && an.arg0 != railIRNoVal && an.arg1 != railIRNoVal {
 			a0, a1 := an.arg0, an.arg1
-			u0, u1 := unwrapCopy(a0), unwrapCopy(a1)
-			n0, n1 := &ir.nodes[u0], &ir.nodes[u1]
+			n0, n1 := &ir.nodes[a0], &ir.nodes[a1]
 			var raw0, raw1 uint16 = railIRNoVal, railIRNoVal
 			if c1, ok := constI32Of(a1); ok {
 				raw0, off, viaAdd, addID = a0, c1, true, addrID
 			} else if c0, ok := constI32Of(a0); ok {
 				raw0, off, viaAdd, addID = a1, c0, true, addrID
-			} else if n1.op == irI32Add && n1.arg0 != railIRNoVal && n1.arg1 != railIRNoVal {
+			} else if n1.op == irI32Add && n1.block == b.id && n1.arg0 != railIRNoVal && n1.arg1 != railIRNoVal {
 				if c, ok := constI32Of(n1.arg1); ok {
 					raw0, raw1, off, viaAdd, addID = a0, n1.arg0, c, true, addrID
 				} else if c, ok := constI32Of(n1.arg0); ok {
 					raw0, raw1, off, viaAdd, addID = a0, n1.arg1, c, true, addrID
 				}
-			} else if n0.op == irI32Add && n0.arg0 != railIRNoVal && n0.arg1 != railIRNoVal {
+			} else if n0.op == irI32Add && n0.block == b.id && n0.arg0 != railIRNoVal && n0.arg1 != railIRNoVal {
 				if c, ok := constI32Of(n0.arg1); ok {
 					raw0, raw1, off, viaAdd, addID = a1, n0.arg0, c, true, addrID
 				} else if c, ok := constI32Of(n0.arg0); ok {
@@ -189,19 +185,19 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 			}
 			// Expand single base0 = (x + y) so `(x + y) + c` matches `x + (y + c)`.
 			if raw0 != railIRNoVal && raw1 == railIRNoVal {
-				bn := &ir.nodes[unwrapCopy(raw0)]
+				bn := &ir.nodes[raw0]
 				_, c0 := constI32Of(bn.arg0)
 				_, c1 := constI32Of(bn.arg1)
-				if bn.op == irI32Add && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal && !c0 && !c1 {
+				if bn.op == irI32Add && bn.block == b.id && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal && !c0 && !c1 {
 					raw0, raw1 = bn.arg0, bn.arg1
 				}
 			}
 			if raw0 != railIRNoVal {
 				b0 = unwrapCopy(raw0)
-				r0 = regOf(raw0, b0)
+				r0 = regOf(raw0)
 				if raw1 != railIRNoVal {
 					b1 = unwrapCopy(raw1)
-					r1 = regOf(raw1, b1)
+					r1 = regOf(raw1)
 					if b0 > b1 {
 						b0, b1 = b1, b0
 						r0, r1 = r1, r0
@@ -211,7 +207,7 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 			}
 		}
 		u := unwrapCopy(addrID)
-		b0, r0 = u, regOf(addrID, u)
+		b0, r0 = u, regOf(addrID)
 		return
 	}
 
@@ -691,12 +687,9 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 		}
 		return v
 	}
-	regOf := func(orig, canon uint16) Reg {
-		if orig != railIRNoVal && int(orig) < len(ir.nodes) && ir.nodes[orig].physReg != regNone {
+	regOf := func(orig uint16) Reg {
+		if orig != railIRNoVal && int(orig) < len(ir.nodes) {
 			return ir.nodes[orig].physReg
-		}
-		if canon != railIRNoVal && int(canon) < len(ir.nodes) {
-			return ir.nodes[canon].physReg
 		}
 		return regNone
 	}
@@ -718,39 +711,38 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 		}
 		if sub&irMemHostBaseFlag != 0 {
 			hbID := addrID
-			hb := &ir.nodes[unwrapCopy(hbID)]
-			if hb.op != irHostBase || hb.arg0 == railIRNoVal {
+			hb := &ir.nodes[hbID]
+			if hb.op != irHostBase || hb.arg0 == railIRNoVal || (!hb.remat && hb.block != b.id) {
 				return
 			}
 			u := unwrapCopy(hb.arg0)
-			b0, r0, off, viaAdd = u, regOf(hb.arg0, u), imm32, imm32 != 0
-			if hb.block == b.id && e.useCount[hbID] == 1 {
+			b0, r0, off, viaAdd = u, regOf(hb.arg0), imm32, imm32 != 0
+			if hb.block == b.id && int(hbID) < len(e.useCount) && e.useCount[hbID] == 1 {
 				addID = hbID
 			}
 			return
 		}
 		if imm32 != 0 {
 			u := unwrapCopy(addrID)
-			b0, r0, off = u, regOf(addrID, u), imm32
+			b0, r0, off = u, regOf(addrID), imm32
 			return
 		}
 		an := &ir.nodes[addrID]
 		if an.op == irI32Add && an.block == b.id && !an.dead && an.arg0 != railIRNoVal && an.arg1 != railIRNoVal {
 			a0, a1 := an.arg0, an.arg1
-			u0, u1 := unwrapCopy(a0), unwrapCopy(a1)
-			n0, n1 := &ir.nodes[u0], &ir.nodes[u1]
+			n0, n1 := &ir.nodes[a0], &ir.nodes[a1]
 			var raw0, raw1 uint16 = railIRNoVal, railIRNoVal
 			if c1, ok := constI32Of(a1); ok {
 				raw0, off, viaAdd, addID = a0, c1, true, addrID
 			} else if c0, ok := constI32Of(a0); ok {
 				raw0, off, viaAdd, addID = a1, c0, true, addrID
-			} else if n1.op == irI32Add && n1.arg0 != railIRNoVal && n1.arg1 != railIRNoVal {
+			} else if n1.op == irI32Add && n1.block == b.id && n1.arg0 != railIRNoVal && n1.arg1 != railIRNoVal {
 				if c, ok := constI32Of(n1.arg1); ok {
 					raw0, raw1, off, viaAdd, addID = a0, n1.arg0, c, true, addrID
 				} else if c, ok := constI32Of(n1.arg0); ok {
 					raw0, raw1, off, viaAdd, addID = a0, n1.arg1, c, true, addrID
 				}
-			} else if n0.op == irI32Add && n0.arg0 != railIRNoVal && n0.arg1 != railIRNoVal {
+			} else if n0.op == irI32Add && n0.block == b.id && n0.arg0 != railIRNoVal && n0.arg1 != railIRNoVal {
 				if c, ok := constI32Of(n0.arg1); ok {
 					raw0, raw1, off, viaAdd, addID = a1, n0.arg0, c, true, addrID
 				} else if c, ok := constI32Of(n0.arg0); ok {
@@ -758,19 +750,19 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 				}
 			}
 			if raw0 != railIRNoVal && raw1 == railIRNoVal {
-				bn := &ir.nodes[unwrapCopy(raw0)]
+				bn := &ir.nodes[raw0]
 				_, c0 := constI32Of(bn.arg0)
 				_, c1 := constI32Of(bn.arg1)
-				if bn.op == irI32Add && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal && !c0 && !c1 {
+				if bn.op == irI32Add && bn.block == b.id && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal && !c0 && !c1 {
 					raw0, raw1 = bn.arg0, bn.arg1
 				}
 			}
 			if raw0 != railIRNoVal {
 				b0 = unwrapCopy(raw0)
-				r0 = regOf(raw0, b0)
+				r0 = regOf(raw0)
 				if raw1 != railIRNoVal {
 					b1 = unwrapCopy(raw1)
-					r1 = regOf(raw1, b1)
+					r1 = regOf(raw1)
 					if b0 > b1 {
 						b0, b1 = b1, b0
 						r0, r1 = r1, r0
@@ -780,7 +772,7 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 			}
 		}
 		u := unwrapCopy(addrID)
-		b0, r0 = u, regOf(addrID, u)
+		b0, r0 = u, regOf(addrID)
 		return
 	}
 

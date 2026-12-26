@@ -3323,6 +3323,11 @@ func (f *irFunc) peepholeKnownBits() bool {
 			ones[i] = c
 			zeros[i] = ^c
 			vis[i] = 1
+		} else if !nd.dead && nd.typ != mtI32 {
+			// Non-i32 nodes (e.g. i64 values consumed directly by i32 ops after
+			// wrap elision) are treated as conservatively unknown i32 bit patterns
+			// so they never leave downstream i32 nodes unvisited (vis==0).
+			vis[i] = 1
 		}
 	}
 
@@ -3593,6 +3598,26 @@ func (f *irFunc) peepholeKnownBits() bool {
 	}
 	if !converged {
 		return false
+	}
+	// Soundness barrier: never fold if any live i32 Phi still has an unvisited
+	// non-self input (which would have been optimistically skipped above).
+	for _, bid := range f.rpo {
+		for _, pnid := range f.blocks[bid].phis {
+			nd := &f.nodes[pnid]
+			if nd.dead || nd.typ != mtI32 {
+				continue
+			}
+			p := &f.phis[nd.arg0]
+			for k := uint16(0); k < p.inCount; k++ {
+				iv := f.phiInputs[p.inStart+uint32(k)].val
+				if iv == pnid || iv == railIRNoVal || int(iv) >= nNodes {
+					continue
+				}
+				if vis[iv] == 0 {
+					return false
+				}
+			}
+		}
 	}
 
 	folded := false
@@ -6300,7 +6325,7 @@ func (f *irFunc) reassociateLoopAdds() bool {
 		} else if r1 >= 0 && r1 < hr && r0 >= hr {
 			preID, backID = p1, p0
 		}
-		if preID == railIRNoBlock {
+		if preID == railIRNoBlock || f.blocks[preID].term != irTermJump {
 			continue
 		}
 		natEpoch++
@@ -6360,6 +6385,70 @@ func (f *irFunc) reassociateLoopAdds() bool {
 		hoistedInvConst[key] = sumID
 		return sumID
 	}
+	var idom []int
+	dominates := func(a, b uint16) bool {
+		if a == b || a == f.rpo[0] {
+			return true
+		}
+		if rpoIdx[a] < 0 || rpoIdx[b] < 0 || rpoIdx[a] > rpoIdx[b] {
+			return false
+		}
+		if idom == nil {
+			idom = irArenaMakeNoZero[int](f.tmpArena, nBlks)
+			for i := range idom {
+				idom[i] = -1
+			}
+			idom[f.rpo[0]] = 0
+			intersect := func(b1, b2 int) int {
+				for b1 != b2 {
+					for b1 > b2 {
+						b1 = idom[f.rpo[b1]]
+					}
+					for b2 > b1 {
+						b2 = idom[f.rpo[b2]]
+					}
+				}
+				return b1
+			}
+			for ch := true; ch; {
+				ch = false
+				for i := 1; i < len(f.rpo); i++ {
+					b0 := f.rpo[i]
+					newIdom := -1
+					for _, p := range f.blocks[b0].preds {
+						if int(p) < nBlks && rpoIdx[p] >= 0 && idom[p] >= 0 {
+							if newIdom < 0 {
+								newIdom = rpoIdx[p]
+							} else {
+								newIdom = intersect(rpoIdx[p], newIdom)
+							}
+						}
+					}
+					if newIdom >= 0 && idom[b0] != newIdom {
+						idom[b0] = newIdom
+						ch = true
+					}
+				}
+			}
+		}
+		aRPO := rpoIdx[a]
+		cur := b
+		for steps := 0; steps <= len(f.rpo); steps++ {
+			pr := idom[cur]
+			if pr < 0 || pr < aRPO {
+				return false
+			}
+			if pr == aRPO {
+				return true
+			}
+			next := f.rpo[pr]
+			if next == cur {
+				return false
+			}
+			cur = next
+		}
+		return false
+	}
 	changed := false
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
@@ -6374,7 +6463,7 @@ func (f *irFunc) reassociateLoopAdds() bool {
 				return false
 			}
 			vb := vn.block
-			return int(vb) < nBlks && rpoIdx[vb] >= 0 && rpoIdx[vb] <= rpoIdx[preID] && f.blocks[vb].loopDepth < bDepth
+			return int(vb) < nBlks && rpoIdx[vb] >= 0 && rpoIdx[vb] <= rpoIdx[preID] && f.blocks[vb].loopDepth < bDepth && dominates(vb, preID)
 		}
 		var newNodes []uint16
 		for idx, nid := range b.nodes {
@@ -6588,7 +6677,7 @@ func (f *irFunc) foldCompoundLoopBounds() bool {
 		} else if r1 >= 0 && r1 < hr && r0 >= hr {
 			preID, backID = p1, p0
 		}
-		if preID == railIRNoBlock {
+		if preID == railIRNoBlock || f.blocks[preID].term != irTermJump {
 			continue
 		}
 		natEpoch++
@@ -6639,7 +6728,7 @@ func (f *irFunc) foldCompoundLoopBounds() bool {
 
 	for _, bid := range f.rpo {
 		preID := preOfBlk[bid]
-		if preID == railIRNoBlock {
+		if preID == railIRNoBlock || f.blocks[preID].term != irTermJump {
 			continue
 		}
 		bDepth := preDepth[bid]
