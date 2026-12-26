@@ -1855,8 +1855,13 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// Zero-copy ValueID inlining for small acyclic local callees.
 	// Leaf callees inline up to 512..640B in loops; callees with 1..2 calls
 	// use a tighter size cap to avoid multiplying call sites and compile time.
-	maxInlineNodes := 6144
-	if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
+	// Reserve inlining budget for hot loops: cold top-level setup code (loopDepth == 0)
+	// caps out at 2048..3072 inline nodes so it cannot starve hot inner loops later in
+	// the same function (which get up to 10240 inline nodes).
+	maxInlineNodes := 3072
+	if b.loopDepth > 0 {
+		maxInlineNodes = 10240
+	} else if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
 		maxInlineNodes = 2048
 	}
 	if b.inlineDepth < 4 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < railIRMaxBlocks-16 {

@@ -2625,8 +2625,13 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// Leaf callees inline up to 512..640B in loops; callees with 1..2 calls
 	// (e.g. fast-path check + cold panic/grow) use a tighter size cap so we
 	// don't multiply call sites, code size, and compile time.
-	maxInlineNodes := 6144
-	if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
+	// Reserve inlining budget for hot loops: cold top-level setup code (loopDepth == 0)
+	// caps out at 2048..3072 inline nodes so it cannot starve hot inner loops later in
+	// the same function (which get up to 10240 inline nodes).
+	maxInlineNodes := 3072
+	if b.loopDepth > 0 {
+		maxInlineNodes = 10240
+	} else if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
 		maxInlineNodes = 2048
 	}
 	maxInlineBlocks := railIRMaxBlocks - 16
