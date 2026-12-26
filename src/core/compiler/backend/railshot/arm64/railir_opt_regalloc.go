@@ -3064,6 +3064,34 @@ func (f *irFunc) foldSelectBranches() bool {
 		if cond == railIRNoVal || f.nodes[cond].dead {
 			continue
 		}
+		matchCondRel := func(sc, bc uint16) (same, inv bool) {
+			if sc == bc {
+				return true, false
+			}
+			if sc == railIRNoVal || bc == railIRNoVal || int(sc) >= len(f.nodes) || int(bc) >= len(f.nodes) {
+				return false, false
+			}
+			sn, bn := &f.nodes[sc], &f.nodes[bc]
+			if sn.dead || bn.dead {
+				return false, false
+			}
+			if (sn.op == irI32Eqz && sn.arg0 == bc) || (bn.op == irI32Eqz && bn.arg0 == sc) {
+				return false, true
+			}
+			if sn.op >= irI32Eq && sn.op <= irI64GeU && bn.op >= irI32Eq && bn.op <= irI64GeU {
+				sameArgs := sn.arg0 == bn.arg0 && sn.arg1 == bn.arg1
+				swapArgs := sn.arg0 == bn.arg1 && sn.arg1 == bn.arg0 && (sn.op == irI32Eq || sn.op == irI32Ne || sn.op == irI64Eq || sn.op == irI64Ne)
+				if sameArgs || swapArgs {
+					if sn.op == bn.op {
+						return true, false
+					}
+					if invertIntCmpOp(sn.op) == bn.op {
+						return false, true
+					}
+				}
+			}
+			return false, false
+		}
 		for side := 0; side < 2; side++ {
 			succID := b.succ0
 			isTrue := true
@@ -3071,7 +3099,7 @@ func (f *irFunc) foldSelectBranches() bool {
 				succID = b.succ1
 				isTrue = false
 			}
-			if succID == railIRNoBlock || succID == bid {
+			if succID == railIRNoBlock {
 				continue
 			}
 			sb := &f.blocks[succID]
@@ -3085,27 +3113,39 @@ func (f *irFunc) foldSelectBranches() bool {
 					inp := &f.phiInputs[pd.inStart+uint32(k)]
 					if inp.pred == bid && inp.val != railIRNoVal && int(inp.val) < len(f.nodes) {
 						vn := &f.nodes[inp.val]
-						if !vn.dead && vn.op == irSelect && vn.arg2 == cond {
-							if isTrue {
-								inp.val = vn.arg0
-							} else {
-								inp.val = vn.arg1
+						if !vn.dead && vn.op == irSelect {
+							if same, inv := matchCondRel(vn.arg2, cond); same || inv {
+								pickTrue := isTrue
+								if inv {
+									pickTrue = !pickTrue
+								}
+								if pickTrue {
+									inp.val = vn.arg0
+								} else {
+									inp.val = vn.arg1
+								}
+								changed = true
 							}
-							changed = true
 						}
 					}
 				}
 			}
-			if len(sb.preds) == 1 && sb.preds[0] == bid {
+			if succID != bid && len(sb.preds) == 1 && sb.preds[0] == bid {
 				spec := func(v uint16) uint16 {
 					if v != railIRNoVal && int(v) < len(f.nodes) {
 						vn := &f.nodes[v]
-						if !vn.dead && vn.op == irSelect && vn.arg2 == cond {
-							changed = true
-							if isTrue {
-								return vn.arg0
+						if !vn.dead && vn.op == irSelect {
+							if same, inv := matchCondRel(vn.arg2, cond); same || inv {
+								changed = true
+								pickTrue := isTrue
+								if inv {
+									pickTrue = !pickTrue
+								}
+								if pickTrue {
+									return vn.arg0
+								}
+								return vn.arg1
 							}
-							return vn.arg1
 						}
 					}
 					return v
