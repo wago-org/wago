@@ -8602,7 +8602,7 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		// with Phi moves while succ0 is the in-loop fallthrough), send succ1 to a cold stub
 		// so the hot fallthrough has zero taken branch and zero inline moves!
 		if (b.succ0 == nextBlk && (!hasFallMoves || e.ir.blocks[b.succ1].loopDepth < b.loopDepth)) ||
-			(e.ir.blocks[b.succ0].isLoopHdr && hasTakenMoves && !hasFallMoves) {
+			(e.ir.blocks[b.succ0].isLoopHdr && hasTakenMoves && (!hasFallMoves || !e.ir.blocks[b.succ1].isLoopHdr)) {
 			var at int
 			isB14 := false
 			if b.termOvf {
