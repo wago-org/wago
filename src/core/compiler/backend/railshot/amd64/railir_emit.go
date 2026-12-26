@@ -3259,7 +3259,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 			}
 			site := a.VMovsRipPlaceholder(1, f64)
 			e.recordFPConst(mask, f64, site)
-			a.VPand(d, r0, 1)
+			if f64 {
+				a.VAndpd(d, r0, 1)
+			} else {
+				a.VAndps(d, r0, 1)
+			}
 		} else {
 			if d != r0 {
 				a.FMov(d, r0, f64)
@@ -3287,7 +3291,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 			}
 			site := a.VMovsRipPlaceholder(1, f64)
 			e.recordFPConst(mask, f64, site)
-			a.VPxor(d, r0, 1)
+			if f64 {
+				a.VXorpd(d, r0, 1)
+			} else {
+				a.VXorps(d, r0, 1)
+			}
 		} else {
 			if d != r0 {
 				a.FMov(d, r0, f64)

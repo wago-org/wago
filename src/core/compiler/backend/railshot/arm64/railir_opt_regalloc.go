@@ -8495,6 +8495,115 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 						b.nodes = newNodes
 					}
 				}
+				// Reassociate `((var + inv1) + inv2) -> var + (inv1 + inv2)_hoisted`
+				// for non-constant loop-invariant operands when `(var + inv1)` is single-use
+				// in the loop. Chains with distributive shift LICM above to collapse 2D
+				// array addressing `((col<<k) + (row<<k)_inv) + base_inv` into one add.
+				addUseCnt := make(map[uint16]int, 16)
+				for _, bid := range natBlks {
+					b := &f.blocks[bid]
+					if b.termCond != railIRNoVal {
+						addUseCnt[b.termCond]++
+					}
+					for _, nid := range b.nodes {
+						nd := &f.nodes[nid]
+						if nd.dead {
+							continue
+						}
+						if nd.arg0 != railIRNoVal {
+							addUseCnt[nd.arg0]++
+						}
+						if nd.arg1 != railIRNoVal {
+							addUseCnt[nd.arg1]++
+						}
+						if nd.arg2 != railIRNoVal {
+							addUseCnt[nd.arg2]++
+						}
+					}
+				}
+				type invSumKey struct {
+					a, b uint16
+					is64 bool
+				}
+				var hoistedInvSum [8]struct {
+					k  invSumKey
+					id uint16
+				}
+				nHoistedInvSum := 0
+				isStrictInv := func(id uint16) bool {
+					n := &f.nodes[id]
+					return !n.op.isConst() && n.block != hdrID && !dominates(hdrID, n.block) && dominates(n.block, preID)
+				}
+				for _, bid := range natBlks {
+					if alwaysTraps[bid] {
+						continue
+					}
+					for _, nid := range f.blocks[bid].nodes {
+						if len(f.nodes) >= railIRMaxNodes-8 {
+							break
+						}
+						nd := &f.nodes[nid]
+						if nd.dead || (nd.op != irI32Add && nd.op != irI64Add) || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
+							continue
+						}
+						var inv2, innerID uint16 = railIRNoVal, railIRNoVal
+						if isStrictInv(nd.arg0) && !isInvariant(nd.arg1) {
+							inv2, innerID = nd.arg0, nd.arg1
+						} else if isStrictInv(nd.arg1) && !isInvariant(nd.arg0) {
+							inv2, innerID = nd.arg1, nd.arg0
+						} else {
+							continue
+						}
+						if addUseCnt[innerID] != 1 {
+							continue
+						}
+						inNd := &f.nodes[innerID]
+						if inNd.dead || inNd.op != nd.op || inNd.arg0 == railIRNoVal || inNd.arg1 == railIRNoVal {
+							continue
+						}
+						var inv1, varID uint16 = railIRNoVal, railIRNoVal
+						if isStrictInv(inNd.arg0) && !isInvariant(inNd.arg1) {
+							inv1, varID = inNd.arg0, inNd.arg1
+						} else if isStrictInv(inNd.arg1) && !isInvariant(inNd.arg0) {
+							inv1, varID = inNd.arg1, inNd.arg0
+						} else {
+							continue
+						}
+						is64 := nd.op == irI64Add
+						ka, kb := inv1, inv2
+						if ka > kb {
+							ka, kb = kb, ka
+						}
+						var hoistID uint16 = railIRNoVal
+						for hi := 0; hi < nHoistedInvSum; hi++ {
+							if hoistedInvSum[hi].k.a == ka && hoistedInvSum[hi].k.b == kb && hoistedInvSum[hi].k.is64 == is64 {
+								hoistID = hoistedInvSum[hi].id
+								break
+							}
+						}
+						if hoistID == railIRNoVal {
+							if nHoistedInvSum >= len(hoistedInvSum) {
+								continue
+							}
+							hoistID = uint16(len(f.nodes))
+							f.nodes = append(f.nodes, irNode{
+								op: nd.op, typ: nd.typ, block: preID,
+								arg0: ka, arg1: kb, arg2: railIRNoVal,
+								physReg: regNone, homeSlot: railIRNoSlot,
+							})
+							appendToPreheader(hoistID)
+							hoistedInvSum[nHoistedInvSum] = struct {
+								k  invSumKey
+								id uint16
+							}{invSumKey{ka, kb, is64}, hoistID}
+							nHoistedInvSum++
+							nd = &f.nodes[nid]
+						}
+						nd.arg0 = varID
+						nd.arg1 = hoistID
+						reassocChanged = true
+					}
+				}
 			}
 		}
 		// Hoist loop-invariant host base addresses (X26 + UXTW(addr)) and static table

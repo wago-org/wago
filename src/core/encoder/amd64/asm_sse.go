@@ -745,6 +745,10 @@ func (a *Asm) VPand(dst, s1, s2 Reg)    { a.vex3RRR(0b01, 0xDB, dst, s1, s2) }
 func (a *Asm) VPandn(dst, s1, s2 Reg)   { a.vex3RRR(0b01, 0xDF, dst, s1, s2) }
 func (a *Asm) VPor(dst, s1, s2 Reg)     { a.vex3RRR(0b01, 0xEB, dst, s1, s2) }
 func (a *Asm) VPxor(dst, s1, s2 Reg)    { a.vex3RRR(0b01, 0xEF, dst, s1, s2) }
+func (a *Asm) VAndps(dst, s1, s2 Reg)   { a.vex3RRR(0b00, 0x54, dst, s1, s2) }
+func (a *Asm) VAndpd(dst, s1, s2 Reg)   { a.vex3RRR(0b01, 0x54, dst, s1, s2) }
+func (a *Asm) VXorps(dst, s1, s2 Reg)   { a.vex3RRR(0b00, 0x57, dst, s1, s2) }
+func (a *Asm) VXorpd(dst, s1, s2 Reg)   { a.vex3RRR(0b01, 0x57, dst, s1, s2) }
 func (a *Asm) VPcmpeqb(dst, s1, s2 Reg) { a.vex3RRR(0b01, 0x74, dst, s1, s2) }
 func (a *Asm) VPcmpeqw(dst, s1, s2 Reg) { a.vex3RRR(0b01, 0x75, dst, s1, s2) }
 func (a *Asm) VPcmpeqd(dst, s1, s2 Reg) { a.vex3RRR(0b01, 0x76, dst, s1, s2) }
