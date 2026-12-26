@@ -12997,6 +12997,7 @@ func (f *irFunc) foldSafeAddOffsets(guardMode, memBelow4GiB bool) bool {
 	fMark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(fMark)
 	var accessedEpoch []uint32
+	var maxAccessedEnd []uint32
 	var curEpoch uint32
 	changed := false
 	for _, bid := range f.rpo {
@@ -13031,8 +13032,10 @@ func (f *irFunc) foldSafeAddOffsets(guardMode, memBelow4GiB bool) bool {
 								noWrap = true
 							} else if tz := f.irKnownTZ32(baseV, 0); tz >= 32 || (tz >= 1 && cVal < (uint32(1)<<uint(tz))) {
 								noWrap = true
-							} else if memBelow4GiB && cVal < 65536 && accessedEpoch != nil && int(baseV) < len(accessedEpoch) && accessedEpoch[baseV] == curEpoch {
-								noWrap = true
+							} else if accessedEpoch != nil && int(baseV) < len(accessedEpoch) && accessedEpoch[baseV] == curEpoch {
+								if (memBelow4GiB && cVal < 65536) || cVal < maxAccessedEnd[baseV] {
+									noWrap = true
+								}
 							}
 							if noWrap {
 								nd.arg0 = baseV
@@ -13044,12 +13047,21 @@ func (f *irFunc) foldSafeAddOffsets(guardMode, memBelow4GiB bool) bool {
 					}
 				}
 			}
-			if memBelow4GiB && nd.imm32 <= 4096 && addrV != railIRNoVal && !f.nodes[addrV].op.isConst() {
-				if accessedEpoch == nil {
-					accessedEpoch = irArenaMake[uint32](f.tmpArena, len(f.nodes))
-				}
-				if int(addrV) < len(accessedEpoch) {
-					accessedEpoch[addrV] = curEpoch
+			if addrV != railIRNoVal && !f.nodes[addrV].op.isConst() {
+				endOff := uint64(nd.imm32) + uint64(irMemSizeBytes(nd.sub))
+				if endOff <= 0xFFFF_FFFF && (memBelow4GiB && nd.imm32 <= 4096 || endOff > 0) {
+					if accessedEpoch == nil {
+						accessedEpoch = irArenaMake[uint32](f.tmpArena, len(f.nodes))
+						maxAccessedEnd = irArenaMake[uint32](f.tmpArena, len(f.nodes))
+					}
+					if int(addrV) < len(accessedEpoch) {
+						if accessedEpoch[addrV] != curEpoch {
+							accessedEpoch[addrV] = curEpoch
+							maxAccessedEnd[addrV] = uint32(endOff)
+						} else if uint32(endOff) > maxAccessedEnd[addrV] {
+							maxAccessedEnd[addrV] = uint32(endOff)
+						}
+					}
 				}
 			}
 		}

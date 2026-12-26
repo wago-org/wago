@@ -266,7 +266,7 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 				st = -int64(int32(f.nodes[nextNd.arg1].imm64))
 			}
 		}
-		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != 32 && st != -1 {
+		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != 32 && st != 64 && st != -1 {
 			return plan, false
 		}
 		stepPhis[nStepPhis] = stepPhiInfo{phiID: pnid, nextID: bv, step: st}
@@ -405,31 +405,40 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 			return plan, false
 		}
 	} else {
-		op := condNd.op
-		if backFalse {
-			op = invertIntCmpOp(op)
-		}
-		var other uint16 = railIRNoVal
-		if condNd.arg0 == condTestVal {
-			other = condNd.arg1
-		} else if condNd.arg1 == condTestVal {
-			other = condNd.arg0
-			op = swapIntCmpOp(op)
+		// Also handle `br_if(idxNext)` when idx counts up to 0 (e.g. idx = -2048; idx += 64; br_if(idx)).
+		if backTrue && hdr.termCond == condTestVal {
+			cmpOp = irI32Ne
+			limNode = railIRNoVal
+		} else if backFalse && condNd.op == irI32Eqz && condNd.arg0 == condTestVal {
+			cmpOp = irI32Ne
+			limNode = railIRNoVal
 		} else {
-			return plan, false
+			op := condNd.op
+			if backFalse {
+				op = invertIntCmpOp(op)
+			}
+			var other uint16 = railIRNoVal
+			if condNd.arg0 == condTestVal {
+				other = condNd.arg1
+			} else if condNd.arg1 == condTestVal {
+				other = condNd.arg0
+				op = swapIntCmpOp(op)
+			} else {
+				return plan, false
+			}
+			if other == railIRNoVal || int(other) >= len(f.nodes) {
+				return plan, false
+			}
+			on := &f.nodes[other]
+			if on.dead || (!on.op.isConst() && (on.block == hdrID || on.block == bodyID)) {
+				return plan, false
+			}
+			if op != irI32LtU && op != irI32LtS && op != irI32Ne {
+				return plan, false
+			}
+			cmpOp = op
+			limNode = other
 		}
-		if other == railIRNoVal || int(other) >= len(f.nodes) {
-			return plan, false
-		}
-		on := &f.nodes[other]
-		if on.dead || (!on.op.isConst() && (on.block == hdrID || on.block == bodyID)) {
-			return plan, false
-		}
-		if op != irI32LtU && op != irI32LtS && op != irI32Ne {
-			return plan, false
-		}
-		cmpOp = op
-		limNode = other
 	}
 
 	// Match store address against ptrPhi (for 2-phi countdown), idxPhi (for count-up), or idxNext (for 1-phi countdown).
@@ -696,21 +705,26 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	limIsConst := false
 	var limConst uint64
 	if !plan.isCountDn {
-		ln := &e.ir.nodes[plan.limNode]
-		if ln.op.isConst() {
+		if plan.limNode == railIRNoVal {
 			limIsConst = true
-			limConst = ln.imm64
-		} else if ln.physReg == regNone && ln.homeSlot != railIRNoSlot {
-			so := e.spillOff(ln.homeSlot)
-			if so < 0 || so >= 16384 || so&3 != 0 {
-				return -1
-			}
-			limSpillOff = so
+			limConst = 0
 		} else {
-			if ln.physReg == regNone || ln.physReg == idxReg || ln.physReg == ptrReg || ln.physReg == X1 || ln.physReg == X16 || ln.physReg == X17 {
-				return -1
+			ln := &e.ir.nodes[plan.limNode]
+			if ln.op.isConst() {
+				limIsConst = true
+				limConst = ln.imm64
+			} else if ln.physReg == regNone && ln.homeSlot != railIRNoSlot {
+				so := e.spillOff(ln.homeSlot)
+				if so < 0 || so >= 16384 || so&3 != 0 {
+					return -1
+				}
+				limSpillOff = so
+			} else {
+				if ln.physReg == regNone || ln.physReg == idxReg || ln.physReg == ptrReg || ln.physReg == X1 || ln.physReg == X16 || ln.physReg == X17 {
+					return -1
+				}
+				limReg = ln.physReg
 			}
-			limReg = ln.physReg
 		}
 	}
 
@@ -789,7 +803,13 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 			a.Sub32(X1, limReg, idxReg)
 		} else {
 			a.Subs32(X1, limReg, idxReg)
-			addBail(a.Bcond(a64.CondLS)) // lim <=u idx -> bail
+			if limIsConst && limConst == 0 && plan.cmpOp == irI32Ne {
+				// Wrapping count-up to 0 (e.g. idx = -2048; idx += 64; br_if(idx != 0)):
+				// W1 = (0 - idx) mod 2^32 is exact remaining bytes! Bail only if W1 == 0.
+				addBail(a.Bcond(a64.CondEQ))
+			} else {
+				addBail(a.Bcond(a64.CondLS)) // lim <=u idx -> bail
+			}
 		}
 		if plan.step > 1 && plan.cmpOp == irI32Ne {
 			if !a.TstImm32(X1, uint32(plan.step-1)) {
@@ -920,7 +940,9 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	if plan.baseConst != 0 {
 		e.loadImmGP(X17, uint64(plan.baseConst), false)
 		a.Adds32(X16, X16, X17)
-		addBail(a.Bcond(a64.CondCS))
+		if !(limIsConst && limConst == 0 && plan.cmpOp == irI32Ne && !plan.isCountDn) {
+			addBail(a.Bcond(a64.CondCS))
+		}
 	}
 	// Verify [guestBase + W16, guestBase + W16 + W1) does not wrap 32-bit Wasm address space.
 	if hostBaseReg != regNone {

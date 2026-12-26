@@ -46,13 +46,14 @@ type neonRedAccSpec struct {
 }
 
 type neonRedLoadSpec struct {
-	nodeID   uint16
-	memKind  uint8  // irMemI8U, irMemI8S, irMemI16U, irMemI16S, irMemI32
-	elemSz   int64  // 1, 2, or 4
-	usePtrB  bool   // true if indexed by ptrBPhiID instead of idxPhiID
-	baseNode uint16 // railIRNoVal if pure const base
-	hostBase uint16 // railIRNoVal unless irMemConstBaseFlag
-	off      int64  // constant byte offset (can be signed from i32.add/sub)
+	nodeID    uint16
+	memKind   uint8  // irMemI8U, irMemI8S, irMemI16U, irMemI16S, irMemI32
+	elemSz    int64  // 1, 2, or 4
+	usePtrB   bool   // true if indexed by ptrBPhiID instead of idxPhiID
+	baseShift uint8  // optional left shift applied to baseNode: (base + idx) << baseShift
+	baseNode  uint16 // railIRNoVal if pure const base
+	hostBase  uint16 // railIRNoVal unless irMemConstBaseFlag
+	off       int64  // constant byte offset (can be signed from i32.add/sub)
 }
 
 type neonTrapGuard struct {
@@ -1012,22 +1013,65 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 					foundIdx = true
 					break
 				}
-				if cn.op == irI32Shl && cn.arg0 == ivPhi && f.nodes[cn.arg1].op == irConstI32 {
+				matchScaledInner := func(inner uint16, sh uint32) bool {
+					if inner == ivPhi {
+						return true
+					}
+					if inner == railIRNoVal || int(inner) >= len(f.nodes) {
+						return false
+					}
+					in := &f.nodes[inner]
+					if in.dead || in.op != irI32Add || !inLoop(in.block) || in.arg0 == railIRNoVal || in.arg1 == railIRNoVal {
+						return false
+					}
+					var other uint16 = railIRNoVal
+					if in.arg0 == ivPhi {
+						other = in.arg1
+					} else if in.arg1 == ivPhi {
+						other = in.arg0
+					} else {
+						return false
+					}
+					on := &f.nodes[other]
+					if on.dead {
+						return false
+					}
+					if on.op == irConstI32 {
+						cand.off += int64(int32(uint32(on.imm64) << sh))
+						return true
+					}
+					if !inLoop(on.block) && base == railIRNoVal && on.typ == mtI32 {
+						base = other
+						cand.baseShift = uint8(sh)
+						return true
+					}
+					return false
+				}
+				if cn.op == irI32Shl && f.nodes[cn.arg1].op == irConstI32 {
 					sh := uint32(f.nodes[cn.arg1].imm64) & 31
-					if int64(1)<<sh == wantScale {
+					if int64(1)<<sh == wantScale && matchScaledInner(cn.arg0, sh) {
 						foundIdx = true
 						break
 					}
 					return cand, false
 				}
 				if cn.op == irI32Mul {
-					if cn.arg0 == ivPhi && f.nodes[cn.arg1].op == irConstI32 && int64(int32(f.nodes[cn.arg1].imm64)) == wantScale {
-						foundIdx = true
-						break
+					var sh uint32
+					switch wantScale {
+					case 2:
+						sh = 1
+					case 4:
+						sh = 2
 					}
-					if cn.arg1 == ivPhi && f.nodes[cn.arg0].op == irConstI32 && int64(int32(f.nodes[cn.arg0].imm64)) == wantScale {
-						foundIdx = true
-						break
+					if sh > 0 {
+						if f.nodes[cn.arg1].op == irConstI32 && int64(int32(f.nodes[cn.arg1].imm64)) == wantScale && matchScaledInner(cn.arg0, sh) {
+							foundIdx = true
+							break
+						}
+						if f.nodes[cn.arg0].op == irConstI32 && int64(int32(f.nodes[cn.arg0].imm64)) == wantScale && matchScaledInner(cn.arg1, sh) {
+							foundIdx = true
+							break
+						}
 					}
 				}
 				if cn.op == irI32Add && inLoop(cn.block) {
@@ -1706,36 +1750,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			eb = hb.succ0
 		}
 		if eb != railIRNoBlock && eb != bid {
-			exitPhisOK := true
-			for _, epnid := range f.blocks[eb].phis {
-				epnd := &f.nodes[epnid]
-				if epnd.dead || epnd.op != irPhi {
-					continue
-				}
-				if epnd.physReg == regNone || epnd.homeSlot != railIRNoSlot {
-					exitPhisOK = false
-					break
-				}
-				epd := &f.phis[epnd.arg0]
-				for k := uint16(0); k < epd.inCount; k++ {
-					inp := f.phiInputs[epd.inStart+uint32(k)]
-					if inp.pred == bid {
-						if inp.val == railIRNoVal || int(inp.val) >= len(f.nodes) {
-							exitPhisOK = false
-							break
-						}
-						vn := &f.nodes[inp.val]
-						if vn.physReg != epnd.physReg || vn.homeSlot != railIRNoSlot {
-							exitPhisOK = false
-							break
-						}
-					}
-				}
-				if !exitPhisOK {
-					break
-				}
-			}
-			okAll := exitPhisOK && f.nodes[plan.idxPhiID].homeSlot == railIRNoSlot
+			okAll := f.nodes[plan.idxPhiID].homeSlot == railIRNoSlot
 			allowedNext := make([]uint16, 0, 5)
 			checkPhiCoalesced := func(phiID uint16) bool {
 				pnd := &f.nodes[phiID]
@@ -1981,6 +1996,8 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			bn := &f.nodes[ld.baseNode]
 			if bn.op == irHostBase {
 				a.Sub64(addrDst, bn.physReg, a64.X26)
+			} else if ld.baseShift != 0 {
+				a.LslImm(addrDst, bn.physReg, ld.baseShift, true)
 			} else {
 				a.MovReg32(addrDst, bn.physReg)
 			}
@@ -2109,6 +2126,8 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			bn := &f.nodes[ld.baseNode]
 			if bn.op == irHostBase {
 				a.Sub64(a64.X17, bn.physReg, a64.X26)
+			} else if ld.baseShift != 0 {
+				a.LslImm(a64.X17, bn.physReg, ld.baseShift, true)
 			} else {
 				a.MovReg32(a64.X17, bn.physReg)
 			}
@@ -2184,6 +2203,8 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 						bn := &f.nodes[ld.baseNode]
 						if bn.op == irHostBase {
 							a.Sub64(a64.X17, bn.physReg, a64.X26)
+						} else if ld.baseShift != 0 {
+							a.LslImm(a64.X17, bn.physReg, ld.baseShift, true)
 						} else {
 							a.MovReg32(a64.X17, bn.physReg)
 						}
@@ -2572,13 +2593,27 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		} else {
 			a.CmpReg32(idxReg, limReg)
 		}
-		bEq := a.Bcond(a64.CondEQ)
-		e.branchPatches = append(e.branchPatches, irBranchPatch{
-			at:      bEq,
-			target:  exitBlk,
-			isB19:   true,
-			stubIdx: -1,
-		})
+		gpM, fpM := e.collectEdgeMoves(bid, exitBlk)
+		if len(gpM) == 0 && len(fpM) == 0 {
+			bEq := a.Bcond(a64.CondEQ)
+			e.branchPatches = append(e.branchPatches, irBranchPatch{
+				at:      bEq,
+				target:  exitBlk,
+				isB19:   true,
+				stubIdx: -1,
+			})
+		} else {
+			bNe := a.Bcond(a64.CondNE)
+			e.emitEdgeMoves(bid, exitBlk)
+			bExit := a.Branch()
+			e.branchPatches = append(e.branchPatches, irBranchPatch{
+				at:      bExit,
+				target:  exitBlk,
+				isB19:   false,
+				stubIdx: -1,
+			})
+			a.PatchBranch19(bNe, a.Len())
+		}
 	}
 
 	scalarOff := a.Len()

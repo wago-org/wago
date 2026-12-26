@@ -284,7 +284,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 				st = -int64(int32(f.nodes[nextNd.arg1].imm64))
 			}
 		}
-		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != 32 && st != -1 {
+		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != 32 && st != 64 && st != -1 {
 			return plan, false
 		}
 		stepPhis[nStepPhis] = stepPhiInfo{phiID: pnid, nextID: bv, step: st}
