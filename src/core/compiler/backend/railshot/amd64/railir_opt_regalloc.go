@@ -2645,6 +2645,7 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 						sh  uint8
 					}
 					var hoistedSh map[shKey]uint16
+					var shiftedAdds map[uint16]bool
 					for ri := hdrRPO; ri <= endRPO; ri++ {
 						bid := f.rpo[ri]
 						if f.blocks[bid].loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
@@ -2776,12 +2777,120 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 								nd.arg0 = shInv
 								nd.arg1 = shVar
 							}
+							if nd.op == irI32Add && !invIsConst {
+								if shiftedAdds == nil {
+									shiftedAdds = make(map[uint16]bool, 6)
+								}
+								shiftedAdds[nid] = true
+							}
 							if newNodes != nil {
 								newNodes = append(newNodes, nid)
 							}
 						}
 						if newNodes != nil {
 							b.nodes = newNodes
+						}
+					}
+					// Chain directly with shift distribution above: reassociate
+					// `((var << k) + (inv1 << k)_hoisted) + inv2` -> `(var << k) + ((inv1 << k) + inv2)_hoisted`
+					// so 2D array addressing collapses two loop-invariant adds into one.
+					if len(shiftedAdds) > 0 && len(f.nodes) < railIRMaxNodes-8 {
+						shUseCnt := make(map[uint16]int, len(shiftedAdds))
+						noteShUse := func(v uint16) {
+							if shiftedAdds[v] {
+								shUseCnt[v]++
+							}
+						}
+						for _, bid := range f.rpo {
+							b := &f.blocks[bid]
+							if b.termCond != railIRNoVal {
+								noteShUse(b.termCond)
+							}
+							for _, pnid := range b.phis {
+								if f.nodes[pnid].dead {
+									continue
+								}
+								pd := &f.phis[f.nodes[pnid].arg0]
+								for k := uint16(0); k < pd.inCount; k++ {
+									noteShUse(f.phiInputs[pd.inStart+uint32(k)].val)
+								}
+							}
+							for _, nid := range b.nodes {
+								nd := &f.nodes[nid]
+								if nd.dead || nd.op == irPhi {
+									continue
+								}
+								args, nA, extra := f.nodeArgs(nd)
+								for k := 0; k < nA; k++ {
+									noteShUse(args[k])
+								}
+								for _, a := range extra {
+									noteShUse(a)
+								}
+							}
+						}
+						type sumKey2 struct{ a, b uint16 }
+						var hoistedSum2 map[sumKey2]uint16
+						isOuterInv := func(v uint16) bool {
+							if v == railIRNoVal || int(v) >= len(f.nodes) {
+								return false
+							}
+							vn := &f.nodes[v]
+							return !vn.dead && !vn.op.isConst() && vn.block != hdrID && !dominates(hdrID, vn.block) && dominates(vn.block, preID)
+						}
+						for ri := hdrRPO; ri <= endRPO; ri++ {
+							bid := f.rpo[ri]
+							if f.blocks[bid].loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
+								continue
+							}
+							for _, nid := range f.blocks[bid].nodes {
+								if len(f.nodes) >= railIRMaxNodes-4 {
+									break
+								}
+								nd := &f.nodes[nid]
+								if nd.dead || nd.op != irI32Add || nd.sub&irAluNeedOF != 0 || nd.arg0 == railIRNoVal || nd.arg1 == railIRNoVal {
+									continue
+								}
+								var innerID, inv2 uint16 = railIRNoVal, railIRNoVal
+								if shiftedAdds[nd.arg0] && shUseCnt[nd.arg0] == 1 && isOuterInv(nd.arg1) {
+									innerID, inv2 = nd.arg0, nd.arg1
+								} else if shiftedAdds[nd.arg1] && shUseCnt[nd.arg1] == 1 && isOuterInv(nd.arg0) {
+									innerID, inv2 = nd.arg1, nd.arg0
+								} else {
+									continue
+								}
+								inNd := &f.nodes[innerID]
+								if inNd.dead || inNd.op != irI32Add || !isOuterInv(inNd.arg1) {
+									continue
+								}
+								varID, inv1 := inNd.arg0, inNd.arg1
+								ka, kb := inv1, inv2
+								if ka > kb {
+									ka, kb = kb, ka
+								}
+								sk := sumKey2{ka, kb}
+								hoistID, ok := hoistedSum2[sk]
+								if !ok {
+									if len(hoistedSum2) >= 8 {
+										continue
+									}
+									hoistID = uint16(len(f.nodes))
+									f.nodes = append(f.nodes, irNode{
+										op: irI32Add, typ: mtI32, block: preID,
+										arg0: ka, arg1: kb, arg2: railIRNoVal,
+										physReg: regNone, homeSlot: railIRNoSlot,
+									})
+									f.blocks[preID].nodes = append(f.blocks[preID].nodes, hoistID)
+									if hoistedSum2 == nil {
+										hoistedSum2 = make(map[sumKey2]uint16, 8)
+									}
+									hoistedSum2[sk] = hoistID
+								}
+								nd = &f.nodes[nid]
+								nd.arg0 = varID
+								nd.arg1 = hoistID
+								f.nodes[innerID].dead = true
+							}
 						}
 					}
 				}
