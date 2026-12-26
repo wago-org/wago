@@ -16337,11 +16337,46 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			if !f.nodes[nid].dead {
 				valWeight[nid] += w * 2
 				p := &f.phis[f.nodes[nid].arg0]
+				isCountedIV := false
 				for i := uint16(0); i < p.inCount; i++ {
 					inp := f.phiInputs[p.inStart+uint32(i)]
 					if inp.pred != railIRNoBlock && rpoIdx[inp.pred] >= 0 {
 						useOp(inp.val, f.blocks[inp.pred].endPos, depthWeight(effDepth[inp.pred]))
+						if b.isLoopHdr && effDepth[bid] > 0 && rpoIdx[inp.pred] >= rpoIdx[bid] && inp.val != railIRNoVal && int(inp.val) < nNodes {
+							bn := &f.nodes[inp.val]
+							if !bn.dead && (bn.op == irI32Add || bn.op == irI32Sub || bn.op == irI64Add || bn.op == irI64Sub) {
+								if (bn.arg0 == nid && bn.arg1 != railIRNoVal && f.nodes[bn.arg1].op.isConst()) ||
+									(bn.arg1 == nid && bn.arg0 != railIRNoVal && f.nodes[bn.arg0].op.isConst()) {
+									isCountedIV = true
+								}
+							}
+						}
 					}
+				}
+				if isCountedIV {
+					valWeight[nid] += w * 8
+				}
+			}
+		}
+		if b.isLoopHdr && effDepth[bid] > 0 {
+			hdrUseW := w * 2
+			boostHdrPhi := func(v uint16) {
+				if v != railIRNoVal && int(v) < nNodes && f.nodes[v].op == irPhi && f.nodes[v].block == bid {
+					valWeight[v] += hdrUseW
+				}
+			}
+			boostHdrPhi(b.termCond)
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() {
+					continue
+				}
+				args, nA, extra := f.nodeArgs(nd)
+				for ai := 0; ai < nA; ai++ {
+					boostHdrPhi(args[ai])
+				}
+				for _, av := range extra {
+					boostHdrPhi(av)
 				}
 			}
 		}
@@ -19086,11 +19121,15 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					if isFloat {
 						csPool = calleeSavedFP
 					}
+					mStart := mBlk.startPos
+					mEnd := mBlk.endPos
+					if ivEnd[mPhi] > mEnd {
+						mEnd = ivEnd[mPhi]
+					}
 					if !csPool.has(hNd.physReg) {
 						hasCall := false
-						for _, nid := range mBlk.nodes {
-							op := f.nodes[nid].op
-							if !f.nodes[nid].dead && (op == irCall || op == irCallIndirect) {
+						for _, cs := range f.callSites {
+							if cs.pos >= mStart && cs.pos <= mEnd {
 								hasCall = true
 								break
 							}
@@ -19113,9 +19152,17 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		badCand := make([]bool, len(candH))
 		candHMap := make(map[uint16]int, len(candH))
 		candMMap := make(map[uint16]int, len(candM))
+		candMStart := make([]int32, len(candH))
+		candMEnd := make([]int32, len(candH))
 		for ci := range candH {
 			candHMap[candH[ci]] = ci
 			candMMap[candM[ci]] = ci
+			mb := &f.blocks[f.nodes[candM[ci]].block]
+			candMStart[ci] = mb.startPos
+			candMEnd[ci] = mb.endPos
+			if ivEnd[candM[ci]] > candMEnd[ci] {
+				candMEnd[ci] = ivEnd[candM[ci]]
+			}
 		}
 		checkUse := func(v uint16, useBlk uint16, phiTarget uint16, phiPred uint16) {
 			if ci, ok := candHMap[v]; ok && !badCand[ci] {
@@ -19124,7 +19171,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 			}
 			if ci, ok := candMMap[v]; ok && !badCand[ci] {
-				if phiTarget != candH[ci] || phiPred != f.nodes[candM[ci]].block {
+				mBlkID := f.nodes[candM[ci]].block
+				if !(phiTarget == candH[ci] && phiPred == mBlkID) && rpoIdx[useBlk] < rpoIdx[mBlkID] {
 					badCand[ci] = true
 				}
 			}
@@ -19190,25 +19238,32 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				if iv.val == hPhi || iv.val == mPhi || r != f.nodes[hPhi].physReg {
 					continue
 				}
-				mb := &f.blocks[f.nodes[mPhi].block]
-				if iv.end >= mb.startPos && iv.start <= mb.endPos {
+				if iv.end >= candMStart[ci] && iv.start <= candMEnd[ci] {
 					badCand[ci] = true
 				}
 			}
 		}
 		var dropped []bool
-		usedRegInBlk := make(map[uint32]bool, len(candH))
+		type regSpan struct{ s, e int32 }
+		usedRegSpans := make(map[Reg][]regSpan, len(candH))
 		for ci := range candH {
 			if badCand[ci] {
 				continue
 			}
 			hPhi, mPhi := candH[ci], candM[ci]
 			r := f.nodes[hPhi].physReg
-			key := uint32(f.nodes[mPhi].block)<<8 | uint32(r)
-			if usedRegInBlk[key] {
+			ms, me := candMStart[ci], candMEnd[ci]
+			conflict := false
+			for _, sp := range usedRegSpans[r] {
+				if sp.e >= ms && sp.s <= me {
+					conflict = true
+					break
+				}
+			}
+			if conflict {
 				continue
 			}
-			usedRegInBlk[key] = true
+			usedRegSpans[r] = append(usedRegSpans[r], regSpan{ms, me})
 			f.nodes[mPhi].physReg = r
 			f.nodes[mPhi].homeSlot = railIRNoSlot
 			if dropped == nil {
