@@ -7776,10 +7776,92 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				spans = append(spans, loopSpan{startPos: b.startPos, endPos: endP})
 			}
 		}
-		for _, sp := range spans {
-			for v := 0; v < nNodes; v++ {
-				if ivStart[v] >= 0 && ivStart[v] < sp.startPos && ivEnd[v] >= sp.startPos && ivEnd[v] < sp.endPos {
-					ivEnd[v] = sp.endPos
+		if nSpans := len(spans); nSpans > 0 {
+			minSpanStart := spans[0].startPos
+			maxSpanStart := spans[nSpans-1].startPos
+			if nSpans <= 8 {
+				for v := 0; v < nNodes; v++ {
+					vs, ve := ivStart[v], ivEnd[v]
+					if vs < 0 || ve < minSpanStart || vs >= maxSpanStart || ve <= f.blocks[f.nodes[v].block].endPos {
+						continue
+					}
+					for _, sp := range spans {
+						if vs < sp.startPos && ve >= sp.startPos && ve < sp.endPos {
+							ve = sp.endPos
+						}
+					}
+					ivEnd[v] = ve
+				}
+			} else {
+				segSz := 1
+				for segSz < nSpans {
+					segSz <<= 1
+				}
+				seg := irArenaMake[int32](f.tmpArena, 2*segSz)
+				for i := 0; i < nSpans; i++ {
+					seg[segSz+i] = spans[i].endPos
+				}
+				for i := segSz - 1; i >= 1; i-- {
+					a, b := seg[2*i], seg[2*i+1]
+					if b > a {
+						a = b
+					}
+					seg[i] = a
+				}
+				for v := 0; v < nNodes; v++ {
+					vs, ve := ivStart[v], ivEnd[v]
+					if vs < 0 || ve < minSpanStart || vs >= maxSpanStart || ve <= f.blocks[f.nodes[v].block].endPos {
+						continue
+					}
+					lo, hi := 0, nSpans
+					for lo < hi {
+						mid := (lo + hi) >> 1
+						if spans[mid].startPos <= vs {
+							lo = mid + 1
+						} else {
+							hi = mid
+						}
+					}
+					if lo >= nSpans || spans[lo].startPos > ve {
+						continue
+					}
+					for {
+						rl, rr := lo, nSpans
+						for rl < rr {
+							mid := (rl + rr) >> 1
+							if spans[mid].startPos <= ve {
+								rl = mid + 1
+							} else {
+								rr = mid
+							}
+						}
+						if rl <= lo {
+							break
+						}
+						var mx int32
+						l, r := segSz+lo, segSz+rl
+						for l < r {
+							if l&1 != 0 {
+								if seg[l] > mx {
+									mx = seg[l]
+								}
+								l++
+							}
+							if r&1 != 0 {
+								r--
+								if seg[r] > mx {
+									mx = seg[r]
+								}
+							}
+							l >>= 1
+							r >>= 1
+						}
+						if mx <= ve {
+							break
+						}
+						ve = mx
+					}
+					ivEnd[v] = ve
 				}
 			}
 		}
@@ -9773,7 +9855,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		f.usedCSGP = realCSGP
 		f.usedCSFP = realCSFP
 	}
-	f.assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP, hasSSE41, hasBMI2)
+	if len(f.rpo) <= 256 {
+		f.assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP, hasSSE41, hasBMI2)
+	}
 	// Record exact live GP/FP register masks for candidate 1-block self-loop headers
 	// while f.intervals is still live in tmpArena (used by tryEmitSIMDArrayPreLoop).
 	f.computeLoopLiveMasks()

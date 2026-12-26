@@ -10000,6 +10000,7 @@ func tryCompileRailIR(
 	if !forceAll && !v6GCMode && len(ir.rpo) > 2048 {
 		return nil, nil, 0, errRailIRFallback
 	}
+	fastTier := !forceAll && !v6GCMode && (len(ir.rpo) > 256 || len(ir.nodes) > 4096)
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
 	// to Level 1 where v6AllocLoopDepth register-hoists AllocPtr/AllocLimit.
 	// Only defer when a struct.new actually occurs inside a loop!
@@ -10072,14 +10073,17 @@ func tryCompileRailIR(
 		ir.forwardDominatedLoads()
 		dceDirty = true
 	}
-	ir.foldRangeCheckBranches()
-	idomValid := ir.foldDominatedBranches()
-	if ir.threadConstBranchEdges(false) {
-		idomValid = false
-		dceDirty = true
-		ir.mergeSinglePredBlocks()
-		if ir.opFlags&irFlagMem != 0 {
-			ir.forwardDominatedLoads()
+	idomValid := false
+	if !fastTier {
+		ir.foldRangeCheckBranches()
+		idomValid = ir.foldDominatedBranches()
+		if ir.threadConstBranchEdges(false) {
+			idomValid = false
+			dceDirty = true
+			ir.mergeSinglePredBlocks()
+			if ir.opFlags&irFlagMem != 0 {
+				ir.forwardDominatedLoads()
+			}
 		}
 	}
 	switched := ir.foldSwitchChainsToBrTable()
@@ -10089,7 +10093,7 @@ func tryCompileRailIR(
 		ir.runDCE()
 		dceDirty = false
 	}
-	if ir.opFlags&irFlagBrTable != 0 && ir.foldConstBrTableToLUT() {
+	if !fastTier && ir.opFlags&irFlagBrTable != 0 && ir.foldConstBrTableToLUT() {
 		switched = true
 		idomValid = false
 		ir.computeRPO()
@@ -10136,7 +10140,7 @@ func tryCompileRailIR(
 			dceDirty = true
 		}
 	}
-	if ir.peepholeKnownNonNeg() {
+	if !fastTier && ir.peepholeKnownNonNeg() {
 		dceDirty = true
 		if ir.threadConstBranchEdges(false) {
 			idomValid = false
@@ -10165,59 +10169,79 @@ func tryCompileRailIR(
 			dceDirty = true
 		}
 	}
-	if ir.opFlags&irFlagSelect != 0 && ir.foldConstSelectChainToLUT() {
-		ir.runDCE()
-		dceDirty = false
-	}
-	if ir.opFlags&irFlagSelect != 0 && ir.foldSelectBranches() {
-		if ifConverted && ir.opFlags&irFlagMem != 0 {
-			hasSelLoad := false
-			for _, bid := range ir.rpo {
-				for _, nid := range ir.blocks[bid].nodes {
-					nd := &ir.nodes[nid]
-					if !nd.dead && nd.op == irLoad && nd.arg0 != railIRNoVal && ir.nodes[nd.arg0].op == irSelect {
-						hasSelLoad = true
+	if !fastTier {
+		if ir.opFlags&irFlagSelect != 0 && ir.foldConstSelectChainToLUT() {
+			ir.runDCE()
+			dceDirty = false
+		}
+		if ir.opFlags&irFlagSelect != 0 && ir.foldSelectBranches() {
+			if ifConverted && ir.opFlags&irFlagMem != 0 {
+				hasSelLoad := false
+				for _, bid := range ir.rpo {
+					for _, nid := range ir.blocks[bid].nodes {
+						nd := &ir.nodes[nid]
+						if !nd.dead && nd.op == irLoad && nd.arg0 != railIRNoVal && ir.nodes[nd.arg0].op == irSelect {
+							hasSelLoad = true
+							break
+						}
+					}
+					if hasSelLoad {
 						break
 					}
 				}
 				if hasSelLoad {
-					break
+					ir.forwardDominatedLoads()
 				}
 			}
-			if hasSelLoad {
+			ir.runDCE()
+			dceDirty = ir.runLocalCSE()
+		}
+		if ir.threadConstBranchEdges(true) || ir.threadConstAndOrBranchEdges() {
+			idomValid = false
+			ir.threadConstBranchEdges(true)
+			ir.threadConstAndOrBranchEdges()
+			ir.computeRPO()
+			ir.rebuildPredsAndPrunePhis()
+			ir.mergeSinglePredBlocks()
+			ir.foldUnrolledConstants()
+			if ir.opFlags&irFlagMem != 0 {
 				ir.forwardDominatedLoads()
 			}
+			if ir.ifConvertDiamonds(allowCondStore) {
+				ir.opFlags |= irFlagSelect
+				ir.mergeSinglePredBlocks()
+			}
+			ir.runDCE()
+			dceDirty = false
 		}
-		ir.runDCE()
-		dceDirty = ir.runLocalCSE()
-	}
-	if ir.threadConstBranchEdges(true) || ir.threadConstAndOrBranchEdges() {
-		idomValid = false
-		ir.threadConstBranchEdges(true)
-		ir.threadConstAndOrBranchEdges()
-		ir.computeRPO()
-		ir.rebuildPredsAndPrunePhis()
-		ir.mergeSinglePredBlocks()
-		ir.foldUnrolledConstants()
-		if ir.opFlags&irFlagMem != 0 {
-			ir.forwardDominatedLoads()
+		if ir.opFlags&irFlagSelect != 0 && ir.sinkBitmaskSelectChains() {
+			idomValid = false
+			dceDirty = true
 		}
-		if ir.ifConvertDiamonds(allowCondStore) {
-			ir.opFlags |= irFlagSelect
-			ir.mergeSinglePredBlocks()
-		}
-		ir.runDCE()
-		dceDirty = false
-	}
-	if ir.opFlags&irFlagSelect != 0 && ir.sinkBitmaskSelectChains() {
-		idomValid = false
-		dceDirty = true
 	}
 	if ir.opFlags&irFlagDivRem != 0 {
 		ir.foldDivRemPairs()
 		dceDirty = true
 	}
-	if ir.hasAnyLoop {
+	if ir.hasAnyLoop && fastTier {
+		memBelow4GiB := false
+		if mt, ok := m.MemoryType(0); ok && guardMode && mt.MaxByteLimitBelow4GiB() {
+			memBelow4GiB = true
+		}
+		if ir.opFlags&irFlagDivRem != 0 {
+			ir.lowerLoopConstDivRem()
+			dceDirty = true
+		}
+		if dceDirty {
+			ir.runDCE()
+			dceDirty = false
+		}
+		ir.runLICM(guardMode, memBelow4GiB, memMinBytes, calleeClobbers, idomValid, v6ReadOnly)
+		if ir.dedupConstants() || ir.runLocalCSE() {
+			ir.runDCE()
+		}
+		ir.scheduleTermCondEarly()
+	} else if ir.hasAnyLoop {
 		if ir.opFlags&irFlagBitwise != 0 {
 			p1 := ir.recognizePopcountLoops()
 			p2 := ir.recognizeBitParityLoops()
@@ -10553,10 +10577,12 @@ func tryCompileRailIR(
 			ir.runDCE()
 		}
 	}
-	if ir.opFlags&irFlagSelect != 0 {
-		ir.clusterCondSelects()
+	if !fastTier {
+		if ir.opFlags&irFlagSelect != 0 {
+			ir.clusterCondSelects()
+		}
+		ir.splitLoopExitBackedgeVals()
 	}
-	ir.splitLoopExitBackedgeVals()
 	ir.markPreRegAllocFusions()
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI, roModGlobals, guardMode); err != nil {
 		return nil, nil, 0, err

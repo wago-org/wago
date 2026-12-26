@@ -7816,6 +7816,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 		loopHasUnknownStore := false
 		loopHasGCStore := false
 		loopHasGCAlloc := false
+		loopHasGCOps := false
 		loopHasCall := false
 		var loopWrittenGlobals uint64 // bitmask for globals 0..63
 		loopWritesHighGlobal := false
@@ -7853,6 +7854,8 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 					loopWritesHighGlobal = true
 				} else if nd.op == irGCV6StructAlloc || nd.op == irGCV6ArrayAlloc {
 					loopHasGCAlloc = true
+				} else if nd.op == irGCV6Decode || nd.op == irGCV6StructGet || nd.op == irGCV6RefFunc {
+					loopHasGCOps = true
 				} else if nd.op == irStore {
 					if loopStoreCount < len(loopStores) {
 						loopStores[loopStoreCount] = loopStoreInfo{
@@ -8005,7 +8008,8 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 		// First: for alloc-free loops, distribute irGCV6Decode and immutable irGCV6StructGet
 		// over irSelect(invA, invB, cond) when both arms are loop-invariant non-null refs/addrs,
 		// so LICM hoists both decodes and both immutable field loads into preID!
-		if !loopHasGCAlloc && len(f.nodes)+16 < int(railIRNoVal) {
+		if !loopHasGCAlloc && (loopHasGCOps || f.opFlags&irFlagSelect != 0) && len(f.nodes)+16 < int(railIRNoVal) {
+			if loopHasGCOps {
 			isNonNullRef := func(v uint16) bool {
 				if v == railIRNoVal || int(v) >= len(f.nodes) {
 					return false
@@ -8118,7 +8122,6 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 			// Simplify irI64Eq(irSelect(fn0, fn1, cond), fn0/fn1) when fn0 != fn1 are
 			// distinct irGCV6RefFunc nodes, and fold irSelect(x, y, cond) inside
 			// single-predecessor blocks guarded by branch on cond.
-			var selRemap map[uint16]uint16
 			for _, bid := range natBlks {
 				b := &f.blocks[bid]
 				if b.term == irTermBranch && b.termCond != railIRNoVal {
@@ -8143,6 +8146,9 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 					}
 				}
 			}
+			}
+			var selRemap map[uint16]uint16
+			if f.opFlags&irFlagSelect != 0 {
 			for _, bid := range natBlks {
 				b := &f.blocks[bid]
 				if len(b.preds) != 1 {
@@ -8170,6 +8176,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 						nd.dead = true
 					}
 				}
+			}
 			}
 			if selRemap != nil {
 				resSel := func(v uint16) uint16 {
@@ -9241,8 +9248,9 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 					b.nodes = bk
 				}
 			}
-			baseUses := make(map[uint16]int)
-			var baseOrder []uint16
+			var baseKeys [32]uint16
+			var baseCnts [32]int
+			nBaseKeys := 0
 			for _, bid := range natBlks {
 				b := &f.blocks[bid]
 				if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
@@ -9257,25 +9265,36 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 						continue
 					}
 					if irArm64OffEncodable(nd.sub, nd.imm32) {
-						if baseUses[nd.arg0] == 0 {
-							baseOrder = append(baseOrder, nd.arg0)
+						found := false
+						for bi := 0; bi < nBaseKeys; bi++ {
+							if baseKeys[bi] == nd.arg0 {
+								baseCnts[bi]++
+								found = true
+								break
+							}
 						}
-						baseUses[nd.arg0]++
+						if !found && nBaseKeys < len(baseKeys) {
+							baseKeys[nBaseKeys] = nd.arg0
+							baseCnts[nBaseKeys] = 1
+							nBaseKeys++
+						}
 					}
 				}
 			}
-			hoistedBase := make(map[uint16]uint16)
+			var hoistedBaseK [16]uint16
+			var hoistedBaseV [16]uint16
 			hoistCount := 0
-			for _, addrV := range baseOrder {
-				cnt := baseUses[addrV]
-				if cnt >= minBaseUses && hoistCount < maxBaseHoist && len(f.nodes) < railIRMaxNodes-1 {
+			for bi := 0; bi < nBaseKeys; bi++ {
+				if baseCnts[bi] >= minBaseUses && hoistCount < maxBaseHoist && hoistCount < len(hoistedBaseK) && len(f.nodes) < railIRMaxNodes-1 {
+					addrV := baseKeys[bi]
 					hbID := uint16(len(f.nodes))
 					f.nodes = append(f.nodes, irNode{
 						op: irHostBase, typ: mtI64, arg0: addrV, arg1: railIRNoVal,
 						block: preID, physReg: regNone, homeSlot: railIRNoSlot,
 					})
 					appendToPreheader(hbID)
-					hoistedBase[addrV] = hbID
+					hoistedBaseK[hoistCount] = addrV
+					hoistedBaseV[hoistCount] = hbID
 					hoistCount++
 				}
 			}
@@ -9290,10 +9309,13 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 						if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 {
 							continue
 						}
-						if hbID, ok := hoistedBase[nd.arg0]; ok {
-							if nd.imm32 == 0 || irArm64OffEncodable(nd.sub, nd.imm32) {
-								nd.arg0 = hbID
-								nd.sub |= irMemHostBaseFlag
+						for hi := 0; hi < hoistCount; hi++ {
+							if hoistedBaseK[hi] == nd.arg0 {
+								if nd.imm32 == 0 || irArm64OffEncodable(nd.sub, nd.imm32) {
+									nd.arg0 = hoistedBaseV[hi]
+									nd.sub |= irMemHostBaseFlag
+								}
+								break
 							}
 						}
 					}
@@ -9301,8 +9323,9 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 			}
 			// Hoist static table bases X_table = X26 + uint64(offset) for loads/stores
 			// with unencodable or large constant offsets (collapsing 5 insns -> 1 LDR/STR!).
-			constOffUses := make(map[uint32]int)
-			var constOrder []uint32
+			var constOffKeys [32]uint32
+			var constOffCnts [32]int
+			nConstOffs := 0
 			for _, bid := range natBlks {
 				b := &f.blocks[bid]
 				if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
@@ -9318,25 +9341,36 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 					}
 					sz := uint32(irMemSizeBytes(nd.sub &^ irMemFlagMask))
 					if nd.imm32 > 4095 || nd.imm32%sz != 0 || nd.imm32/sz > 4095 {
-						if constOffUses[nd.imm32] == 0 {
-							constOrder = append(constOrder, nd.imm32)
+						found := false
+						for ci := 0; ci < nConstOffs; ci++ {
+							if constOffKeys[ci] == nd.imm32 {
+								constOffCnts[ci]++
+								found = true
+								break
+							}
 						}
-						constOffUses[nd.imm32]++
+						if !found && nConstOffs < len(constOffKeys) {
+							constOffKeys[nConstOffs] = nd.imm32
+							constOffCnts[nConstOffs] = 1
+							nConstOffs++
+						}
 					}
 				}
 			}
-			hoistedConst := make(map[uint32]uint16)
+			var hoistedConstK [16]uint32
+			var hoistedConstV [16]uint16
 			constCount := 0
-			for _, off := range constOrder {
-				cnt := constOffUses[off]
-				if cnt >= minConstUses && constCount < maxConstHoist && len(f.nodes) < railIRMaxNodes-1 {
+			for ci := 0; ci < nConstOffs; ci++ {
+				if constOffCnts[ci] >= minConstUses && constCount < maxConstHoist && constCount < len(hoistedConstK) && len(f.nodes) < railIRMaxNodes-1 {
+					off := constOffKeys[ci]
 					cbID := uint16(len(f.nodes))
 					f.nodes = append(f.nodes, irNode{
 						op: irHostConstBase, typ: mtI64, arg0: railIRNoVal, arg1: railIRNoVal, imm32: off,
 						block: preID, physReg: regNone, homeSlot: railIRNoSlot,
 					})
 					appendToPreheader(cbID)
-					hoistedConst[off] = cbID
+					hoistedConstK[constCount] = off
+					hoistedConstV[constCount] = cbID
 					constCount++
 				}
 			}
@@ -9354,9 +9388,12 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 						if f.nodes[nd.arg0].op.isConst() {
 							continue
 						}
-						if cbID, ok := hoistedConst[nd.imm32]; ok {
-							nd.arg2 = cbID
-							nd.sub |= irMemConstBaseFlag
+						for hi := 0; hi < constCount; hi++ {
+							if hoistedConstK[hi] == nd.imm32 {
+								nd.arg2 = hoistedConstV[hi]
+								nd.sub |= irMemConstBaseFlag
+								break
+							}
 						}
 					}
 				}
@@ -11315,8 +11352,10 @@ func (f *irFunc) reduceLoopMulIVs(
 		maxAddrCands = 3
 	}
 	// Build fast set of nodes used as irLoad/irStore addresses in the loop (for s2==0 invBase+iv SR).
-	var memAddrUsed map[uint16]bool
-	if len(hdr.phis) <= 8 {
+	var memAddrUsed []bool
+	mMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mMark)
+	if len(hdr.phis) <= 8 && f.opFlags&irFlagMem != 0 {
 		for ri := hdrRPO; ri <= endRPO; ri++ {
 			b := &f.blocks[f.rpo[ri]]
 			if b.loopDepth < hdr.loopDepth || !dominates(hdrID, f.rpo[ri]) {
@@ -11324,9 +11363,9 @@ func (f *irFunc) reduceLoopMulIVs(
 			}
 			for _, nid := range b.nodes {
 				nd := &f.nodes[nid]
-				if !nd.dead && (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.arg0 != railIRNoVal {
+				if !nd.dead && (nd.op == irLoad || nd.op == irStore) && nd.sub&irMemFlagMask == 0 && nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) {
 					if memAddrUsed == nil {
-						memAddrUsed = make(map[uint16]bool, 8)
+						memAddrUsed = irArenaMake[bool](f.tmpArena, len(f.nodes))
 					}
 					memAddrUsed[nd.arg0] = true
 				}
@@ -11402,7 +11441,7 @@ func (f *irFunc) reduceLoopMulIVs(
 					// Direct invBase + (iv << s2) (no inner invOff).
 					ivID = scNd.arg0
 				}
-			} else if memAddrUsed != nil && memAddrUsed[nid] {
+			} else if memAddrUsed != nil && int(nid) < len(memAddrUsed) && memAddrUsed[nid] {
 				// Direct invBase + iv feeding a memory load/store (e.g. byte/struct scan).
 				ivID = scaledID
 			} else {
@@ -15389,10 +15428,94 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				spans = append(spans, loopSpan{startPos: b.startPos, endPos: endP})
 			}
 		}
-		for _, sp := range spans {
-			for v := 0; v < nNodes; v++ {
-				if ivStart[v] >= 0 && ivStart[v] < sp.startPos && ivEnd[v] >= sp.startPos && ivEnd[v] < sp.endPos {
-					ivEnd[v] = sp.endPos
+		if nSpans := len(spans); nSpans > 0 {
+			minSpanStart := spans[0].startPos
+			maxSpanStart := spans[nSpans-1].startPos
+			if nSpans <= 8 {
+				for v := 0; v < nNodes; v++ {
+					vs, ve := ivStart[v], ivEnd[v]
+					if vs < 0 || ve < minSpanStart || vs >= maxSpanStart || ve <= f.blocks[f.nodes[v].block].endPos {
+						continue
+					}
+					for _, sp := range spans {
+						if vs < sp.startPos && ve >= sp.startPos && ve < sp.endPos {
+							ve = sp.endPos
+						}
+					}
+					ivEnd[v] = ve
+				}
+			} else {
+				segSz := 1
+				for segSz < nSpans {
+					segSz <<= 1
+				}
+				seg := irArenaMake[int32](f.tmpArena, 2*segSz)
+				for i := 0; i < nSpans; i++ {
+					seg[segSz+i] = spans[i].endPos
+				}
+				for i := segSz - 1; i >= 1; i-- {
+					a, b := seg[2*i], seg[2*i+1]
+					if b > a {
+						a = b
+					}
+					seg[i] = a
+				}
+				for v := 0; v < nNodes; v++ {
+					vs, ve := ivStart[v], ivEnd[v]
+					if vs < 0 || ve < minSpanStart || vs >= maxSpanStart || ve <= f.blocks[f.nodes[v].block].endPos {
+						continue
+					}
+					// lo = first i with spans[i].startPos > vs
+					lo, hi := 0, nSpans
+					for lo < hi {
+						mid := (lo + hi) >> 1
+						if spans[mid].startPos <= vs {
+							lo = mid + 1
+						} else {
+							hi = mid
+						}
+					}
+					if lo >= nSpans || spans[lo].startPos > ve {
+						continue
+					}
+					for {
+						// r = first i in [lo, nSpans) with spans[i].startPos > ve
+						rl, rr := lo, nSpans
+						for rl < rr {
+							mid := (rl + rr) >> 1
+							if spans[mid].startPos <= ve {
+								rl = mid + 1
+							} else {
+								rr = mid
+							}
+						}
+						if rl <= lo {
+							break
+						}
+						var mx int32
+						l, r := segSz+lo, segSz+rl
+						for l < r {
+							if l&1 != 0 {
+								if seg[l] > mx {
+									mx = seg[l]
+								}
+								l++
+							}
+							if r&1 != 0 {
+								r--
+								if seg[r] > mx {
+									mx = seg[r]
+								}
+							}
+							l >>= 1
+							r >>= 1
+						}
+						if mx <= ve {
+							break
+						}
+						ve = mx
+					}
+					ivEnd[v] = ve
 				}
 			}
 		}
@@ -17773,7 +17896,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		f.usedCSGP = realCSGP
 		f.usedCSFP = realCSFP
 	}
-	if f.numSpillGP > 0 {
+	if f.numSpillGP > 0 && len(f.rpo) <= 256 {
 		f.assignAltSpillHomes(rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, excludeGP, rematBaseGP, fpSpills, fpSpillVals, packCoalesced)
 	}
 	return nil
