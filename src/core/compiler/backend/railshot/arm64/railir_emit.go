@@ -9006,20 +9006,22 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	maxWrapperArgs := 0
 	hasWrapperCall := false
 	hasRefBarrier := false
-	for _, bid := range ir.rpo {
-		for _, nid := range ir.blocks[bid].nodes {
-			nd := &ir.nodes[nid]
-			if !nd.dead && nd.op == irGCV6StructSet && nd.sub&irMemRefBarrierFlag != 0 {
-				hasRefBarrier = true
-			}
-			if !nd.dead && ((nd.op == irCall && nd.sub == 1) || (nd.op == irCallIndirect && nd.sub == 2)) {
-				hasWrapperCall = true
-				nA := int(nd.arg1)
-				if nd.op == irCallIndirect {
-					nA--
+	if ir.hasAnyCall || ir.hasGCAlloc {
+		for _, bid := range ir.rpo {
+			for _, nid := range ir.blocks[bid].nodes {
+				nd := &ir.nodes[nid]
+				if !nd.dead && nd.op == irGCV6StructSet && nd.sub&irMemRefBarrierFlag != 0 {
+					hasRefBarrier = true
 				}
-				if nA > maxWrapperArgs {
-					maxWrapperArgs = nA
+				if !nd.dead && ((nd.op == irCall && nd.sub == 1) || (nd.op == irCallIndirect && nd.sub == 2)) {
+					hasWrapperCall = true
+					nA := int(nd.arg1)
+					if nd.op == irCallIndirect {
+						nA--
+					}
+					if nA > maxWrapperArgs {
+						maxWrapperArgs = nA
+					}
 				}
 			}
 		}
@@ -9533,20 +9535,24 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 		} else if e.lastFallthroughBlk != bid {
 			e.clobberFlags()
 		}
-		scalarLoopOff := e.tryEmitNeonPreLoop(bid)
+		scalarLoopOff := -1
+		if b.isLoopHdr && ir.opFlags&irFlagMem != 0 {
+			scalarLoopOff = e.tryEmitNeonPreLoop(bid)
+		}
 		for ni := 0; ni < len(b.nodes); ni++ {
 			nid := b.nodes[ni]
 			nd := &ir.nodes[nid]
 			if nd.dead || nd.remat || e.fused[nid] || e.isSkipped(nid) || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
 				continue
 			}
-			if nd.op == irLoad && nd.sub == irMemI8U {
+			if nd.op == irLoad && nd.sub == irMemI8U && len(b.nodes)-ni >= 16 {
 				if endNi, ok := e.tryEmitStraightLineSAD16(b, ni); ok {
 					ni = endNi
 					continue
 				}
 			}
-			if (nd.op == irLoad && nd.sub == irMemF32) || nd.op == irI32Add {
+			if ir.opFlags&irFlagFloat != 0 && ir.opFlags&irFlagMem != 0 && len(b.nodes)-ni >= 12 &&
+				((nd.op == irLoad && nd.sub == irMemF32) || nd.op == irI32Add) {
 				if endNi, ok := e.tryEmitStraightLineF32AXPY4(b, ni); ok {
 					ni = endNi
 					continue
@@ -10001,7 +10007,8 @@ func tryCompileRailIR(
 			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
 				((!hints.flags.has(hintHasInlineLoopCall) && (!hostAdapter || len(body) < 512)) ||
 					(len(body) < 64 && nLocals < 10) ||
-					(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 160 && nLocals < 10)) {
+					(len(m.Code) >= 256 && len(body) < 160 && nLocals < 10) ||
+					(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 256 && nLocals < 14)) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -10071,7 +10078,7 @@ func tryCompileRailIR(
 	// until those transforms can preserve the full graph's live ranges.
 	rpoCap := 2048
 	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) {
-		if ir.hasAnyCall {
+		if len(m.Code) >= 128 && ir.hasAnyCall {
 			rpoCap = 256
 		} else if !ir.hasAnyLoop || len(body) > 8192 {
 			rpoCap = 384
@@ -10080,10 +10087,14 @@ func tryCompileRailIR(
 	if !forceAll && !v6GCMode && len(ir.rpo) > rpoCap {
 		return nil, nil, 0, errRailIRFallback
 	}
-	const fastRPOCap = 256
+	fastRPOCap := 256
+	if len(m.Code) < 32 {
+		fastRPOCap = 512
+	}
 	isFastTier := func() bool {
 		return !forceAll && (len(ir.rpo) > fastRPOCap || len(ir.nodes) > 4096 ||
-			(ir.hasAnyCall && ((len(m.Code) >= 128 && len(ir.rpo) > 64) || (len(m.Code) >= 32 && len(ir.rpo) > 128))))
+			(len(m.Code) >= 32 && len(ir.nodes) > 2048 && len(ir.rpo) > 128) ||
+			(ir.hasAnyCall && len(m.Code) >= 128 && len(ir.rpo) > 64))
 	}
 	fastTier := isFastTier()
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
@@ -10478,7 +10489,7 @@ func tryCompileRailIR(
 			ir.computeRPO()
 			ir.rebuildPredsAndPrunePhis()
 			ir.mergeSinglePredBlocks()
-			if ir.foldConstantBoolLoopPhis() || (promotedDiamond && ir.foldUnrolledConstants()) {
+			if ir.foldConstantBoolLoopPhis() || ir.foldUnrolledConstants() {
 				ir.computeRPO()
 				ir.rebuildPredsAndPrunePhis()
 				ir.mergeSinglePredBlocks()

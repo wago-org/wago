@@ -6335,18 +6335,20 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		}
 		b.codeOff = a.Len()
 		b.loopScalarOff = -1
-		if scalarOff := e.tryEmitSIMDConstFillPreLoop(bid); scalarOff >= 0 {
-			b.loopScalarOff = scalarOff
-		} else if scalarOff := e.tryEmitSIMDCopyPreLoop(bid); scalarOff >= 0 {
-			b.loopScalarOff = scalarOff
-		} else if scalarOff := e.tryEmitSIMDReducePreLoop(bid); scalarOff >= 0 {
-			b.loopScalarOff = scalarOff
-		} else if scalarOff := e.tryEmitSIMDReduceDAGPreLoop(bid); scalarOff >= 0 {
-			b.loopScalarOff = scalarOff
-		} else if scalarOff := e.tryEmitSIMDMapPreLoop(bid); scalarOff >= 0 {
-			b.loopScalarOff = scalarOff
-		} else if scalarOff := e.tryEmitSIMDArrayPreLoop(bid); scalarOff >= 0 {
-			b.loopScalarOff = scalarOff
+		if b.isLoopHdr && ir.opFlags&irFlagMem != 0 {
+			if scalarOff := e.tryEmitSIMDConstFillPreLoop(bid); scalarOff >= 0 {
+				b.loopScalarOff = scalarOff
+			} else if scalarOff := e.tryEmitSIMDCopyPreLoop(bid); scalarOff >= 0 {
+				b.loopScalarOff = scalarOff
+			} else if scalarOff := e.tryEmitSIMDReducePreLoop(bid); scalarOff >= 0 {
+				b.loopScalarOff = scalarOff
+			} else if scalarOff := e.tryEmitSIMDReduceDAGPreLoop(bid); scalarOff >= 0 {
+				b.loopScalarOff = scalarOff
+			} else if scalarOff := e.tryEmitSIMDMapPreLoop(bid); scalarOff >= 0 {
+				b.loopScalarOff = scalarOff
+			} else if scalarOff := e.tryEmitSIMDArrayPreLoop(bid); scalarOff >= 0 {
+				b.loopScalarOff = scalarOff
+			}
 		}
 		keepXmm1Mask := lastEmittedBid != railIRNoBlock && len(b.preds) == 1 && b.preds[0] == lastEmittedBid &&
 			len(b.phis) == 0 && !b.isLoopHdr && b.loopScalarOff < 0
@@ -6445,14 +6447,15 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 					}
 				}
 			}
-			if nd.op == irLoad && nd.sub == irMemI8U {
+			if nd.op == irLoad && nd.sub == irMemI8U && len(b.nodes)-ni >= 16 {
 				if endNi, ok := e.tryEmitStraightLineSAD16(b, ni); ok {
 					e.xmm1Mask = 0
 					ni = endNi
 					continue
 				}
 			}
-			if (nd.op == irLoad && nd.sub == irMemF32) || nd.op == irI32Add || nd.op == irF32Mul {
+			if ir.opFlags&irFlagFloat != 0 && ir.opFlags&irFlagMem != 0 && len(b.nodes)-ni >= 12 &&
+				((nd.op == irLoad && nd.sub == irMemF32) || nd.op == irI32Add || nd.op == irF32Mul) {
 				if endNi, ok := e.tryEmitStraightLineF32AXPY4(b, ni); ok {
 					e.xmm1Mask = 0
 					ni = endNi
@@ -6770,7 +6773,8 @@ func tryCompileRailIR(
 			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
 				((!hints.calledInLoop() && (!hostAdapter || len(body) < 512)) ||
 					(len(body) < 64 && nLocals < 10) ||
-					(!hints.flags.has(hintHasCall) && len(body) < 160 && nLocals < 10)) {
+					(len(m.Code) >= 256 && len(body) < 160 && nLocals < 10) ||
+					(!hints.flags.has(hintHasCall) && len(body) < 256 && nLocals < 14)) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -6855,7 +6859,7 @@ func tryCompileRailIR(
 	// cap and defer giant flat dispatchers to Level 1.
 	rpoCap := 2048
 	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) {
-		if ir.hasAnyCall {
+		if len(m.Code) >= 128 && ir.hasAnyCall {
 			rpoCap = 256
 		} else if !ir.hasAnyLoop || len(body) > 8192 {
 			rpoCap = 384
@@ -6864,10 +6868,14 @@ func tryCompileRailIR(
 	if !forceAll && len(ir.rpo) > rpoCap {
 		return nil, nil, 0, errRailIRFallback
 	}
-	const fastRPOCap = 256
+	fastRPOCap := 256
+	if len(m.Code) < 32 {
+		fastRPOCap = 512
+	}
 	isFastTier := func() bool {
 		return !forceAll && (len(ir.rpo) > fastRPOCap || len(ir.nodes) > 4096 ||
-			(ir.hasAnyCall && ((len(m.Code) >= 128 && len(ir.rpo) > 64) || (len(m.Code) >= 32 && len(ir.rpo) > 128))))
+			(len(m.Code) >= 32 && len(ir.nodes) > 2048 && len(ir.rpo) > 128) ||
+			(ir.hasAnyCall && len(m.Code) >= 128 && len(ir.rpo) > 64))
 	}
 	fastTier := isFastTier()
 	if sc != nil && len(sc.privateGlobalOwner) > 0 && ir.opFlags&irFlagGlobal != 0 {
@@ -7196,7 +7204,7 @@ func tryCompileRailIR(
 			ir.computeRPO()
 			ir.rebuildPredsAndPrunePhis()
 			ir.mergeSinglePredBlocks()
-			if ir.foldConstantBoolLoopPhis() || (promotedDiamond && ir.foldUnrolledConstants()) {
+			if ir.foldConstantBoolLoopPhis() || ir.foldUnrolledConstants() {
 				ir.computeRPO()
 				ir.rebuildPredsAndPrunePhis()
 				ir.mergeSinglePredBlocks()
