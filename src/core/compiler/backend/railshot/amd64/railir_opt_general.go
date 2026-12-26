@@ -5741,6 +5741,126 @@ func (f *irFunc) foldPostIfConvertSelectShr31() bool {
 	return changed
 }
 
+// peepholePow2RemZeroTest rewrites zero/non-zero tests of signed remainder by a
+// positive power of two (`rem_s(x, 2^k) == 0`, `!= 0`, `eqz`, `select` cond, or
+// `irTermBranch` cond) into `(x & (2^k - 1))`, which is bit-exact for ALL signed
+// integers (positive, negative, and INT_MIN) and eliminates 4-6 shift/add/sub insns.
+func (f *irFunc) peepholePow2RemZeroTest() bool {
+	nNodes := len(f.nodes)
+	if nNodes < 4 || nNodes >= railIRMaxNodes-64 {
+		return false
+	}
+	pow2RemMask := func(v uint16) (x uint16, mask uint64, is64 bool, ok bool) {
+		for hops := 0; hops < 4 && v != railIRNoVal && int(v) < len(f.nodes); hops++ {
+			nd := &f.nodes[v]
+			if nd.dead {
+				return 0, 0, false, false
+			}
+			if nd.op == irCopy && nd.arg0 != railIRNoVal {
+				v = nd.arg0
+				continue
+			}
+			if nd.op == irI32RemS && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
+				d := int32(f.nodes[nd.arg1].imm64)
+				if d >= 2 && (d&(d-1)) == 0 {
+					return nd.arg0, uint64(uint32(d - 1)), false, true
+				}
+			} else if nd.op == irI64RemS && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI64 {
+				d := int64(f.nodes[nd.arg1].imm64)
+				if d >= 2 && (d&(d-1)) == 0 {
+					return nd.arg0, uint64(d - 1), true, true
+				}
+			}
+			return 0, 0, false, false
+		}
+		return 0, 0, false, false
+	}
+	isZeroConst := func(v uint16, is64 bool) bool {
+		if v == railIRNoVal || int(v) >= len(f.nodes) {
+			return false
+		}
+		nd := &f.nodes[v]
+		if is64 {
+			return nd.op == irConstI64 && nd.imm64 == 0
+		}
+		return nd.op == irConstI32 && uint32(nd.imm64) == 0
+	}
+
+	changed := false
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		var out []uint16
+		modifiedBlk := false
+		emitMask := func(idx int, x uint16, mask uint64, is64 bool) uint16 {
+			if !modifiedBlk {
+				out = make([]uint16, 0, len(b.nodes)+8)
+				out = append(out, b.nodes[:idx]...)
+				modifiedBlk = true
+			}
+			cOp, andOp, typ := irConstI32, irI32And, mtI32
+			if is64 {
+				cOp, andOp, typ = irConstI64, irI64And, mtI64
+			}
+			cID := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: cOp, typ: typ, imm64: mask, block: bid,
+				physReg: regNone, homeSlot: railIRNoSlot, remat: true,
+			})
+			aID := uint16(len(f.nodes))
+			f.nodes = append(f.nodes, irNode{
+				op: andOp, typ: typ, arg0: x, arg1: cID, block: bid,
+				physReg: regNone, homeSlot: railIRNoSlot,
+			})
+			out = append(out, cID, aID)
+			changed = true
+			return aID
+		}
+		for idx, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if !nd.dead && len(f.nodes) < railIRMaxNodes-8 {
+				switch nd.op {
+				case irI32Eqz, irI64Eqz:
+					if x, mask, is64, ok := pow2RemMask(nd.arg0); ok && is64 == (nd.op == irI64Eqz) {
+						aID := emitMask(idx, x, mask, is64)
+						f.nodes[nid].arg0 = aID
+					}
+				case irI32Eq, irI32Ne, irI64Eq, irI64Ne:
+					want64 := nd.op == irI64Eq || nd.op == irI64Ne
+					if isZeroConst(nd.arg1, want64) {
+						if x, mask, is64, ok := pow2RemMask(nd.arg0); ok && is64 == want64 {
+							aID := emitMask(idx, x, mask, is64)
+							f.nodes[nid].arg0 = aID
+						}
+					} else if isZeroConst(nd.arg0, want64) {
+						if x, mask, is64, ok := pow2RemMask(nd.arg1); ok && is64 == want64 {
+							aID := emitMask(idx, x, mask, is64)
+							f.nodes[nid].arg1 = aID
+						}
+					}
+				case irSelect:
+					if x, mask, is64, ok := pow2RemMask(nd.arg2); ok && !is64 {
+						aID := emitMask(idx, x, mask, false)
+						f.nodes[nid].arg2 = aID
+					}
+				}
+			}
+			if modifiedBlk {
+				out = append(out, nid)
+			}
+		}
+		if b.term == irTermBranch && b.termCond != railIRNoVal && len(f.nodes) < railIRMaxNodes-8 {
+			if x, mask, is64, ok := pow2RemMask(b.termCond); ok && !is64 {
+				aID := emitMask(len(b.nodes), x, mask, false)
+				b.termCond = aID
+			}
+		}
+		if modifiedBlk {
+			b.nodes = out
+		}
+	}
+	return changed
+}
+
 // peepholeSignedMulOverflowCheck rewrites the standard signed multiply-overflow
 // check idiom:
 //   p = mul(a, b); q = div_s(p, a); eq/ne(q, b)

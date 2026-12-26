@@ -4549,6 +4549,12 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irMemFill:
 		e.emitMemFill(nd)
 
+	case irMemScanI32:
+		e.emitMemScanI32(nid)
+
+	case irMemVecAddI32:
+		e.emitMemVecAddI32(nid)
+
 	case irCall:
 		e.emitCall(nid, nd)
 
@@ -5629,7 +5635,7 @@ func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int
 			if fn.arg1 != railIRNoVal && fn.op != irI32Eqz && fn.op != irI64Eqz && nodeUsesVal(fn.arg1, target) {
 				return true
 			}
-			if fn.arg2 != railIRNoVal && (fn.op == irSelect || fn.op == irMemCopy || fn.op == irMemFill || fn.op == irV128Ternary || ((fn.op == irLoad || fn.op == irStore) && fn.sub&irMemConstBaseFlag != 0)) && nodeUsesVal(fn.arg2, target) {
+			if fn.arg2 != railIRNoVal && (fn.op == irSelect || fn.op == irMemCopy || fn.op == irMemFill || fn.op == irMemScanI32 || fn.op == irV128Ternary || ((fn.op == irLoad || fn.op == irStore) && fn.sub&irMemConstBaseFlag != 0)) && nodeUsesVal(fn.arg2, target) {
 				return true
 			}
 		}
@@ -5666,7 +5672,7 @@ func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int
 						return true
 					}
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) || nodeUsesVal(nd.arg2, target) {
 					return true
 				}
@@ -7748,7 +7754,7 @@ func (e *irEmitter) tryEmitPostIndexLoadStore(b *irBlock, ni int, nid uint16) bo
 			}
 		}
 		switch cn.op {
-		case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow,
+		case irCall, irCallIndirect, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32, irMemGrow,
 			irGlobalSet, irSpillGap, irReloadGap, irCopy, irUnreachable:
 			return false
 		}
@@ -9087,7 +9093,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 						okSW = false
 					}
 					hasCall = true
-				case irCallIndirect, irMemGrow, irMemCopy, irMemFill, irGCV6StructAlloc, irGCV6ArrayAlloc:
+				case irCallIndirect, irMemGrow, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32, irGCV6StructAlloc, irGCV6ArrayAlloc:
 					okSW = false
 				}
 			}
@@ -10309,6 +10315,7 @@ func tryCompileRailIR(
 		}
 	}
 	if ir.opFlags&irFlagDivRem != 0 {
+		ir.peepholePow2RemZeroTest()
 		ir.peepholeSignedMulOverflowCheck()
 		ir.foldDivRemPairs()
 		dceDirty = true
@@ -10670,6 +10677,18 @@ func tryCompileRailIR(
 		if unwrappedEqz {
 			ir.runDCE()
 		}
+	}
+	changedScan := ir.reversePriorityEncoderSelects()
+	if guardMode {
+		if ir.lowerContiguousMemSelectScans() {
+			changedScan = true
+		}
+		if ir.lowerContiguousMemVecAdds() {
+			changedScan = true
+		}
+	}
+	if changedScan {
+		ir.runDCE()
 	}
 	if !fastTier {
 		if ir.opFlags&irFlagSelect != 0 {

@@ -248,7 +248,9 @@ const (
 	irV128Unary   // arg0, imm32 = Wasm 0xfd sub-opcode, sub = lane (for extract_lane) (1 arg)
 	irV128Binary  // arg0, arg1, imm32 = Wasm 0xfd sub-opcode, sub = lane or flags (2 args)
 	irV128Ternary // arg0, arg1, arg2, imm32 = Wasm 0xfd sub-opcode (3 args)
-	irConstLUT32  // PC-relative constant i32 lookup table: arg0=idx, imm32=lutIdx (clamps >=count to count)
+	irConstLUT32   // PC-relative constant i32 lookup table: arg0=idx, imm32=lutIdx (clamps >=count to count)
+	irMemScanI32   // NEON contiguous i32 array search: arg0=rhsA?, arg1=rhsB?, arg2=base?, imm32=scanIdx
+	irMemVecAddI32 // NEON contiguous i32 array add: arg0=base?, arg1=delta?, imm32=vecAddIdx
 )
 
 // Load/store sub-kinds encoded in irNode.sub.
@@ -302,7 +304,7 @@ func irIsV128CondOp(nd *irNode) bool {
 
 func (op irOp) isPure() bool {
 	switch op {
-	case irGlobalSet, irStore, irMemCopy, irMemFill, irCall, irCallIndirect, irUnreachable,
+	case irGlobalSet, irStore, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32, irCall, irCallIndirect, irUnreachable,
 		irSpillGap, irReloadGap,
 		irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI32MulDivCheck,
 		irI64DivS, irI64DivU, irI64RemS, irI64RemU, irI64MulDivCheck,
@@ -326,7 +328,7 @@ func (op irOp) isCompare() bool {
 
 func (op irOp) hasResult() bool {
 	switch op {
-	case irNop, irGlobalSet, irStore, irMemCopy, irMemFill, irUnreachable, irSpillGap, irGCV6StructSet, irGCV6BoundsCheck:
+	case irNop, irGlobalSet, irStore, irMemCopy, irMemFill, irMemVecAddI32, irUnreachable, irSpillGap, irGCV6StructSet, irGCV6BoundsCheck:
 		return false
 	default:
 		return true
@@ -344,6 +346,23 @@ func (f *irFunc) visitNodeArgs(nd *irNode, fn func(*uint16)) {
 		fn(&nd.arg0)
 		fn(&nd.arg1)
 		fn(&nd.arg2)
+	case irMemScanI32:
+		if nd.arg0 != railIRNoVal {
+			fn(&nd.arg0)
+		}
+		if nd.arg1 != railIRNoVal {
+			fn(&nd.arg1)
+		}
+		if nd.arg2 != railIRNoVal {
+			fn(&nd.arg2)
+		}
+	case irMemVecAddI32:
+		if nd.arg0 != railIRNoVal {
+			fn(&nd.arg0)
+		}
+		if nd.arg1 != railIRNoVal {
+			fn(&nd.arg1)
+		}
 	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc, irGCV6TypeHeader:
 	case irLoad:
 		fn(&nd.arg0)
@@ -398,6 +417,30 @@ func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 		args[1] = nd.arg1
 		args[2] = nd.arg2
 		return args, 3, nil
+	case irMemScanI32:
+		if nd.arg0 != railIRNoVal {
+			args[n] = nd.arg0
+			n++
+		}
+		if nd.arg1 != railIRNoVal {
+			args[n] = nd.arg1
+			n++
+		}
+		if nd.arg2 != railIRNoVal {
+			args[n] = nd.arg2
+			n++
+		}
+		return args, n, nil
+	case irMemVecAddI32:
+		if nd.arg0 != railIRNoVal {
+			args[n] = nd.arg0
+			n++
+		}
+		if nd.arg1 != railIRNoVal {
+			args[n] = nd.arg1
+			n++
+		}
+		return args, n, nil
 	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc, irGCV6TypeHeader:
 		return args, 0, nil
 	case irLoad:
@@ -462,6 +505,23 @@ func (f *irFunc) forEachNodeArg(nd *irNode, fn func(uint16)) {
 		fn(nd.arg0)
 		fn(nd.arg1)
 		fn(nd.arg2)
+	case irMemScanI32:
+		if nd.arg0 != railIRNoVal {
+			fn(nd.arg0)
+		}
+		if nd.arg1 != railIRNoVal {
+			fn(nd.arg1)
+		}
+		if nd.arg2 != railIRNoVal {
+			fn(nd.arg2)
+		}
+	case irMemVecAddI32:
+		if nd.arg0 != railIRNoVal {
+			fn(nd.arg0)
+		}
+		if nd.arg1 != railIRNoVal {
+			fn(nd.arg1)
+		}
 	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc, irGCV6TypeHeader:
 	case irLoad:
 		fn(nd.arg0)
@@ -515,6 +575,23 @@ func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
 		nd.arg0 = fn(nd.arg0)
 		nd.arg1 = fn(nd.arg1)
 		nd.arg2 = fn(nd.arg2)
+	case irMemScanI32:
+		if nd.arg0 != railIRNoVal {
+			nd.arg0 = fn(nd.arg0)
+		}
+		if nd.arg1 != railIRNoVal {
+			nd.arg1 = fn(nd.arg1)
+		}
+		if nd.arg2 != railIRNoVal {
+			nd.arg2 = fn(nd.arg2)
+		}
+	case irMemVecAddI32:
+		if nd.arg0 != railIRNoVal {
+			nd.arg0 = fn(nd.arg0)
+		}
+		if nd.arg1 != railIRNoVal {
+			nd.arg1 = fn(nd.arg1)
+		}
 	case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop, irPhi, irGCV6RefFunc, irGCV6TypeHeader:
 	case irLoad:
 		nd.arg0 = fn(nd.arg0)
@@ -646,6 +723,26 @@ type irConstLUT struct {
 	count uint32 // number of table entries (clamped at count)
 }
 
+type irMemScanDesc struct {
+	count     uint16 // 4..16 contiguous i32 elements
+	offA      uint32 // starting byte offset for array A
+	offB      uint32 // starting byte offset for array B (if hasB)
+	rhsAConst int32  // used if nd.arg0 == railIRNoVal
+	rhsBConst int32  // used if hasB && nd.arg1 == railIRNoVal
+	cmpA      irOp   // irI32Eq, irI32Ne, irI32GtS, irI32GeS, irI32LtS, irI32LeS
+	cmpB      irOp   // same (if hasB)
+	sentinel  int32  // value returned if no lane matches
+	startVal  int32  // value for lane 0 (lane k returns startVal + k)
+	lastMatch bool   // true: highest matching k; false: lowest matching k
+	hasB      bool   // true: predA(A[k]) && predB(B[k])
+}
+
+type irMemVecAddDesc struct {
+	count      uint16 // >= 4 contiguous i32 elements
+	off        uint32 // starting byte offset
+	deltaConst int32  // used if nd.arg1 == railIRNoVal
+}
+
 type irOpFlags uint16
 
 const (
@@ -721,6 +818,8 @@ type irFunc struct {
 	hasV128        bool
 	nonNullParams  uint64
 	v128Consts     [][2]uint64
+	memScans       []irMemScanDesc
+	memVecAdds     []irMemVecAddDesc
 
 	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
 	raLiveIn       []uint64
@@ -943,6 +1042,8 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.blocks = f.blocks[:0]
 	f.constLUTs = f.constLUTs[:0]
 	f.constLUTVals = f.constLUTVals[:0]
+	f.memScans = f.memScans[:0]
+	f.memVecAdds = f.memVecAdds[:0]
 	f.raCtrl = f.raCtrl[:0]
 	f.nParams = 0
 	f.nLocals = 0
@@ -1002,6 +1103,8 @@ func releaseIRFunc(f *irFunc) {
 	f.blocks = f.blocks[:0]
 	f.constLUTs = f.constLUTs[:0]
 	f.constLUTVals = f.constLUTVals[:0]
+	f.memScans = f.memScans[:0]
+	f.memVecAdds = f.memVecAdds[:0]
 	if cap(f.raCtrl) > 256 {
 		f.raCtrl = nil
 	} else {

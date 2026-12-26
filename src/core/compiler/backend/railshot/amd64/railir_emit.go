@@ -7038,6 +7038,7 @@ func tryCompileRailIR(
 		}
 	}
 	if ir.opFlags&irFlagDivRem != 0 {
+		ir.peepholePow2RemZeroTest()
 		ir.peepholeSignedMulOverflowCheck()
 		ir.foldDivRemPairs()
 		dceDirty = true

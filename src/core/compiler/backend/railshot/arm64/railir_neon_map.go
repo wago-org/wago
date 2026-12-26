@@ -1321,9 +1321,10 @@ func (e *irEmitter) liveRegsAtLoopEntry(bid uint16) (usedGP, usedFP regMask) {
 	for _, r := range e.modGlobalReg {
 		usedGP |= 1 << r
 	}
-	// For GP registers (we need at most 1 free caller-saved GP reg), mark EVERY
-	// GP reg assigned to any live node outside bid (or Phi of bid) as used —
-	// 100% immune to any outer-loop or remat liveness subtleties.
+	// For GP registers, mark EVERY GP reg assigned to any live node outside bid
+	// (or Phi of bid) as used — 100% immune to outer-loop or remat liveness
+	// subtleties. When multi-base loops need extra GP pointer regs, savedGPs
+	// below safely borrows and saves/restores them around the NEON body.
 	for i := range e.ir.nodes {
 		nd := &e.ir.nodes[i]
 		if nd.dead || nd.physReg == regNone || irIsFPBank(nd.typ) {
@@ -1333,23 +1334,29 @@ func (e *irEmitter) liveRegsAtLoopEntry(bid uint16) (usedGP, usedFP regMask) {
 			usedGP |= 1 << nd.physReg
 		}
 	}
-	markVal := func(v uint16) {
-		if v == railIRNoVal || int(v) >= len(e.ir.nodes) {
+	// Mark any live node's reg (and remat base reg) cleanly.
+	var markVal func(v uint16, depth int)
+	markVal = func(v uint16, depth int) {
+		if depth > 4 || v == railIRNoVal || int(v) >= len(e.ir.nodes) {
 			return
 		}
 		nd := &e.ir.nodes[v]
-		if nd.dead || nd.physReg == regNone {
+		if nd.dead {
 			return
 		}
-		if irIsFPBank(nd.typ) {
-			usedFP |= 1 << nd.physReg
-		} else {
-			usedGP |= 1 << nd.physReg
+		if nd.physReg != regNone {
+			if irIsFPBank(nd.typ) {
+				usedFP |= 1 << nd.physReg
+			} else {
+				usedGP |= 1 << nd.physReg
+			}
+		} else if nd.remat && nd.arg0 != railIRNoVal {
+			markVal(nd.arg0, depth+1)
 		}
 	}
 	// 1. All live Phis of bid itself.
 	for _, pnid := range b.phis {
-		markVal(pnid)
+		markVal(pnid, 0)
 	}
 	// 2. Find the outermost enclosing loop span [outerMinStart, outerMaxEnd]
 	//    containing bid so values live across an enclosing outer loop backedge
@@ -1393,7 +1400,7 @@ func (e *irEmitter) liveRegsAtLoopEntry(bid uint16) (usedGP, usedFP regMask) {
 		if (nd.pos < bStart && usePos >= bStart) ||
 			(nd.pos >= bStart && usePos < bStart) ||
 			(usePos >= outerMinStart && usePos <= outerMaxEnd) {
-			markVal(v)
+			markVal(v, 0)
 		}
 	}
 	for _, obid := range e.ir.rpo {
@@ -1494,7 +1501,7 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	}
 
 	usedGP, usedFP := e.liveRegsAtLoopEntry(bid)
-	var freeGPs [16]Reg
+	var freeGPs [24]Reg
 	nFreeGP := 0
 	for r := Reg(0); r <= 15; r++ {
 		if r == X1 {
@@ -1505,10 +1512,71 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 			nFreeGP++
 		}
 	}
+	// Also reuse any already-saved callee-saved GP reg that is dead across bid.
+	for r := Reg(19); r <= 25; r++ {
+		if e.ir.usedCSGP.has(r) && usedGP&(1<<r) == 0 {
+			freeGPs[nFreeGP] = r
+			nFreeGP++
+		}
+	}
+	// If still short of free GP regs for multi-base pointers, borrow up to 3
+	// GP regs not read by the NEON loop and save/restore them around the NEON body.
+	var savedGPs [4]Reg
+	nSavedGP := 0
 	var baseRegs [4]Reg
 	baseRegs[0] = X1
 	if plan.nBases > 1 {
-		if nFreeGP < plan.nBases-1 {
+		need := plan.nBases - 1
+		if nFreeGP < need {
+			var loopReadGP regMask
+			for _, r := range e.modGlobalReg {
+				loopReadGP |= 1 << r
+			}
+			for i := 0; i < plan.nStep; i++ {
+				loopReadGP |= 1 << plan.stepPhis[i].reg
+			}
+			for ai := 0; ai < plan.nAccs; ai++ {
+				loopReadGP |= 1 << plan.accPhis[ai].reg
+			}
+			for di := 0; di < plan.nDelays; di++ {
+				loopReadGP |= 1 << plan.delayPhis[di].reg
+			}
+			if !limIsConst && limReg != regNone {
+				loopReadGP |= 1 << limReg
+			}
+			for i := 0; i < plan.nBases; i++ {
+				if plan.bases[i].invNode != railIRNoVal {
+					loopReadGP |= 1 << e.ir.nodes[plan.bases[i].invNode].physReg
+				}
+			}
+			for _, op := range plan.ops {
+				if op.kind == nmOpInv {
+					nd := &e.ir.nodes[op.nodeID]
+					if !irIsFPBank(nd.typ) && nd.physReg != regNone {
+						loopReadGP |= 1 << nd.physReg
+					}
+				}
+			}
+			for bi := 0; bi < nFreeGP; bi++ {
+				loopReadGP |= 1 << freeGPs[bi]
+			}
+			for _, r := range [...]Reg{X0, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X19, X20, X21, X22, X23, X24, X25} {
+				if nFreeGP >= need {
+					break
+				}
+				if loopReadGP&(1<<r) != 0 {
+					continue
+				}
+				if r >= X19 && !e.ir.usedCSGP.has(r) {
+					continue
+				}
+				freeGPs[nFreeGP] = r
+				nFreeGP++
+				savedGPs[nSavedGP] = r
+				nSavedGP++
+			}
+		}
+		if nFreeGP < need {
 			return -1
 		}
 		for bi := 1; bi < plan.nBases; bi++ {
@@ -1887,7 +1955,17 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		}
 	}
 
-	// 4. Materialize host base pointers.
+	// 4. Save any borrowed GP base pointer regs (after all bailouts pass), then materialize host base pointers.
+	if nSavedGP > 0 {
+		for si := 0; si < nSavedGP; si += 2 {
+			if si+1 < nSavedGP {
+				a.StpPre(savedGPs[si], savedGPs[si+1], SP, -16)
+			} else {
+				a.SubImm64(SP, SP, 16)
+				a.Store64(savedGPs[si], SP, 0)
+			}
+		}
+	}
 	for bi := plan.nBases - 1; bi >= 0; bi-- {
 		bs := plan.bases[bi]
 		emitBaseStart32(X16, bi)
@@ -2215,6 +2293,17 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	}
 	for di := 0; di < plan.nDelays; di++ {
 		a.NeonUmovS(plan.delayPhis[di].reg, delayRegs[di], 3)
+	}
+
+	if nSavedGP > 0 {
+		for si := ((nSavedGP - 1) / 2) * 2; si >= 0; si -= 2 {
+			if si+1 < nSavedGP {
+				a.LdpPost(savedGPs[si], savedGPs[si+1], SP, 16)
+			} else {
+				a.Load64(savedGPs[si], SP, 0)
+				a.AddImm64(SP, SP, 16)
+			}
+		}
 	}
 
 	scalarOff := a.Len()

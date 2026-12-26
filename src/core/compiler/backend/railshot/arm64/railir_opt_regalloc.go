@@ -539,7 +539,7 @@ func (f *irFunc) runDCE() {
 			for i := uint16(0); i < nd.arg1; i++ {
 				mark(f.extraArgs[nd.arg0+i])
 			}
-		case irSelect, irMemCopy, irMemFill, irV128Ternary:
+		case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 			mark(nd.arg0)
 			mark(nd.arg1)
 			mark(nd.arg2)
@@ -625,7 +625,7 @@ func (f *irFunc) runDCE() {
 				for i := uint16(0); i < nd.arg1; i++ {
 					countUse(f.extraArgs[nd.arg0+i], inLoop)
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				countUse(nd.arg0, inLoop)
 				countUse(nd.arg1, inLoop)
 				countUse(nd.arg2, inLoop)
@@ -4289,7 +4289,7 @@ func (f *irFunc) sinkBitmaskSelectChains() bool {
 				for k := uint16(0); k < nd.arg1; k++ {
 					addUse(f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				addUse(nd.arg0)
 				addUse(nd.arg1)
 				addUse(nd.arg2)
@@ -4712,7 +4712,7 @@ func (f *irFunc) sinkBitmaskSelectChains() bool {
 					for k := uint16(0); k < nd.arg1; k++ {
 						f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					nd.arg0 = sub(nd.arg0)
 					nd.arg1 = sub(nd.arg1)
 					nd.arg2 = sub(nd.arg2)
@@ -4988,7 +4988,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				if nd.op == irCallIndirect {
 					countCandUse(nd.arg2)
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				countCandUse(nd.arg0)
 				countCandUse(nd.arg1)
 				countCandUse(nd.arg2)
@@ -5063,7 +5063,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 				if nd.op == irCallIndirect {
 					addCandUse(nd.arg2, bid, railIRNoBlock)
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				addCandUse(nd.arg0, bid, railIRNoBlock)
 				addCandUse(nd.arg1, bid, railIRNoBlock)
 				addCandUse(nd.arg2, bid, railIRNoBlock)
@@ -5822,7 +5822,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 									recordExtraUse(nv, bid, railIRNoBlock)
 								}
 							}
-						case irSelect, irMemCopy, irMemFill, irV128Ternary:
+						case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 							if nv := subEx(nd.arg0); nv != nd.arg0 {
 								nd.arg0 = nv
 								recordExtraUse(nv, bid, railIRNoBlock)
@@ -6397,7 +6397,7 @@ func (f *irFunc) unrollCountedLoops() bool {
 					if nd.op == irCallIndirect {
 						nd.arg2 = subAndTrack(nd.arg2)
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					nd.arg0 = subAndTrack(nd.arg0)
 					nd.arg1 = subAndTrack(nd.arg1)
 					nd.arg2 = subAndTrack(nd.arg2)
@@ -6757,7 +6757,7 @@ func (f *irFunc) unrollTopTestedCountedLoops() bool {
 					if nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
 						checkUse(nd.arg1)
 					}
-					if nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irV128Ternary || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0) {
+					if nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemScanI32 || nd.op == irV128Ternary || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0) {
 						checkUse(nd.arg2)
 					}
 				}
@@ -6917,7 +6917,7 @@ func (f *irFunc) unrollTopTestedCountedLoops() bool {
 					if nd.op == irCallIndirect {
 						nd.arg2 = subOut(nd.arg2)
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					nd.arg0 = subOut(nd.arg0)
 					nd.arg1 = subOut(nd.arg1)
 					nd.arg2 = subOut(nd.arg2)
@@ -7386,7 +7386,7 @@ func (f *irFunc) foldUnrolledConstants() bool {
 					continue
 				}
 				switch nd.op {
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					nd.arg0 = resolve(nd.arg0)
 					nd.arg1 = resolve(nd.arg1)
 					nd.arg2 = resolve(nd.arg2)
@@ -8727,7 +8727,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 									for k := uint16(0); k < nd.arg1; k++ {
 										f.extraArgs[nd.arg0+k] = subG(f.extraArgs[nd.arg0+k])
 									}
-								case irSelect, irMemCopy, irMemFill, irV128Ternary:
+								case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 									nd.arg0 = subG(nd.arg0)
 									nd.arg1 = subG(nd.arg1)
 									nd.arg2 = subG(nd.arg2)
@@ -9987,7 +9987,7 @@ func (f *irFunc) promoteLoopMemScalars(
 				for k := uint16(0); k < nd.arg1; k++ {
 					f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				nd.arg0 = sub(nd.arg0)
 				nd.arg1 = sub(nd.arg1)
 				nd.arg2 = sub(nd.arg2)
@@ -10372,7 +10372,7 @@ func (f *irFunc) promoteLatchLoopMemScalars(
 					for k := uint16(0); k < nd.arg1; k++ {
 						f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					nd.arg0 = sub(nd.arg0)
 					nd.arg1 = sub(nd.arg1)
 					nd.arg2 = sub(nd.arg2)
@@ -10933,7 +10933,7 @@ func (f *irFunc) promoteDiamondLoopMemScalars(
 					for k := uint16(0); k < nd.arg1; k++ {
 						f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					nd.arg0 = sub(nd.arg0)
 					nd.arg1 = sub(nd.arg1)
 					nd.arg2 = sub(nd.arg2)
@@ -11295,7 +11295,7 @@ func (f *irFunc) reduceLoopMulIVs(
 					for k := uint16(0); k < nd.arg1; k++ {
 						f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					nd.arg0 = sub(nd.arg0)
 					nd.arg1 = sub(nd.arg1)
 					nd.arg2 = sub(nd.arg2)
@@ -11623,7 +11623,7 @@ func (f *irFunc) reduceLoopMulIVs(
 				if nd.op == irCallIndirect {
 					nd.arg2 = subA(nd.arg2)
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				nd.arg0 = subA(nd.arg0)
 				nd.arg1 = subA(nd.arg1)
 				nd.arg2 = subA(nd.arg2)
@@ -11876,7 +11876,7 @@ func (f *irFunc) promoteLoopHostPtrIVs(
 							usesPNext = true
 						}
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					if nd.arg0 == p || nd.arg1 == p || nd.arg2 == p {
 						usesP = true
 					}
@@ -12045,7 +12045,7 @@ func (f *irFunc) promoteLoopHostPtrIVs(
 							if nd.op == irCallIndirect && nd.arg2 == aid {
 								usesA = true
 							}
-						case irSelect, irMemCopy, irMemFill, irV128Ternary:
+						case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 							usesA = nd.arg0 == aid || nd.arg1 == aid || nd.arg2 == aid
 						case irParam, irConstI32, irConstI64, irConstF32, irConstF64, irGlobalGet, irMemSize, irHostConstBase, irConstV128, irReloadGap, irUnreachable, irNop:
 						default:
@@ -12239,7 +12239,7 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 								otherUses[pi]++
 							}
 						}
-					case irSelect, irMemCopy, irMemFill, irV128Ternary:
+					case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 						if pi := findParam(nd.arg0); pi >= 0 {
 							otherUses[pi]++
 						}
@@ -12917,7 +12917,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 						if nd.op == irCallIndirect {
 							countInv(nd.arg2)
 						}
-					case irSelect, irMemCopy, irMemFill, irV128Ternary:
+					case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 						countInv(nd.arg0)
 						countInv(nd.arg1)
 						countInv(nd.arg2)
@@ -12983,7 +12983,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 							if nd.op == irCallIndirect {
 								remapInv(&nd.arg2)
 							}
-						case irSelect, irMemCopy, irMemFill, irV128Ternary:
+						case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 							remapInv(&nd.arg0)
 							remapInv(&nd.arg1)
 							remapInv(&nd.arg2)
@@ -13086,7 +13086,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					if nd.op == irCallIndirect {
 						markOutsideUse(nd.arg2)
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					markOutsideUse(nd.arg0)
 					markOutsideUse(nd.arg1)
 					markOutsideUse(nd.arg2)
@@ -13156,7 +13156,7 @@ func (f *irFunc) splitCallFreeLoopExits() {
 					if nd.op == irCallIndirect {
 						remap(&nd.arg2)
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					remap(&nd.arg0)
 					remap(&nd.arg1)
 					remap(&nd.arg2)
@@ -13472,7 +13472,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						markInLoop(f.extraArgs[nd.arg0+i])
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					markInLoop(nd.arg0)
 					markInLoop(nd.arg1)
 					markInLoop(nd.arg2)
@@ -13536,7 +13536,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						noteReachUse(domExit, f.extraArgs[nd.arg0+i])
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					noteReachUse(domExit, nd.arg0)
 					noteReachUse(domExit, nd.arg1)
 					noteReachUse(domExit, nd.arg2)
@@ -13650,7 +13650,7 @@ func (f *irFunc) splitOuterLoopGaps() {
 					for i := uint16(0); i < nd.arg1; i++ {
 						remap(&f.extraArgs[nd.arg0+i])
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					remap(&nd.arg0)
 					remap(&nd.arg1)
 					remap(&nd.arg2)
@@ -13760,7 +13760,7 @@ func (f *irFunc) foldSignedOverflowChecks() bool {
 				if nd.op == irCallIndirect && nd.arg2 != railIRNoVal && int(nd.arg2) < n {
 					useCount[nd.arg2]++
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				if nd.arg0 != railIRNoVal && int(nd.arg0) < n {
 					useCount[nd.arg0]++
 				}
@@ -14199,7 +14199,7 @@ func (f *irFunc) markPreRegAllocFusions() {
 						useCount[v]++
 					}
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				if nd.arg0 != railIRNoVal && int(nd.arg0) < n {
 					useCount[nd.arg0]++
 				}
@@ -14953,7 +14953,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				for i := uint16(0); i < nd.arg1; i++ {
 					scanCrossUse(bid, f.extraArgs[nd.arg0+i])
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				scanCrossUse(bid, nd.arg0)
 				scanCrossUse(bid, nd.arg1)
 				scanCrossUse(bid, nd.arg2)
@@ -15097,7 +15097,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					for i := uint16(0); i < nd.arg1; i++ {
 						markUse(bid, f.extraArgs[nd.arg0+i])
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					markUse(bid, nd.arg0)
 					markUse(bid, nd.arg1)
 					markUse(bid, nd.arg2)
@@ -15358,7 +15358,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				for i := uint16(0); i < nd.arg1; i++ {
 					extend(f.extraArgs[nd.arg0+i], usePos)
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				extend(nd.arg0, usePos)
 				extend(nd.arg1, usePos)
 				extend(nd.arg2, usePos)
@@ -15678,7 +15678,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					addW(av, w)
 					noteUse(av, upos)
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				addW(nd.arg0, w)
 				addW(nd.arg1, w)
 				addW(nd.arg2, w)
@@ -15935,7 +15935,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						continue
 					}
 					switch nd.op {
-					case irSelect, irMemCopy, irMemFill, irV128Ternary:
+					case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 						setCur(nd.arg0)
 						setCur(nd.arg1)
 						setCur(nd.arg2)
@@ -16415,7 +16415,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					if nd.op == irCallIndirect {
 						markNoDemote(nd.arg2)
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					markNoDemote(nd.arg0)
 					markNoDemote(nd.arg1)
 					markNoDemote(nd.arg2)
@@ -16556,7 +16556,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 							return true
 						}
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) || nodeUsesVal(nd.arg2, target) {
 						return true
 					}
@@ -17400,7 +17400,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 							mw.sz = uint64(irMemSizeBytes(nd.sub))
 						}
 						memWrites = append(memWrites, mw)
-					case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
+					case irCall, irCallIndirect, irMemCopy, irMemFill, irMemVecAddI32, irMemGrow:
 						memWrites = append(memWrites, memWriteEntry{pos: nd.pos})
 					}
 				}
@@ -17424,7 +17424,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					if nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
 						bumpUsePos(nd.arg1, useP, bid)
 					}
-					if nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irV128Ternary || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0) {
+					if nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemScanI32 || nd.op == irV128Ternary || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0) {
 						bumpUsePos(nd.arg2, useP, bid)
 					}
 				}
@@ -17526,7 +17526,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 								}
 								switch un.op {
 								case irCall, irCallIndirect, irSpillGap, irReloadGap,
-									irMemCopy, irMemFill, irMemGrow:
+									irMemCopy, irMemFill, irMemVecAddI32, irMemGrow:
 									sameSafe = false
 								}
 								if !sameSafe {
@@ -18212,7 +18212,7 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 				}
 			}
 			switch nd.op {
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				noteValReg(nd.arg0, 0)
 				noteValReg(nd.arg1, 0)
 				noteValReg(nd.arg2, 0)
@@ -18628,7 +18628,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 							for k := uint16(0); k < nd.arg1; k++ {
 								noteCand(f.extraArgs[nd.arg0+k])
 							}
-						case irSelect, irMemCopy, irMemFill, irV128Ternary:
+						case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 							noteCand(nd.arg0)
 							noteCand(nd.arg1)
 							noteCand(nd.arg2)
@@ -18831,7 +18831,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 									for k := uint16(0); k < nd.arg1; k++ {
 										f.extraArgs[nd.arg0+k] = subVal(f.extraArgs[nd.arg0+k])
 									}
-								case irSelect, irMemCopy, irMemFill, irV128Ternary:
+								case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 									nd.arg0 = subVal(nd.arg0)
 									nd.arg1 = subVal(nd.arg1)
 									nd.arg2 = subVal(nd.arg2)
@@ -19138,7 +19138,7 @@ func (f *irFunc) fillBlockHoleRegisters(
 				for k := uint16(0); k < nd.arg1; k++ {
 					noteUse(uPos, f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				noteUse(uPos, nd.arg0)
 				noteUse(uPos, nd.arg1)
 				noteUse(uPos, nd.arg2)
@@ -19620,7 +19620,7 @@ func (f *irFunc) lendLoopRegisters(
 					for k := uint16(0); k < nd.arg1; k++ {
 						noteUse(bid, uPos, f.extraArgs[nd.arg0+k], false)
 					}
-				case irSelect, irMemCopy, irMemFill, irV128Ternary:
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 					noteUse(bid, uPos, nd.arg0, false)
 					noteUse(bid, uPos, nd.arg1, false)
 					noteUse(bid, uPos, nd.arg2, false)
@@ -20083,7 +20083,7 @@ func (f *irFunc) elimRedundantZeroExt() {
 				for k := uint16(0); k < nd.arg1; k++ {
 					f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				nd.arg0 = sub(nd.arg0)
 				nd.arg1 = sub(nd.arg1)
 				nd.arg2 = sub(nd.arg2)
@@ -20952,7 +20952,7 @@ func (f *irFunc) promoteLoopGlobals(
 				for k := uint16(0); k < nd.arg1; k++ {
 					f.extraArgs[nd.arg0+k] = lookupRemap(f.extraArgs[nd.arg0+k])
 				}
-			case irSelect, irMemCopy, irMemFill, irV128Ternary:
+			case irSelect, irMemCopy, irMemFill, irMemScanI32, irV128Ternary:
 				nd.arg0 = lookupRemap(nd.arg0)
 				nd.arg1 = lookupRemap(nd.arg1)
 				nd.arg2 = lookupRemap(nd.arg2)
@@ -21807,7 +21807,7 @@ func (f *irFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 				if nd.arg1 != railIRNoVal && nd.op != irPhi && nd.op != irCall && nd.op != irCallIndirect {
 					nd.arg1 = resolve(nd.arg1)
 				}
-				if nd.arg2 != railIRNoVal && (nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irV128Ternary || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0)) {
+				if nd.arg2 != railIRNoVal && (nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemScanI32 || nd.op == irV128Ternary || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0)) {
 					nd.arg2 = resolve(nd.arg2)
 				}
 			}
