@@ -67,6 +67,7 @@ const (
 	irI32DivU
 	irI32RemS
 	irI32RemU
+	irI32MulDivCheck // i32.eq/ne(i32.div_s(i32.mul(arg0, arg1), arg0), arg1); sub: bit0=invert, bit1=divisorNonZero
 	irI32And
 	irI32Or
 	irI32Xor
@@ -84,6 +85,7 @@ const (
 	irI64DivU
 	irI64RemS
 	irI64RemU
+	irI64MulDivCheck // i64.eq/ne(i64.div_s(i64.mul(arg0, arg1), arg0), arg1); sub: bit0=invert, bit1=divisorNonZero
 	irI64And
 	irI64Or
 	irI64Xor
@@ -302,8 +304,8 @@ func (op irOp) isPure() bool {
 	switch op {
 	case irGlobalSet, irStore, irMemCopy, irMemFill, irCall, irCallIndirect, irUnreachable,
 		irSpillGap, irReloadGap,
-		irI32DivS, irI32DivU, irI32RemS, irI32RemU,
-		irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+		irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI32MulDivCheck,
+		irI64DivS, irI64DivU, irI64RemS, irI64RemU, irI64MulDivCheck,
 		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
 		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
 		irLoad, irGlobalGet, irMemSize, irMemGrow,

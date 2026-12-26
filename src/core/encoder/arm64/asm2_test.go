@@ -54,6 +54,7 @@ func TestPortIntEncodings(t *testing.T) {
 		{"msub x0,x1,x2,x3", func(a *Asm) { a.Msub64(X0, X1, X2, X3) }, 0x9b028c20},
 		{"cmn w1,#5", func(a *Asm) { a.CmnImm32(X1, 5) }, 0x3100143f},
 		{"cmn x1,#5", func(a *Asm) { a.CmnImm64(X1, 5) }, 0xb100143f},
+		{"cmp x17,x16,asr#63", func(a *Asm) { a.CmpShiftedReg(X17, X16, RegShiftASR, 63, false) }, 0xeb90fe3f},
 		{"smulh x0,x1,x2", func(a *Asm) { a.Smulh(X0, X1, X2) }, 0x9b427c20},
 		{"umulh x0,x1,x2", func(a *Asm) { a.Umulh(X0, X1, X2) }, 0x9bc27c20},
 		{"smull x0,w1,w2", func(a *Asm) { a.Smull(X0, X1, X2) }, 0x9b227c20},

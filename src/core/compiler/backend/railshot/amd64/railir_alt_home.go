@@ -309,7 +309,7 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP reg
 			markNeeds64(nd.arg0, 0)
 			markNeeds64(nd.arg1, 0)
 			markNeeds64(nd.arg2, 0)
-		case irI64Add, irI64Sub, irI64Mul, irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+		case irI64Add, irI64Sub, irI64Mul, irI64DivS, irI64DivU, irI64RemS, irI64RemU, irI64MulDivCheck,
 			irI64And, irI64Or, irI64Xor, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
 			irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,
 			irI64Eqz, irI64Clz, irI64Ctz, irI64Popcnt, irI64Extend8S, irI64Extend16S, irI64Extend32S,

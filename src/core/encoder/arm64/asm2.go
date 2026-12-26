@@ -63,6 +63,10 @@ func (a *Asm) SubShiftedReg(rd, rn, rm Reg, kind RegShift, shift uint8, w bool) 
 	a.shiftedReg(0x4B000000, 0xCB000000, rd, rn, rm, kind, shift, w)
 }
 
+func (a *Asm) CmpShiftedReg(rn, rm Reg, kind RegShift, shift uint8, w bool) {
+	a.shiftedReg(0x6B000000, 0xEB000000, XZR, rn, rm, kind, shift, w)
+}
+
 func (a *Asm) AndShiftedReg(rd, rn, rm Reg, kind RegShift, shift uint8, w bool) {
 	a.shiftedReg(0x0A000000, 0x8A000000, rd, rn, rm, kind, shift, w)
 }

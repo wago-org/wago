@@ -531,7 +531,7 @@ func (f *irFunc) assignAltSpillHomes(
 					continue
 				}
 				switch nd.op {
-				case irI64Add, irI64Sub, irI64Mul, irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+				case irI64Add, irI64Sub, irI64Mul, irI64DivS, irI64DivU, irI64RemS, irI64RemU, irI64MulDivCheck,
 					irI64And, irI64Or, irI64Xor, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
 					irI64Clz, irI64Ctz, irI64Popcnt, irI64Eqz,
 					irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,

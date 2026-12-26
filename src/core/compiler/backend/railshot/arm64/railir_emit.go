@@ -3603,6 +3603,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 		irI64DivS, irI64DivU, irI64RemS, irI64RemU:
 		e.emitDivRem(nd)
 
+	case irI32MulDivCheck, irI64MulDivCheck:
+		e.emitMulDivCheck(nd)
+
 	case irI32And:
 		if e.flagsOnly != nil && e.flagsOnly[nid] {
 			cc := e.emitCompareToFlags(nid)
@@ -6973,6 +6976,63 @@ func (e *irEmitter) emitMemFill(nd *irNode) {
 	e.f.patchBranch26(doneF1, endPC)
 }
 
+func (e *irEmitter) emitMulDivCheck(nd *irNode) {
+	e.clobberX16()
+	e.clobberFlags()
+	e.clobberGP(X17)
+	a := e.f.a
+	w := nd.op == irI64MulDivCheck
+	inv := nd.sub&1 != 0
+	nonZero := nd.sub&2 != 0
+
+	rA := e.loadGP(nd.arg0, X1)
+	rB := e.loadGP(nd.arg1, X16)
+	d := e.destGP(nd, X1)
+
+	if !nonZero {
+		e.f.trapIfZero(rA, w, true, trapDivZero)
+	}
+	if w {
+		a.Smulh(X17, rA, rB)
+		a.Mul64(X16, rA, rB)
+		a.CmpShiftedReg(X17, X16, a64.RegShiftASR, 63, false)
+	} else {
+		a.Smull(X16, rA, rB)
+		a.CmpExtSXTW(X16, X16)
+	}
+	noOvf := a.Bcond(a64.CondEQ)
+	// Cold overflow path: trap iff a == -1 && p == INT_MIN (unique pair a==-1, b==INT_MIN).
+	if w {
+		a.CmnImm64(rA, 1)
+	} else {
+		a.CmnImm32(rA, 1)
+	}
+	notM1 := a.Bcond(a64.CondNE)
+	if w {
+		a.MovImm64(X17, 0x8000000000000000)
+		a.CmpReg64(X16, X17)
+	} else {
+		a.MovImm32(X17, -0x80000000)
+		a.CmpReg32(X16, X17)
+	}
+	e.f.trapIf(a64.CondEQ, trapDivOverflow)
+	e.f.patchBranch19(notM1, a.Len())
+	if inv {
+		a.MovImm32(d, 1)
+	} else {
+		a.MovImm32(d, 0)
+	}
+	done := a.Branch()
+	e.f.patchBranch19(noOvf, a.Len())
+	if inv {
+		a.MovImm32(d, 0)
+	} else {
+		a.MovImm32(d, 1)
+	}
+	e.f.patchBranch26(done, a.Len())
+	e.commitGP(nd, d)
+}
+
 func (e *irEmitter) emitDivRem(nd *irNode) {
 	e.clobberX16()
 	e.clobberFlags()
@@ -10003,7 +10063,7 @@ func tryCompileRailIR(
 	// register allocator beyond their bounded admission range. Use Level 1
 	// until those transforms can preserve the full graph's live ranges.
 	rpoCap := 2048
-	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) && (!ir.hasAnyLoop || len(body) > 8192 || len(ir.nodes) > 6144) {
+	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) && (!ir.hasAnyLoop || len(body) > 8192) {
 		rpoCap = 384
 	}
 	if !forceAll && !v6GCMode && len(ir.rpo) > rpoCap {
@@ -10184,6 +10244,7 @@ func tryCompileRailIR(
 	ifConverted := ir.ifConvertDiamonds(allowCondStore)
 	if ifConverted {
 		ir.opFlags |= irFlagSelect
+		ir.foldPostIfConvertSelectShr31()
 		idomValid = false
 		dceDirty = true
 	}
@@ -10248,6 +10309,7 @@ func tryCompileRailIR(
 		}
 	}
 	if ir.opFlags&irFlagDivRem != 0 {
+		ir.peepholeSignedMulOverflowCheck()
 		ir.foldDivRemPairs()
 		dceDirty = true
 	}

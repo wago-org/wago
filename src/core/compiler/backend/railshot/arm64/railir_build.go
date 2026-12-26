@@ -146,7 +146,7 @@ type irBuilder struct {
 	gcEpoch            uint32
 	inlineDepth        int
 	inlineNodes        int
-	inliningStack      [4]int // local func indices currently being inlined (prevents recursion)
+	inliningStack      [8]int // local func indices currently being inlined (prevents recursion)
 	gvn                [1024]irGVNEntry
 	gvnUndo            []irGVNUndo
 	defPool            []uint16 // flat backing pool for frame def snapshots
@@ -2770,7 +2770,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 			maxInlineBlocks = 512
 		}
 	}
-	if b.inlineDepth < 4 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks {
+	if b.inlineDepth < 6 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks {
 		c := &b.m.Code[localIdx]
 		isSelfRec := localIdx == b.funcIdx
 		isRec := isSelfRec
@@ -2786,7 +2786,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		}
 		maxInlineBytes := 256
 		if b.inlineDepth >= 3 {
-			maxInlineBytes = 48
+			maxInlineBytes = 96
 		} else if b.loopDepth == 0 && !b.inHotCaller && len(b.m.Code) >= 32 {
 			if b.inlineDepth == 0 {
 				maxInlineBytes = 64
@@ -2985,9 +2985,9 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// so cold depth-0 setup paths in large multi-function modules do not bloat CFG blocks.
 	if !coldSite && !b.v6GCMode && b.allowInline &&
 		(b.loopDepth > 0 || b.inHotCaller || len(b.m.Code) < 32) &&
-		b.inlineDepth < 3 && b.inlineNodes < maxInlineNodes &&
+		b.inlineDepth < 5 && b.inlineNodes < maxInlineNodes &&
 		len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks &&
-		localIdx != b.funcIdx && len(b.m.Code[localIdx].BodyBytes) > 80 && len(b.m.Code[localIdx].BodyBytes) <= 2048 {
+		localIdx != b.funcIdx && len(b.m.Code[localIdx].BodyBytes) > 80 && len(b.m.Code[localIdx].BodyBytes) <= 4096 {
 		isRec := false
 		for d := 0; d < b.inlineDepth; d++ {
 			if b.inliningStack[d] == localIdx {
@@ -3071,101 +3071,320 @@ func isGuardedFastPathPureOp(op byte) bool {
 	return false
 }
 
-// matchGuardedFastPathCallee checks whether body has the top-level guarded-if
-// structure: <pure prefix <= 80B> if <rt> <slow> [else <pure <= 24B>] end <pure epilogue <= 24B> end.
-func (b *irBuilder) matchGuardedFastPathCallee(body []byte) (prefixEnd, elseStart, elseEnd, epiStart, epiEnd int, ok bool) {
+// matchGuardedFastPathCallee checks whether body has either:
+// (a) slow-in-then: <pure prefix <= 80B> if <rt> <slow> [else <pure <= 24B>] end <pure epilogue <= 24B> end
+// (b) fast-in-then (1 or 2 nested guards, optional outer block + return):
+//     [block void] <guard1> if <rt> [<mid1> [block <rt>] <guard2> if <rt>] <fast> [br 1] else <slow> end [end] else <slow> end <epi> [return] end
+func (b *irBuilder) matchGuardedFastPathCallee(body []byte) guardedFastPathMatch {
+	var m guardedFastPathMatch
+	m.fastStart, m.fastEnd = -1, -1
 	r := wasm.NewReader(body)
 	var imm wasm.InstructionImmediate
-	elseStart, elseEnd = -1, -1
 	foundIf := false
 	for r.HasNext() {
 		pos := r.Offset()
 		if pos > 80 {
-			return 0, -1, -1, 0, 0, false
+			break
 		}
 		op, err := r.Byte()
 		if err != nil {
-			return 0, -1, -1, 0, 0, false
+			break
 		}
 		if op == 0x04 {
-			prefixEnd = pos
+			m.prefixEnd = pos
 			foundIf = true
 			break
 		}
 		if !isGuardedFastPathPureOp(op) {
-			return 0, -1, -1, 0, 0, false
-		}
-		if b.classifier.ClassifyInto(r, op, &imm) != nil {
-			return 0, -1, -1, 0, 0, false
-		}
-	}
-	if !foundIf || prefixEnd == 0 {
-		return 0, -1, -1, 0, 0, false
-	}
-	bt, err := r.I64()
-	if err != nil {
-		return 0, -1, -1, 0, 0, false
-	}
-	switch bt {
-	case -64, -1, -2, -3, -4:
-	default:
-		return 0, -1, -1, 0, 0, false
-	}
-	hitElse, err := b.skipConstIfArm(r, true)
-	if err != nil {
-		return 0, -1, -1, 0, 0, false
-	}
-	if hitElse {
-		elseStart = r.Offset()
-		for r.HasNext() {
-			pos := r.Offset()
-			op, err := r.Byte()
-			if err != nil {
-				return 0, -1, -1, 0, 0, false
-			}
-			if op == 0x0b {
-				elseEnd = pos
-				break
-			}
-			if pos-elseStart > 24 || !isGuardedFastPathPureOp(op) {
-				return 0, -1, -1, 0, 0, false
-			}
-			if b.classifier.ClassifyInto(r, op, &imm) != nil {
-				return 0, -1, -1, 0, 0, false
-			}
-		}
-		if elseEnd < 0 {
-			return 0, -1, -1, 0, 0, false
-		}
-	}
-	epiStart = r.Offset()
-	epiEnd = -1
-	for r.HasNext() {
-		pos := r.Offset()
-		op, err := r.Byte()
-		if err != nil {
-			return 0, -1, -1, 0, 0, false
-		}
-		if op == 0x0b {
-			epiEnd = pos
 			break
 		}
-		if pos-epiStart > 24 || !isGuardedFastPathPureOp(op) {
-			return 0, -1, -1, 0, 0, false
-		}
 		if b.classifier.ClassifyInto(r, op, &imm) != nil {
-			return 0, -1, -1, 0, 0, false
+			break
 		}
 	}
-	if epiEnd < 0 || r.HasNext() {
-		return 0, -1, -1, 0, 0, false
+	if foundIf && m.prefixEnd > 0 {
+		if bt, err := r.I64(); err == nil && (bt == -64 || bt == -1 || bt == -2 || bt == -3 || bt == -4) {
+			if hitElse, err := b.skipConstIfArm(r, true); err == nil {
+				elseOK := true
+				if hitElse {
+					m.fastStart = r.Offset()
+					m.fastEnd = -1
+					for r.HasNext() {
+						pos := r.Offset()
+						op, err := r.Byte()
+						if err != nil {
+							elseOK = false
+							break
+						}
+						if op == 0x0b {
+							m.fastEnd = pos
+							break
+						}
+						if pos-m.fastStart > 24 || !isGuardedFastPathPureOp(op) || b.classifier.ClassifyInto(r, op, &imm) != nil {
+							elseOK = false
+							break
+						}
+					}
+					if m.fastEnd < 0 {
+						elseOK = false
+					}
+				}
+				if elseOK {
+					m.epiStart = r.Offset()
+					m.epiEnd = -1
+					for r.HasNext() {
+						pos := r.Offset()
+						op, err := r.Byte()
+						if err != nil {
+							break
+						}
+						if op == 0x0b {
+							m.epiEnd = pos
+							break
+						}
+						if pos-m.epiStart > 24 || !isGuardedFastPathPureOp(op) || b.classifier.ClassifyInto(r, op, &imm) != nil {
+							break
+						}
+					}
+					if m.epiEnd >= 0 && !r.HasNext() {
+						m.ok = true
+						return m
+					}
+				}
+			}
+		}
 	}
-	return prefixEnd, elseStart, elseEnd, epiStart, epiEnd, true
+	return b.matchFastInThenCallee(body)
+}
+
+func (b *irBuilder) matchFastInThenCallee(body []byte) guardedFastPathMatch {
+	var m guardedFastPathMatch
+	if len(body) < 16 {
+		return m
+	}
+	impCount := b.m.ImportedFuncCount()
+	var imm wasm.InstructionImmediate
+	isAllowedOp := func(r *wasm.Reader, op byte, maxCallBytes int) bool {
+		if isGuardedFastPathPureOp(op) {
+			return b.classifier.ClassifyInto(r, op, &imm) == nil
+		}
+		if op == 0x10 {
+			fidx, err := r.U32()
+			if err != nil {
+				return false
+			}
+			li := int(fidx) - impCount
+			if li < 0 || li >= len(b.m.Code) {
+				return false
+			}
+			return len(b.m.Code[li].BodyBytes) <= maxCallBytes
+		}
+		return false
+	}
+
+	r := wasm.NewReader(body)
+	hasOuterBlock := false
+	if next, ok := r.Peek(); ok && next == 0x02 {
+		_, _ = r.Byte()
+		bt, err := r.I64()
+		if err != nil || bt != -64 {
+			return m
+		}
+		hasOuterBlock = true
+	}
+	m.prefixStart = r.Offset()
+	foundIf1 := false
+	for r.HasNext() {
+		pos := r.Offset()
+		if pos-m.prefixStart > 64 {
+			return m
+		}
+		op, err := r.Byte()
+		if err != nil {
+			return m
+		}
+		if op == 0x04 {
+			m.prefixEnd = pos
+			foundIf1 = true
+			break
+		}
+		if !isAllowedOp(r, op, 160) {
+			return m
+		}
+	}
+	if !foundIf1 || m.prefixEnd <= m.prefixStart {
+		return m
+	}
+	bt1, err := r.I64()
+	if err != nil || (bt1 != -64 && bt1 != -1 && bt1 != -2 && bt1 != -3 && bt1 != -4) {
+		return m
+	}
+
+	segStart := r.Offset()
+	hasInnerBlock := false
+	foundIf2 := false
+	foundDirectElse := false
+	for r.HasNext() {
+		pos := r.Offset()
+		if pos-segStart > 96 {
+			return m
+		}
+		op, err := r.Byte()
+		if err != nil {
+			return m
+		}
+		if op == 0x05 && !hasInnerBlock {
+			m.fastStart = segStart
+			m.fastEnd = pos
+			foundDirectElse = true
+			break
+		}
+		if op == 0x02 && !hasInnerBlock {
+			btIn, err := r.I64()
+			if err != nil || (btIn != -64 && btIn != -1 && btIn != -2 && btIn != -3 && btIn != -4) {
+				return m
+			}
+			m.mid1Start = segStart
+			m.mid1End = pos
+			hasInnerBlock = true
+			segStart = r.Offset()
+			continue
+		}
+		if op == 0x04 {
+			m.p2Start = segStart
+			m.p2End = pos
+			foundIf2 = true
+			break
+		}
+		if !isAllowedOp(r, op, 160) {
+			return m
+		}
+	}
+	if foundIf2 {
+		if m.p2End <= m.p2Start {
+			return m
+		}
+		bt2, err := r.I64()
+		if err != nil || (bt2 != -64 && bt2 != -1 && bt2 != -2 && bt2 != -3 && bt2 != -4) {
+			return m
+		}
+		m.hasGuard2 = true
+		m.fastStart = r.Offset()
+		m.fastEnd = -1
+		sawBr1 := false
+		for r.HasNext() {
+			pos := r.Offset()
+			if pos-m.fastStart > 128 {
+				return m
+			}
+			op, err := r.Byte()
+			if err != nil {
+				return m
+			}
+			if op == 0x05 {
+				if m.fastEnd < 0 {
+					m.fastEnd = pos
+				}
+				break
+			}
+			if op == 0x0c && hasInnerBlock {
+				depth, err := r.U32()
+				if err != nil || depth != 1 {
+					return m
+				}
+				m.fastEnd = pos
+				sawBr1 = true
+				next, ok := r.Peek()
+				if !ok || next != 0x05 {
+					return m
+				}
+				continue
+			}
+			if !isAllowedOp(r, op, 64) {
+				return m
+			}
+		}
+		if m.fastEnd < 0 {
+			return m
+		}
+		if _, err := b.skipConstIfArm(r, false); err != nil {
+			return m
+		}
+		if hasInnerBlock {
+			if !sawBr1 {
+				return m
+			}
+			if _, err := b.skipConstIfArm(r, false); err != nil {
+				return m
+			}
+		}
+		op, err := r.Byte()
+		if err != nil || op != 0x05 {
+			return m
+		}
+	} else if !foundDirectElse {
+		return m
+	}
+
+	if _, err := b.skipConstIfArm(r, false); err != nil {
+		return m
+	}
+
+	m.epiStart = r.Offset()
+	m.epiEnd = -1
+	epiHasReturn := false
+	for r.HasNext() {
+		pos := r.Offset()
+		if pos-m.epiStart > 48 {
+			return m
+		}
+		op, err := r.Byte()
+		if err != nil {
+			return m
+		}
+		if op == 0x0b {
+			if m.epiEnd < 0 {
+				m.epiEnd = pos
+			}
+			break
+		}
+		if op == 0x0f {
+			m.epiEnd = pos
+			epiHasReturn = true
+			next, ok := r.Peek()
+			if !ok || next != 0x0b {
+				return m
+			}
+			continue
+		}
+		if !isAllowedOp(r, op, 160) {
+			return m
+		}
+	}
+	if m.epiEnd < 0 {
+		return m
+	}
+	if hasOuterBlock {
+		if !epiHasReturn {
+			return m
+		}
+	} else if r.HasNext() {
+		return m
+	}
+	m.fastInThen = true
+	m.ok = true
+	return m
 }
 
 type guardedFastPathMatch struct {
-	prefixEnd, elseStart, elseEnd, epiStart, epiEnd int
-	ok                                              bool
+	prefixStart, prefixEnd int
+	mid1Start, mid1End     int
+	p2Start, p2End         int
+	fastStart, fastEnd     int
+	epiStart, epiEnd       int
+	fastInThen             bool
+	hasGuard2              bool
+	ok                     bool
 }
 
 func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *wasm.CompType, regABI bool) (bool, error) {
@@ -3192,7 +3411,7 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 	if cached, found := b.partialInlineCache[localIdx]; found {
 		m = cached
 	} else {
-		m.prefixEnd, m.elseStart, m.elseEnd, m.epiStart, m.epiEnd, m.ok = b.matchGuardedFastPathCallee(c.BodyBytes)
+		m = b.matchGuardedFastPathCallee(c.BodyBytes)
 		if b.partialInlineCache == nil {
 			b.partialInlineCache = make(map[int]guardedFastPathMatch, 8)
 		}
@@ -3201,7 +3420,6 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 	if !m.ok {
 		return false, nil
 	}
-	prefixEnd, elseStart, elseEnd, epiStart, epiEnd := m.prefixEnd, m.elseStart, m.elseEnd, m.epiStart, m.epiEnd
 	var lTypesBuf [16]machineType
 	lTypes := lTypesBuf[:0]
 	for _, pt := range ft.Params {
@@ -3230,6 +3448,57 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 	savedTypes := b.localTypes
 	savedCtrl := b.ctrl
 	savedStackBase := len(b.valStack)
+	savedInlineDepth := b.inlineDepth
+	savedInlineNodes := b.inlineNodes
+
+	entryBlk := b.curBlk
+	nodesBefore := len(b.fn.nodes)
+	blocksBefore := len(b.fn.blocks)
+	phisBefore := len(b.fn.phis)
+	phiInputsBefore := len(b.fn.phiInputs)
+	extraArgsBefore := len(b.fn.extraArgs)
+	entryNodesBefore := len(b.fn.blocks[entryBlk].nodes)
+	hasAnyCallBefore := b.fn.hasAnyCall
+	memEpochBefore := b.memEpoch
+	globalEpochBefore := b.globalEpoch
+	gvnMark := len(b.gvnUndo)
+
+	rollback := func() {
+		b.fn.nodes = b.fn.nodes[:nodesBefore]
+		b.fn.blocks = b.fn.blocks[:blocksBefore]
+		b.fn.phis = b.fn.phis[:phisBefore]
+		b.fn.phiInputs = b.fn.phiInputs[:phiInputsBefore]
+		b.fn.extraArgs = b.fn.extraArgs[:extraArgsBefore]
+		eb := &b.fn.blocks[entryBlk]
+		eb.nodes = eb.nodes[:entryNodesBefore]
+		eb.term = irTermNone
+		eb.termCond = railIRNoVal
+		eb.succ0 = railIRNoBlock
+		eb.succ1 = railIRNoBlock
+		b.fn.hasAnyCall = hasAnyCallBefore
+		b.memEpoch = memEpochBefore
+		b.memCacheLen = 0
+		b.globalEpoch = globalEpochBefore
+		b.globalCacheLen = 0
+		b.gvnUnwind(gvnMark)
+		b.curBlk = entryBlk
+		b.valStack = append(b.valStack[:savedStackBase], callArgs[:p]...)
+		b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+		b.inlineDepth = savedInlineDepth
+		b.inlineNodes = savedInlineNodes
+	}
+	isPureSince := func(startNode int) bool {
+		if b.memEpoch != memEpochBefore || b.globalEpoch != globalEpochBefore {
+			return false
+		}
+		for k := startNode; k < len(b.fn.nodes); k++ {
+			op := b.fn.nodes[k].op
+			if !op.isPure() && op != irGlobalGet {
+				return false
+			}
+		}
+		return true
+	}
 
 	var newDefsBuf [16]uint16
 	newDefs := newDefsBuf[:nLoc]
@@ -3248,7 +3517,7 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 		}
 		z, err := b.addConst(cop, lTypes[i], 0)
 		if err != nil {
-			b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+			rollback()
 			return false, err
 		}
 		newDefs[i] = z
@@ -3257,28 +3526,228 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 	b.curDefs = newDefs
 	b.localTypes = lTypes
 	b.ctrl = nil
-	nodesBefore := len(b.fn.nodes)
+	b.inliningStack[b.inlineDepth] = localIdx
+	b.inlineDepth++
 
-	if err := b.lowerStream(wasm.NewReader(c.BodyBytes[:prefixEnd]), false); err != nil {
+	if m.fastInThen {
+		if err := b.lowerStream(wasm.NewReader(c.BodyBytes[m.prefixStart:m.prefixEnd]), false); err != nil {
+			rollback()
+			return false, nil
+		}
+		if !isPureSince(nodesBefore) || len(b.valStack) <= savedStackBase {
+			rollback()
+			return false, nil
+		}
+		cond1, err := b.popVal()
+		if err != nil {
+			rollback()
+			return false, nil
+		}
+		if c1 := &b.fn.nodes[cond1]; c1.op == irConstI32 && uint32(c1.imm64) == 0 {
+			rollback()
+			return false, nil
+		}
+		guard1Blk := b.curBlk
+		c1AlwaysTrue := b.fn.nodes[cond1].op == irConstI32 && uint32(b.fn.nodes[cond1].imm64) != 0
+
+		slowBlk, err := b.newBlock(b.loopDepth)
+		if err != nil {
+			rollback()
+			return false, err
+		}
+		fastBlk, err := b.newBlock(b.loopDepth)
+		if err != nil {
+			rollback()
+			return false, err
+		}
+		mergeBlk, err := b.newBlock(b.loopDepth)
+		if err != nil {
+			rollback()
+			return false, err
+		}
+		needSlow := false
+		if m.hasGuard2 {
+			midBlk, err := b.newBlock(b.loopDepth)
+			if err != nil {
+				rollback()
+				return false, err
+			}
+			if c1AlwaysTrue {
+				b.fn.blocks[guard1Blk].term = irTermJump
+				b.fn.blocks[guard1Blk].succ0 = midBlk
+				b.addEdge(guard1Blk, midBlk)
+			} else {
+				b.fn.blocks[guard1Blk].term = irTermBranch
+				b.fn.blocks[guard1Blk].termCond = cond1
+				b.fn.blocks[guard1Blk].succ0 = midBlk
+				b.fn.blocks[guard1Blk].succ1 = slowBlk
+				b.addEdge(guard1Blk, midBlk)
+				b.addEdge(guard1Blk, slowBlk)
+				needSlow = true
+			}
+			b.curBlk = midBlk
+			midNodeStart := len(b.fn.nodes)
+			if m.mid1End > m.mid1Start {
+				if err := b.lowerStream(wasm.NewReader(c.BodyBytes[m.mid1Start:m.mid1End]), false); err != nil {
+					rollback()
+					return false, nil
+				}
+			}
+			if err := b.lowerStream(wasm.NewReader(c.BodyBytes[m.p2Start:m.p2End]), false); err != nil {
+				rollback()
+				return false, nil
+			}
+			if !isPureSince(midNodeStart) || len(b.valStack) <= savedStackBase {
+				rollback()
+				return false, nil
+			}
+			cond2, err := b.popVal()
+			if err != nil {
+				rollback()
+				return false, nil
+			}
+			if c2 := &b.fn.nodes[cond2]; c2.op == irConstI32 && uint32(c2.imm64) == 0 {
+				rollback()
+				return false, nil
+			}
+			guard2Blk := b.curBlk
+			if c2 := &b.fn.nodes[cond2]; c2.op == irConstI32 && uint32(c2.imm64) != 0 {
+				b.fn.blocks[guard2Blk].term = irTermJump
+				b.fn.blocks[guard2Blk].succ0 = fastBlk
+				b.addEdge(guard2Blk, fastBlk)
+			} else {
+				b.fn.blocks[guard2Blk].term = irTermBranch
+				b.fn.blocks[guard2Blk].termCond = cond2
+				b.fn.blocks[guard2Blk].succ0 = fastBlk
+				b.fn.blocks[guard2Blk].succ1 = slowBlk
+				b.addEdge(guard2Blk, fastBlk)
+				b.addEdge(guard2Blk, slowBlk)
+				needSlow = true
+			}
+		} else {
+			if c1AlwaysTrue {
+				b.fn.blocks[guard1Blk].term = irTermJump
+				b.fn.blocks[guard1Blk].succ0 = fastBlk
+				b.addEdge(guard1Blk, fastBlk)
+			} else {
+				b.fn.blocks[guard1Blk].term = irTermBranch
+				b.fn.blocks[guard1Blk].termCond = cond1
+				b.fn.blocks[guard1Blk].succ0 = fastBlk
+				b.fn.blocks[guard1Blk].succ1 = slowBlk
+				b.addEdge(guard1Blk, fastBlk)
+				b.addEdge(guard1Blk, slowBlk)
+				needSlow = true
+			}
+		}
+
+		var slowRes uint16 = railIRNoVal
+		if needSlow {
+			b.curBlk = slowBlk
+			argStart := len(b.fn.extraArgs)
+			b.fn.extraArgs = append(b.fn.extraArgs, callArgs[:p]...)
+			b.fn.hasAnyCall = true
+			callSub := uint8(0)
+			if !regABI {
+				callSub = 1
+			}
+			slowRes, err = b.addNode(irNode{
+				op:    irCall,
+				typ:   resT,
+				sub:   callSub,
+				arg0:  uint16(argStart),
+				arg1:  uint16(p),
+				imm32: uint32(localIdx),
+			})
+			if err != nil {
+				rollback()
+				return false, err
+			}
+			b.fn.blocks[slowBlk].term = irTermJump
+			b.fn.blocks[slowBlk].succ0 = mergeBlk
+			b.addEdge(slowBlk, mergeBlk)
+		}
+
+		b.curBlk = fastBlk
+		b.valStack = b.valStack[:savedStackBase]
+		if m.fastEnd > m.fastStart {
+			if err := b.lowerStream(wasm.NewReader(c.BodyBytes[m.fastStart:m.fastEnd]), false); err != nil {
+				rollback()
+				return false, nil
+			}
+		}
+		if m.epiEnd > m.epiStart {
+			if err := b.lowerStream(wasm.NewReader(c.BodyBytes[m.epiStart:m.epiEnd]), false); err != nil {
+				rollback()
+				return false, nil
+			}
+		}
+		var fastRes uint16 = railIRNoVal
+		if resT != mtNone {
+			if len(b.valStack) <= savedStackBase {
+				rollback()
+				return false, nil
+			}
+			fastRes, err = b.popVal()
+			if err != nil {
+				rollback()
+				return false, nil
+			}
+		}
+		fastEndBlk := b.curBlk
+		b.fn.blocks[fastEndBlk].term = irTermJump
+		b.fn.blocks[fastEndBlk].succ0 = mergeBlk
+		b.addEdge(fastEndBlk, mergeBlk)
+
+		b.gvnUnwind(gvnMark)
+		b.curBlk = mergeBlk
+		b.valStack = b.valStack[:savedStackBase]
+		if resT != mtNone {
+			if !needSlow || slowRes == fastRes {
+				b.pushVal(fastRes)
+			} else {
+				pi, vid, err := b.createPhi(mergeBlk, 0xFFFF, resT, 2)
+				if err != nil {
+					rollback()
+					return false, err
+				}
+				b.appendPhiInput(pi, slowBlk, slowRes)
+				b.appendPhiInput(pi, fastEndBlk, fastRes)
+				b.pushVal(vid)
+			}
+		}
+		if needSlow {
+			b.memEpoch++
+			b.memCacheLen = 0
+			b.globalEpoch++
+			b.globalCacheLen = 0
+		}
+		b.inlineNodes += len(b.fn.nodes) - nodesBefore
 		b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+		b.inlineDepth = savedInlineDepth
+		return true, nil
+	}
+
+	prefixEnd, elseStart, elseEnd, epiStart, epiEnd := m.prefixEnd, m.fastStart, m.fastEnd, m.epiStart, m.epiEnd
+	if err := b.lowerStream(wasm.NewReader(c.BodyBytes[:prefixEnd]), false); err != nil {
+		rollback()
 		return false, err
 	}
 	cond, err := b.popVal()
 	if err != nil {
-		b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+		rollback()
 		return false, err
 	}
 
 	if cnd := &b.fn.nodes[cond]; cnd.op == irConstI32 && uint32(cnd.imm64) == 0 {
 		if elseStart >= 0 && elseEnd > elseStart {
 			if err := b.lowerStream(wasm.NewReader(c.BodyBytes[elseStart:elseEnd]), false); err != nil {
-				b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+				rollback()
 				return false, err
 			}
 		}
 		if epiEnd > epiStart {
 			if err := b.lowerStream(wasm.NewReader(c.BodyBytes[epiStart:epiEnd]), false); err != nil {
-				b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+				rollback()
 				return false, err
 			}
 		}
@@ -3286,7 +3755,7 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 		if resT != mtNone {
 			fastRes, err = b.popVal()
 			if err != nil {
-				b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+				rollback()
 				return false, err
 			}
 		}
@@ -3296,31 +3765,30 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 		}
 		b.inlineNodes += len(b.fn.nodes) - nodesBefore
 		b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+		b.inlineDepth = savedInlineDepth
 		return true, nil
 	}
 
 	if cnd := &b.fn.nodes[cond]; cnd.op == irConstI32 && uint32(cnd.imm64) != 0 {
-		b.valStack = append(b.valStack[:savedStackBase], callArgs[:p]...)
-		b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+		rollback()
 		return false, nil
 	}
 
 	slowBlk, err := b.newBlock(b.loopDepth)
 	if err != nil {
-		b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+		rollback()
 		return false, err
 	}
 	fastBlk, err := b.newBlock(b.loopDepth)
 	if err != nil {
-		b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+		rollback()
 		return false, err
 	}
 	mergeBlk, err := b.newBlock(b.loopDepth)
 	if err != nil {
-		b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+		rollback()
 		return false, err
 	}
-	entryBlk := b.curBlk
 	b.fn.blocks[entryBlk].term = irTermBranch
 	b.fn.blocks[entryBlk].termCond = cond
 	b.fn.blocks[entryBlk].succ0 = slowBlk
@@ -3345,7 +3813,7 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 		imm32: uint32(localIdx),
 	})
 	if err != nil {
-		b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+		rollback()
 		return false, err
 	}
 	b.fn.blocks[slowBlk].term = irTermJump
@@ -3356,13 +3824,13 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 	b.valStack = b.valStack[:savedStackBase]
 	if elseStart >= 0 && elseEnd > elseStart {
 		if err := b.lowerStream(wasm.NewReader(c.BodyBytes[elseStart:elseEnd]), false); err != nil {
-			b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+			rollback()
 			return false, err
 		}
 	}
 	if epiEnd > epiStart {
 		if err := b.lowerStream(wasm.NewReader(c.BodyBytes[epiStart:epiEnd]), false); err != nil {
-			b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+			rollback()
 			return false, err
 		}
 	}
@@ -3370,14 +3838,16 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 	if resT != mtNone {
 		fastRes, err = b.popVal()
 		if err != nil {
-			b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+			rollback()
 			return false, err
 		}
 	}
-	b.fn.blocks[fastBlk].term = irTermJump
-	b.fn.blocks[fastBlk].succ0 = mergeBlk
-	b.addEdge(fastBlk, mergeBlk)
+	fastEndBlk := b.curBlk
+	b.fn.blocks[fastEndBlk].term = irTermJump
+	b.fn.blocks[fastEndBlk].succ0 = mergeBlk
+	b.addEdge(fastEndBlk, mergeBlk)
 
+	b.gvnUnwind(gvnMark)
 	b.curBlk = mergeBlk
 	b.valStack = b.valStack[:savedStackBase]
 	if resT != mtNone {
@@ -3386,11 +3856,11 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 		} else {
 			pi, vid, err := b.createPhi(mergeBlk, 0xFFFF, resT, 2)
 			if err != nil {
-				b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+				rollback()
 				return false, err
 			}
 			b.appendPhiInput(pi, slowBlk, slowRes)
-			b.appendPhiInput(pi, fastBlk, fastRes)
+			b.appendPhiInput(pi, fastEndBlk, fastRes)
 			b.pushVal(vid)
 		}
 	}
@@ -3400,6 +3870,7 @@ func (b *irBuilder) tryPartialInlineGuardedCallee(globalIdx, localIdx int, ft *w
 	b.globalCacheLen = 0
 	b.inlineNodes += len(b.fn.nodes) - nodesBefore
 	b.curDefs, b.localTypes, b.ctrl = savedDefs, savedTypes, savedCtrl
+	b.inlineDepth = savedInlineDepth
 	return true, nil
 }
 

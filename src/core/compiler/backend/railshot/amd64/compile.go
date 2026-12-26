@@ -3274,6 +3274,52 @@ func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, impo
 			}
 		}
 	}
+	// Propagate calledInLoop through small loop-called wrappers (e.g.
+	// operator/method wrappers calling core runtime helpers like add/mul/cmp).
+	if len(allHints) > 1 {
+		propClassifier := wasm.NewModuleInstructionClassifier(m, true)
+		var propImm wasm.InstructionImmediate
+		propHop := func(maxCallerBytes, maxCalleeBytes int) {
+			var newlyMarked []int
+			for i := range allHints {
+				if !allHints[i].calledInLoop() || !allHints[i].flags.has(hintHasCall) {
+					continue
+				}
+				body := m.Code[i].BodyBytes
+				if len(body) == 0 || len(body) > maxCallerBytes || bytes.IndexByte(body, 0x10) < 0 {
+					continue
+				}
+				r := wasm.NewReader(body)
+				for r.HasNext() {
+					op, err := r.Byte()
+					if err != nil {
+						break
+					}
+					if op == 0x10 {
+						idx, err := r.U32()
+						if err != nil {
+							break
+						}
+						li := int(idx) - importedFuncs
+						if li >= 0 && li < len(allHints) && !allHints[li].calledInLoop() {
+							if maxCalleeBytes <= 0 || len(m.Code[li].BodyBytes) <= maxCalleeBytes {
+								newlyMarked = append(newlyMarked, li)
+							}
+						}
+						continue
+					}
+					if propClassifier.ClassifyInto(r, op, &propImm) != nil {
+						break
+					}
+				}
+			}
+			for _, li := range newlyMarked {
+				allHints[li].inlineCallSites |= 0x40
+			}
+		}
+		propHop(512, 4096)
+		propHop(2048, 512)
+	}
 	for i := range allHints {
 		// Preserve only source tails that could otherwise gain the reference ABI.
 		// Numeric and unsupported signatures retain their existing adapter policy.

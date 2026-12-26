@@ -2920,6 +2920,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 		irI64DivS, irI64DivU, irI64RemS, irI64RemU:
 		e.emitDivRem(nid, nd)
 
+	case irI32MulDivCheck, irI64MulDivCheck:
+		e.emitMulDivCheck(nd)
+
 	case irI32Bswap:
 		r0 := e.loadGP(nd.arg0, RAX)
 		d := e.destGP(nd, RAX)
@@ -4402,6 +4405,68 @@ func (e *irEmitter) emitTruncSat(nd *irNode) {
 		a.PatchRel32(endMax, a.Len())
 		a.PatchRel32(end0, a.Len())
 	}
+	e.commitGP(nd, d)
+}
+
+func (e *irEmitter) emitMulDivCheck(nd *irNode) {
+	a := e.f.a
+	w := nd.op == irI64MulDivCheck
+	inv := nd.sub&1 != 0
+	nonZero := nd.sub&2 != 0
+
+	rA := e.loadGP(nd.arg0, RAX)
+	if rA != RAX {
+		e.raxVal = railIRNoVal
+		if w {
+			a.MovReg64(RAX, rA)
+		} else {
+			a.MovRegReg32(RAX, rA)
+		}
+	}
+	if !nonZero {
+		a.TestSelf(RAX, w)
+		e.f.trapIf(condE, trapDivZero)
+	}
+	rB := e.ir.nodes[nd.arg1].physReg
+	if rB == regNone {
+		rB = e.loadGP(nd.arg1, RDX)
+	}
+	e.raxVal = railIRNoVal
+	e.rdxVal = railIRNoVal
+	a.IMulHigh(rB, w)
+
+	d := e.destGP(nd, RAX)
+	noOvf := a.JccPlaceholder(condNO)
+	// Cold overflow path: RAX holds p = a*b; trap iff a == -1 && p == INT_MIN.
+	aReg := e.ir.nodes[nd.arg0].physReg
+	if aReg == regNone {
+		aReg = e.loadGP(nd.arg0, RDX)
+	}
+	a.AluRI(7, aReg, -1, w)
+	notM1 := a.JccPlaceholder(condNE)
+	if w {
+		a.MovImm64(RDX, 0x8000_0000_0000_0000)
+		a.Cmp64(RAX, RDX)
+	} else {
+		a.AluRI(7, RAX, -0x8000_0000, false)
+	}
+	e.f.trapIf(condE, trapDivOverflow)
+	a.PatchRel32(notM1, a.Len())
+	if inv {
+		a.MovImm32(d, 1)
+	} else {
+		a.XorSelf32(d)
+	}
+	done := a.JmpPlaceholder()
+	a.PatchRel32(noOvf, a.Len())
+	if inv {
+		a.XorSelf32(d)
+	} else {
+		a.MovImm32(d, 1)
+	}
+	a.PatchRel32(done, a.Len())
+	e.raxVal = railIRNoVal
+	e.rdxVal = railIRNoVal
 	e.commitGP(nd, d)
 }
 
@@ -6909,6 +6974,7 @@ func tryCompileRailIR(
 	ifConverted := ir.ifConvertDiamonds(allowCondStore)
 	if ifConverted {
 		ir.opFlags |= irFlagSelect
+		ir.foldPostIfConvertSelectShr31()
 		idomValid = false
 		dceDirty = true
 		if ir.mergeSinglePredBlocks() {
@@ -6972,6 +7038,7 @@ func tryCompileRailIR(
 		}
 	}
 	if ir.opFlags&irFlagDivRem != 0 {
+		ir.peepholeSignedMulOverflowCheck()
 		ir.foldDivRemPairs()
 		dceDirty = true
 	}

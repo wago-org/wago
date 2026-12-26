@@ -1474,8 +1474,9 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 
 	// Check 32-bit unsigned wraparound over the exact accessed range:
 	// startAddr = uint32(base + idx*scale + off). No wrap iff
-	// uint64(startAddr) + uint64(count)*uint64(elemSz) <= 0x1_0000_0000
-	// (equivalently (uint64(startAddr) + uint64(count-1)*elemSz + (elemSz-1)) >> 32 == 0).
+	// (uint64(startAddr) + uint64(count-1)*elemSz + (elemSz-1)) >> 32 == 0.
+	// For loads with a dedicated loadPtrReg, store startAddr directly into ptrR
+	// and convert to host pointer in-place so the prologue never computes base+idx twice.
 	for _, ld := range plan.loads {
 		ldIdxReg := idxReg
 		ldStep := plan.step
@@ -1487,42 +1488,63 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		if ldStep == 4 {
 			scale = 1
 		}
+		addrDst := cntGP
+		ptrR, hasPtrR := loadPtrReg[ld.nodeID]
+		if hasPtrR {
+			addrDst = ptrR
+		}
 		if ld.baseNode != railIRNoVal {
-			a.MovReg32(cntGP, f.nodes[ld.baseNode].physReg)
+			a.MovReg32(addrDst, f.nodes[ld.baseNode].physReg)
 			if scale == 1 {
-				a.Add32(cntGP, cntGP, ldIdxReg)
+				a.Add32(addrDst, addrDst, ldIdxReg)
 			} else if scale == 2 {
-				a.AddShiftedReg(cntGP, cntGP, ldIdxReg, a64.RegShiftLSL, 1, true)
+				a.AddShiftedReg(addrDst, addrDst, ldIdxReg, a64.RegShiftLSL, 1, true)
 			} else {
-				a.AddShiftedReg(cntGP, cntGP, ldIdxReg, a64.RegShiftLSL, 2, true)
+				a.AddShiftedReg(addrDst, addrDst, ldIdxReg, a64.RegShiftLSL, 2, true)
 			}
 		} else if scale == 1 {
-			a.MovReg32(cntGP, ldIdxReg)
+			a.MovReg32(addrDst, ldIdxReg)
 		} else if scale == 2 {
-			a.LslImm(cntGP, ldIdxReg, 1, true)
+			a.LslImm(addrDst, ldIdxReg, 1, true)
 		} else {
-			a.LslImm(cntGP, ldIdxReg, 2, true)
+			a.LslImm(addrDst, ldIdxReg, 2, true)
 		}
 		if ld.off != 0 {
 			if ld.off > 0 && ld.off <= 4095 {
-				a.AddImm32(cntGP, cntGP, uint32(ld.off))
+				a.AddImm32(addrDst, addrDst, uint32(ld.off))
 			} else {
 				a.MovImm32(a64.X16, int32(ld.off))
-				a.Add32(cntGP, cntGP, a64.X16)
+				a.Add32(addrDst, addrDst, a64.X16)
 			}
 		}
 		a.SubImm32(a64.X16, a64.X17, 1)
 		if ld.elemSz == 1 {
-			a.Add64(cntGP, cntGP, a64.X16)
+			a.Add64(a64.X16, addrDst, a64.X16)
 		} else if ld.elemSz == 2 {
-			a.AddShiftedReg(cntGP, cntGP, a64.X16, a64.RegShiftLSL, 1, false)
-			a.AddImm64(cntGP, cntGP, 1)
+			a.AddShiftedReg(a64.X16, addrDst, a64.X16, a64.RegShiftLSL, 1, false)
+			a.AddImm64(a64.X16, a64.X16, 1)
 		} else {
-			a.AddShiftedReg(cntGP, cntGP, a64.X16, a64.RegShiftLSL, 2, false)
-			a.AddImm64(cntGP, cntGP, 3)
+			a.AddShiftedReg(a64.X16, addrDst, a64.X16, a64.RegShiftLSL, 2, false)
+			a.AddImm64(a64.X16, a64.X16, 3)
 		}
-		a.LsrImm(cntGP, cntGP, 32, false)
-		skipBranches = append(skipBranches, a.Cbnz64(cntGP))
+		a.LsrImm(a64.X16, a64.X16, 32, false)
+		skipBranches = append(skipBranches, a.Cbnz64(a64.X16))
+		if hasPtrR {
+			a.AddExtUXTW(ptrR, a64.X26, ptrR)
+		}
+	}
+
+	// Compute vecIters directly from X17 (already holding (lim - idx) / step)!
+	// In 1-block bottom-tested mode without tail-skip, subtract 1 to leave 1..VL scalar tail iters.
+	vecShift := uint8(2)
+	if unroll2x {
+		vecShift = 3
+	}
+	if !plan.twoBlock && !canSkipTail {
+		a.SubImm32(cntGP, a64.X17, 1)
+		a.LsrImm(cntGP, cntGP, vecShift, true)
+	} else {
+		a.LsrImm(cntGP, a64.X17, vecShift, true)
 	}
 
 	// Pre-broadcast loop-invariant values and constants into their assigned vector registers.
@@ -1571,34 +1593,19 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		}
 	}
 
-	// Compute vecIters = (((lim - idx) / step) - 1) >> shift into cntGP (leaves 1..VL scalar tail iters).
-	if limIsConst {
-		a.MovImm32(a64.X16, limConstVal)
-	} else {
-		a.MovReg32(a64.X16, limReg)
-	}
-	if plan.cmpOp == irI32LeS || plan.cmpOp == irI32LeU {
-		a.AddImm32(a64.X16, a64.X16, 1)
-	}
-	a.Sub32(cntGP, a64.X16, idxReg)
-	if plan.step == 4 {
-		a.LsrImm(cntGP, cntGP, 2, true)
-	}
-	if !plan.twoBlock && !canSkipTail {
-		a.SubImm32(cntGP, cntGP, 1)
-	}
-	if unroll2x {
-		a.LsrImm(cntGP, cntGP, 3, true)
-	} else {
-		a.LsrImm(cntGP, cntGP, 2, true)
-	}
-
-	// Pre-compute 64-bit host pointers for loads that have dedicated free GP regs.
+	// If there is exactly one un-pinned load and idxPhi is not in the DAG (so the
+	// vector loop body and latch never touch X16), pin that load's 64-bit host pointer
+	// in X16 to avoid recomputing base+idx*scale+off inside the loop body!
+	var unpinnedLoadID uint16 = railIRNoVal
+	unpinnedCount := 0
 	for _, ld := range plan.loads {
-		ptrR, ok := loadPtrReg[ld.nodeID]
-		if !ok {
-			continue
+		if _, ok := loadPtrReg[ld.nodeID]; !ok {
+			unpinnedLoadID = ld.nodeID
+			unpinnedCount++
 		}
+	}
+	if unpinnedCount == 1 && !idxInDAG {
+		ld := loadMap[unpinnedLoadID]
 		ldIdxReg := idxReg
 		ldStep := plan.step
 		if ld.usePtrB {
@@ -1618,24 +1625,23 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			} else {
 				a.AddShiftedReg(a64.X17, a64.X17, ldIdxReg, a64.RegShiftLSL, 2, true)
 			}
+		} else if scale == 1 {
+			a.MovReg32(a64.X17, ldIdxReg)
+		} else if scale == 2 {
+			a.LslImm(a64.X17, ldIdxReg, 1, true)
 		} else {
-			if scale == 1 {
-				a.MovReg32(a64.X17, ldIdxReg)
-			} else if scale == 2 {
-				a.LslImm(a64.X17, ldIdxReg, 1, true)
-			} else {
-				a.LslImm(a64.X17, ldIdxReg, 2, true)
-			}
+			a.LslImm(a64.X17, ldIdxReg, 2, true)
 		}
 		if ld.off != 0 {
-			if ld.off <= 4095 {
+			if ld.off > 0 && ld.off <= 4095 {
 				a.AddImm32(a64.X17, a64.X17, uint32(ld.off))
 			} else {
 				a.MovImm32(a64.X16, int32(ld.off))
 				a.Add32(a64.X17, a64.X17, a64.X16)
 			}
 		}
-		a.AddExtUXTW(ptrR, a64.X26, a64.X17)
+		a.AddExtUXTW(a64.X16, a64.X26, a64.X17)
+		loadPtrReg[unpinnedLoadID] = a64.X16
 	}
 
 	emitDAGChunk := func(laneByteOff int64, curAcc *[4]a64.Reg) {
