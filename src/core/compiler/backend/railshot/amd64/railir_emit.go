@@ -6877,8 +6877,8 @@ func tryCompileRailIR(
 		reuseIR = sc.railIR
 	}
 	allowInline := sc == nil || sc.policy.EnabledOption(optInline)
-	inHotCaller := hints != nil && (hints.calledInLoop() || (len(body) <= 8192 && (len(m.Code) <= 32 && hints.inlineCallSiteCount() > 0 || hints.inlineCallSiteCount() >= 2 && len(body) <= 2048)))
-	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, inHotCaller, calleeClobbers, globalInitOnlyWriter, startGlobalConsts, startReachable, startFuncIdx, immTable, reuseIR)
+	inHotCaller := hints != nil && (hints.calledInLoop() || (len(body) <= 8192 && ((lazyCompile || len(m.Code) <= 32) && hints.inlineCallSiteCount() > 0 || hints.inlineCallSiteCount() >= 2 && len(body) <= 2048)))
+	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, inHotCaller, calleeClobbers, globalInitOnlyWriter, startGlobalConsts, startReachable, startFuncIdx, immTable, lazyCompile, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
 	}

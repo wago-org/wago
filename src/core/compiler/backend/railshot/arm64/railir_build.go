@@ -2755,18 +2755,18 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// the same function (which get up to 10240 inline nodes).
 	maxInlineNodes := 3072
 	if b.loopDepth > 0 {
-		if len(b.m.Code) >= 64 && len(b.m.Code[b.funcIdx].BodyBytes) > 8192 {
+		if !b.lazyCompile && len(b.m.Code) >= 64 && len(b.m.Code[b.funcIdx].BodyBytes) > 8192 {
 			maxInlineNodes = 3072
 		} else {
 			maxInlineNodes = 10240
 		}
-	} else if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 || len(b.m.Code) >= 32 {
+	} else if !b.lazyCompile && (len(b.m.Code[b.funcIdx].BodyBytes) > 16384 || len(b.m.Code) >= 32) {
 		maxInlineNodes = 1024
 	}
 	maxInlineBlocks := railIRMaxBlocks - 16
 	if !b.v6GCMode {
 		maxInlineBlocks = 2560
-		if len(b.m.Code) >= 64 && (b.loopDepth == 0 || len(b.m.Code[b.funcIdx].BodyBytes) > 8192) {
+		if !b.lazyCompile && len(b.m.Code) >= 64 && (b.loopDepth == 0 || len(b.m.Code[b.funcIdx].BodyBytes) > 8192) {
 			maxInlineBlocks = 512
 		}
 	}
@@ -2787,7 +2787,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		maxInlineBytes := 256
 		if b.inlineDepth >= 3 {
 			maxInlineBytes = 96
-		} else if b.loopDepth == 0 && !b.inHotCaller && len(b.m.Code) >= 32 {
+		} else if b.loopDepth == 0 && !b.inHotCaller && !b.lazyCompile && len(b.m.Code) >= 32 {
 			if b.inlineDepth == 0 {
 				maxInlineBytes = 64
 			} else {
@@ -2984,7 +2984,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// Restrict to hot call sites (inside loops, loop-called helpers, or small modules)
 	// so cold depth-0 setup paths in large multi-function modules do not bloat CFG blocks.
 	if !coldSite && !b.v6GCMode && b.allowInline &&
-		(b.loopDepth > 0 || b.inHotCaller || len(b.m.Code) < 32) &&
+		(b.loopDepth > 0 || b.inHotCaller || b.lazyCompile || len(b.m.Code) < 32) &&
 		b.inlineDepth < 5 && b.inlineNodes < maxInlineNodes &&
 		len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks &&
 		localIdx != b.funcIdx && len(b.m.Code[localIdx].BodyBytes) > 80 && len(b.m.Code[localIdx].BodyBytes) <= 4096 {

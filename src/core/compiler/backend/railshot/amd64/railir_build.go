@@ -101,6 +101,7 @@ type irBuilder struct {
 	inlineTargets  inlineTargetTable
 	allowInline    bool
 	inHotCaller    bool
+	lazyCompile    bool
 	calleeClobbers       []irCalleeClobber
 	globalInitOnlyWriter []int32
 	startGlobalConsts    []shared.StartGlobalConst
@@ -634,6 +635,7 @@ func buildRailIR(
 	startReachable []bool,
 	startFuncIdx int,
 	immutableTable immutableTableHint,
+	lazyCompile bool,
 	reuseIR *irFunc,
 ) (*irFunc, error) {
 	if len(localTypes) > railIRMaxLocals || len(ft.Results) > 1 {
@@ -737,6 +739,7 @@ func buildRailIR(
 		inlineTargets:        inlineTargets,
 		allowInline:          allowInline,
 		inHotCaller:          inHotCaller,
+		lazyCompile:          lazyCompile,
 		calleeClobbers:       calleeClobbers,
 		globalInitOnlyWriter: globalInitOnlyWriter,
 		startGlobalConsts:    startGlobalConsts,
@@ -2010,16 +2013,16 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// the same function (which get up to 10240 inline nodes).
 	maxInlineNodes := 3072
 	if b.loopDepth > 0 {
-		if len(b.m.Code) >= 64 && len(b.m.Code[b.funcIdx].BodyBytes) > 8192 {
+		if !b.lazyCompile && len(b.m.Code) >= 64 && len(b.m.Code[b.funcIdx].BodyBytes) > 8192 {
 			maxInlineNodes = 3072
 		} else {
 			maxInlineNodes = 10240
 		}
-	} else if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 || len(b.m.Code) >= 32 {
+	} else if !b.lazyCompile && (len(b.m.Code[b.funcIdx].BodyBytes) > 16384 || len(b.m.Code) >= 32) {
 		maxInlineNodes = 1024
 	}
 	maxInlineBlocks := railIRMaxBlocks - 16
-	if len(b.m.Code) >= 64 && (b.loopDepth == 0 || len(b.m.Code[b.funcIdx].BodyBytes) > 8192) {
+	if !b.lazyCompile && len(b.m.Code) >= 64 && (b.loopDepth == 0 || len(b.m.Code[b.funcIdx].BodyBytes) > 8192) {
 		maxInlineBlocks = 512
 	}
 	if b.inlineDepth < 6 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks {
@@ -2034,7 +2037,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		maxInlineBytes := 256
 		if b.inlineDepth >= 3 {
 			maxInlineBytes = 96
-		} else if b.loopDepth == 0 && !b.inHotCaller && len(b.m.Code) >= 256 {
+		} else if b.loopDepth == 0 && !b.inHotCaller && !b.lazyCompile && len(b.m.Code) >= 256 {
 			if b.inlineDepth == 0 {
 				maxInlineBytes = 64
 			} else {
@@ -2193,7 +2196,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// top-level body is `if (pure_guard(args)) { slow_body } [else { fast }] epilogue`,
 	// inline only the cheap guard and branch to `call callee(args)` on the cold path.
 	if !coldSite && b.allowInline &&
-		(b.loopDepth > 0 || b.inHotCaller || len(b.m.Code) < 256) &&
+		(b.loopDepth > 0 || b.inHotCaller || b.lazyCompile || len(b.m.Code) < 256) &&
 		b.inlineDepth < 5 && b.inlineNodes < maxInlineNodes &&
 		len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks &&
 		localIdx != b.funcIdx && len(b.m.Code[localIdx].BodyBytes) > 80 && len(b.m.Code[localIdx].BodyBytes) <= 4096 {

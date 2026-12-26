@@ -27,13 +27,15 @@ type simdCopyPlan struct {
 	hasSeparatePtrs bool
 	srcPhiID        uint16
 	dstPhiID        uint16
-	cntPhiID        uint16 // countdown Phi (-1) if separate counter, else railIRNoVal
+	cntPhiID        uint16 // optional countdown (-1) or positive (+cntStep) counter Phi, else railIRNoVal
+	cntStep         int64  // positive power-of-2 step of cntPhiID (0 if countdown or unused)
 	condPhiID       uint16 // which Phi drives the loop condition (cntPhiID, dstPhiID, srcPhiID, or idxPhiID)
-	step            int64  // step of condPhiID (+1/+2/+4/+8 or -1)
+	step            int64  // step of condPhiID (+1/+2/+4/+8/+16/+32/+64 or -1)
 	stepNode        uint16 // railIRNoVal for constant step, or loop-invariant node guarded to == 1
 	cmpOp           irOp   // normalized continue condition: irI32LtU, irI32LtS, irI32Ne
 	limNode         uint16 // loop-invariant limit node, or railIRNoVal for countdown != 0
 	isCountDn       bool
+	outOfOrder      bool   // true if multi-store copy writes offsets out of ascending order
 	elemSz          int64
 	srcBaseNode     uint16
 	srcHostBase     uint16
@@ -160,7 +162,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	}
 
 	body := &f.blocks[bodyID]
-	if len(body.nodes) < 2 || len(body.nodes) > 64 {
+	if len(body.nodes) < 2 || len(body.nodes) > 96 {
 		return plan, false
 	}
 
@@ -224,7 +226,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 				st = -int64(int32(f.nodes[nextNd.arg1].imm64))
 			}
 		}
-		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != -1 {
+		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != 32 && st != 64 && st != -1 {
 			return plan, false
 		}
 		stepPhis[nStep] = stepPhiInfo{phiID: pnid, nextID: bv, step: st, stepNode: stNode}
@@ -234,9 +236,9 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		return plan, false
 	}
 
-	// Scan body: require 1, 2, or 4 paired (irLoad, irStore) copies of identical element width.
-	var loadIDs [4]uint16
-	var storeIDs [4]uint16
+	// Scan body: require 1, 2, 4, or 8 paired (irLoad, irStore) copies of identical element width.
+	var loadIDs [8]uint16
+	var storeIDs [8]uint16
 	nLoads, nStores := 0, 0
 	for _, nid := range body.nodes {
 		nd := &f.nodes[nid]
@@ -245,13 +247,13 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		}
 		switch nd.op {
 		case irLoad:
-			if nLoads >= 4 {
+			if nLoads >= 8 {
 				return plan, false
 			}
 			loadIDs[nLoads] = nid
 			nLoads++
 		case irStore:
-			if nStores >= 4 {
+			if nStores >= 8 {
 				return plan, false
 			}
 			storeIDs[nStores] = nid
@@ -262,17 +264,17 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			return plan, false
 		}
 	}
-	if nLoads == 0 || nLoads != nStores || (nStores != 1 && nStores != 2 && nStores != 4) {
+	if nLoads == 0 || nLoads != nStores || (nStores != 1 && nStores != 2 && nStores != 4 && nStores != 8) {
 		return plan, false
 	}
 
 	// Verify 1-to-1 pairing store[si].arg1 == load[li] with uniform element width and valid flags.
-	var pairLoad [4]*irNode
-	var pairStore [4]*irNode
-	var pairLdCB [4]bool
-	var pairLdScale [4]uint8
-	var pairStCB [4]bool
-	var pairStScale [4]uint8
+	var pairLoad [8]*irNode
+	var pairStore [8]*irNode
+	var pairLdCB [8]bool
+	var pairLdScale [8]uint8
+	var pairStCB [8]bool
+	var pairStScale [8]uint8
 	var usedLoad uint8
 	var unitSz int64
 	for si := 0; si < nStores; si++ {
@@ -320,7 +322,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		pairStScale[si] = stScale
 	}
 	elemSz := unitSz * int64(nStores)
-	if elemSz > 16 {
+	if elemSz > 64 {
 		return plan, false
 	}
 
@@ -442,30 +444,30 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 
 	// Match all nStores pairs against (srcTarget, srcStep) and (dstTarget, dstStep)
 	// verifying contiguous coverage of offsets {0, unitSz, ..., (nStores-1)*unitSz}.
-	matchAllPairs := func(srcTarget uint16, srcStep int64, dstTarget uint16, dstStep int64) (sbn, shb uint16, sac, smo uint32, dbn, dhb uint16, dac, dmo uint32, ok bool) {
-		var sACs, sMOs [4]uint32
-		var dACs, dMOs [4]uint32
+	matchAllPairs := func(srcTarget uint16, srcStep int64, dstTarget uint16, dstStep int64) (sbn, shb uint16, sac, smo uint32, dbn, dhb uint16, dac, dmo uint32, outOfOrder bool, ok bool) {
+		var sACs, sMOs [8]uint32
+		var dACs, dMOs [8]uint32
 		for si := 0; si < nStores; si++ {
 			sb, sh, sa, sm, okS := matchMem(pairLoad[si], pairLdCB[si], pairLdScale[si], srcTarget, srcStep)
 			if !okS {
-				return 0, 0, 0, 0, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, false, false
 			}
 			db, dh, da, dm, okD := matchMem(pairStore[si], pairStCB[si], pairStScale[si], dstTarget, dstStep)
 			if !okD {
-				return 0, 0, 0, 0, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, false, false
 			}
 			if si == 0 {
 				sbn, shb, dbn, dhb = sb, sh, db, dh
 			} else if sb != sbn || sh != shb || db != dbn || dh != dhb {
-				return 0, 0, 0, 0, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, false, false
 			}
 			sACs[si], sMOs[si] = sa, sm
 			dACs[si], dMOs[si] = da, dm
 		}
 		if nStores == 1 {
-			return sbn, shb, sACs[0], sMOs[0], dbn, dhb, dACs[0], dMOs[0], true
+			return sbn, shb, sACs[0], sMOs[0], dbn, dhb, dACs[0], dMOs[0], false, true
 		}
-		checkContig := func(acs, mos *[4]uint32) (baseAC, baseMO uint32, lanes [4]uint64, okC bool) {
+		checkContig := func(acs, mos *[8]uint32) (baseAC, baseMO uint32, lanes [8]uint64, okC bool) {
 			sameMO := true
 			sameAC := true
 			for si := 1; si < nStores; si++ {
@@ -510,21 +512,25 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			}
 			return acs[0], minMO, lanes, true
 		}
-		var sLanes, dLanes [4]uint64
+		var sLanes, dLanes [8]uint64
 		var okS, okD bool
 		sac, smo, sLanes, okS = checkContig(&sACs, &sMOs)
 		dac, dmo, dLanes, okD = checkContig(&dACs, &dMOs)
 		if !okS || !okD {
-			return 0, 0, 0, 0, 0, 0, 0, 0, false
+			return 0, 0, 0, 0, 0, 0, 0, 0, false, false
 		}
 		var seen uint8
+		ooo := false
 		for si := 0; si < nStores; si++ {
 			if sLanes[si] != dLanes[si] || (seen&(1<<sLanes[si])) != 0 {
-				return 0, 0, 0, 0, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, false, false
+			}
+			if sLanes[si] != uint64(si) {
+				ooo = true
 			}
 			seen |= 1 << sLanes[si]
 		}
-		return sbn, shb, sac, smo, dbn, dhb, dac, dmo, true
+		return sbn, shb, sac, smo, dbn, dhb, dac, dmo, ooo, true
 	}
 
 	if nStep == 1 {
@@ -547,7 +553,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		if matchStep < 0 {
 			matchStep = -matchStep
 		}
-		sbn, shb, sac, smo, dbn, dhb, dac, dmo, okP := matchAllPairs(sp.phiID, matchStep, sp.phiID, matchStep)
+		sbn, shb, sac, smo, dbn, dhb, dac, dmo, ooo, okP := matchAllPairs(sp.phiID, matchStep, sp.phiID, matchStep)
 		if !okP {
 			return plan, false
 		}
@@ -564,6 +570,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			cmpOp:           cmpOp,
 			limNode:         limNode,
 			isCountDn:       false,
+			outOfOrder:      ooo,
 			elemSz:          elemSz,
 			srcBaseNode:     sbn,
 			srcHostBase:     shb,
@@ -574,10 +581,57 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			dstAddC:         dac,
 			dstMemOff:       dmo,
 		}
-		if stepPhis[0].stepNode == railIRNoVal && isSIMDConstTripsTooSmall(f, stepPhis[0].phiID, backPred, stepPhis[0].step, cmpOp, limNode, twoBlock, 32/elemSz) {
+		minTrips := int64(32) / elemSz
+		if minTrips < 1 {
+			minTrips = 1
+		}
+		if stepPhis[0].stepNode == railIRNoVal && isSIMDConstTripsTooSmall(f, stepPhis[0].phiID, backPred, stepPhis[0].step, cmpOp, limNode, twoBlock, minTrips) {
 			return plan, false
 		}
 		return plan, true
+	}
+
+	// Single shared index Phi + separate positive counter Phi (e.g. off += 64, cnt += 4, while cnt != lim).
+	if nStep == 2 && !isCountDn && stepPhis[0].stepNode == railIRNoVal && stepPhis[1].stepNode == railIRNoVal {
+		cSP := stepPhis[condIdx]
+		iSP := stepPhis[1-condIdx]
+		if cSP.step > 0 && cSP.step <= 16 && iSP.step == elemSz {
+			if sbn, shb, sac, smo, dbn, dhb, dac, dmo, ooo, okP := matchAllPairs(iSP.phiID, iSP.step, iSP.phiID, iSP.step); okP {
+				plan = simdCopyPlan{
+					bodyID:          bodyID,
+					twoBlock:        twoBlock,
+					hasSeparatePtrs: false,
+					srcPhiID:        iSP.phiID,
+					dstPhiID:        iSP.phiID,
+					cntPhiID:        cSP.phiID,
+					cntStep:         cSP.step,
+					condPhiID:       cSP.phiID,
+					step:            cSP.step,
+					stepNode:        railIRNoVal,
+					cmpOp:           cmpOp,
+					limNode:         limNode,
+					isCountDn:       false,
+					outOfOrder:      ooo,
+					elemSz:          elemSz,
+					srcBaseNode:     sbn,
+					srcHostBase:     shb,
+					srcAddC:         sac,
+					srcMemOff:       smo,
+					dstBaseNode:     dbn,
+					dstHostBase:     dhb,
+					dstAddC:         dac,
+					dstMemOff:       dmo,
+				}
+				minTrips := int64(32) / elemSz
+				if minTrips < 1 {
+					minTrips = 1
+				}
+				if isSIMDConstTripsTooSmall(f, cSP.phiID, backPred, cSP.step, cmpOp, limNode, twoBlock, minTrips) {
+					return plan, false
+				}
+				return plan, true
+			}
+		}
 	}
 
 	// Pointer-stepping mode (2 or 3 Phis):
@@ -589,6 +643,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	}
 	var srcPhi, dstPhi uint16 = railIRNoVal, railIRNoVal
 	var cntPhi uint16 = railIRNoVal
+	var posCntStep int64
 	var sbn, shb, dbn, dhb uint16 = railIRNoVal, railIRNoVal, railIRNoVal, railIRNoVal
 	var sac, smo, dac, dmo uint32
 	for i := 0; i < nStep; i++ {
@@ -601,6 +656,11 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			continue
 		}
 		if sp.step != elemSz {
+			if cntPhi == railIRNoVal && i == condIdx && sp.step > 0 && sp.step <= 16 {
+				cntPhi = sp.phiID
+				posCntStep = sp.step
+				continue
+			}
 			return plan, false
 		}
 		if srcPhi == railIRNoVal {
@@ -623,7 +683,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	if nStep == 3 && cntPhi == railIRNoVal {
 		return plan, false
 	}
-	sbn, shb, sac, smo, dbn, dhb, dac, dmo, okP := matchAllPairs(srcPhi, elemSz, dstPhi, elemSz)
+	sbn, shb, sac, smo, dbn, dhb, dac, dmo, ooo, okP := matchAllPairs(srcPhi, elemSz, dstPhi, elemSz)
 	if !okP {
 		return plan, false
 	}
@@ -634,12 +694,14 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		srcPhiID:        srcPhi,
 		dstPhiID:        dstPhi,
 		cntPhiID:        cntPhi,
+		cntStep:         posCntStep,
 		condPhiID:       stepPhis[condIdx].phiID,
 		step:            stepPhis[condIdx].step,
 		stepNode:        railIRNoVal,
 		cmpOp:           cmpOp,
 		limNode:         limNode,
 		isCountDn:       isCountDn,
+		outOfOrder:      ooo,
 		elemSz:          elemSz,
 		srcBaseNode:     sbn,
 		srcHostBase:     shb,
@@ -650,7 +712,11 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		dstAddC:         dac,
 		dstMemOff:       dmo,
 	}
-	if isSIMDConstTripsTooSmall(f, stepPhis[condIdx].phiID, backPred, stepPhis[condIdx].step, cmpOp, limNode, twoBlock, 32/elemSz) {
+	minTrips := int64(32) / elemSz
+	if minTrips < 1 {
+		minTrips = 1
+	}
+	if isSIMDConstTripsTooSmall(f, stepPhis[condIdx].phiID, backPred, stepPhis[condIdx].step, cmpOp, limNode, twoBlock, minTrips) {
 		return plan, false
 	}
 	return plan, true
@@ -976,39 +1042,59 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		}
 	}
 
-	// Step 2: Convert EAX to kBytes (multiple of chunk, >= chunk).
+	// Step 2: Convert EAX to kBytes (multiple of minBytes = max(chunk, elemSz), >= minBytes).
+	minBytes := chunk
+	if int32(plan.elemSz) > minBytes {
+		minBytes = int32(plan.elemSz)
+	}
 	absStep := plan.step
 	if absStep < 0 {
 		absStep = -absStep
 	}
-	scaleShift := byte(0)
-	if absStep == 1 {
-		switch plan.elemSz {
-		case 2:
-			scaleShift = 1
-		case 4:
-			scaleShift = 2
-		case 8:
-			scaleShift = 3
-		case 16:
-			scaleShift = 4
+	log2i := func(v int64) byte {
+		var s byte
+		for (int64(1) << s) < v {
+			s++
 		}
+		return s
+	}
+	scaleShift := byte(0)
+	if plan.cntStep == 0 && absStep == 1 {
+		scaleShift = log2i(plan.elemSz)
 	}
 	jFwdSmall16 := -1
-	if scaleShift == 0 {
-		a.AluRI(7, RAX, chunk, false)
-		if useAVX2 && absStep == 1 {
+	if plan.cntStep > 0 {
+		// Separate positive counter Phi (e.g. cnt += 4 while off += 64):
+		// EAX holds remaining cnt units (with >= 1 scalar iter already reserved if !canSkipTail).
+		itersPerMin := int64(minBytes) / plan.elemSz
+		cntPerMin := int32(plan.cntStep * itersPerMin)
+		a.AluRI(7, RAX, cntPerMin, false)
+		addBail(a.JccPlaceholder(condB))
+		a.AluRI(4, RAX, -cntPerMin, false)
+		if plan.elemSz > plan.cntStep {
+			sh := log2i(plan.elemSz / plan.cntStep)
+			ovfMask := ^uint32(0) << (32 - sh)
+			a.TestImm(RAX, ovfMask, false)
+			addBail(a.JccPlaceholder(condNE))
+			a.ShiftImm(4, RAX, sh, false)
+		} else if plan.cntStep > plan.elemSz {
+			sh := log2i(plan.cntStep / plan.elemSz)
+			a.ShiftImm(5, RAX, sh, false)
+		}
+	} else if scaleShift == 0 {
+		a.AluRI(7, RAX, minBytes, false)
+		if useAVX2 && absStep == 1 && !plan.outOfOrder {
 			jFwdSmall16 = a.JccPlaceholder(condB)
 		} else {
 			addBail(a.JccPlaceholder(condB))
 		}
-		a.AluRI(4, RAX, -chunk, false)
+		a.AluRI(4, RAX, -minBytes, false)
 	} else {
-		elemsPerChunk := chunk >> scaleShift
+		elemsPerMin := minBytes >> scaleShift
 		ovfMask := ^uint32(0) << (32 - scaleShift)
-		a.AluRI(7, RAX, elemsPerChunk, false)
+		a.AluRI(7, RAX, elemsPerMin, false)
 		addBail(a.JccPlaceholder(condB))
-		a.AluRI(4, RAX, -elemsPerChunk, false)
+		a.AluRI(4, RAX, -elemsPerMin, false)
 		a.TestImm(RAX, ovfMask, false)
 		addBail(a.JccPlaceholder(condNE))
 		a.ShiftImm(4, RAX, scaleShift, false)
@@ -1050,28 +1136,60 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	computeAddr(RCX, srcReg, srcBaseReg, srcBaseSpill, plan.srcAddC, plan.srcMemOff)
 	computeAddr(RDX, dstReg, dstBaseReg, dstBaseSpill, plan.dstAddC, plan.dstMemOff)
 
-	// Step 4: Forward overlap check.
-	// Safe if dstAddr == srcAddr (no-op) OR uint32(dstAddr - srcAddr) >= chunk
-	// (covers both dst >= src + chunk AND dst < src since load happens before store!).
-	// Bail if 0 < dstAddr - srcAddr < chunk (would overwrite unread src bytes!).
-	// Checking uint32(dstAddr - srcAddr) < chunk is conservative (also bails on dst==src)
-	// and takes just 3 instructions without clobbering ECX/EDX.
-	a.Push(RDX)
-	a.AluRR(0x29, RDX, RCX, false) // edx = dstAddr - srcAddr (mod 2^32)
-	a.AluRI(7, RDX, chunk, false)  // cmp edx, chunk
-	a.Pop(RDX)
-	addBail(a.JccPlaceholder(condB))
+	// Step 4: Overlap guard.
+	// For out-of-order multi-store or elemSz > chunk copies, require full 64-bit
+	// interval disjointness (srcEnd <= dstStart || dstEnd <= srcStart) so any
+	// internal load/store ordering produces identical results.
+	// For ascending <=chunk forward copies, bail if uint32(dstAddr - srcAddr) < chunk.
+	if plan.outOfOrder || plan.elemSz > int64(chunk) {
+		a.Push(RCX)
+		a.Add64(RCX, RAX)
+		a.AluRR(0x39, RCX, RDX, true) // cmp srcEnd, dstAddr
+		a.Pop(RCX)
+		jDisjOK := a.JccPlaceholder(condBE)
+		a.Push(RDX)
+		a.Add64(RDX, RAX)
+		a.AluRR(0x39, RDX, RCX, true) // cmp dstEnd, srcAddr
+		a.Pop(RDX)
+		addBail(a.JccPlaceholder(condA))
+		a.PatchRel32(jDisjOK, a.Len())
+	} else {
+		a.Push(RDX)
+		a.AluRR(0x29, RDX, RCX, false) // edx = dstAddr - srcAddr (mod 2^32)
+		a.AluRI(7, RDX, chunk, false)  // cmp edx, chunk
+		a.Pop(RDX)
+		addBail(a.JccPlaceholder(condB))
+	}
 
 	// Convert to host pointers: RCX = RBX + srcAddr, RDX = RBX + dstAddr.
 	a.Add64(RCX, RBX)
 	a.Add64(RDX, RBX)
 
 	// Step 5: Advance loop Phis past kBytes.
+	advancePosCnt := func() {
+		if plan.elemSz == plan.cntStep {
+			a.AluRR(0x01, cntReg, RAX, false)
+		} else if plan.elemSz > plan.cntStep {
+			sh := log2i(plan.elemSz / plan.cntStep)
+			a.Push(RAX)
+			a.ShiftImm(5, RAX, sh, false)
+			a.AluRR(0x01, cntReg, RAX, false)
+			a.Pop(RAX)
+		} else {
+			sh := log2i(plan.cntStep / plan.elemSz)
+			a.Push(RAX)
+			a.ShiftImm(4, RAX, sh, false)
+			a.AluRR(0x01, cntReg, RAX, false)
+			a.Pop(RAX)
+		}
+	}
 	if plan.hasSeparatePtrs {
 		a.AluRR(0x01, srcReg, RAX, false)
 		a.AluRR(0x01, dstReg, RAX, false)
 		if cntReg != regNone {
-			if scaleShift == 0 {
+			if plan.cntStep > 0 {
+				advancePosCnt()
+			} else if scaleShift == 0 {
 				a.AluRR(0x29, cntReg, RAX, false)
 			} else {
 				a.Push(RAX)
@@ -1080,6 +1198,9 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 				a.Pop(RAX)
 			}
 		}
+	} else if plan.cntStep > 0 {
+		a.AluRR(0x01, srcReg, RAX, false)
+		advancePosCnt()
 	} else {
 		if scaleShift == 0 {
 			a.AluRR(0x01, condReg, RAX, false)
