@@ -6773,6 +6773,9 @@ func tryCompileRailIR(
 		ir.foldKnownBoundOffsets()
 		ir.runDCE()
 		promotedDiamond, hoistedConstLoad := ir.runLICM(guardMode, memMinBytes, idomValid, calleeClobbers)
+		if ir.hoistAliasedLoopInvariantDAG(memMinBytes) {
+			idomValid = false
+		}
 		if ir.unswitchInvariantLoops() {
 			idomValid = false
 			promotedDiamond = true
