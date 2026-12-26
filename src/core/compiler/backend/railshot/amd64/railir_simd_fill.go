@@ -690,6 +690,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 
 	var limReg Reg = regNone
+	var limSpillOff int32 = -1
 	limIsConst := false
 	var limConst uint32
 	if !plan.isCountDn {
@@ -701,6 +702,8 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			if ln.op.isConst() {
 				limIsConst = true
 				limConst = uint32(ln.imm64)
+			} else if ln.physReg == regNone && ln.homeSlot != railIRNoSlot {
+				limSpillOff = e.spillOff(ln.homeSlot)
 			} else {
 				if ln.physReg == regNone || ln.physReg == idxReg || ln.physReg == RAX || ln.physReg == RDX {
 					return -1
@@ -711,12 +714,17 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 
 	var baseReg Reg = regNone
+	var baseSpillOff int32 = -1
 	if plan.baseNode != railIRNoVal {
 		bn := &e.ir.nodes[plan.baseNode]
-		if bn.physReg == regNone || bn.physReg == idxReg || bn.physReg == RAX || bn.physReg == RDX {
-			return -1
+		if bn.physReg == regNone && bn.homeSlot != railIRNoSlot {
+			baseSpillOff = e.spillOff(bn.homeSlot)
+		} else {
+			if bn.physReg == regNone || bn.physReg == idxReg || bn.physReg == RAX || bn.physReg == RDX {
+				return -1
+			}
+			baseReg = bn.physReg
 		}
-		baseReg = bn.physReg
 	}
 	var hostBaseReg Reg = regNone
 	if plan.hostBase != railIRNoVal {
@@ -771,6 +779,8 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			} else {
 				a.MovImm32(RAX, int32(limConst))
 			}
+		} else if limSpillOff >= 0 {
+			a.Load32(RAX, RSP, limSpillOff)
 		} else {
 			a.MovRegReg32(RAX, limReg)
 		}
@@ -882,6 +892,9 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 
 	if baseReg != regNone {
 		a.AluRR(0x01, RDX, baseReg, false)
+		addBail(a.JccPlaceholder(condB))
+	} else if baseSpillOff >= 0 {
+		a.AluRM(0x03, RDX, RSP, baseSpillOff, false)
 		addBail(a.JccPlaceholder(condB))
 	}
 	if plan.baseConst != 0 {
@@ -1096,6 +1109,8 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			} else {
 				a.AluRI(7, idxReg, int32(limConst), false)
 			}
+		} else if limSpillOff >= 0 {
+			a.AluRM(0x3B, idxReg, RSP, limSpillOff, false)
 		} else {
 			a.Cmp32(idxReg, limReg)
 		}

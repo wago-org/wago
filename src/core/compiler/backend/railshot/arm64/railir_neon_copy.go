@@ -442,6 +442,7 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		return -1
 	}
 	var limReg Reg = regNone
+	var limSpillOff int32 = -1
 	var limConst uint32
 	limIsConst := false
 	if plan.limNode == railIRNoVal {
@@ -452,15 +453,21 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		if ln.op == irConstI32 {
 			limIsConst = true
 			limConst = uint32(ln.imm64)
+		} else if ln.physReg == regNone && ln.homeSlot != railIRNoSlot {
+			off := e.spillOff(ln.homeSlot)
+			if off < 0 || off+16 >= 16384 || off&3 != 0 {
+				return -1
+			}
+			limSpillOff = off
 		} else if !isBadGP(ln.physReg) {
 			limReg = ln.physReg
 		} else {
 			return -1
 		}
 	}
-	resolveBase := func(nid uint16, off int64) (Reg, int64, bool) {
+	resolveBase := func(nid uint16, off int64) (Reg, int32, int64, bool) {
 		if nid == railIRNoVal {
-			return regNone, off, true
+			return regNone, -1, off, true
 		}
 		nd := &e.ir.nodes[nid]
 		if nd.remat && nd.physReg == regNone {
@@ -477,17 +484,24 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 				off -= int64(int32(e.ir.nodes[nd.arg1].imm64))
 			}
 		}
-		r := e.ir.nodes[nid].physReg
-		if isBadGP(r) {
-			return regNone, 0, false
+		nd = &e.ir.nodes[nid]
+		if nd.physReg == regNone && nd.homeSlot != railIRNoSlot {
+			so := e.spillOff(nd.homeSlot)
+			if so < 0 || so+16 >= 16384 || so&3 != 0 {
+				return regNone, -1, 0, false
+			}
+			return regNone, so, off, true
 		}
-		return r, off, true
+		if isBadGP(nd.physReg) {
+			return regNone, -1, 0, false
+		}
+		return nd.physReg, -1, off, true
 	}
-	srcInvReg, srcConstOff, okSrc := resolveBase(plan.srcInvNode, plan.srcConstOff)
+	srcInvReg, srcInvSpill, srcConstOff, okSrc := resolveBase(plan.srcInvNode, plan.srcConstOff)
 	if !okSrc {
 		return -1
 	}
-	dstInvReg, dstConstOff, okDst := resolveBase(plan.dstInvNode, plan.dstConstOff)
+	dstInvReg, dstInvSpill, dstConstOff, okDst := resolveBase(plan.dstInvNode, plan.dstConstOff)
 	if !okDst {
 		return -1
 	}
@@ -559,9 +573,11 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 	const chunkBytes uint32 = 32
 	a := e.f.a
 	e.clobberX16()
+	spDelta := int32(0)
 	if saveDstPtr {
 		a.SubImm64(SP, SP, 16)
 		a.Store64(dstPtrReg, SP, 0)
+		spDelta = 16
 	}
 	var bailPatches [48]int
 	nBail := 0
@@ -589,6 +605,9 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 			a.MovImm32(X16, int32(limConst))
 			a.Sub32(X17, X16, idxReg)
 		}
+	} else if limSpillOff >= 0 {
+		a.Load32(X16, SP, uint32(limSpillOff+spDelta))
+		a.Sub32(X17, X16, idxReg)
 	} else {
 		a.Sub32(X17, limReg, idxReg)
 	}
@@ -597,6 +616,9 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		if limIsConst {
 			a.MovImm32(X16, int32(limConst))
 			a.CmpReg32(idxReg, X16)
+		} else if limSpillOff >= 0 {
+			a.Load32(X16, SP, uint32(limSpillOff+spDelta))
+			a.CmpReg32(idxReg, X16)
 		} else {
 			a.CmpReg32(idxReg, limReg)
 		}
@@ -604,6 +626,9 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 	case irI32LtU:
 		if limIsConst {
 			a.MovImm32(X16, int32(limConst))
+			a.CmpReg32(idxReg, X16)
+		} else if limSpillOff >= 0 {
+			a.Load32(X16, SP, uint32(limSpillOff+spDelta))
 			a.CmpReg32(idxReg, X16)
 		} else {
 			a.CmpReg32(idxReg, limReg)
@@ -626,18 +651,21 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 	a.LsrImm32(X17, X17, 5) // X17 = vCnt = (diff - step) / 32 (>= 1)
 
 	// 2. Compute 32-bit starting addresses src32 (in X1) and dst32 (in dstPtrReg).
-	computeAddr32 := func(dst, invReg Reg, constOff int64) {
+	computeAddr32 := func(dst, invReg Reg, invSpill int32, constOff int64) {
 		a.MovReg32(dst, idxReg)
 		if invReg != regNone {
 			a.Add32(dst, dst, invReg)
+		} else if invSpill >= 0 {
+			a.Load32(X16, SP, uint32(invSpill+spDelta))
+			a.Add32(dst, dst, X16)
 		}
 		if constOff != 0 {
 			a.MovImm32(X16, int32(constOff))
 			a.Add32(dst, dst, X16)
 		}
 	}
-	computeAddr32(X1, srcInvReg, plan.srcConstOff)
-	computeAddr32(dstPtrReg, dstInvReg, plan.dstConstOff)
+	computeAddr32(X1, srcInvReg, srcInvSpill, plan.srcConstOff)
+	computeAddr32(dstPtrReg, dstInvReg, dstInvSpill, plan.dstConstOff)
 
 	// 3. Guard against 32-bit wraparound for both src and dst across vCnt*32 bytes.
 	a.LslImm64(X16, X17, 5) // totalBytes = vCnt * 32
@@ -681,8 +709,8 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.CmpImm32(X17, 16)
 		addBail(a.Bcond(a64.CondLS))
 		a.SubImm32(X17, X17, 1)
-		computeAddr32(X1, srcInvReg, plan.srcConstOff)
-		computeAddr32(dstPtrReg, dstInvReg, plan.dstConstOff)
+		computeAddr32(X1, srcInvReg, srcInvSpill, plan.srcConstOff)
+		computeAddr32(dstPtrReg, dstInvReg, dstInvSpill, plan.dstConstOff)
 		a.Add64(X16, X1, X17)
 		a.LsrImm(X16, X16, 32, false)
 		addBail(a.Cbnz64(X16))
@@ -724,6 +752,9 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 				a.MovImm32(X16, int32(limConst))
 				a.Sub32(X17, idxReg, X16)
 			}
+		} else if limSpillOff >= 0 {
+			a.Load32(X16, SP, uint32(limSpillOff+spDelta))
+			a.Sub32(X17, idxReg, X16)
 		} else {
 			a.Sub32(X17, idxReg, limReg)
 		}
@@ -741,6 +772,9 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.MovReg32(dstPtrReg, X1)
 		if srcInvReg != regNone {
 			a.Add32(X1, X1, srcInvReg)
+		} else if srcInvSpill >= 0 {
+			a.Load32(X16, SP, uint32(srcInvSpill+spDelta))
+			a.Add32(X1, X1, X16)
 		}
 		if plan.srcConstOff != 0 {
 			a.MovImm32(X16, int32(plan.srcConstOff))
@@ -748,6 +782,9 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		}
 		if dstInvReg != regNone {
 			a.Add32(dstPtrReg, dstPtrReg, dstInvReg)
+		} else if dstInvSpill >= 0 {
+			a.Load32(X16, SP, uint32(dstInvSpill+spDelta))
+			a.Add32(dstPtrReg, dstPtrReg, X16)
 		}
 		if plan.dstConstOff != 0 {
 			a.MovImm32(X16, int32(plan.dstConstOff))
@@ -800,6 +837,9 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.MovReg32(dstPtrReg, X1)
 		if srcInvReg != regNone {
 			a.Add32(X1, X1, srcInvReg)
+		} else if srcInvSpill >= 0 {
+			a.Load32(X16, SP, uint32(srcInvSpill+spDelta))
+			a.Add32(X1, X1, X16)
 		}
 		if plan.srcConstOff != 0 {
 			a.MovImm32(X16, int32(plan.srcConstOff))
@@ -807,6 +847,9 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		}
 		if dstInvReg != regNone {
 			a.Add32(dstPtrReg, dstPtrReg, dstInvReg)
+		} else if dstInvSpill >= 0 {
+			a.Load32(X16, SP, uint32(dstInvSpill+spDelta))
+			a.Add32(dstPtrReg, dstPtrReg, X16)
 		}
 		if plan.dstConstOff != 0 {
 			a.MovImm32(X16, int32(plan.dstConstOff))

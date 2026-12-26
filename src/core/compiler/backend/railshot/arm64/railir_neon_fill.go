@@ -694,6 +694,7 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	}
 
 	var limReg Reg = regNone
+	var limSpillOff int32 = -1
 	limIsConst := false
 	var limConst uint64
 	if !plan.isCountDn {
@@ -701,6 +702,12 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		if ln.op.isConst() {
 			limIsConst = true
 			limConst = ln.imm64
+		} else if ln.physReg == regNone && ln.homeSlot != railIRNoSlot {
+			so := e.spillOff(ln.homeSlot)
+			if so < 0 || so >= 16384 || so&3 != 0 {
+				return -1
+			}
+			limSpillOff = so
 		} else {
 			if ln.physReg == regNone || ln.physReg == idxReg || ln.physReg == ptrReg || ln.physReg == X1 || ln.physReg == X16 || ln.physReg == X17 {
 				return -1
@@ -710,12 +717,21 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	}
 
 	var baseReg Reg = regNone
+	var baseSpillOff int32 = -1
 	if plan.baseNode != railIRNoVal {
 		bn := &e.ir.nodes[plan.baseNode]
-		if bn.physReg == regNone || bn.physReg == idxReg || bn.physReg == ptrReg || bn.physReg == X1 || bn.physReg == X16 || bn.physReg == X17 {
-			return -1
+		if bn.physReg == regNone && bn.homeSlot != railIRNoSlot {
+			so := e.spillOff(bn.homeSlot)
+			if so < 0 || so >= 16384 || so&3 != 0 {
+				return -1
+			}
+			baseSpillOff = so
+		} else {
+			if bn.physReg == regNone || bn.physReg == idxReg || bn.physReg == ptrReg || bn.physReg == X1 || bn.physReg == X16 || bn.physReg == X17 {
+				return -1
+			}
+			baseReg = bn.physReg
 		}
-		baseReg = bn.physReg
 	}
 	var hostBaseReg Reg = regNone
 	if plan.hostBase != railIRNoVal {
@@ -761,6 +777,9 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	} else {
 		if limIsConst {
 			e.loadImmGP(X17, limConst, false)
+			limReg = X17
+		} else if limSpillOff >= 0 {
+			a.Load32(X17, SP, uint32(limSpillOff))
 			limReg = X17
 		}
 		if plan.cmpOp == irI32LtS {
@@ -894,6 +913,10 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 
 	if baseReg != regNone {
 		a.Adds32(X16, X16, baseReg)
+		addBail(a.Bcond(a64.CondCS))
+	} else if baseSpillOff >= 0 {
+		a.Load32(X17, SP, uint32(baseSpillOff))
+		a.Adds32(X16, X16, X17)
 		addBail(a.Bcond(a64.CondCS))
 	}
 	if plan.baseConst != 0 {

@@ -811,6 +811,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	}
 
 	var limReg Reg = regNone
+	var limSpillOff int32 = -1
 	limIsConst := false
 	var limConst uint32
 	if !plan.isCountDn {
@@ -822,6 +823,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			if ln.op.isConst() {
 				limIsConst = true
 				limConst = uint32(ln.imm64)
+			} else if ln.physReg == regNone && ln.homeSlot != railIRNoSlot {
+				limSpillOff = e.spillOff(ln.homeSlot)
 			} else {
 				if isBadReg(ln.physReg) || ln.physReg == condReg {
 					return -1
@@ -841,9 +844,9 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		}
 		return r, true
 	}
-	resolveBaseReg := func(nid uint16, bc uint32) (Reg, uint32, bool) {
+	resolveBaseReg := func(nid uint16, bc uint32) (Reg, int32, uint32, bool) {
 		if nid == railIRNoVal {
-			return regNone, bc, true
+			return regNone, -1, bc, true
 		}
 		nd := &e.ir.nodes[nid]
 		if nd.remat && nd.physReg == regNone {
@@ -860,15 +863,18 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 				bc -= uint32(e.ir.nodes[nd.arg1].imm64)
 			}
 		}
-		r := e.ir.nodes[nid].physReg
-		if isBadReg(r) {
-			return regNone, 0, false
+		nd = &e.ir.nodes[nid]
+		if nd.physReg == regNone && nd.homeSlot != railIRNoSlot {
+			return regNone, e.spillOff(nd.homeSlot), bc, true
 		}
-		return r, bc, true
+		if isBadReg(nd.physReg) {
+			return regNone, -1, 0, false
+		}
+		return nd.physReg, -1, bc, true
 	}
-	srcBaseReg, srcAddC, ok1 := resolveBaseReg(plan.srcBaseNode, plan.srcAddC)
+	srcBaseReg, srcBaseSpill, srcAddC, ok1 := resolveBaseReg(plan.srcBaseNode, plan.srcAddC)
 	srcHostReg, ok2 := getInvReg(plan.srcHostBase)
-	dstBaseReg, dstAddC, ok3 := resolveBaseReg(plan.dstBaseNode, plan.dstAddC)
+	dstBaseReg, dstBaseSpill, dstAddC, ok3 := resolveBaseReg(plan.dstBaseNode, plan.dstAddC)
 	dstHostReg, ok4 := getInvReg(plan.dstHostBase)
 	// stepReg is only read before RCX is modified, so RCX is safe for stepNode!
 	stepReg := regNone
@@ -940,6 +946,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			} else {
 				a.MovImm32(RAX, int32(limConst))
 			}
+		} else if limSpillOff >= 0 {
+			a.Load32(RAX, RSP, limSpillOff+8)
 		} else {
 			a.MovRegReg32(RAX, limReg)
 		}
@@ -1009,7 +1017,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	// loops), while memOff is a non-wrapping Wasm offset; the accessed range
 	// [addr32, addr32 + kBytes) (and [addr32 + memOff, addr32 + memOff + kBytes))
 	// must not wrap 32-bit linear memory.
-	computeAddr := func(dstScratch, phiReg, baseReg Reg, addC, memOff uint32) {
+	computeAddr := func(dstScratch, phiReg, baseReg Reg, baseSpill int32, addC, memOff uint32) {
 		a.MovRegReg32(dstScratch, phiReg)
 		if !plan.hasSeparatePtrs && scaleShift > 0 {
 			ovfMask := ^uint32(0) << (32 - scaleShift)
@@ -1019,6 +1027,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		}
 		if baseReg != regNone {
 			a.AluRR(0x01, dstScratch, baseReg, false)
+		} else if baseSpill >= 0 {
+			a.AluRM(0x03, dstScratch, RSP, baseSpill+8, false)
 		}
 		if addC != 0 {
 			a.AluRI(0, dstScratch, int32(addC), false)
@@ -1035,8 +1045,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			a.AluRR(0x29, dstScratch, RAX, false)
 		}
 	}
-	computeAddr(RCX, srcReg, srcBaseReg, plan.srcAddC, plan.srcMemOff)
-	computeAddr(RDX, dstReg, dstBaseReg, plan.dstAddC, plan.dstMemOff)
+	computeAddr(RCX, srcReg, srcBaseReg, srcBaseSpill, plan.srcAddC, plan.srcMemOff)
+	computeAddr(RDX, dstReg, dstBaseReg, dstBaseSpill, plan.dstAddC, plan.dstMemOff)
 
 	// Step 4: Forward overlap check.
 	// Safe if dstAddr == srcAddr (no-op) OR uint32(dstAddr - srcAddr) >= chunk
@@ -1103,8 +1113,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		// (100% overlap-safe even for arbitrary memmove overlap!).
 		a.AluRI(7, RAX, 16, false)
 		addBail(a.JccPlaceholder(condB))
-		computeAddr(RCX, srcReg, srcBaseReg, plan.srcAddC, plan.srcMemOff)
-		computeAddr(RDX, dstReg, dstBaseReg, plan.dstAddC, plan.dstMemOff)
+		computeAddr(RCX, srcReg, srcBaseReg, srcBaseSpill, plan.srcAddC, plan.srcMemOff)
+		computeAddr(RDX, dstReg, dstBaseReg, dstBaseSpill, plan.dstAddC, plan.dstMemOff)
 		a.Add64(RCX, RBX)
 		a.Add64(RDX, RBX)
 		if plan.hasSeparatePtrs {
@@ -1135,6 +1145,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			} else {
 				a.AluRI(7, condReg, int32(limConst), false)
 			}
+		} else if limSpillOff >= 0 {
+			a.AluRM(0x3B, condReg, RSP, limSpillOff, false)
 		} else {
 			a.Cmp32(condReg, limReg)
 		}
@@ -1168,6 +1180,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			} else {
 				a.AluRI(5, RAX, int32(limConst), false)
 			}
+		} else if limSpillOff >= 0 {
+			a.AluRM(0x2B, RAX, RSP, limSpillOff+8, false)
 		} else {
 			a.AluRR(0x29, RAX, limReg, false) // eax = condReg - limReg (mod 2^32)
 		}
@@ -1197,6 +1211,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		a.MovRegReg32(RDX, RCX) // save lowIdx in RDX
 		if srcBaseReg != regNone {
 			a.AluRR(0x01, RCX, srcBaseReg, false)
+		} else if srcBaseSpill >= 0 {
+			a.AluRM(0x03, RCX, RSP, srcBaseSpill+8, false)
 		}
 		if plan.srcAddC != 0 {
 			a.AluRI(0, RCX, int32(plan.srcAddC), false)
@@ -1214,6 +1230,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		// Compute dstLow = lowIdx + dstBase + dstAddC (+ dstMemOff), no 32-bit wrap over kBytes.
 		if dstBaseReg != regNone {
 			a.AluRR(0x01, RDX, dstBaseReg, false)
+		} else if dstBaseSpill >= 0 {
+			a.AluRM(0x03, RDX, RSP, dstBaseSpill+8, false)
 		}
 		if plan.dstAddC != 0 {
 			a.AluRI(0, RDX, int32(plan.dstAddC), false)
@@ -1271,6 +1289,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			a.MovRegReg32(RDX, RCX)
 			if srcBaseReg != regNone {
 				a.AluRR(0x01, RCX, srcBaseReg, false)
+			} else if srcBaseSpill >= 0 {
+				a.AluRM(0x03, RCX, RSP, srcBaseSpill+8, false)
 			}
 			if plan.srcAddC != 0 {
 				a.AluRI(0, RCX, int32(plan.srcAddC), false)
@@ -1287,6 +1307,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			}
 			if dstBaseReg != regNone {
 				a.AluRR(0x01, RDX, dstBaseReg, false)
+			} else if dstBaseSpill >= 0 {
+				a.AluRM(0x03, RDX, RSP, dstBaseSpill+8, false)
 			}
 			if plan.dstAddC != 0 {
 				a.AluRI(0, RDX, int32(plan.dstAddC), false)
