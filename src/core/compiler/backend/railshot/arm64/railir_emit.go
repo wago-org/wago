@@ -10095,6 +10095,7 @@ func tryCompileRailIR(
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	ir.lazyCompile = lazyCompile
 	if v6AllocMode && ir.hasAnyCall {
 		if moduleFuncCallsCanGCAlloc(m, ir) {
 			ir.hasGCAlloc = true

@@ -6882,6 +6882,7 @@ func tryCompileRailIR(
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	ir.lazyCompile = lazyCompile
 	if reuseIR == nil {
 		defer releaseIRFunc(ir)
 	}

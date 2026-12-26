@@ -499,6 +499,7 @@ type irFunc struct {
 	usedCSFP      regMask
 	hasAnyCall    bool
 	hasAnyLoop    bool
+	lazyCompile   bool
 	opFlags       irOpFlags
 	memMinBytes   uint64
 
@@ -669,6 +670,7 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.simdClobFP = 0
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
+	f.lazyCompile = false
 	f.opFlags = 0
 	f.memMinBytes = 0
 	return f

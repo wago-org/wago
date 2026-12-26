@@ -15939,7 +15939,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	if crossWords == 0 {
 		crossWords = 1
 	}
-	const maxDenseLivenessWords = 16384
+	maxDenseLivenessWords := 16384
+	if f.lazyCompile {
+		maxDenseLivenessWords = 131072
+	}
 	bsLen := nBlocks * crossWords
 	denseLiveness := f.hasGCAlloc || (!fastTier && nCross > 0 && bsLen <= maxDenseLivenessWords)
 	allocU64 := func(buf *[]uint64, n int) []uint64 {
@@ -19239,7 +19242,11 @@ func (f *irFunc) promoteSpilledLoopValues(
 				loopBlks = append(loopBlks, b)
 			}
 		}
-		if len(loopBlks) > 512 {
+		maxLoopBlks := 512
+		if f.lazyCompile {
+			maxLoopBlks = 1024
+		}
+		if len(loopBlks) > maxLoopBlks {
 			for _, bid := range loopBlks {
 				inLoop[bid] = false
 			}
@@ -20379,7 +20386,11 @@ func (f *irFunc) lendLoopRegisters(
 				}
 			}
 		}
-		if len(loopBlks) > 512 {
+		maxLoopBlks := 512
+		if f.lazyCompile {
+			maxLoopBlks = 1024
+		}
+		if len(loopBlks) > maxLoopBlks {
 			for _, bid := range loopBlks {
 				inLoop[bid] = false
 			}

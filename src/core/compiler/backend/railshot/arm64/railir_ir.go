@@ -837,6 +837,7 @@ type irFunc struct {
 	lo32Ranges     *[32][]irPosRange
 	hasAnyCall     bool
 	hasAnyLoop     bool
+	lazyCompile    bool
 	opFlags        irOpFlags
 	memMinBytes    uint64
 	hasGCAlloc     bool
@@ -1091,6 +1092,7 @@ func resetIRFunc(f *irFunc) *irFunc {
 	}
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
+	f.lazyCompile = false
 	f.opFlags = 0
 	f.memMinBytes = 0
 	f.hasGCAlloc = false
