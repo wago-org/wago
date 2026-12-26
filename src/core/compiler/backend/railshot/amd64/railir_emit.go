@@ -187,6 +187,7 @@ type irEmitter struct {
 	rdxVal            uint16
 	xmm0Val           uint16
 	xmm1Val           uint16
+	xmm1Mask          uint64 // cached f32/f64 abs/neg bitmask currently in XMM1 (0 = unknown)
 	skipSpillStore    bool
 }
 
@@ -336,6 +337,9 @@ func (e *irEmitter) recordFPConst(imm uint64, is64 bool, site int) {
 }
 
 func (e *irEmitter) loadImmFP(dst Reg, imm uint64, is64 bool) {
+	if dst == 1 {
+		e.xmm1Mask = 0
+	}
 	a := e.f.a
 	if imm == 0 {
 		// XOR self zeroes the XMM register cleanly without GP traffic.
@@ -573,6 +577,7 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 			e.xmm0Val = railIRNoVal
 		} else if scratch == 1 {
 			e.xmm1Val = railIRNoVal
+			e.xmm1Mask = 0
 		}
 		e.loadImmFP(scratch, nd.imm64, nd.typ == mtF64)
 		return scratch
@@ -590,6 +595,7 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 		e.xmm0Val = v
 	} else if scratch == 1 {
 		e.xmm1Val = v
+		e.xmm1Mask = 0
 	}
 	return scratch
 }
@@ -647,6 +653,7 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 	if isFloat {
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
+		e.xmm1Mask = 0
 	} else {
 		e.raxVal = railIRNoVal
 		e.rdxVal = railIRNoVal
@@ -726,6 +733,7 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 	if isFloat {
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
+		e.xmm1Mask = 0
 	} else {
 		e.raxVal = railIRNoVal
 		e.rdxVal = railIRNoVal
@@ -3158,6 +3166,8 @@ func (e *irEmitter) emitNode(nid uint16) {
 				if comm && d == r1 && d != r0 {
 					r0, r1 = r1, r0
 				} else if d == r1 && d != r0 {
+					e.xmm1Val = railIRNoVal
+					e.xmm1Mask = 0
 					a.FMov(1, r1, f64)
 					r1 = 1
 				}
@@ -3287,13 +3297,17 @@ func (e *irEmitter) emitNode(nid uint16) {
 		f64 := nd.op == irF64Abs
 		r0 := e.loadFP(nd.arg0, 0)
 		d := e.destFP(nd, 0)
+		mask := uint64(0x7FFF_FFFF)
+		if f64 {
+			mask = 0x7FFF_FFFF_FFFF_FFFF
+		}
 		if e.f.cpuHas(shared.AMD64AVX) {
-			mask := uint64(0x7FFF_FFFF)
-			if f64 {
-				mask = 0x7FFF_FFFF_FFFF_FFFF
+			if e.xmm1Mask != mask {
+				site := a.VMovsRipPlaceholder(1, f64)
+				e.recordFPConst(mask, f64, site)
+				e.xmm1Val = railIRNoVal
+				e.xmm1Mask = mask
 			}
-			site := a.VMovsRipPlaceholder(1, f64)
-			e.recordFPConst(mask, f64, site)
 			if f64 {
 				a.VAndpd(d, r0, 1)
 			} else {
@@ -3303,15 +3317,19 @@ func (e *irEmitter) emitNode(nid uint16) {
 			if d != r0 {
 				a.FMov(d, r0, f64)
 			}
-			if f64 {
-				a.MovImm64(RAX, 0x7FFF_FFFF_FFFF_FFFF)
-				a.MovGprToXmm(1, RAX, true)
-				a.SseRR(0x66, 0xDB, d, 1, false) // PAND
-			} else {
-				a.MovImm32(RAX, 0x7FFF_FFFF)
-				a.MovGprToXmm(1, RAX, false)
-				a.SseRR(0x66, 0xDB, d, 1, false) // PAND
+			if e.xmm1Mask != mask {
+				if f64 {
+					a.MovImm64(RAX, 0x7FFF_FFFF_FFFF_FFFF)
+					a.MovGprToXmm(1, RAX, true)
+				} else {
+					a.MovImm32(RAX, 0x7FFF_FFFF)
+					a.MovGprToXmm(1, RAX, false)
+				}
+				e.raxVal = railIRNoVal
+				e.xmm1Val = railIRNoVal
+				e.xmm1Mask = mask
 			}
+			a.SseRR(0x66, 0xDB, d, 1, false) // PAND
 		}
 		e.commitFP(nd, d)
 
@@ -3319,13 +3337,17 @@ func (e *irEmitter) emitNode(nid uint16) {
 		f64 := nd.op == irF64Neg
 		r0 := e.loadFP(nd.arg0, 0)
 		d := e.destFP(nd, 0)
+		mask := uint64(0x8000_0000)
+		if f64 {
+			mask = 0x8000_0000_0000_0000
+		}
 		if e.f.cpuHas(shared.AMD64AVX) {
-			mask := uint64(0x8000_0000)
-			if f64 {
-				mask = 0x8000_0000_0000_0000
+			if e.xmm1Mask != mask {
+				site := a.VMovsRipPlaceholder(1, f64)
+				e.recordFPConst(mask, f64, site)
+				e.xmm1Val = railIRNoVal
+				e.xmm1Mask = mask
 			}
-			site := a.VMovsRipPlaceholder(1, f64)
-			e.recordFPConst(mask, f64, site)
 			if f64 {
 				a.VXorpd(d, r0, 1)
 			} else {
@@ -3335,15 +3357,19 @@ func (e *irEmitter) emitNode(nid uint16) {
 			if d != r0 {
 				a.FMov(d, r0, f64)
 			}
-			if f64 {
-				a.MovImm64(RAX, 0x8000_0000_0000_0000)
-				a.MovGprToXmm(1, RAX, true)
-				a.SseRR(0x66, 0xEF, d, 1, false) // PXOR
-			} else {
-				a.MovImm32(RAX, -0x8000_0000)
-				a.MovGprToXmm(1, RAX, false)
-				a.SseRR(0x66, 0xEF, d, 1, false) // PXOR
+			if e.xmm1Mask != mask {
+				if f64 {
+					a.MovImm64(RAX, 0x8000_0000_0000_0000)
+					a.MovGprToXmm(1, RAX, true)
+				} else {
+					a.MovImm32(RAX, -0x8000_0000)
+					a.MovGprToXmm(1, RAX, false)
+				}
+				e.raxVal = railIRNoVal
+				e.xmm1Val = railIRNoVal
+				e.xmm1Mask = mask
 			}
+			a.SseRR(0x66, 0xEF, d, 1, false) // PXOR
 		}
 		e.commitFP(nd, d)
 
@@ -4546,6 +4572,30 @@ func (e *irEmitter) emitDivRem(nid uint16, nd *irNode) {
 				a.ShiftImm(7, RAX, sh, false)
 			} else {
 				magic, shift, addN := railcore.MagicS(ad, 32)
+				d := e.destGP(nd, RAX)
+				if !wantRem && d != RAX && d != r0 {
+					a.Movsxd(d, r0)
+					a.ImulRRI(d, d, int32(magic), true)
+					if !addN && 32+shift < 64 {
+						a.ShiftImm(7, d, byte(32+shift), true)
+					} else {
+						a.ShiftImm(7, d, 32, true)
+						if addN {
+							a.AluRR(0x01, d, r0, false)
+						}
+						if shift > 0 {
+							a.ShiftImm(7, d, byte(shift), false)
+						}
+					}
+					a.MovRegReg32(RAX, d)
+					a.ShiftImm(5, RAX, 31, false)
+					a.AluRR(0x01, d, RAX, false)
+					if neg {
+						a.Neg(d, false)
+					}
+					e.commitGP(nd, d)
+					return
+				}
 				a.Movsxd(RAX, r0)
 				a.ImulRRI(RAX, RAX, int32(magic), true)
 				if !addN && 32+shift < 64 {
@@ -5187,6 +5237,7 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 		e.rdxVal = railIRNoVal
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
+		e.xmm1Mask = 0
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 		e.cmpFlagVal = railIRNoVal
 		e.rdxGlobalsValid = false
@@ -6105,6 +6156,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	} else {
 		emitStandardEntry()
 	}
+	lastEmittedBid := railIRNoBlock
 	for ri, bid := range ir.rpo {
 		if sw != nil && sw.fastBlk[bid] {
 			continue
@@ -6127,6 +6179,16 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			b.loopScalarOff = scalarOff
 		} else if scalarOff := e.tryEmitSIMDArrayPreLoop(bid); scalarOff >= 0 {
 			b.loopScalarOff = scalarOff
+		}
+		keepXmm1Mask := lastEmittedBid != railIRNoBlock && len(b.preds) == 1 && b.preds[0] == lastEmittedBid &&
+			len(b.phis) == 0 && !b.isLoopHdr && b.loopScalarOff < 0
+		if keepXmm1Mask {
+			pb := &ir.blocks[lastEmittedBid]
+			keepXmm1Mask = (pb.term == irTermJump && pb.succ0 == bid) ||
+				(pb.term == irTermBranch && (pb.succ0 == bid || pb.succ1 == bid))
+		}
+		if !keepXmm1Mask {
+			e.xmm1Mask = 0
 		}
 		e.raxVal = railIRNoVal
 		e.rdxVal = railIRNoVal
@@ -6217,16 +6279,19 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			}
 			if nd.op == irLoad && nd.sub == irMemI8U {
 				if endNi, ok := e.tryEmitStraightLineSAD16(b, ni); ok {
+					e.xmm1Mask = 0
 					ni = endNi
 					continue
 				}
 			}
 			if (nd.op == irLoad && nd.sub == irMemF32) || nd.op == irI32Add || nd.op == irF32Mul {
 				if endNi, ok := e.tryEmitStraightLineF32AXPY4(b, ni); ok {
+					e.xmm1Mask = 0
 					ni = endNi
 					continue
 				}
 				if endNi, ok := e.tryEmitStraightLineF32Dot4(b, ni); ok {
+					e.xmm1Mask = 0
 					ni = endNi
 					continue
 				}
@@ -6239,7 +6304,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 				irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
 				irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
 				irI32Bswap,
-				irF32Add, irF64Add, irF32Mul, irF64Mul, irF32Sqrt, irF64Sqrt:
+				irF32Add, irF64Add, irF32Sub, irF64Sub, irF32Mul, irF64Mul, irF32Div, irF64Div,
+				irF32Sqrt, irF64Sqrt, irF32Abs, irF64Abs, irF32Neg, irF64Neg:
 				if nd.physReg == regNone && !nd.typ.isFloat() && e.raxVal != nid {
 					e.raxVal = railIRNoVal
 				}
@@ -6294,9 +6360,11 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 					e.xmm0Val = railIRNoVal
 				}
 				e.xmm1Val = railIRNoVal
+				e.xmm1Mask = 0
 			}
 		}
 		e.emitBlockTerminator(ri, bid)
+		lastEmittedBid = bid
 	}
 
 	// 6. Shared epilogue.
@@ -6383,6 +6451,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		e.rdxVal = railIRNoVal
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
+		e.xmm1Mask = 0
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 		e.cmpFlagVal = railIRNoVal
 		sb := &ir.blocks[st.blockID]
@@ -6400,6 +6469,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		e.rdxVal = railIRNoVal
 		e.xmm0Val = railIRNoVal
 		e.xmm1Val = railIRNoVal
+		e.xmm1Mask = 0
 		e.zfVal, e.zfSignValid = railIRNoVal, false
 		e.cmpFlagVal = railIRNoVal
 		retJmp := a.JmpPlaceholder()
