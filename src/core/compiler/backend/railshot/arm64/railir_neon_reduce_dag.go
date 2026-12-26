@@ -954,9 +954,24 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		sp.elemSz = elemSz
 		sp.baseNode = railIRNoVal
 		sp.hostBase = railIRNoVal
+		var initBase uint16 = railIRNoVal
 		if flags&irMemConstBaseFlag != 0 {
+			if ld.arg2 == railIRNoVal || int(ld.arg2) >= len(f.nodes) {
+				return sp, false
+			}
+			hb := &f.nodes[ld.arg2]
+			if inLoop(hb.block) {
+				return sp, false
+			}
 			sp.hostBase = ld.arg2
-			sp.off = int64(f.nodes[ld.arg2].imm32)
+			if hb.op == irHostConstBase {
+				sp.off = int64(hb.imm32)
+			} else if hb.op == irHostBase {
+				initBase = ld.arg2
+				sp.off = 0
+			} else {
+				return sp, false
+			}
 		} else {
 			sp.off = int64(ld.imm32)
 		}
@@ -976,7 +991,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			// Peel additions of loop-invariant bases/constants around the scaled index.
 			var cur uint16 = ld.arg0
 			var foundIdx bool
-			var base uint16 = railIRNoVal
+			var base uint16 = initBase
 			if flags&irMemScaledIdxFlag != 0 {
 				// arg0 is already shifted by log2(elemSz) implicitly!
 				if cur == ivPhi && ivStep == 1 {
@@ -1959,7 +1974,12 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			addrDst = ptrR
 		}
 		if ld.baseNode != railIRNoVal {
-			a.MovReg32(addrDst, f.nodes[ld.baseNode].physReg)
+			bn := &f.nodes[ld.baseNode]
+			if bn.op == irHostBase {
+				a.Sub64(addrDst, bn.physReg, a64.X26)
+			} else {
+				a.MovReg32(addrDst, bn.physReg)
+			}
 			if scale == 1 {
 				a.Add32(addrDst, addrDst, ldIdxReg)
 			} else if scale == 2 {
@@ -2082,7 +2102,12 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			scale = 1
 		}
 		if ld.baseNode != railIRNoVal {
-			a.MovReg32(a64.X17, f.nodes[ld.baseNode].physReg)
+			bn := &f.nodes[ld.baseNode]
+			if bn.op == irHostBase {
+				a.Sub64(a64.X17, bn.physReg, a64.X26)
+			} else {
+				a.MovReg32(a64.X17, bn.physReg)
+			}
 			if scale == 1 {
 				a.Add32(a64.X17, a64.X17, ldIdxReg)
 			} else if scale == 2 {
@@ -2152,7 +2177,12 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 					disp = int32(effOff)
 				} else {
 					if ld.baseNode != railIRNoVal {
-						a.MovReg32(a64.X17, f.nodes[ld.baseNode].physReg)
+						bn := &f.nodes[ld.baseNode]
+						if bn.op == irHostBase {
+							a.Sub64(a64.X17, bn.physReg, a64.X26)
+						} else {
+							a.MovReg32(a64.X17, bn.physReg)
+						}
 						if scale == 1 {
 							a.Add32(a64.X17, a64.X17, ldIdxReg)
 						} else if scale == 2 {

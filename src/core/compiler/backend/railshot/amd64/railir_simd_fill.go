@@ -477,7 +477,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 				return plan, false
 			}
 			hb := &f.nodes[st.arg2]
-			if hb.dead || hb.block == hdrID || hb.block == bodyID {
+			if hb.dead || hb.block == hdrID || hb.block == bodyID || (hb.op != irHostBase && hb.op != irHostConstBase) {
 				return plan, false
 			}
 			wantScale := int64(1) << stScale

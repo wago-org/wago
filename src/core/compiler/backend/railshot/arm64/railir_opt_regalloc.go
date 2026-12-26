@@ -18395,7 +18395,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// p.physReg is dead after v in b and not needed by any other Phi/successor,
 	// retarget v.physReg = p.physReg directly to eliminate the edge MOV.
 	if len(f.phis) > 0 {
-		f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP)
+		f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, nil, nil)
 	}
 
 	// Post-regalloc block-local lifetime-hole register reuse: linear scan models
@@ -18417,7 +18417,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		if f.numSpillGP > 0 || f.numSpillFP > 0 {
 			if f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, false) {
 				if len(f.phis) > 0 {
-					f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP)
+					f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, lentBlkGP, lentBlkFP)
 				}
 			}
 			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, true)
@@ -18449,11 +18449,14 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	return nil
 }
 
-func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []uint16, words int, rpoIdx []int, rematBaseGP regMask) {
+func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []uint16, words int, rpoIdx []int, rematBaseGP regMask, lentBlkGP, lentBlkFP []regMask) {
 	nNodes := len(f.nodes)
 	testLiveIn := func(bid, v uint16) bool {
 		if bid == railIRNoBlock || rpoIdx[bid] < 0 || v == railIRNoVal || int(v) >= nNodes {
 			return false
+		}
+		if int(v) >= len(valToCross) {
+			return true
 		}
 		c := valToCross[v]
 		if c == railIRNoVal {
@@ -18572,10 +18575,18 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 		// 1. Live-in to targetSucc or otherSucc.
 		// 2. Used by any Phi in otherSucc from bid.
 		forbGP, forbFP := liveInRegs(targetSucc)
+		if lentBlkGP != nil && !sb.isLoopHdr && int(targetSucc) < len(lentBlkGP) {
+			forbGP |= lentBlkGP[targetSucc]
+			forbFP |= lentBlkFP[targetSucc]
+		}
 		if otherSucc != railIRNoBlock && rpoIdx[otherSucc] >= 0 {
 			ogp, ofp := liveInRegs(otherSucc)
 			forbGP |= ogp
 			forbFP |= ofp
+			if lentBlkGP != nil && int(otherSucc) < len(lentBlkGP) {
+				forbGP |= lentBlkGP[otherSucc]
+				forbFP |= lentBlkFP[otherSucc]
+			}
 			for _, pnid := range f.blocks[otherSucc].phis {
 				if f.nodes[pnid].dead {
 					continue
@@ -18669,10 +18680,14 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 					conflict = forbGP.has(targetReg) || afterGP.has(targetReg) || rematBaseGP.has(targetReg) || rematBaseGP.has(nd.physReg)
 				}
 				if !conflict {
-					// Check no OTHER Phi in targetSucc reads targetReg from bid.
+					// Check no OTHER Phi in targetSucc reads targetReg from bid or holds targetReg.
 					for _, opn := range sb.phis {
 						if opn == pnid || f.nodes[opn].dead {
 							continue
+						}
+						if f.nodes[opn].physReg == targetReg && irIsFPBank(f.nodes[opn].typ) == isFP {
+							conflict = true
+							break
 						}
 						op := &f.phis[f.nodes[opn].arg0]
 						for i := uint16(0); i < op.inCount; i++ {
@@ -18732,6 +18747,10 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 		// and not live-in to b.
 		if !hitBarrier && len(b.phis) > 0 && !b.isLoopHdr {
 			inGP, inFP := liveInRegs(bid)
+			if lentBlkGP != nil && int(bid) < len(lentBlkGP) {
+				inGP |= lentBlkGP[bid]
+				inFP |= lentBlkFP[bid]
+			}
 			var phiGP, phiFP regMask
 			for _, pid := range b.phis {
 				p := &f.nodes[pid]
@@ -18761,6 +18780,10 @@ func (f *irFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []u
 					for _, opn := range sb.phis {
 						if opn == pnid || f.nodes[opn].dead {
 							continue
+						}
+						if f.nodes[opn].physReg == targetReg && irIsFPBank(f.nodes[opn].typ) == isFP {
+							conflict = true
+							break
 						}
 						op := &f.phis[f.nodes[opn].arg0]
 						for i := uint16(0); i < op.inCount; i++ {

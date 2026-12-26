@@ -471,12 +471,10 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 				}
 			}
 			hostBase = st.arg2
-			if hb.op == irHostConstBase {
-				// irHostConstBase already includes st.imm32 in the host pointer.
-				baseConst = 0
-			} else {
-				baseConst = st.imm32
-			}
+			// With irMemConstBaseFlag, arm64 irStore always addresses [arg2 + arg0<<scale]
+			// and ignores st.imm32; arg2 (irHostConstBase, irHostBase, or irReloadGap thereof)
+			// already includes any constant/base offset.
+			baseConst = 0
 		} else if isPlainScaled {
 			if absStep != 1 {
 				return plan, false
@@ -924,14 +922,17 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		a.Adds32(X16, X16, X17)
 		addBail(a.Bcond(a64.CondCS))
 	}
-	// Verify [W16, W16 + W1) does not wrap 32-bit Wasm address space.
-	a.Adds32(X17, X16, X1)
-	addBail(a.Bcond(a64.CondCS))
-
-	// Host pointer to start of kBytes range in X16.
+	// Verify [guestBase + W16, guestBase + W16 + W1) does not wrap 32-bit Wasm address space.
 	if hostBaseReg != regNone {
+		a.Sub64(X17, hostBaseReg, linMemReg)
+		a.Add64(X17, X17, X16)
+		a.Add64(X17, X17, X1)
+		a.LsrImm(X17, X17, 32, false)
+		addBail(a.Cbnz64(X17))
 		a.AddExtUXTW(X16, hostBaseReg, X16)
 	} else {
+		a.Adds32(X17, X16, X1)
+		addBail(a.Bcond(a64.CondCS))
 		a.AddExtUXTW(X16, linMemReg, X16)
 	}
 
