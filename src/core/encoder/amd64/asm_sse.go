@@ -949,6 +949,16 @@ func (a *Asm) VPAlignr(dst, left, right Reg, imm byte) {
 	a.vex3RRIMap(vexMap0F3A, 0b01, 0x0F, dst, left, right, imm)
 }
 
+// YPAlignr performs per-128-bit-lane byte shift right on concatenated left:right (256-bit AVX2).
+func (a *Asm) YPAlignr(dst, left, right Reg, imm byte) {
+	a.vex3RRIMapL(vexMap0F3A, 0b01, 0x0F, dst, left, right, imm, 1)
+}
+
+// YPerm2I128 permutes 128-bit lanes from src1 and src2 according to imm (256-bit AVX2).
+func (a *Asm) YPerm2I128(dst, src1, src2 Reg, imm byte) {
+	a.vex3RRIMapL(vexMap0F3A, 0b01, 0x46, dst, src1, src2, imm, 1)
+}
+
 // Round emits ROUNDSS/ROUNDSD (SSE4.1): dst = round(src) using rounding-mode
 // imm8 (bits 0-1 select nearest/floor/ceil/trunc; bit 3 suppresses precision).
 func (a *Asm) Round(dst, src Reg, f64 bool, mode byte) {

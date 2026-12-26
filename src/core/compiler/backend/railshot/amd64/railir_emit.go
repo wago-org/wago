@@ -6728,7 +6728,8 @@ func tryCompileRailIR(
 				return nil, nil, 0, errRailIRFallback
 			}
 			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
-				((hints.inlineCallSiteCount() <= 1 && (!hostAdapter || len(body) < 512)) || (len(body) < 160 && nLocals < 10)) {
+				((!hints.calledInLoop() && (!hostAdapter || len(body) < 512)) ||
+					(!hints.flags.has(hintHasCall) && len(body) < 160 && nLocals < 10)) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -6776,7 +6777,7 @@ func tryCompileRailIR(
 		reuseIR = sc.railIR
 	}
 	allowInline := sc == nil || sc.policy.EnabledOption(optInline)
-	inHotCaller := hints != nil && len(body) <= 8192 && (len(m.Code) <= 32 && hints.inlineCallSiteCount() > 0 || hints.inlineCallSiteCount() >= 2 && len(body) <= 1024)
+	inHotCaller := hints != nil && (hints.calledInLoop() || (len(body) <= 8192 && (len(m.Code) <= 32 && hints.inlineCallSiteCount() > 0 || hints.inlineCallSiteCount() >= 2 && len(body) <= 2048)))
 	ir, err := buildRailIR(m, funcIdx, ft, localTypes, body, inlineTargets, allowInline, inHotCaller, calleeClobbers, globalInitOnlyWriter, startGlobalConsts, startReachable, startFuncIdx, immTable, reuseIR)
 	if err != nil {
 		return nil, nil, 0, err
@@ -6812,13 +6813,10 @@ func tryCompileRailIR(
 	// allocator beyond their bounded admission range. Match ARM64's 2048-block
 	// cap and defer giant flat dispatchers to Level 1.
 	rpoCap := 2048
-	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) {
-		rpoCap = 384
-	}
 	if !forceAll && len(ir.rpo) > rpoCap {
 		return nil, nil, 0, errRailIRFallback
 	}
-	fastTier := !forceAll && (len(ir.rpo) > 256 || len(ir.nodes) > 4096 || (len(m.Code) >= 32 && ir.hasAnyCall && len(ir.rpo) > 64))
+	fastTier := !forceAll && (len(ir.rpo) > 256 || len(ir.nodes) > 4096 || (len(m.Code) >= 128 && ir.hasAnyCall && len(ir.rpo) > 96))
 	if sc != nil && len(sc.privateGlobalOwner) > 0 && ir.opFlags&irFlagGlobal != 0 {
 		ir.promotePrivateGlobals(funcIdx, sc.privateGlobalOwner, modGlobals)
 	}

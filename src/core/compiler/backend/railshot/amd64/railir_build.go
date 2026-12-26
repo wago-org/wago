@@ -2006,7 +2006,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// the same function (which get up to 10240 inline nodes).
 	maxInlineNodes := 3072
 	if b.loopDepth > 0 {
-		if len(b.m.Code) >= 64 {
+		if len(b.m.Code) >= 256 {
 			maxInlineNodes = 3072
 		} else {
 			maxInlineNodes = 10240
@@ -2015,7 +2015,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		maxInlineNodes = 1024
 	}
 	maxInlineBlocks := railIRMaxBlocks - 16
-	if len(b.m.Code) >= 64 {
+	if len(b.m.Code) >= 256 {
 		maxInlineBlocks = 512
 	}
 	if b.inlineDepth < 4 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks {
@@ -2030,7 +2030,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		maxInlineBytes := 256
 		if b.inlineDepth >= 3 {
 			maxInlineBytes = 48
-		} else if b.loopDepth == 0 && !b.inHotCaller && len(b.m.Code) >= 32 {
+		} else if b.loopDepth == 0 && !b.inHotCaller && len(b.m.Code) >= 256 {
 			if b.inlineDepth == 0 {
 				maxInlineBytes = 64
 			} else {
@@ -2189,7 +2189,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// top-level body is `if (pure_guard(args)) { slow_body } [else { fast }] epilogue`,
 	// inline only the cheap guard and branch to `call callee(args)` on the cold path.
 	if !coldSite && b.allowInline &&
-		(b.loopDepth > 0 || b.inHotCaller || len(b.m.Code) < 32) &&
+		(b.loopDepth > 0 || b.inHotCaller || len(b.m.Code) < 256) &&
 		b.inlineDepth < 2 && b.inlineNodes < maxInlineNodes &&
 		len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks &&
 		localIdx != b.funcIdx && len(b.m.Code[localIdx].BodyBytes) > 80 && len(b.m.Code[localIdx].BodyBytes) <= 2048 {

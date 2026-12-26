@@ -61,6 +61,7 @@ const (
 	mapSelect
 	mapMaskToBool
 	mapBoolToMask
+	mapDelayShift
 )
 
 // simdMapPlan describes a recognized 1-block bottom-tested or 2-block
@@ -118,6 +119,9 @@ type simdMapPlan struct {
 	nAccs       int
 	accPhiIDs   [2]uint16 // optional fused mtI32 sum-reduction Phis
 	accDeltaIDs [2]uint16 // delta expressions added to accPhiIDs each iteration
+	nDelays     int
+	delayPhiIDs [2]uint16 // optional 1-lane delay Phis: prev_next = cur
+	delaySrcIDs [2]uint16 // feed-forward DAG expression producing cur
 }
 
 // matchWrap64MagicDivU matches lowerLoopConstDivRem's 64-bit magic unsigned
@@ -682,12 +686,13 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	}
 
 	// Collect 1..6 linear stepping mtI32 Phis (phi_next = phi + constStep, step != 0),
-	// plus up to 2 optional fused mtI32 sum-reduction Phis (acc_next = acc + delta).
+	// plus up to 2 optional fused mtI32 sum-reduction Phis (acc_next = acc + delta)
+	// and up to 2 optional 1-lane delay Phis (prev_next = cur).
 	var ivs [6]simdMapIV
 	nIVs := 0
-	var accPhiIDs [2]uint16
-	var accDeltaIDs [2]uint16
-	nAccs := 0
+	var candPhiIDs [4]uint16
+	var candBackIDs [4]uint16
+	nCands := 0
 	for _, pnid := range hdr.phis {
 		pnd := &f.nodes[pnid]
 		if pnd.dead {
@@ -724,10 +729,10 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			step = -int64(int32(f.nodes[nextNd.arg1].imm64))
 		}
 		if step == 0 {
-			if nAccs < len(accPhiIDs) {
-				accPhiIDs[nAccs] = pnid
-				accDeltaIDs[nAccs] = bv
-				nAccs++
+			if nCands < len(candPhiIDs) {
+				candPhiIDs[nCands] = pnid
+				candBackIDs[nCands] = bv
+				nCands++
 				continue
 			}
 			return plan, false
@@ -740,6 +745,90 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	}
 	if nIVs == 0 {
 		return plan, false
+	}
+
+	// Partition non-IV header Phis into pure feed-forward 1-lane delay Phis
+	// (backedge expr does not depend on any non-IV header Phi) and additive
+	// sum-reduction accumulator Phis (acc_next = acc + delta).
+	var accPhiIDs [2]uint16
+	var accDeltaIDs [2]uint16
+	nAccs := 0
+	var delayPhiIDs [2]uint16
+	var delaySrcIDs [2]uint16
+	nDelays := 0
+	if nCands > 0 {
+		isCandPhi := func(nid uint16) bool {
+			for ci := 0; ci < nCands; ci++ {
+				if candPhiIDs[ci] == nid {
+					return true
+				}
+			}
+			return false
+		}
+		var reachesCandPhi func(nid uint16, depth int, seen map[uint16]bool) bool
+		reachesCandPhi = func(nid uint16, depth int, seen map[uint16]bool) bool {
+			if depth > 24 || nid == railIRNoVal || int(nid) >= len(f.nodes) {
+				return true
+			}
+			if isCandPhi(nid) {
+				return true
+			}
+			if seen[nid] {
+				return false
+			}
+			seen[nid] = true
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() || isSIMDLoopInv(f, nid, hdrID, backPred, inLoop) {
+				return false
+			}
+			for k := 0; k < nIVs; k++ {
+				if ivs[k].phiID == nid {
+					return false
+				}
+			}
+			if nd.op == irPhi {
+				if nd.block == hdrID {
+					return true
+				}
+				pd := &f.phis[nd.arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					if reachesCandPhi(f.phiInputs[pd.inStart+uint32(k)].val, depth+1, seen) {
+						return true
+					}
+				}
+				return false
+			}
+			args, nA, extra := f.nodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				if reachesCandPhi(args[i], depth+1, seen) {
+					return true
+				}
+			}
+			for _, v := range extra {
+				if reachesCandPhi(v, depth+1, seen) {
+					return true
+				}
+			}
+			return false
+		}
+		for ci := 0; ci < nCands; ci++ {
+			seen := make(map[uint16]bool, 16)
+			if !reachesCandPhi(candBackIDs[ci], 0, seen) {
+				if nDelays >= len(delayPhiIDs) {
+					return plan, false
+				}
+				delayPhiIDs[nDelays] = candPhiIDs[ci]
+				delaySrcIDs[nDelays] = candBackIDs[ci]
+				nDelays++
+			} else {
+				if nAccs >= len(accPhiIDs) {
+					return plan, false
+				}
+				accPhiIDs[nAccs] = candPhiIDs[ci]
+				accDeltaIDs[nAccs] = candBackIDs[ci]
+				nAccs++
+			}
+		}
 	}
 
 	// Verify each accPhiID's backedge value is an exact additive recurrence
@@ -779,6 +868,12 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			}
 			for k := 0; k < nIVs; k++ {
 				if ivs[k].phiID == nid {
+					memo[nid] = linMemo{done: true, usesAcc: false, ok: true}
+					return false, true
+				}
+			}
+			for di := 0; di < nDelays; di++ {
+				if delayPhiIDs[di] == nid {
 					memo[nid] = linMemo{done: true, usesAcc: false, ok: true}
 					return false, true
 				}
@@ -980,7 +1075,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	if hasCondBlk && elemTyp != mtI32 {
 		return plan, false
 	}
-	if nAccs > 0 && elemTyp != mtI32 {
+	if (nAccs > 0 || nDelays > 0) && elemTyp != mtI32 {
 		return plan, false
 	}
 	// Match loop continue condition against any positive-step IV (including count-to-zero `br_if ivNext`).
@@ -1282,7 +1377,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		dstMemOff[si] = dmo
 	}
 	if !allMatched {
-		if !((nStores == 2 || nStores == 4) && nAccs == 0 && !isMultiBlock && (32/elemSz)%int64(nStores) == 0) {
+		if !((nStores == 2 || nStores == 4) && nAccs == 0 && nDelays == 0 && !isMultiBlock && (32/elemSz)%int64(nStores) == 0) {
 			return plan, false
 		}
 		for si := 1; si < nStores; si++ {
@@ -1644,6 +1739,24 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			dry[nDry] = dryNode{nid: nid, hoist: true, arg0: -1, arg1: -1, arg2: -1}
 			nDry++
 			return id
+		}
+		for di := 0; di < nDelays; di++ {
+			if nid == delayPhiIDs[di] {
+				if preUnroll > 1 {
+					return -1
+				}
+				sr := checkVal(delaySrcIDs[di], depth+1)
+				if sr < 0 || nDry >= len(dry) {
+					return -1
+				}
+				if needScratch < 1 {
+					needScratch = 1
+				}
+				id := int8(nDry)
+				dry[nDry] = dryNode{nid: nid, arg0: sr, arg1: -1, arg2: -1}
+				nDry++
+				return id
+			}
 		}
 		nd := &f.nodes[nid]
 		if nd.dead || nd.typ != elemTyp {
@@ -2164,6 +2277,14 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		}
 		dryAccs[ai] = r
 	}
+	var dryDelays [2]int8
+	for di := 0; di < nDelays; di++ {
+		r := checkVal(delaySrcIDs[di], 0)
+		if r < 0 {
+			return plan, false
+		}
+		dryDelays[di] = r
+	}
 	nUnseenGuardLoads := 0
 	for gi := 0; gi < nTrapGuards; gi++ {
 		if !trapGuards[gi].fromLoad {
@@ -2214,10 +2335,13 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	for ai := 0; ai < nAccs; ai++ {
 		dry[dryAccs[ai]].uses++
 	}
+	for di := 0; di < nDelays; di++ {
+		dry[dryDelays[di]].uses++
+	}
 	if hasNarrowStore && needScratch < 2 {
 		needScratch = 2
 	}
-	baseYMM := needScratch + nAccs
+	baseYMM := needScratch + nAccs + nDelays
 	if needNegMask {
 		baseYMM++
 	}
@@ -2315,6 +2439,9 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		nAccs:       nAccs,
 		accPhiIDs:   accPhiIDs,
 		accDeltaIDs: accDeltaIDs,
+		nDelays:     nDelays,
+		delayPhiIDs: delayPhiIDs,
+		delaySrcIDs: delaySrcIDs,
 	}
 	return plan, true
 }
@@ -2364,6 +2491,29 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			}
 		}
 		accRegs[ai] = r
+	}
+	var delayRegs [2]Reg
+	for di := 0; di < plan.nDelays; di++ {
+		r := e.ir.nodes[plan.delayPhiIDs[di]].physReg
+		if isBadGP(r) {
+			return -1
+		}
+		for k := 0; k < plan.nIVs; k++ {
+			if ivRegs[k] == r {
+				return -1
+			}
+		}
+		for ai := 0; ai < plan.nAccs; ai++ {
+			if accRegs[ai] == r {
+				return -1
+			}
+		}
+		for dj := 0; dj < di; dj++ {
+			if delayRegs[dj] == r {
+				return -1
+			}
+		}
+		delayRegs[di] = r
 	}
 	limIsConst := true
 	limConst := uint32(0)
@@ -2669,6 +2819,22 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			nodes[idx] = mapNode{kind: mapConst, nid: nid, arg0: -1, arg1: -1, arg2: -1, imm64: 0}
 			nNodes++
 			return int8(idx)
+		}
+		for di := 0; di < plan.nDelays; di++ {
+			if nid == plan.delayPhiIDs[di] {
+				sr := buildAsInt(plan.delaySrcIDs[di])
+				if !dagOK || sr < 0 || nNodes >= len(nodes) {
+					dagOK = false
+					return -1
+				}
+				if needScratch < 1 {
+					needScratch = 1
+				}
+				idx := nNodes
+				nodes[idx] = mapNode{kind: mapDelayShift, nid: nid, arg0: sr, arg1: -1, arg2: -1, shiftImm: uint8(di)}
+				nNodes++
+				return int8(idx)
+			}
 		}
 		nd := &e.ir.nodes[nid]
 		if nd.dead || nd.typ != plan.elemTyp {
@@ -3451,6 +3617,13 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			return -1
 		}
 	}
+	var delaySrcIdx [2]int8
+	for di := 0; di < plan.nDelays; di++ {
+		delaySrcIdx[di] = buildAsInt(plan.delaySrcIDs[di])
+		if !dagOK || delaySrcIdx[di] < 0 {
+			return -1
+		}
+	}
 	if !dagOK {
 		return -1
 	}
@@ -3495,6 +3668,9 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 	for ai := 0; ai < plan.nAccs; ai++ {
 		live[accDeltaIdx[ai]] = true
+	}
+	for di := 0; di < plan.nDelays; di++ {
+		live[delaySrcIdx[di]] = true
 	}
 	for i := nNodes - 1; i >= 0; i-- {
 		if !live[i] {
@@ -3545,6 +3721,9 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		for ai := 0; ai < plan.nAccs; ai++ {
 			accDeltaIdx[ai] = remap[accDeltaIdx[ai]]
 		}
+		for di := 0; di < plan.nDelays; di++ {
+			delaySrcIdx[di] = remap[delaySrcIdx[di]]
+		}
 		nNodes = newN
 		// Recompute needAllOnes / needZero / usesIdx from compacted live DAG.
 		needAllOnes, needZero, usesIdx = false, false, false
@@ -3585,6 +3764,9 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 	for ai := 0; ai < plan.nAccs; ai++ {
 		nodes[accDeltaIdx[ai]].uses++
+	}
+	for di := 0; di < plan.nDelays; di++ {
+		nodes[delaySrcIdx[di]].uses++
 	}
 	if hasNarrowStore && needScratch < 2 {
 		needScratch = 2
@@ -3637,7 +3819,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	if needZero {
 		extraMasks++
 	}
-	baseYMMNeed := needScratch + plan.nAccs + nIdxCount
+	baseYMMNeed := needScratch + plan.nAccs + plan.nDelays + nIdxCount
 	if hasNeg {
 		baseYMMNeed++
 	}
@@ -3725,6 +3907,14 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			return -1
 		}
 		accYMM[ai] = r
+	}
+	var delayYMM [2]Reg = [2]Reg{regNone, regNone}
+	for di := 0; di < plan.nDelays; di++ {
+		r, okV := popV()
+		if !okV {
+			return -1
+		}
+		delayYMM[di] = r
 	}
 	if hasNeg {
 		r, okV := popV()
@@ -3994,6 +4184,9 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	for ai := 0; ai < plan.nAccs; ai++ {
 		loopUsedGP |= 1 << uint(accRegs[ai])
 	}
+	for di := 0; di < plan.nDelays; di++ {
+		loopUsedGP |= 1 << uint(delayRegs[di])
+	}
 	for s := 0; s < nSrcs; s++ {
 		if srcs[s].baseReg != regNone {
 			loopUsedGP |= 1 << uint(srcs[s].baseReg)
@@ -4203,12 +4396,15 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	exitBlk := uint16(railIRNoBlock)
 	canSkipTail := false
 	if !plan.twoBlock && !plan.preIncCond && (absCondStep == 1 || plan.cmpOp == irI32Ne) {
-		okPhis := make([]uint16, 0, plan.nIVs+plan.nAccs)
+		okPhis := make([]uint16, 0, plan.nIVs+plan.nAccs+plan.nDelays)
 		for k := 0; k < plan.nIVs; k++ {
 			okPhis = append(okPhis, plan.ivs[k].phiID)
 		}
 		for ai := 0; ai < plan.nAccs; ai++ {
 			okPhis = append(okPhis, plan.accPhiIDs[ai])
+		}
+		for di := 0; di < plan.nDelays; di++ {
+			okPhis = append(okPhis, plan.delayPhiIDs[di])
 		}
 		if eb, okE := e.canSkipScalarTail(hdrID, plan.condBlk, plan.loopBlks[:plan.nLoopBlks], okPhis); okE {
 			exitBlk, canSkipTail = eb, true
@@ -4953,6 +5149,10 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	for ai := 0; ai < plan.nAccs; ai++ {
 		a.YPxor(accYMM[ai], accYMM[ai], accYMM[ai])
 	}
+	for di := 0; di < plan.nDelays; di++ {
+		a.VMovGprToXmm(delayYMM[di], delayRegs[di], false)
+		a.YPbroadcastd(delayYMM[di], delayYMM[di])
+	}
 	a.Align16()
 	innerOff := a.Len()
 	for i := 0; i < nNodes; i++ {
@@ -4965,6 +5165,11 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		switch n.kind {
 		case mapConst, mapInv, mapIdx:
 			continue
+		case mapDelayShift:
+			rCur := getArg(n.arg0, cTmp0)
+			dY := delayYMM[n.shiftImm]
+			a.YPerm2I128(scratch0, dY, rCur, 0x21)
+			a.YPAlignr(vd, rCur, scratch0, 12)
 		case mapLoad:
 			s := &srcs[n.srcIdx]
 			switch s.memSub {
@@ -5260,6 +5465,9 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	for ai := 0; ai < plan.nAccs; ai++ {
 		a.YPaddd(accYMM[ai], accYMM[ai], getArg(accDeltaIdx[ai], cTmp0))
 	}
+	for di := 0; di < plan.nDelays; di++ {
+		a.YMovdqu(delayYMM[di], getArg(delaySrcIdx[di], cTmp0))
+	}
 	if usesIdx {
 		if nIdxNodes == 1 {
 			a.YPaddd(nodeVReg[idxNodeIdxs[0]], nodeVReg[idxNodeIdxs[0]], step8YMM)
@@ -5280,7 +5488,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	a.PatchRel32(a.JccPlaceholder(condNE), innerOff)
 	for ai := 0; ai < plan.nAccs; ai++ {
 		hTmp := Reg(0)
-		for hTmp == accYMM[0] || hTmp == accYMM[1] {
+		for hTmp == accYMM[0] || hTmp == accYMM[1] || hTmp == delayYMM[0] || hTmp == delayYMM[1] {
 			hTmp++
 		}
 		a.YExtractI128(hTmp, accYMM[ai], 1)
@@ -5290,10 +5498,16 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		a.YPshufd(hTmp, accYMM[ai], 0x01)
 		a.YPaddd(accYMM[ai], accYMM[ai], hTmp)
 	}
+	for di := 0; di < plan.nDelays; di++ {
+		a.YExtractI128(delayYMM[di], delayYMM[di], 1)
+	}
 	a.VZeroUpper()
 	for ai := 0; ai < plan.nAccs; ai++ {
 		a.MovXmmToGpr(RAX, accYMM[ai], false)
 		a.AluRR(0x01, accRegs[ai], RAX, false)
+	}
+	for di := 0; di < plan.nDelays; di++ {
+		a.Pextrd(delayRegs[di], delayYMM[di], 3)
 	}
 	if poolBytes > 0 {
 		a.AluRI(0, RSP, poolBytes+8, true) // pop pool + saved RAX slot

@@ -3328,6 +3328,7 @@ func parallelHintScanEligible(m *wasm.Module, nGlobals, workers int) bool {
 
 type parallelCalleeHints struct {
 	inline atomic.Uint32
+	loop   atomic.Bool
 	tail   atomic.Bool
 }
 
@@ -3497,7 +3498,10 @@ func scanModuleHintsParallel(m *wasm.Module, nGlobals, importedFuncs, workers in
 	}
 	for i := range allHints {
 		calls := &calleeHints[i]
-		count := uint8(min(calls.inline.Load(), uint32(0x7f)))
+		count := uint8(min(calls.inline.Load(), uint32(0x3f)))
+		if calls.loop.Load() {
+			count |= 0x40
+		}
 		if calls.tail.Load() {
 			count |= 0x80
 		}

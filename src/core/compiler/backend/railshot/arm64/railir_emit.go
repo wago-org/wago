@@ -9933,7 +9933,8 @@ func tryCompileRailIR(
 				return nil, nil, 0, errRailIRFallback
 			}
 			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
-				((!hints.flags.has(hintHasInlineLoopCall) && (!hostAdapter || len(body) < 512)) || (len(body) < 160 && nLocals < 10)) {
+				((!hints.flags.has(hintHasInlineLoopCall) && (!hostAdapter || len(body) < 512)) ||
+					(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 160 && nLocals < 10)) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}

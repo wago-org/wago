@@ -807,7 +807,7 @@ func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPoli
 			touchesMem:     flags&touchesMemory != 0,
 			hasCtrl:        flags&hasControl != 0,
 			omitStandalone: policy.CompactNative &&
-				h.inlineCallSites == 1,
+				h.inlineCallSiteCount() == 1 && !h.tailWrapperRequired() && !h.calledInLoop(),
 		})
 		data.slots[i] = uint32(len(data.targets))
 	}
