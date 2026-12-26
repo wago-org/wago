@@ -809,10 +809,6 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	if scaleShift == 0 && absStep == 1 {
 		a.AluRI(7, RAX, 16, false) // cmp eax, 16
 		addBail(a.JccPlaceholder(condB))
-		a.AluRI(7, RAX, 64, false) // cmp eax, 64
-		jSkipMask := a.JccPlaceholder(condB)
-		a.AluRI(4, RAX, -64, false) // and eax, ~63 (only when >= 64)
-		a.PatchRel32(jSkipMask, a.Len())
 	} else if scaleShift == 0 {
 		a.AluRI(7, RAX, 64, false) // cmp eax, 64
 		addBail(a.JccPlaceholder(condB))
@@ -989,8 +985,25 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			a.MovdquStoreDisp(RDX, 16, 0)
 			a.MovdquStoreDisp(RDX, 0, 0)
 		}
-		a.AluRI(5, RAX, 64, false)
-		a.PatchRel32(a.JccPlaceholder(condNE), innerOff)
+		if jSmallFill >= 0 {
+			a.AluRI(5, RAX, 64, false)
+			a.AluRI(7, RAX, 64, false)
+			a.PatchRel32(a.JccPlaceholder(condAE), innerOff)
+			// Overlapping 64B tail covers remaining 0..63 bytes at [start..start+63].
+			a.AluRR(0x29, RDX, RAX, true)
+			if useAVX2 {
+				a.YMovdquStoreDisp(RDX, 32, 0)
+				a.YMovdquStoreDisp(RDX, 0, 0)
+			} else {
+				a.MovdquStoreDisp(RDX, 48, 0)
+				a.MovdquStoreDisp(RDX, 32, 0)
+				a.MovdquStoreDisp(RDX, 16, 0)
+				a.MovdquStoreDisp(RDX, 0, 0)
+			}
+		} else {
+			a.AluRI(5, RAX, 64, false)
+			a.PatchRel32(a.JccPlaceholder(condNE), innerOff)
+		}
 	} else {
 		a.Align16()
 		innerOff := a.Len()
@@ -1004,8 +1017,26 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			a.MovdquStoreDisp(RDX, 48, 0)
 		}
 		a.AluRI(0, RDX, 64, true)
-		a.AluRI(5, RAX, 64, false)
-		a.PatchRel32(a.JccPlaceholder(condNE), innerOff)
+		if jSmallFill >= 0 {
+			a.AluRI(5, RAX, 64, false)
+			a.AluRI(7, RAX, 64, false)
+			a.PatchRel32(a.JccPlaceholder(condAE), innerOff)
+			// Overlapping 64B tail covers remaining 0..63 bytes at [end-64..end-1].
+			a.Add64(RDX, RAX)
+			a.AluRI(5, RDX, 64, true)
+			if useAVX2 {
+				a.YMovdquStoreDisp(RDX, 0, 0)
+				a.YMovdquStoreDisp(RDX, 32, 0)
+			} else {
+				a.MovdquStoreDisp(RDX, 0, 0)
+				a.MovdquStoreDisp(RDX, 16, 0)
+				a.MovdquStoreDisp(RDX, 32, 0)
+				a.MovdquStoreDisp(RDX, 48, 0)
+			}
+		} else {
+			a.AluRI(5, RAX, 64, false)
+			a.PatchRel32(a.JccPlaceholder(condNE), innerOff)
+		}
 	}
 	if useAVX2 {
 		a.VZeroUpper()

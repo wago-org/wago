@@ -805,12 +805,6 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	if scaleShift == 0 && absStep == 1 {
 		a.CmpImm32(X1, 16)
 		addBail(a.Bcond(a64.CondCC))
-		a.CmpImm32(X1, 64)
-		jSkipMask := a.Bcond(a64.CondCC)
-		if !a.AndImm32(X1, X1, ^uint32(63)) {
-			return fail()
-		}
-		a.PatchBranch19(jSkipMask, a.Len())
 	} else if scaleShift == 0 {
 		a.CmpImm32(X1, 64)
 		addBail(a.Bcond(a64.CondCC))
@@ -973,6 +967,11 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		jSmallFill = a.Bcond(a64.CondCC)
 	}
 	if plan.isCountDn && ptrReg == regNone {
+		if jSmallFill >= 0 {
+			if !a.AndImm32(X17, X1, 63) {
+				return fail()
+			}
+		}
 		a.AddExtUXTW(X16, X16, X1)
 		a.LsrImm32(X1, X1, 6)
 		innerOff := a.Len()
@@ -982,7 +981,18 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		a.SubsImm32(X1, X1, 1)
 		brIn := a.Bcond(a64.CondNE)
 		a.PatchBranch19(brIn, innerOff)
+		if jSmallFill >= 0 {
+			// Overlapping 64B tail covers remaining 0..63 bytes at [start..start+63].
+			a.Sub64(X16, X16, X17)
+			a.StpQ(1, 1, X16, 32)
+			a.StpQ(1, 1, X16, 0)
+		}
 	} else {
+		if jSmallFill >= 0 {
+			if !a.AndImm32(X17, X1, 63) {
+				return fail()
+			}
+		}
 		a.LsrImm32(X1, X1, 6)
 		innerOff := a.Len()
 		a.StpQ(1, 1, X16, 0)
@@ -991,6 +1001,13 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		a.SubsImm32(X1, X1, 1)
 		brIn := a.Bcond(a64.CondNE)
 		a.PatchBranch19(brIn, innerOff)
+		if jSmallFill >= 0 {
+			// Overlapping 64B tail covers remaining 0..63 bytes at [end-64..end-1].
+			a.AddExtUXTW(X16, X16, X17)
+			a.SubImm64(X16, X16, 64)
+			a.StpQ(1, 1, X16, 0)
+			a.StpQ(1, 1, X16, 32)
+		}
 	}
 	if jSmallFill >= 0 {
 		jDoneBig := a.Branch()
