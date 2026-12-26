@@ -1607,6 +1607,9 @@ func (e *irEmitter) computeUsesAndFusions() {
 				}
 				if firstNext && nd.op.isCompare() && mn.op == irI32Eqz && mn.arg0 == nid {
 					usesFound++
+					if usesFound != int(e.useCount[nid]) {
+						ok = false
+					}
 					break
 				}
 				firstNext = false
