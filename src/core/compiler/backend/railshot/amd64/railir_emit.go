@@ -6816,14 +6816,15 @@ func tryCompileRailIR(
 			return nil, nil, 0, errRailIRFallback
 		}
 		if !hasLoop {
-			if !hints.flags.has(hintHasCall) && len(body) < 80 && nLocals <= 10 {
+			hotLeaf := hints.calledInLoop() && (len(body) >= 48 || hints.flags.has(hintHasControlFlow))
+			if !hints.flags.has(hintHasCall) && len(body) < 80 && nLocals <= 10 && !hotLeaf {
 				return nil, nil, 0, errRailIRFallback
 			}
 			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
 				((!hints.calledInLoop() && (!hostAdapter || len(body) < 512)) ||
-					(!hints.flags.has(hintHasCall) && len(body) < 160 && nLocals < 10) ||
-					(len(m.Code) >= 256 && ((len(body) < 160 && nLocals < 10) ||
-						(!hints.flags.has(hintHasCall) && len(body) < 256 && nLocals < 14)))) {
+					(!hints.flags.has(hintHasCall) && !hotLeaf && len(body) < 160 && nLocals < 10) ||
+					(len(m.Code) >= 256 && ((len(body) < 160 && nLocals < 10 && !hotLeaf) ||
+						(!hints.flags.has(hintHasCall) && !hotLeaf && len(body) < 256 && nLocals < 14)))) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}

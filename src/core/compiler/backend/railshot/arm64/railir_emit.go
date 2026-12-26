@@ -10029,14 +10029,15 @@ func tryCompileRailIR(
 		// in large multi-function modules on Level 1 (hot tiny leaves are still
 		// inlined directly into RailIR loop callers).
 		if !hasLoop {
-			if !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 80 && nLocals <= 10 {
+			hotLeaf := hints.flags.has(hintHasInlineLoopCall) && (len(body) >= 48 || hints.flags.has(hintHasControlFlow))
+			if !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 80 && nLocals <= 10 && !hotLeaf {
 				return nil, nil, 0, errRailIRFallback
 			}
 			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
 				((!hints.flags.has(hintHasInlineLoopCall) && (!hostAdapter || len(body) < 512)) ||
-					(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 160 && nLocals < 10) ||
-					(len(m.Code) >= 256 && ((len(body) < 160 && nLocals < 10) ||
-						(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 256 && nLocals < 14)))) {
+					(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && !hotLeaf && len(body) < 160 && nLocals < 10) ||
+					(len(m.Code) >= 256 && ((len(body) < 160 && nLocals < 10 && !hotLeaf) ||
+						(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && !hotLeaf && len(body) < 256 && nLocals < 14)))) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}

@@ -67,8 +67,10 @@ type LazyCompiler struct {
 	hostAdapters        []bool
 	hostAdaptersReady   bool
 	calleeHints         []funcHints
+	calleeHintsReady    []bool
 	calleeClobbers      []calleeClobberSummary
 	funcWave            []uint32
+	nextBatchWave       uint32
 	tableTargetsQueued  bool
 	classifierReady     bool
 	classifier          wasm.ModuleInstructionClassifier
@@ -427,10 +429,11 @@ func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) 
 	}
 
 	var skipRailIR []bool
+	var exportLoopCalled []bool
 	if isStart && len(roots) == 1 {
-		skipRailIR = lc.startOnlySkipSetLocked(roots[0], batch)
+		skipRailIR, exportLoopCalled = lc.startOnlySkipAndLoopSetsLocked(roots[0], batch)
 	}
-	if err := lc.compileAndPublishBatchLocked(batch, skipRailIR); err != nil {
+	if err := lc.compileAndPublishBatchLocked(batch, skipRailIR, exportLoopCalled); err != nil {
 		return 0, err
 	}
 	return len(batch), nil
@@ -491,18 +494,24 @@ func (lc *LazyCompiler) isNoreturnFuncLocked(fIdx int) bool {
 
 //go:noinline
 func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) []bool {
+	skip, _ := lc.startOnlySkipAndLoopSetsLocked(startLocalIdx, batch)
+	return skip
+}
+
+//go:noinline
+func (lc *LazyCompiler) startOnlySkipAndLoopSetsLocked(startLocalIdx int, batch []int) ([]bool, []bool) {
 	n := len(lc.m.Code)
 	if startLocalIdx < 0 || startLocalIdx >= n || n > 256 {
-		return nil
+		return nil, nil
 	}
 	for i := range lc.m.Globals {
 		if wasm.GlobalValueType(lc.m.Globals[i].Type).Kind() == wasm.ValRef {
-			return nil
+			return nil, nil
 		}
 	}
 	for i := range lc.m.Tables {
 		if lc.m.Tables[i].Init != nil {
-			return nil
+			return nil, nil
 		}
 	}
 	exportReachable := make([]bool, n)
@@ -521,7 +530,7 @@ func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) [
 	for i := range lc.m.Elements {
 		e := &lc.m.Elements[i]
 		if e.Kind.Kind != wasm.ElemFuncs {
-			return nil
+			return nil, nil
 		}
 		for _, fidx := range e.Kind.Funcs {
 			mark(int(fidx) - lc.importedFuncs)
@@ -531,9 +540,11 @@ func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) [
 	for i := 0; i < n; i++ {
 		noreturn[i] = lc.isNoreturnFuncLocked(i)
 	}
+	exportLoopCalled := make([]bool, n)
 	hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
 	const callMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasTailCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef | wasm.ValidatedFuncUsesRefFunc
 	var imm wasm.InstructionImmediate
+	var loopStack [64]bool
 	for head := 0; head < len(queue); head++ {
 		fIdx := queue[head]
 		if noreturn[fIdx] {
@@ -547,20 +558,46 @@ func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) [
 			continue
 		}
 		r := wasm.NewReader(body)
+		depth := 0
+		loopDepth := 0
 		for r.HasNext() {
 			op, err := r.Byte()
 			if err != nil {
-				return nil
+				return nil, nil
 			}
-			if op == 0x0b || op == 0x05 {
+			if op == 0x0b {
+				if depth > 0 {
+					depth--
+					if depth < len(loopStack) && loopStack[depth] {
+						loopDepth--
+					}
+				}
+				continue
+			}
+			if op == 0x05 {
 				continue
 			}
 			if lc.classifier.ClassifyInto(r, op, &imm) != nil {
-				return nil
+				return nil, nil
 			}
 			switch imm.Kind {
+			case wasm.InstrLoop:
+				if depth < len(loopStack) {
+					loopStack[depth] = true
+				}
+				depth++
+				loopDepth++
+			case wasm.InstrBlock, wasm.InstrIf, wasm.InstrTryTable:
+				if depth < len(loopStack) {
+					loopStack[depth] = false
+				}
+				depth++
 			case wasm.InstrCall, wasm.InstrReturnCall, wasm.InstrRefFunc:
-				mark(int(imm.Index) - lc.importedFuncs)
+				callee := int(imm.Index) - lc.importedFuncs
+				mark(callee)
+				if loopDepth > 0 && imm.Kind != wasm.InstrRefFunc && callee >= 0 && callee < n {
+					exportLoopCalled[callee] = true
+				}
 			}
 		}
 	}
@@ -573,9 +610,9 @@ func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) [
 		}
 	}
 	if !anySkip {
-		return nil
+		return nil, exportLoopCalled
 	}
-	return skip
+	return skip, exportLoopCalled
 }
 
 func (lc *LazyCompiler) collectReachableUncompiledLocked(roots []int) []int {
@@ -697,7 +734,7 @@ type lazyCompiledFunc struct {
 	directPreparedBounded bool
 }
 
-func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []bool) error {
+func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, exportLoopCalled []bool) error {
 	owner := takeSerialCompileScratch()
 	defer releaseSerialCompileScratch(owner)
 
@@ -784,6 +821,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 	if hasAnyCall && (len(batch) > 1 || n == 1 || lc.calleeHints != nil) {
 		if lc.calleeHints == nil {
 			lc.calleeHints = make([]funcHints, n)
+			lc.calleeHintsReady = make([]bool, n)
 		}
 		calleeHints = lc.calleeHints
 		var globalScores []int64
@@ -844,9 +882,10 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 			calleeHints[fIdx].immediateFreeOps &^= calleePreservesFPHintMask
 			calleeHints[fIdx].inlineCallSites = prevSites
 			calleeHints[fIdx].directCallRefs = prevRefs
-			if prevLoopCall {
+			if prevLoopCall || (exportLoopCalled != nil && exportLoopCalled[fIdx]) {
 				calleeHints[fIdx].flags.set(hintHasInlineLoopCall)
 			}
+			lc.calleeHintsReady[fIdx] = true
 			if moduleEH {
 				calleeHints[fIdx].flags.assign(hintModuleEH, true)
 			}
@@ -928,7 +967,17 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 		allowTail := buildfeatures.TailCall != 0 && lc.policy.EnabledOption(optTailLoopInline) &&
 			!profileEnabled && !lc.opts.Interruptible && lc.opts.GCFrameRoots == nil &&
 			len(lc.opts.CustomInstructions) == 0 && !lc.opts.SourceMaps && !lc.opts.UnwindMaps
-		inlineTargets = buildInlineTargetsForBatch(lc.m, calleeHints, batch, lc.policy, lc.classifier, allowTail)
+		inlineCandidates := batch
+		if lc.compiledCount.Load() > 0 && lc.calleeHintsReady != nil {
+			inlineCandidates = make([]int, 0, len(batch)+int(lc.compiledCount.Load()))
+			inlineCandidates = append(inlineCandidates, batch...)
+			for i := 0; i < n; i++ {
+				if lc.compiled[i].Load() != 0 && lc.calleeHintsReady[i] && len(lc.m.Code[i].BodyBytes) > 0 {
+					inlineCandidates = append(inlineCandidates, i)
+				}
+			}
+		}
+		inlineTargets = buildInlineTargetsForBatch(lc.m, calleeHints, batch, inlineCandidates, lc.policy, lc.classifier, allowTail)
 	} else if !lc.modGlobalsReady {
 		if lc.nGlobals > 0 && lc.totalBodyBytes <= 512<<10 && len(batch)*2 < lc.numFuncs {
 			globalScores, owner := scanModuleGlobalScoresFast(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
@@ -962,14 +1011,17 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 	// global-write facts deterministically without touching dead functions.
 	useWaveClobbers := waveClobberSummaryEnabled && hasAnyCall && calleeHints != nil && (len(batch) > 1 || lc.calleeClobbers != nil)
 	leafCount := 0
+	batchWave := uint32(1)
 	if useWaveClobbers {
 		if lc.calleeClobbers == nil {
 			lc.calleeClobbers = make([]calleeClobberSummary, n)
 			lc.funcWave = make([]uint32, n)
 			for i := range lc.funcWave {
-				lc.funcWave[i] = 1
+				lc.funcWave[i] = ^uint32(0)
 			}
 		}
+		lc.nextBatchWave++
+		batchWave = lc.nextBatchWave
 		if len(batch) > 1 {
 			ordered := make([]int, 0, len(batch))
 			for _, fIdx := range batch {
@@ -987,7 +1039,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 			for _, fIdx := range batch {
 				if !isWave0Leaf(calleeHints[fIdx], false) {
 					ordered = append(ordered, fIdx)
-					lc.funcWave[fIdx] = 1
+					lc.funcWave[fIdx] = batchWave
 				}
 			}
 			batch = ordered
@@ -1000,6 +1052,8 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 				lc.calleeClobbers[f0].writesHighGlobal = wh
 				lc.calleeClobbers[f0].globalsValid = true
 			}
+		} else if len(batch) == 1 {
+			lc.funcWave[batch[0]] = batchWave
 		}
 	}
 
@@ -1120,12 +1174,16 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 				scratchArena.Rewind(arenaStart)
 			}
 		}
-		if useWaveClobbers && bi < leafCount {
+		if useWaveClobbers {
 			scanCode := fnCode
 			if tail := sc.codeTailDataBytes; tail > 0 && len(fnCode)-tail >= internalOff {
 				scanCode = fnCode[:len(fnCode)-tail]
 			}
-			recordClobberSummary(fIdx, scanCode, internalOff, rl, calleeHints[fIdx], lc.calleeClobbers, 0, lc.funcWave)
+			myWave := batchWave
+			if bi < leafCount {
+				myWave = 0
+			}
+			recordClobberSummary(fIdx, scanCode, internalOff, rl, calleeHints[fIdx], lc.calleeClobbers, myWave, lc.funcWave)
 		}
 		if sc.fnState.requiresLSE {
 			lc.requiresLSE.Store(true)
