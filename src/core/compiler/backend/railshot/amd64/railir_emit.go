@@ -6802,6 +6802,12 @@ func tryCompileRailIR(
 	}
 
 	ir.computeRPO()
+	// Very large control-flow graphs put RailIR's loop transforms and register
+	// allocator beyond their bounded admission range. Match ARM64's 2048-block
+	// cap and defer giant flat dispatchers to Level 1.
+	if !forceAll && len(ir.rpo) > 2048 {
+		return nil, nil, 0, errRailIRFallback
+	}
 	if sc != nil && len(sc.privateGlobalOwner) > 0 {
 		ir.promotePrivateGlobals(funcIdx, sc.privateGlobalOwner, modGlobals)
 	}

@@ -2126,6 +2126,10 @@ func (f *irFunc) collectLoopHeaderPhis(hdrID, latchID uint16) ([]loopUnrollPhi, 
 }
 
 func (f *irFunc) collectLoopDirectUses(lp smallInnerLoop, isInLoopDef func(uint16) bool) map[uint16]map[uint16]bool {
+	return f.collectLoopDirectUsesInBlks(lp, isInLoopDef, f.rpo)
+}
+
+func (f *irFunc) collectLoopDirectUsesInBlks(lp smallInnerLoop, isInLoopDef func(uint16) bool, blks []uint16) map[uint16]map[uint16]bool {
 	var directUseBlks map[uint16]map[uint16]bool
 	addDirectUse := func(v, useBlk uint16) {
 		if !isInLoopDef(v) {
@@ -2141,7 +2145,7 @@ func (f *irFunc) collectLoopDirectUses(lp smallInnerLoop, isInLoopDef func(uint1
 		}
 		m[useBlk] = true
 	}
-	for _, bid := range f.rpo {
+	for _, bid := range blks {
 		if lp.contains(bid) {
 			continue
 		}
@@ -2170,16 +2174,7 @@ func (f *irFunc) collectLoopDirectUses(lp smallInnerLoop, isInLoopDef func(uint1
 			if nd.dead || nd.op.isConst() {
 				continue
 			}
-			args, n, extra := f.nodeArgs(nd)
-			if extra != nil {
-				for _, v := range extra {
-					addDirectUse(v, bid)
-				}
-			} else {
-				for i := 0; i < n; i++ {
-					addDirectUse(args[i], bid)
-				}
-			}
+			f.forEachNodeUse(nd, func(v uint16) { addDirectUse(v, bid) })
 		}
 	}
 	return directUseBlks
@@ -2221,6 +2216,21 @@ func (f *irFunc) finalizeUnrolledLoop(
 	replaceOldE1 bool,
 	newExitPhis []loopExitPhiPlan,
 	clonedBlks map[uint16]bool,
+) {
+	f.finalizeUnrolledLoopInBlks(lp, lastLatch, phis, curOf, existPatches, replaceOldE1, newExitPhis, clonedBlks, f.rpo, nil)
+}
+
+func (f *irFunc) finalizeUnrolledLoopInBlks(
+	lp smallInnerLoop,
+	lastLatch uint16,
+	phis []loopUnrollPhi,
+	curOf func(uint16) uint16,
+	existPatches []loopExistPhiPatch,
+	replaceOldE1 bool,
+	newExitPhis []loopExitPhiPlan,
+	clonedBlks map[uint16]bool,
+	rewriteBlks []uint16,
+	outUses *irOutUseIndex,
 ) {
 	hdr := &f.blocks[lp.hdrID]
 	for i, p := range hdr.preds {
@@ -2294,20 +2304,30 @@ func (f *irFunc) finalizeUnrolledLoop(
 		}
 		return v
 	}
-	for _, bid := range f.rpo {
+	for _, bid := range rewriteBlks {
 		if lp.contains(bid) || clonedBlks[bid] {
 			continue
 		}
+		subAndTrack := func(v uint16) uint16 {
+			if nv, ok := rewriteMap[v]; ok {
+				if outUses != nil {
+					outUses.addExtra(nv, bid)
+				}
+				return nv
+			}
+			return v
+		}
+		_ = subOut
 		b := &f.blocks[bid]
 		if b.termCond != railIRNoVal {
-			b.termCond = subOut(b.termCond)
+			b.termCond = subAndTrack(b.termCond)
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead || nd.op.isConst() {
 				continue
 			}
-			f.remapNodeArgs(nd, subOut)
+			f.remapNodeArgs(nd, subAndTrack)
 		}
 		for _, pnid := range b.phis {
 			if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
@@ -2319,7 +2339,7 @@ func (f *irFunc) finalizeUnrolledLoop(
 				if lp.contains(inp.pred) || clonedBlks[inp.pred] {
 					continue
 				}
-				inp.val = subOut(inp.val)
+				inp.val = subAndTrack(inp.val)
 			}
 		}
 	}
@@ -3019,6 +3039,14 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 	rpoIdx, rpoSnap := f.buildRPOIndex()
 	var inLoopEpoch []uint32
 	var loopEpoch uint32
+	var outUses irOutUseIndex
+	var domIn, domOut []int32
+	var clonedDomProxy map[uint16]uint16
+	lazyBuilt := false
+	origNBlocks := len(f.blocks)
+	var useBlkEpoch []uint32
+	var curUseEp uint32
+	candBlks := make([]uint16, 0, 16)
 	unrolledAny := false
 
 	for _, hdrID := range rpoSnap {
@@ -3027,9 +3055,6 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 		}
 		lp, ok := f.matchSmallInnerLoop(hdrID, 6, rpoIdx)
 		if !ok {
-			continue
-		}
-		if f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID) {
 			continue
 		}
 		hdr := &f.blocks[hdrID]
@@ -3088,6 +3113,9 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				}
 			}
 		}
+		if f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID) {
+			continue
+		}
 		effFactor := factor
 		if effFactor > 4 && (liveBody > 16 || len(phis) > 2) {
 			effFactor = 4
@@ -3135,9 +3163,28 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				}
 			}
 		}
-		directUseBlks := f.collectLoopDirectUses(lp, func(v uint16) bool {
+		if !lazyBuilt {
+			outUses = f.buildOutUseIndex()
+			domIn, domOut = f.buildDomEuler(rpoIdx)
+			lazyBuilt = true
+		}
+		if len(useBlkEpoch) < len(f.blocks) {
+			useBlkEpoch = irArenaMake[uint32](f.tmpArena, len(f.blocks)+64)
+			curUseEp = 0
+		}
+		curUseEp++
+		candBlks = candBlks[:0]
+		for _, v := range inLoopDefList {
+			outUses.forEachUseBlock(v, func(bid uint16) {
+				if !lp.contains(bid) && int(bid) < len(useBlkEpoch) && useBlkEpoch[bid] != curUseEp {
+					useBlkEpoch[bid] = curUseEp
+					candBlks = append(candBlks, bid)
+				}
+			})
+		}
+		directUseBlks := f.collectLoopDirectUsesInBlks(lp, func(v uint16) bool {
 			return v != railIRNoVal && int(v) < len(inLoopEpoch) && inLoopEpoch[v] == loopEpoch
-		})
+		}, candBlks)
 
 		domByExit := func(exitBlk uint16, useBlks map[uint16]bool) bool {
 			if len(f.blocks[exitBlk].preds) != 1 {
@@ -3148,6 +3195,23 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 			}
 			if exitBlk == 0 {
 				return false
+			}
+			if int(exitBlk) < origNBlocks && domIn[exitBlk] != 0 {
+				ein, eout := domIn[exitBlk], domOut[exitBlk]
+				for u := range useBlks {
+					uu := u
+					if int(uu) >= origNBlocks {
+						if p, ok := clonedDomProxy[uu]; ok {
+							uu = p
+						} else {
+							return false
+						}
+					}
+					if domIn[uu] != 0 && !(ein <= domIn[uu] && domOut[uu] <= eout) {
+						return false
+					}
+				}
+				return true
 			}
 			vMark := f.tmpArena.Mark()
 			vis := irArenaMake[bool](f.tmpArena, len(f.blocks))
@@ -3570,7 +3634,14 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 			// Clear existPatches for splitAccs; we will route all loop exits through a dedicated mergeBlk.
 			existPatches = nil
 		}
-		f.finalizeUnrolledLoop(lp, prevLatch, phis, curOf, existPatches, false, newExitPhis, clonedBlks)
+		f.finalizeUnrolledLoopInBlks(lp, prevLatch, phis, curOf, existPatches, false, newExitPhis, clonedBlks, candBlks, &outUses)
+		if clonedDomProxy == nil {
+			clonedDomProxy = make(map[uint16]uint16, 16)
+		}
+		for cbid := range clonedBlks {
+			clonedDomProxy[cbid] = hdrID
+			outUses.recordBlockUses(f, cbid)
+		}
 		if len(splitAccs) > 0 {
 			for si := range splitAccs {
 				sa := &splitAccs[si]
@@ -3660,6 +3731,9 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 							f.phiInputs[ep.inStart+uint32(k)].val = mergeID
 						}
 					}
+					clonedDomProxy[mergeBlkID] = hdrID
+					outUses.recordBlockUses(f, mergeBlkID)
+					outUses.addExtra(mergeID, lp.e1ID)
 					continue
 				}
 				if sa.exitPhiIdx >= 0 {
@@ -3689,16 +3763,18 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 					eb.nodes[0] = mergeID
 
 					// Rewrite all uses of exitPhiA (except mergeID itself) to mergeID.
-					remapMerge := func(v uint16) uint16 {
-						if v == exitPhiA {
-							return mergeID
+					for _, bid := range candBlks {
+						remapMerge := func(v uint16) uint16 {
+							if v == exitPhiA {
+								outUses.addExtra(mergeID, bid)
+								return mergeID
+							}
+							return v
 						}
-						return v
-					}
-					for bi := range f.blocks {
-						b := &f.blocks[bi]
+						b := &f.blocks[bid]
 						if b.termCond == exitPhiA {
 							b.termCond = mergeID
+							outUses.addExtra(mergeID, bid)
 						}
 						for _, pnid := range b.phis {
 							if f.nodes[pnid].dead {
@@ -3708,6 +3784,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 							for k := uint16(0); k < pd.inCount; k++ {
 								if f.phiInputs[pd.inStart+uint32(k)].val == exitPhiA {
 									f.phiInputs[pd.inStart+uint32(k)].val = mergeID
+									outUses.addExtra(mergeID, bid)
 								}
 							}
 						}
