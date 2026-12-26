@@ -17133,6 +17133,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		clear(f.raPhiCoalesced)
 	}
 	phiCoalesced := f.raPhiCoalesced
+	holeShared := irArenaMake[bool](f.tmpArena, nNodes)
 
 	// Any irHostBase / irHostConstBase consumed by irSpillGap, irCopy, irPhi, or any
 	// op other than a direct irLoad/irStore base cannot be demoted in-place back to
@@ -17275,7 +17276,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		if noDemoteHost != nil && noDemoteHost[val] {
 			return false
 		}
-		return vNd.op == irHostConstBase || (vNd.op == irHostBase && vNd.sub == 0 && !vIV.crossCall && !phiCoalesced[vNd.arg0] && ivEnd[vNd.arg0] >= vIV.end)
+		return vNd.op == irHostConstBase || (vNd.op == irHostBase && vNd.sub == 0 && !vIV.crossCall && !phiCoalesced[vNd.arg0] && !holeShared[vNd.arg0] && ivEnd[vNd.arg0] >= vIV.end)
 	}
 
 	allocateBank := func(isFloat bool, callerPool, calleePool []Reg) {
@@ -17360,7 +17361,64 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		var activeBuf [32]activeItem
 		active := activeBuf[:0]
 		var usedMask regMask
+		var regCount [32]int8
 		var loopPhiAvoidUntil [32]int32
+
+		hasHole := func(aVal uint16, ivStart, ivEnd int32, ivStartBlk uint16) bool {
+			if !denseLiveness || phiCoalesced[aVal] || hostBaseDemoted[aVal] {
+				return false
+			}
+			c := valToCross[aVal]
+			if c == railIRNoVal {
+				return false
+			}
+			cWord := int(c >> 6)
+			cBit := uint64(1) << (c & 63)
+			startRI := rpoIdx[ivStartBlk]
+			if startRI < 0 {
+				return false
+			}
+			for startRI > 0 && f.blocks[f.rpo[startRI-1]].endPos > ivStart {
+				startRI--
+			}
+			for ri := startRI; ri < len(f.rpo); ri++ {
+				bid := f.rpo[ri]
+				b := &f.blocks[bid]
+				if b.startPos >= ivEnd {
+					break
+				}
+				if b.endPos <= ivStart {
+					continue
+				}
+				if f.nodes[aVal].block == bid {
+					return false
+				}
+				bo := int(bid) * crossWords
+				if (liveIn[bo+cWord]&cBit) != 0 || (liveOut[bo+cWord]&cBit) != 0 {
+					return false
+				}
+			}
+			return true
+		}
+		canReuseRegHole := func(r Reg, iv *irInterval) bool {
+			if !denseLiveness {
+				return false
+			}
+			if iv.isConst && valToCross[iv.val] != railIRNoVal {
+				return false
+			}
+			ivBlk := f.nodes[iv.val].block
+			found := false
+			for ai := range active {
+				if active[ai].reg == r {
+					found = true
+					if active[ai].pinnedUntil > iv.start || active[ai].holePhiPlus1 != 0 || !hasHole(active[ai].val, iv.start, iv.end, ivBlk) {
+						return false
+					}
+				}
+			}
+			return found
+		}
 
 		for idx := range f.intervals {
 			iv := &f.intervals[idx]
@@ -17371,7 +17429,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			w := 0
 			for _, a := range active {
 				if a.end <= iv.start {
-					usedMask = usedMask.remove(a.reg)
+					regCount[a.reg]--
+					if regCount[a.reg] == 0 {
+						usedMask = usedMask.remove(a.reg)
+					}
 					if f.nodes[a.val].op == irPhi && f.blocks[f.nodes[a.val].block].isLoopHdr {
 						hdrBlk := &f.blocks[f.nodes[a.val].block]
 						blkEnd := f.blocks[f.nodes[iv.val].block].endPos
@@ -17397,6 +17458,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				clob = iv.clobFP
 			}
 			pick := regNone
+			pickedHole := false
 			activeWeight := iv.weight
 			// Try bidirectional Phi coalescing hint first.
 			if tgt := phiTargetOf[iv.val]; tgt != railIRNoVal {
@@ -17415,7 +17477,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 								activeWeight = tw
 							}
 						}
-					} else if f.nodes[tgt].op == irPhi {
+					} else if regCount[hr] == 1 && f.nodes[tgt].op == irPhi {
 						// Check if tgt is an inner-loop header Phi currently borrowing hr in a
 						// live-range hole of an outer value: advance holeCurVal if dead at iv.start!
 						ivBlk := f.nodes[iv.val].block
@@ -17456,9 +17518,11 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 										// Pin coalesced Phi register against eviction: tgt still holds hr,
 										// so evicting iv.val and reassigning hr to another interval would clobber tgt!
 										active[ai].weight = ^uint64(0)
+										active[ai].pinnedUntil = active[ai].end
 										active[ai].val = iv.val
 										active[ai].ivIdx = idx
 										phiCoalesced[tgt] = true
+										phiCoalesced[iv.val] = true
 										pick = hr
 										break
 									}
@@ -17501,7 +17565,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					if hr := f.nodes[src].physReg; hr != regNone && (!iv.crossCall || !clob.has(hr)) && !(noCallee && calleeSavedGP.has(hr)) {
 						if !usedMask.has(hr) {
 							pick = hr
-						} else if f.nodes[iv.val].op == irPhi {
+						} else if regCount[hr] == 1 && f.nodes[iv.val].op == irPhi {
 							// Hole-aware inner-loop Phi coalescing: if iv.val is a loop-header
 							// Phi whose entry value src is completely dead throughout [hdr..loopEndBlk]
 							// (only live in a disjoint RPO hole such as a skipped-loop edge or cold
@@ -17578,6 +17642,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 								}
 							}
 						}
+						if pick == regNone && usedMask.has(hr) && (isFloat || !excludeGP.has(hr)) && canReuseRegHole(hr, iv) {
+							pick = hr
+							pickedHole = true
+						}
 					}
 				}
 			}
@@ -17621,10 +17689,55 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 				return fallback
 			}
+			tryHolePool := func(pool []Reg) Reg {
+				if !denseLiveness {
+					return regNone
+				}
+				var fallback Reg = regNone
+				for _, r := range pool {
+					if usedMask.has(r) && (!iv.crossCall || !clob.has(r)) && canReuseRegHole(r, iv) {
+						if loopPhiAvoidUntil[r] > iv.start {
+							if fallback == regNone {
+								fallback = r
+							}
+							continue
+						}
+						return r
+					}
+				}
+				return fallback
+			}
 			if pick == regNone {
 				pick = tryPool(callerPool)
-				if pick == regNone && !noCallee {
-					pick = tryPool(calleePool)
+			}
+			// Prefer an already-saved free callee-saved register (0 extra prologue cost),
+			// then a dead liveness hole in an already-used caller-saved register (0 extra
+			// prologue cost & 0 extra clobbers), before allocating a brand-new CS register.
+			if pick == regNone && !noCallee {
+				curCS := f.usedCSGP
+				if isFloat {
+					curCS = f.usedCSFP
+				}
+				for _, r := range calleePool {
+					if curCS.has(r) && !usedMask.has(r) && (!iv.crossCall || !clob.has(r)) && loopPhiAvoidUntil[r] <= iv.start {
+						pick = r
+						break
+					}
+				}
+			}
+			if pick == regNone {
+				if r := tryHolePool(callerPool); r != regNone {
+					pick = r
+					pickedHole = true
+				}
+			}
+			if pick == regNone && !noCallee {
+				pick = tryPool(calleePool)
+			}
+			if pick == regNone && !noCallee {
+				if r := tryHolePool(calleePool); r != regNone {
+					pick = r
+					pickedHole = true
 				}
 			}
 
@@ -17697,7 +17810,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						// cheaper than saving/restoring bestReg at every hot loop call inside iv!
 						cheaperVictim := false
 						for _, a := range active {
-							if a.pinnedUntil > iv.start || clob.has(a.reg) || (noCallee && calleeSavedGP.has(a.reg)) {
+							if a.pinnedUntil > iv.start || regCount[a.reg] > 1 || clob.has(a.reg) || (noCallee && calleeSavedGP.has(a.reg)) {
 								continue
 							}
 							if valWeight[a.val]*2 < bestCost && a.weight*2 < iv.weight {
@@ -17714,7 +17827,19 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 
 			if pick != regNone {
+				if pickedHole {
+					holeShared[iv.val] = true
+					for ai := range active {
+						if active[ai].reg == pick {
+							holeShared[active[ai].val] = true
+							if iv.end > active[ai].pinnedUntil {
+								active[ai].pinnedUntil = iv.end
+							}
+						}
+					}
+				}
 				f.nodes[iv.val].physReg = pick
+				regCount[pick]++
 				usedMask = usedMask.add(pick)
 				active = append(active, activeItem{ivIdx: idx, val: iv.val, end: iv.end, weight: activeWeight, reg: pick})
 				if isFloat {
@@ -17738,7 +17863,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			ivZeroSpill := isZeroSpill(iv.val, iv)
 			bestVictim := -1
 			for ai, a := range active {
-				if a.pinnedUntil > iv.start || (noCallee && calleeSavedGP.has(a.reg)) {
+				if a.pinnedUntil > iv.start || regCount[a.reg] > 1 || (noCallee && calleeSavedGP.has(a.reg)) {
 					continue
 				}
 				if iv.crossCall && !allowCallerSave && clob.has(a.reg) {
@@ -17759,7 +17884,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			// is cheaper than spilling iv.
 			if bestVictim < 0 && iv.crossCall && !allowCallerSave && !iv.isConst && ivOp != irHostBase && ivOp != irHostConstBase {
 				for ai, a := range active {
-					if a.pinnedUntil > iv.start || !clob.has(a.reg) || (noCallee && calleeSavedGP.has(a.reg)) || a.weight*2 >= iv.weight {
+					if a.pinnedUntil > iv.start || regCount[a.reg] > 1 || !clob.has(a.reg) || (noCallee && calleeSavedGP.has(a.reg)) || a.weight*2 >= iv.weight {
 						continue
 					}
 					computeCallCosts()
@@ -18306,7 +18431,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						immOK = d64 >= -0xFFFFFF && d64 <= 0xFFFFFF
 					}
 					if immOK {
-						if !phiCoalesced[nd.arg0] &&
+						if !phiCoalesced[nd.arg0] && !holeShared[nd.arg0] &&
 							(bNd.op == irParam || (bNd.op != irPhi && f.blocks[bNd.block].loopDepth == 0)) &&
 							finalEnd[nd.arg0] >= finalEnd[v] {
 							callSafe := true
