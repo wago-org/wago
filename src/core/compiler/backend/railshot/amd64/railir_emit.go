@@ -6727,7 +6727,8 @@ func tryCompileRailIR(
 			if !hints.flags.has(hintHasCall) && len(body) < 80 && nLocals <= 10 {
 				return nil, nil, 0, errRailIRFallback
 			}
-			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) && hints.inlineCallSiteCount() <= 1 && (!hostAdapter || len(body) < 512) {
+			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
+				((hints.inlineCallSiteCount() <= 1 && (!hostAdapter || len(body) < 512)) || (len(body) < 160 && nLocals < 10)) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -6810,10 +6811,14 @@ func tryCompileRailIR(
 	// Very large control-flow graphs put RailIR's loop transforms and register
 	// allocator beyond their bounded admission range. Match ARM64's 2048-block
 	// cap and defer giant flat dispatchers to Level 1.
-	if !forceAll && len(ir.rpo) > 2048 {
+	rpoCap := 2048
+	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) {
+		rpoCap = 384
+	}
+	if !forceAll && len(ir.rpo) > rpoCap {
 		return nil, nil, 0, errRailIRFallback
 	}
-	fastTier := !forceAll && (len(ir.rpo) > 256 || len(ir.nodes) > 4096)
+	fastTier := !forceAll && (len(ir.rpo) > 256 || len(ir.nodes) > 4096 || (len(m.Code) >= 32 && ir.hasAnyCall && len(ir.rpo) > 64))
 	if sc != nil && len(sc.privateGlobalOwner) > 0 && ir.opFlags&irFlagGlobal != 0 {
 		ir.promotePrivateGlobals(funcIdx, sc.privateGlobalOwner, modGlobals)
 	}

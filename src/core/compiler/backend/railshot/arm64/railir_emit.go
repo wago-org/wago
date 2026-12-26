@@ -9921,6 +9921,7 @@ func tryCompileRailIR(
 	if !forceAll && !v6GCMode {
 		hasLoop := hints.flags.has(hintHasLoop)
 		if hints.flags.has(hintModuleEH) || hints.hasTailTransfer() ||
+			(hints.flags.has(hintCallsImport) && len(m.Code) >= 32) ||
 			len(body) > 98304 || nLocals > railIRMaxLocals {
 			return nil, nil, 0, errRailIRFallback
 		}
@@ -9931,7 +9932,8 @@ func tryCompileRailIR(
 			if !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 80 && nLocals <= 10 {
 				return nil, nil, 0, errRailIRFallback
 			}
-			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf|hintHasInlineLoopCall) && (!hostAdapter || len(body) < 512) {
+			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
+				((!hints.flags.has(hintHasInlineLoopCall) && (!hostAdapter || len(body) < 512)) || (len(body) < 160 && nLocals < 10)) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -9999,10 +10001,14 @@ func tryCompileRailIR(
 	// Very large non-GC control-flow graphs put RailIR's loop transforms and
 	// register allocator beyond their bounded admission range. Use Level 1
 	// until those transforms can preserve the full graph's live ranges.
-	if !forceAll && !v6GCMode && len(ir.rpo) > 2048 {
+	rpoCap := 2048
+	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) {
+		rpoCap = 384
+	}
+	if !forceAll && !v6GCMode && len(ir.rpo) > rpoCap {
 		return nil, nil, 0, errRailIRFallback
 	}
-	fastTier := !forceAll && !v6GCMode && (len(ir.rpo) > 256 || len(ir.nodes) > 4096)
+	fastTier := !forceAll && (len(ir.rpo) > 256 || len(ir.nodes) > 4096 || (len(m.Code) >= 32 && ir.hasAnyCall && len(ir.rpo) > 64))
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
 	// to Level 1 where v6AllocLoopDepth register-hoists AllocPtr/AllocLimit.
 	// Only defer when a struct.new actually occurs inside a loop!
@@ -10239,6 +10245,10 @@ func tryCompileRailIR(
 			dceDirty = false
 		}
 		ir.runLICM(guardMode, memBelow4GiB, memMinBytes, calleeClobbers, idomValid, v6ReadOnly)
+		if v6GCMode {
+			ir.elimGCV6BoundsChecks()
+			ir.promoteLoopStructFields()
+		}
 		if ir.dedupConstants() || ir.runLocalCSE() {
 			ir.runDCE()
 		}
