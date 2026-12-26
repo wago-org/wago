@@ -404,6 +404,47 @@ type irMemVecAddDesc struct {
 	deltaConst int32  // used if nd.arg1 == railIRNoVal
 }
 
+type irOpFlags uint16
+
+const (
+	irFlagMem irOpFlags = 1 << iota
+	irFlagDivRem
+	irFlagSelect
+	irFlagGlobal
+	irFlagFloat
+	irFlagI64Mul
+	irFlagShift
+	irFlagBitwise
+	irFlagBrTable
+)
+
+var irOpFlagTable [256]irOpFlags
+
+func init() {
+	for _, op := range []irOp{irLoad, irStore, irMemCopy, irMemFill} {
+		irOpFlagTable[op] |= irFlagMem
+	}
+	for _, op := range []irOp{irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI64DivS, irI64DivU, irI64RemS, irI64RemU} {
+		irOpFlagTable[op] |= irFlagDivRem
+	}
+	irOpFlagTable[irSelect] |= irFlagSelect
+	for _, op := range []irOp{irGlobalGet, irGlobalSet} {
+		irOpFlagTable[op] |= irFlagGlobal
+	}
+	for op := irF32Abs; op <= irF64ReinterpretI64; op++ {
+		irOpFlagTable[op] |= irFlagFloat
+	}
+	irOpFlagTable[irConstF32] |= irFlagFloat
+	irOpFlagTable[irConstF64] |= irFlagFloat
+	irOpFlagTable[irI64Mul] |= irFlagI64Mul
+	for _, op := range []irOp{irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr} {
+		irOpFlagTable[op] |= irFlagShift
+	}
+	for _, op := range []irOp{irI32And, irI32Or, irI32Xor, irI64And, irI64Or, irI64Xor} {
+		irOpFlagTable[op] |= irFlagBitwise
+	}
+}
+
 type irFunc struct {
 	nodes         []irNode
 	blocks        []irBlock
@@ -430,6 +471,7 @@ type irFunc struct {
 	usedCSFP      regMask
 	hasAnyCall    bool
 	hasAnyLoop    bool
+	opFlags       irOpFlags
 	memMinBytes   uint64
 
 	// Pooled scratch buffers reused across compilations (zero per-function heap allocs).
@@ -599,6 +641,7 @@ func resetIRFunc(f *irFunc) *irFunc {
 	f.simdClobFP = 0
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
+	f.opFlags = 0
 	f.memMinBytes = 0
 	return f
 }

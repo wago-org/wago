@@ -3799,9 +3799,13 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 			}
 		}
 		f.tmpArena.Rewind(uMapMark)
-		f.computeRPO()
-		rpoIdx, _ = f.buildRPOIndex()
+		for len(rpoIdx) < len(f.blocks) {
+			rpoIdx = append(rpoIdx, rpoIdx[hdrID])
+		}
 		unrolledAny = true
+	}
+	if unrolledAny {
+		f.computeRPO()
 	}
 	return unrolledAny
 }

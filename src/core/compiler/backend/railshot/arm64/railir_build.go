@@ -407,6 +407,11 @@ func (b *irBuilder) addNode(n irNode) (uint16, error) {
 	n.physReg = regNone
 	n.homeSlot = railIRNoSlot
 	b.fn.nodes = append(b.fn.nodes, n)
+	flags := irOpFlagTable[n.op]
+	if n.typ == mtF32 || n.typ == mtF64 {
+		flags |= irFlagFloat
+	}
+	b.fn.opFlags |= flags
 	if n.op == irPhi {
 		b.fn.blocks[b.curBlk].phis = append(b.fn.blocks[b.curBlk].phis, id)
 	} else {
@@ -1478,6 +1483,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			}
 			b.recordBranchWithParams(defIdx, cur, v, pSlice)
 			b.fn.blocks[cur].term = irTermBrTable
+			b.fn.opFlags |= irFlagBrTable
 			b.fn.blocks[cur].termCond = cond
 			b.fn.blocks[cur].succ0 = defFr.hdrBlk
 			b.fn.blocks[cur].tableStart = tStart

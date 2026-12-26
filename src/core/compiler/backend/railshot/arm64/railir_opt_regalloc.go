@@ -169,7 +169,7 @@ func (f *irFunc) computeRPO() {
 		}
 		for changed := true; changed; {
 			changed = false
-			for i := 0; i < n; i++ {
+			for i := n - 1; i >= 0; i-- {
 				if alwaysTrap[i] {
 					continue
 				}
@@ -194,28 +194,32 @@ func (f *irFunc) computeRPO() {
 	if hasLoop {
 		alwaysExits = irArenaMake[bool](f.tmpArena, n)
 		blkHasCall = irArenaMake[bool](f.tmpArena, n)
+		anyCallBlk := false
 		for i := 0; i < n; i++ {
 			b := &f.blocks[i]
 			if b.term == irTermReturn || b.term == irTermTrap {
 				alwaysExits[i] = true
 			}
-			for _, nid := range b.nodes {
-				nd := &f.nodes[nid]
-				if nd.dead {
-					continue
-				}
-				switch nd.op {
-				case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
-					blkHasCall[i] = true
-				}
-				if blkHasCall[i] {
-					break
+			if f.hasAnyCall {
+				for _, nid := range b.nodes {
+					nd := &f.nodes[nid]
+					if nd.dead {
+						continue
+					}
+					switch nd.op {
+					case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
+						blkHasCall[i] = true
+						anyCallBlk = true
+					}
+					if blkHasCall[i] {
+						break
+					}
 				}
 			}
 		}
 		for changed := true; changed; {
 			changed = false
-			for i := 0; i < n; i++ {
+			for i := n - 1; i >= 0; i-- {
 				if alwaysExits[i] {
 					continue
 				}
@@ -243,17 +247,19 @@ func (f *irFunc) computeRPO() {
 		}
 		// Propagate blkHasCall backwards across single-successor jump blocks within the
 		// same loop so a cold multi-block escape path leading into a call is sunk.
-		for changed := true; changed; {
-			changed = false
-			for i := range f.blocks {
-				b := &f.blocks[i]
-				if blkHasCall[i] || b.isLoopHdr || b.loopDepth == 0 {
-					continue
-				}
-				if b.term == irTermJump && b.succ0 != railIRNoBlock &&
-					f.blocks[b.succ0].loopDepth == b.loopDepth && blkHasCall[b.succ0] {
-					blkHasCall[i] = true
-					changed = true
+		if anyCallBlk {
+			for changed := true; changed; {
+				changed = false
+				for i := n - 1; i >= 0; i-- {
+					b := &f.blocks[i]
+					if blkHasCall[i] || b.isLoopHdr || b.loopDepth == 0 {
+						continue
+					}
+					if b.term == irTermJump && b.succ0 != railIRNoBlock &&
+						f.blocks[b.succ0].loopDepth == b.loopDepth && blkHasCall[b.succ0] {
+						blkHasCall[i] = true
+						changed = true
+					}
 				}
 			}
 		}
@@ -15957,12 +15963,60 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		f.intervals = append(f.intervals, iv)
 	}
-	slices.SortFunc(f.intervals, func(a, b irInterval) int {
-		if c := cmp.Compare(a.start, b.start); c != 0 {
-			return c
+	// Sort intervals by (start, end) in O(N + maxPos) via counting sort when
+	// positions are dense, falling back to slices.SortFunc for huge/sparse ranges.
+	if nIv := len(f.intervals); nIv >= 32 {
+		maxStart := int32(0)
+		for i := range f.intervals {
+			if s := f.intervals[i].start; s > maxStart {
+				maxStart = s
+			}
 		}
-		return cmp.Compare(a.end, b.end)
-	})
+		if maxStart >= 0 && int(maxStart) <= 65536 && int(maxStart) <= nIv*4+256 {
+			sMark := f.tmpArena.Mark()
+			cnt := irArenaMake[uint32](f.tmpArena, int(maxStart)+2)
+			for i := range f.intervals {
+				cnt[f.intervals[i].start+1]++
+			}
+			for i := 1; i < len(cnt); i++ {
+				cnt[i] += cnt[i-1]
+			}
+			tmp := irArenaMakeNoZero[irInterval](f.tmpArena, nIv)
+			for i := range f.intervals {
+				iv := f.intervals[i]
+				pos := cnt[iv.start]
+				cnt[iv.start] = pos + 1
+				tmp[pos] = iv
+			}
+			for i := 1; i < nIv; i++ {
+				if tmp[i].start == tmp[i-1].start && tmp[i].end < tmp[i-1].end {
+					iv := tmp[i]
+					j := i - 1
+					for j >= 0 && tmp[j].start == iv.start && tmp[j].end > iv.end {
+						tmp[j+1] = tmp[j]
+						j--
+					}
+					tmp[j+1] = iv
+				}
+			}
+			copy(f.intervals, tmp)
+			f.tmpArena.Rewind(sMark)
+		} else {
+			slices.SortFunc(f.intervals, func(a, b irInterval) int {
+				if c := cmp.Compare(a.start, b.start); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.end, b.end)
+			})
+		}
+	} else {
+		slices.SortFunc(f.intervals, func(a, b irInterval) int {
+			if c := cmp.Compare(a.start, b.start); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.end, b.end)
+		})
+	}
 
 	// 3. Linear-scan allocation for GP and FP banks independently.
 	rawGPCaller := []Reg{X9, X10, X11, X12, X13, X14, X15, X8, X2, X3, X4, X5, X6, X7}
@@ -18010,6 +18064,19 @@ func (f *irFunc) promoteSpilledLoopValues(
 ) {
 	nOrigNodes := len(f.nodes)
 	nBlocks := len(f.blocks)
+	if f.numSpillGP == 0 && f.numSpillFP == 0 {
+		hasNonRematConst := false
+		for i := range f.nodes {
+			nd := &f.nodes[i]
+			if !nd.dead && !nd.remat && nd.physReg == regNone && nd.op.isConst() {
+				hasNonRematConst = true
+				break
+			}
+		}
+		if !hasNonRematConst {
+			return
+		}
+	}
 
 	var csByNode []int32
 	if len(f.callSites) > 0 && len(f.raCSByNode) >= nOrigNodes {
@@ -20213,8 +20280,22 @@ func (f *irFunc) dedupConstants() bool {
 		op   irOp
 		bits uint64
 	}
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	nNodes := len(f.nodes)
 	var entryMap map[constKey]uint16
-	var remap map[uint16]uint16
+	var remap []uint16
+	hasRemap := false
+	setRemap := func(oldV, newV uint16) {
+		if remap == nil {
+			remap = irArenaMakeNoZero[uint16](f.tmpArena, nNodes)
+			for i := range remap {
+				remap[i] = railIRNoVal
+			}
+		}
+		remap[oldV] = newV
+		hasRemap = true
+	}
 	scanBlock := func(bid uint16, isEntry bool) {
 		b := &f.blocks[bid]
 		var blkMap map[constKey]uint16
@@ -20241,10 +20322,7 @@ func (f *irFunc) dedupConstants() bool {
 			k := constKey{op: nd.op, bits: nd.imm64}
 			if !isEntry && entryMap != nil {
 				if prev, ok := entryMap[k]; ok {
-					if remap == nil {
-						remap = make(map[uint16]uint16, 8)
-					}
-					remap[nid] = prev
+					setRemap(nid, prev)
 					nd.dead = true
 					continue
 				}
@@ -20255,10 +20333,7 @@ func (f *irFunc) dedupConstants() bool {
 			}
 			if m != nil {
 				if prev, ok := m[k]; ok {
-					if remap == nil {
-						remap = make(map[uint16]uint16, 8)
-					}
-					remap[nid] = prev
+					setRemap(nid, prev)
 					nd.dead = true
 				} else {
 					m[k] = nid
@@ -20272,17 +20347,18 @@ func (f *irFunc) dedupConstants() bool {
 			scanBlock(bid, false)
 		}
 	}
-	if len(remap) == 0 {
+	if !hasRemap {
 		return false
 	}
 	sub := func(v uint16) uint16 {
-		for {
-			nv, ok := remap[v]
-			if !ok {
+		for int(v) < nNodes {
+			nv := remap[v]
+			if nv == railIRNoVal {
 				return v
 			}
 			v = nv
 		}
+		return v
 	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]

@@ -376,7 +376,9 @@ func (f *irFunc) foldKnownBoundOffsets() {
 	if nNodes == 0 {
 		return
 	}
-	rpoIdx := make([]int, len(f.blocks))
+	kMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(kMark)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, len(f.blocks))
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
@@ -1926,6 +1928,8 @@ func (f *irFunc) runLocalCSE() bool {
 	if nNodes < 4 {
 		return false
 	}
+	cseMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(cseMark)
 	type cseKey struct {
 		op    irOp
 		typ   machineType
@@ -1954,20 +1958,47 @@ func (f *irFunc) runLocalCSE() bool {
 		}
 		return false, false
 	}
-	var remap map[uint16]uint16
+	var remap []uint16
+	hasRemap := false
+	setRemap := func(oldV, newV uint16) {
+		if remap == nil {
+			remap = irArenaMakeNoZero[uint16](f.tmpArena, len(f.nodes)+64)
+			for i := range remap {
+				remap[i] = railIRNoVal
+			}
+		} else if int(oldV) >= len(remap) {
+			oldLen := len(remap)
+			next := irArenaMakeNoZero[uint16](f.tmpArena, len(f.nodes)+64)
+			copy(next, remap)
+			for i := oldLen; i < len(next); i++ {
+				next[i] = railIRNoVal
+			}
+			remap = next
+		}
+		remap[oldV] = newV
+		hasRemap = true
+	}
 	resolve := func(v uint16) uint16 {
-		if remap == nil || v == railIRNoVal {
+		if !hasRemap || v == railIRNoVal {
 			return v
 		}
-		for {
-			nv, ok := remap[v]
-			if !ok {
+		for int(v) < len(remap) {
+			nv := remap[v]
+			if nv == railIRNoVal {
 				return v
 			}
 			v = nv
 		}
+		return v
 	}
-	seen := make(map[cseKey]uint16, 32)
+	type cseSlot struct {
+		key   cseKey
+		val   uint16
+		epoch uint32
+	}
+	var seenStack [128]cseSlot
+	seenTbl := seenStack[:]
+	var seenEpoch uint32
 	var upperBound32 func(v uint16, depth int) uint32
 	upperBound32 = func(v uint16, depth int) uint32 {
 		if depth <= 0 || v == railIRNoVal || int(v) >= nNodes {
@@ -2028,12 +2059,34 @@ func (f *irFunc) runLocalCSE() bool {
 		}
 		return 0xFFFFFFFF
 	}
+	hashCSE := func(k cseKey) uint32 {
+		h := uint32(k.op)*0x9e3779b1 ^ uint32(k.sub)*0x85ebca6b ^ uint32(k.typ)*0xc2b2ae35
+		h ^= k.imm32 * 0x27d4eb2d
+		h ^= (uint32(k.a0) | uint32(k.a1)<<16) * 0x165667b1
+		h ^= uint32(k.a2) * 0x9e3779b9
+		h ^= h >> 16
+		return h
+	}
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		if len(b.nodes) < 2 {
 			continue
 		}
-		clear(seen)
+		needCap := len(b.nodes) * 2
+		if needCap > len(seenTbl) {
+			sz := 256
+			for sz < needCap {
+				sz <<= 1
+			}
+			seenTbl = irArenaMake[cseSlot](f.tmpArena, sz)
+			seenEpoch = 0
+		}
+		seenMask := uint32(len(seenTbl) - 1)
+		seenEpoch++
+		if seenEpoch == 0 {
+			clear(seenTbl)
+			seenEpoch = 1
+		}
 		type divRec struct {
 			op irOp
 			a0 uint16
@@ -2048,7 +2101,11 @@ func (f *irFunc) runLocalCSE() bool {
 				continue
 			}
 			if nd.op == irCall || nd.op == irCallIndirect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irMemGrow {
-				clear(seen)
+				seenEpoch++
+				if seenEpoch == 0 {
+					clear(seenTbl)
+					seenEpoch = 1
+				}
 				continue
 			}
 			// Share non-constant div/rem in the same block: rewrite `rem(a, b)` after
@@ -2102,10 +2159,7 @@ func (f *irFunc) runLocalCSE() bool {
 					x, m = resolve(nd.arg1), uint32(f.nodes[nd.arg0].imm64)
 				}
 				if x != railIRNoVal && m != 0 && (m&(m+1)) == 0 && upperBound32(x, 2) <= m {
-					if remap == nil {
-						remap = make(map[uint16]uint16, 16)
-					}
-					remap[nid] = x
+					setRemap(nid, x)
 					nd.dead = true
 					continue
 				}
@@ -2121,14 +2175,27 @@ func (f *irFunc) runLocalCSE() bool {
 				a0, a1 = a1, a0
 			}
 			k := cseKey{op: nd.op, typ: nd.typ, sub: nd.sub, imm32: nd.imm32, a0: a0, a1: a1, a2: a2}
-			if prev, hit := seen[k]; hit {
-				if remap == nil {
-					remap = make(map[uint16]uint16, 16)
+			idx := hashCSE(k) & seenMask
+			hit := false
+			var prev uint16
+			for {
+				s := &seenTbl[idx]
+				if s.epoch != seenEpoch {
+					s.key = k
+					s.val = nid
+					s.epoch = seenEpoch
+					break
 				}
-				remap[nid] = prev
+				if s.key == k {
+					prev = s.val
+					hit = true
+					break
+				}
+				idx = (idx + 1) & seenMask
+			}
+			if hit {
+				setRemap(nid, prev)
 				nd.dead = true
-			} else {
-				seen[k] = nid
 			}
 		}
 		if len(insertBefore) > 0 {
@@ -2144,7 +2211,7 @@ func (f *irFunc) runLocalCSE() bool {
 			b.nodes = newNodes
 		}
 	}
-	if len(remap) == 0 {
+	if !hasRemap {
 		return false
 	}
 	for _, bid := range f.rpo {
@@ -2287,9 +2354,14 @@ func (f *irFunc) runDomGVN() bool {
 		callEpoch uint32
 	}
 	type undoEntry struct {
-		key  gvnKey
+		slot uint32
 		prev gvnVal
 		had  bool
+	}
+	type gvnSlot struct {
+		key gvnKey
+		val gvnVal
+		occ bool
 	}
 	isGVNOp := func(op irOp) (ok, comm bool) {
 		switch op {
@@ -2311,22 +2383,55 @@ func (f *irFunc) runDomGVN() bool {
 		return false, false
 	}
 
-	var remap map[uint16]uint16
+	var remap []uint16
+	hasRemap := false
+	setRemap := func(oldV, newV uint16) {
+		if remap == nil {
+			remap = irArenaMakeNoZero[uint16](f.tmpArena, len(f.nodes)+64)
+			for i := range remap {
+				remap[i] = railIRNoVal
+			}
+		} else if int(oldV) >= len(remap) {
+			oldLen := len(remap)
+			next := irArenaMakeNoZero[uint16](f.tmpArena, len(f.nodes)+64)
+			copy(next, remap)
+			for i := oldLen; i < len(next); i++ {
+				next[i] = railIRNoVal
+			}
+			remap = next
+		}
+		remap[oldV] = newV
+		hasRemap = true
+	}
 	resolve := func(v uint16) uint16 {
-		if remap == nil || v == railIRNoVal {
+		if !hasRemap || v == railIRNoVal {
 			return v
 		}
-		for {
-			nv, ok := remap[v]
-			if !ok {
+		for int(v) < len(remap) {
+			nv := remap[v]
+			if nv == railIRNoVal {
 				return v
 			}
 			v = nv
 		}
+		return v
 	}
 
-	seen := make(map[gvnKey]gvnVal, 64)
-	undo := make([]undoEntry, 0, 128)
+	tblSz := 64
+	for tblSz < nNodes*2 {
+		tblSz <<= 1
+	}
+	seenTbl := irArenaMake[gvnSlot](f.tmpArena, tblSz)
+	seenMask := uint32(tblSz - 1)
+	hashGVN := func(k gvnKey) uint32 {
+		h := uint32(k.op)*0x9e3779b1 ^ uint32(k.sub)*0x85ebca6b ^ uint32(k.typ)*0xc2b2ae35
+		h ^= k.imm32 * 0x27d4eb2d
+		h ^= (uint32(k.a0) | uint32(k.a1)<<16) * 0x165667b1
+		h ^= uint32(k.a2) * 0x9e3779b9
+		h ^= h >> 16
+		return h
+	}
+	undo := irArenaCap[undoEntry](f.tmpArena, min(nNodes, 1024))
 	var callEpoch uint32
 
 	var dfs func(bid uint16, domDepth uint16, epoch uint32)
@@ -2371,18 +2476,34 @@ func (f *irFunc) runDomGVN() bool {
 				a0, a1 = a1, a0
 			}
 			k := gvnKey{op: nd.op, typ: nd.typ, sub: nd.sub, imm32: nd.imm32, a0: a0, a1: a1, a2: a2}
-			if prev, hit := seen[k]; hit &&
+			slot := hashGVN(k) & seenMask
+			var prev gvnVal
+			hit := false
+			for {
+				s := &seenTbl[slot]
+				if !s.occ {
+					break
+				}
+				if s.key == k {
+					prev = s.val
+					hit = true
+					break
+				}
+				slot = (slot + 1) & seenMask
+			}
+			if hit &&
 				prev.callEpoch == curEpoch &&
 				prev.loopDepth == b.loopDepth &&
 				domDepth-prev.domDepth <= 4 {
-				if remap == nil {
-					remap = make(map[uint16]uint16, 16)
-				}
-				remap[nid] = prev.nid
+				setRemap(nid, prev.nid)
 				nd.dead = true
 			} else {
-				undo = append(undo, undoEntry{key: k, prev: prev, had: hit})
-				seen[k] = gvnVal{nid: nid, domDepth: domDepth, loopDepth: b.loopDepth, callEpoch: curEpoch}
+				undo = append(undo, undoEntry{slot: slot, prev: prev, had: hit})
+				seenTbl[slot] = gvnSlot{
+					key: k,
+					val: gvnVal{nid: nid, domDepth: domDepth, loopDepth: b.loopDepth, callEpoch: curEpoch},
+					occ: true,
+				}
 			}
 		}
 		for c := domHead[bid]; c >= 0; c = domNext[c] {
@@ -2391,16 +2512,16 @@ func (f *irFunc) runDomGVN() bool {
 		for i := len(undo) - 1; i >= mark; i-- {
 			u := undo[i]
 			if u.had {
-				seen[u.key] = u.prev
+				seenTbl[u.slot].val = u.prev
 			} else {
-				delete(seen, u.key)
+				seenTbl[u.slot].occ = false
 			}
 		}
 		undo = undo[:mark]
 	}
 	dfs(f.rpo[0], 0, 0)
 
-	if len(remap) == 0 {
+	if !hasRemap {
 		return false
 	}
 	for _, bid := range f.rpo {

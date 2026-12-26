@@ -5858,7 +5858,11 @@ func (f *irFunc) elimRedundantZeroExt() {
 		}
 		return false
 	}
-	var remap map[uint16]uint16
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	var remap []uint16
+	remapCnt := 0
+	var remapList []uint16
 	for nid := 0; nid < nNodes; nid++ {
 		nd := &f.nodes[nid]
 		if nd.dead || nd.op != irI64ExtendI32U || nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes {
@@ -5866,12 +5870,18 @@ func (f *irFunc) elimRedundantZeroExt() {
 		}
 		if isZeroExt32(&f.nodes[nd.arg0]) {
 			if remap == nil {
-				remap = make(map[uint16]uint16, 16)
+				remap = irArenaMakeNoZero[uint16](f.tmpArena, nNodes)
+				for i := range remap {
+					remap[i] = railIRNoVal
+				}
+				remapList = irArenaCap[uint16](f.tmpArena, 16)
 			}
-			remap[uint16(nid)] = nd.arg0
+			remap[nid] = nd.arg0
+			remapList = append(remapList, uint16(nid))
+			remapCnt++
 		}
 	}
-	if len(remap) == 0 {
+	if remapCnt == 0 {
 		return
 	}
 	// irGlobalSet inspects arg0.typ to pick st64 vs st32; keep any irI64ExtendI32U
@@ -5879,17 +5889,20 @@ func (f *irFunc) elimRedundantZeroExt() {
 	for _, bid := range f.rpo {
 		for _, nid := range f.blocks[bid].nodes {
 			nd := &f.nodes[nid]
-			if !nd.dead && nd.op == irGlobalSet {
-				delete(remap, nd.arg0)
+			if !nd.dead && nd.op == irGlobalSet && nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes && remap[nd.arg0] != railIRNoVal {
+				remap[nd.arg0] = railIRNoVal
+				remapCnt--
 			}
 		}
 	}
-	if len(remap) == 0 {
+	if remapCnt == 0 {
 		return
 	}
 	sub := func(v uint16) uint16 {
-		if nv, ok := remap[v]; ok {
-			return nv
+		if int(v) < nNodes {
+			if nv := remap[v]; nv != railIRNoVal {
+				return nv
+			}
 		}
 		return v
 	}
@@ -5942,8 +5955,10 @@ func (f *irFunc) elimRedundantZeroExt() {
 			inp.val = sub(inp.val)
 		}
 	}
-	for nid := range remap {
-		f.nodes[nid].dead = true
+	for _, nid := range remapList {
+		if remap[nid] != railIRNoVal {
+			f.nodes[nid].dead = true
+		}
 	}
 }
 
@@ -5956,8 +5971,22 @@ func (f *irFunc) dedupConstants() bool {
 		op   irOp
 		bits uint64
 	}
+	mark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(mark)
+	nNodes := len(f.nodes)
 	var entryMap map[constKey]uint16
-	var remap map[uint16]uint16
+	var remap []uint16
+	hasRemap := false
+	setRemap := func(oldV, newV uint16) {
+		if remap == nil {
+			remap = irArenaMakeNoZero[uint16](f.tmpArena, nNodes)
+			for i := range remap {
+				remap[i] = railIRNoVal
+			}
+		}
+		remap[oldV] = newV
+		hasRemap = true
+	}
 	scanBlock := func(bid uint16, isEntry bool) {
 		b := &f.blocks[bid]
 		var blkMap map[constKey]uint16
@@ -5984,10 +6013,7 @@ func (f *irFunc) dedupConstants() bool {
 			k := constKey{op: nd.op, bits: nd.imm64}
 			if !isEntry && entryMap != nil {
 				if prev, ok := entryMap[k]; ok {
-					if remap == nil {
-						remap = make(map[uint16]uint16, 8)
-					}
-					remap[nid] = prev
+					setRemap(nid, prev)
 					nd.dead = true
 					continue
 				}
@@ -5998,10 +6024,7 @@ func (f *irFunc) dedupConstants() bool {
 			}
 			if m != nil {
 				if prev, ok := m[k]; ok {
-					if remap == nil {
-						remap = make(map[uint16]uint16, 8)
-					}
-					remap[nid] = prev
+					setRemap(nid, prev)
 					nd.dead = true
 				} else {
 					m[k] = nid
@@ -6015,12 +6038,14 @@ func (f *irFunc) dedupConstants() bool {
 			scanBlock(bid, false)
 		}
 	}
-	if len(remap) == 0 {
+	if !hasRemap {
 		return false
 	}
 	sub := func(v uint16) uint16 {
-		if nv, ok := remap[v]; ok {
-			return nv
+		if int(v) < nNodes {
+			if nv := remap[v]; nv != railIRNoVal {
+				return nv
+			}
 		}
 		return v
 	}
