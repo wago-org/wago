@@ -10749,6 +10749,7 @@ func tryCompileRailIR(
 		if ir.opFlags&irFlagSelect != 0 {
 			ir.clusterCondSelects()
 		}
+		ir.collapseEmptyPhiJoinBlocks()
 		ir.splitLoopExitBackedgeVals()
 	}
 	ir.markConstRemat()

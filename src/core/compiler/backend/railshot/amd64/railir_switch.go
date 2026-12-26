@@ -435,3 +435,306 @@ func (f *irFunc) convertCmpChainToSwitch() bool {
 	}
 	return changed
 }
+
+// collapseEmptyPhiJoinBlocks collapses chains of empty Phi-only join blocks
+// (B1 -> B2 -> ... -> S) produced by nested Wasm structured blocks around
+// br_table/switch arms. Eliminating intermediate Phi layers prevents linear-scan
+// regalloc from assigning distinct registers to each layer and emitting long
+// cascading mov chains on every dispatch iteration.
+func (f *irFunc) collapseEmptyPhiJoinBlocks() bool {
+	if len(f.phis) == 0 || len(f.rpo) < 4 {
+		return false
+	}
+	anyChanged := false
+	for pass := 0; pass < 8; pass++ {
+		nNodes := len(f.nodes)
+		totalUses := make([]uint32, nNodes)
+		addUse := func(v uint16) {
+			if v != railIRNoVal && int(v) < nNodes {
+				totalUses[v]++
+			}
+		}
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			addUse(b.termCond)
+			for _, pnid := range b.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				pd := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					addUse(f.phiInputs[pd.inStart+uint32(k)].val)
+				}
+			}
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op.isConst() || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
+					continue
+				}
+				switch nd.op {
+				case irCall, irCallIndirect:
+					for k := uint16(0); k < nd.arg1; k++ {
+						addUse(f.extraArgs[nd.arg0+k])
+					}
+					if nd.op == irCallIndirect {
+						addUse(nd.arg2)
+					}
+				case irSelect, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32:
+					addUse(nd.arg0)
+					addUse(nd.arg1)
+					addUse(nd.arg2)
+				case irGlobalGet, irMemSize, irHostConstBase, irReloadGap, irUnreachable:
+				case irLoad:
+					addUse(nd.arg0)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						addUse(nd.arg2)
+					}
+				case irStore:
+					addUse(nd.arg0)
+					addUse(nd.arg1)
+					if nd.sub&irMemConstBaseFlag != 0 {
+						addUse(nd.arg2)
+					}
+				default:
+					addUse(nd.arg0)
+					if nd.arg1 != railIRNoVal && nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+						addUse(nd.arg1)
+					}
+				}
+			}
+		}
+
+		changed := false
+		// Scan in reverse RPO so nested chains B1 -> B2 -> B3 collapse bottom-up.
+		for ri := len(f.rpo) - 1; ri >= 1; ri-- {
+			bid := f.rpo[ri]
+			b := &f.blocks[bid]
+			if b.isLoopHdr || b.term != irTermJump || len(b.phis) == 0 || len(b.preds) == 0 {
+				continue
+			}
+			sid := b.succ0
+			if sid == railIRNoBlock || sid == bid || sid == f.rpo[0] {
+				continue
+			}
+			s := &f.blocks[sid]
+			if s.isLoopHdr || s.loopDepth != b.loopDepth || len(s.phis) == 0 {
+				continue
+			}
+			// Require B to have zero live non-nop instructions.
+			hasLiveNode := false
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && nd.op != irNop && nd.op != irPhi && nd.op != irParam {
+					hasLiveNode = true
+					break
+				}
+			}
+			if hasLiveNode {
+				continue
+			}
+			// Deduplicate B's predecessors and ensure none is already a pred of S, B, or S itself.
+			var uniqPreds [64]uint16
+			nPreds := 0
+			predBad := false
+			for _, pid := range b.preds {
+				if pid == bid || pid == sid {
+					predBad = true
+					break
+				}
+				dup := false
+				for j := 0; j < nPreds; j++ {
+					if uniqPreds[j] == pid {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
+				if nPreds >= len(uniqPreds) {
+					predBad = true
+					break
+				}
+				uniqPreds[nPreds] = pid
+				nPreds++
+			}
+			if predBad || nPreds == 0 || len(s.preds)+nPreds > 64 {
+				continue
+			}
+			for _, spid := range s.preds {
+				for j := 0; j < nPreds; j++ {
+					if spid == uniqPreds[j] {
+						predBad = true
+						break
+					}
+				}
+				if predBad {
+					break
+				}
+			}
+			if predBad {
+				continue
+			}
+			// Verify every live Phi in B is ONLY used as a Phi input of S from edge B,
+			// and has an input for every unique predecessor of B.
+			phiBad := false
+			for _, bpnid := range b.phis {
+				if f.nodes[bpnid].dead {
+					continue
+				}
+				var succUses uint32
+				for _, spnid := range s.phis {
+					if f.nodes[spnid].dead {
+						continue
+					}
+					spd := &f.phis[f.nodes[spnid].arg0]
+					for k := uint16(0); k < spd.inCount; k++ {
+						in := f.phiInputs[spd.inStart+uint32(k)]
+						if in.pred == bid && in.val == bpnid {
+							succUses++
+						}
+					}
+				}
+				if totalUses[bpnid] != succUses {
+					phiBad = true
+					break
+				}
+				bpd := &f.phis[f.nodes[bpnid].arg0]
+				for j := 0; j < nPreds; j++ {
+					found := false
+					for k := uint16(0); k < bpd.inCount; k++ {
+						if f.phiInputs[bpd.inStart+uint32(k)].pred == uniqPreds[j] {
+							found = true
+							break
+						}
+					}
+					if !found {
+						phiBad = true
+						break
+					}
+				}
+				if phiBad {
+					break
+				}
+			}
+			if phiBad {
+				continue
+			}
+			// Verify every live Phi in S has an input for pred == bid.
+			for _, spnid := range s.phis {
+				if f.nodes[spnid].dead {
+					continue
+				}
+				spd := &f.phis[f.nodes[spnid].arg0]
+				found := false
+				for k := uint16(0); k < spd.inCount; k++ {
+					if f.phiInputs[spd.inStart+uint32(k)].pred == bid {
+						found = true
+						break
+					}
+				}
+				if !found {
+					phiBad = true
+					break
+				}
+			}
+			if phiBad {
+				continue
+			}
+
+			// Splice B into S: rewrite every live Phi in S first.
+			for _, spnid := range s.phis {
+				if f.nodes[spnid].dead {
+					continue
+				}
+				spd := &f.phis[f.nodes[spnid].arg0]
+				var bVal uint16 = railIRNoVal
+				for k := uint16(0); k < spd.inCount; k++ {
+					in := f.phiInputs[spd.inStart+uint32(k)]
+					if in.pred == bid {
+						bVal = in.val
+						break
+					}
+				}
+				newStart := uint32(len(f.phiInputs))
+				for k := uint16(0); k < spd.inCount; k++ {
+					in := f.phiInputs[spd.inStart+uint32(k)]
+					if in.pred != bid {
+						f.phiInputs = append(f.phiInputs, in)
+					}
+				}
+				isBPhi := bVal != railIRNoVal && int(bVal) < nNodes && f.nodes[bVal].op == irPhi && f.nodes[bVal].block == bid
+				for j := 0; j < nPreds; j++ {
+					pid := uniqPreds[j]
+					val := bVal
+					if isBPhi {
+						bpd := &f.phis[f.nodes[bVal].arg0]
+						for k := uint16(0); k < bpd.inCount; k++ {
+							in := f.phiInputs[bpd.inStart+uint32(k)]
+							if in.pred == pid {
+								val = in.val
+								break
+							}
+						}
+					}
+					f.phiInputs = append(f.phiInputs, irPhiInput{pred: pid, val: val})
+				}
+				spd.inStart = newStart
+				spd.inCount = uint16(uint32(len(f.phiInputs)) - newStart)
+			}
+			// Redirect all terminators in B's predecessors from B to S.
+			for j := 0; j < nPreds; j++ {
+				pb := &f.blocks[uniqPreds[j]]
+				switch pb.term {
+				case irTermJump:
+					if pb.succ0 == bid {
+						pb.succ0 = sid
+					}
+				case irTermBranch:
+					if pb.succ0 == bid {
+						pb.succ0 = sid
+					}
+					if pb.succ1 == bid {
+						pb.succ1 = sid
+					}
+				case irTermBrTable:
+					if pb.succ0 == bid {
+						pb.succ0 = sid
+					}
+					for k := uint32(0); k < pb.tableCount; k++ {
+						if f.tableTargets[pb.tableStart+k] == bid {
+							f.tableTargets[pb.tableStart+k] = sid
+						}
+					}
+				}
+			}
+			// Update S.preds and retire B.
+			newPreds := make([]uint16, 0, len(s.preds)+nPreds)
+			for _, spid := range s.preds {
+				if spid != bid {
+					newPreds = append(newPreds, spid)
+				}
+			}
+			newPreds = append(newPreds, uniqPreds[:nPreds]...)
+			s.preds = newPreds
+			for _, bpnid := range b.phis {
+				f.nodes[bpnid].dead = true
+			}
+			b.phis = nil
+			b.preds = nil
+			b.term = irTermTrap
+			b.succ0 = railIRNoBlock
+			b.succ1 = railIRNoBlock
+			changed = true
+			anyChanged = true
+		}
+		if !changed {
+			break
+		}
+		f.rebuildPredsAndPrunePhis()
+	}
+	if anyChanged {
+		f.runDCE()
+	}
+	return anyChanged
+}

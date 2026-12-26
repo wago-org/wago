@@ -9704,31 +9704,60 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		return int(totalBytes / 8)
 	}
-	// Coalesce register-allocated loop-interior merge Phis (e.g. `best_dist_merge`
-	// after a rare-update diamond) into their spilled loop-header Phi's homeSlot
-	// when the bypass edge passes the spilled header Phi unchanged and the merge
-	// Phi is not used inside its own block. Eliminates hot critical-edge reload
-	// trampolines + redundant back-edge re-spills to the same slot!
+	// Coalesce loop-interior merge Phis (both register-allocated and spilled)
+	// into their loop-header Phi's homeSlot (or register when header Phi is in
+	// a register and merge Phi is spilled) when the bypass edge passes the header
+	// Phi unchanged. Eliminates hot critical-edge copy trampolines and redundant
+	// backedge stack-to-stack copies!
 	type bypassCoalescePair struct {
 		mPhi uint16
 		hPhi uint16
 	}
-	var bypassPairs []bypassCoalescePair
-	if f.hasAnyLoop && len(gpSpills) > 0 && len(f.phis) > 0 {
-		gpSpillIdx := irArenaMakeNoZero[int32](f.tmpArena, nNodes)
-		for i := range gpSpillIdx {
-			gpSpillIdx[i] = -1
+	mBlkSuccsSafe := func(mBlkID, hBlkID uint16) bool {
+		mBlk := &f.blocks[mBlkID]
+		mRPO := rpoIdx[mBlkID]
+		checkSucc := func(s uint16) bool {
+			return s == railIRNoBlock || s == hBlkID || (int(s) < len(rpoIdx) && rpoIdx[s] > mRPO)
 		}
-		for i, v := range gpSpillVals {
-			gpSpillIdx[v] = int32(i)
+		switch mBlk.term {
+		case irTermJump:
+			return checkSucc(mBlk.succ0)
+		case irTermBranch:
+			return checkSucc(mBlk.succ0) && checkSucc(mBlk.succ1)
+		case irTermBrTable:
+			if !checkSucc(mBlk.succ0) {
+				return false
+			}
+			for k := uint32(0); k < mBlk.tableCount; k++ {
+				if !checkSucc(f.tableTargets[mBlk.tableStart+k]) {
+					return false
+				}
+			}
+			return true
+		default:
+			return true
+		}
+	}
+	runBypassCoalesce := func(spills []shared.HomeHull, spillVals []uint16) ([]shared.HomeHull, []uint16, []bypassCoalescePair) {
+		var pairs []bypassCoalescePair
+		if !f.hasAnyLoop || len(spills) == 0 || len(f.phis) == 0 {
+			return spills, spillVals, nil
+		}
+		spillIdx := irArenaMakeNoZero[int32](f.tmpArena, nNodes)
+		for i := range spillIdx {
+			spillIdx[i] = -1
+		}
+		for i, v := range spillVals {
+			spillIdx[v] = int32(i)
 		}
 		var candH []uint16
 		var candM []uint16
 		var candEnd []int32
-		seenM := make(map[uint16]bool, 4)
-		for _, hPhi := range gpSpillVals {
+		seenM := make(map[uint16]bool, 8)
+		seenH := make(map[uint16]bool, 8)
+		for _, hPhi := range spillVals {
 			hNd := &f.nodes[hPhi]
-			if hNd.dead || hNd.op != irPhi || !f.blocks[hNd.block].isLoopHdr {
+			if hNd.dead || hNd.op != irPhi || !f.blocks[hNd.block].isLoopHdr || seenH[hPhi] {
 				continue
 			}
 			hdrRPO := rpoIdx[hNd.block]
@@ -9742,16 +9771,23 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					continue
 				}
 				mPhi := inp.val
-				if seenM[mPhi] {
+				if seenM[mPhi] || mPhi == hPhi {
 					continue
 				}
 				mNd := &f.nodes[mPhi]
-				if mNd.dead || mNd.op != irPhi || mNd.physReg == regNone || mNd.typ != hNd.typ {
+				if mNd.dead || mNd.op != irPhi || mNd.typ != hNd.typ {
+					continue
+				}
+				mAlreadySpilled := mNd.physReg == regNone && spillIdx[mPhi] >= 0
+				if mNd.physReg == regNone && !mAlreadySpilled {
 					continue
 				}
 				mBlkID := mNd.block
 				mBlk := &f.blocks[mBlkID]
-				if mBlk.isLoopHdr || mBlk.loopDepth < f.blocks[hNd.block].loopDepth || rpoIdx[mBlkID] <= hdrRPO {
+				if mBlk.isLoopHdr || mBlk.loopDepth != f.blocks[hNd.block].loopDepth || rpoIdx[mBlkID] <= hdrRPO {
+					continue
+				}
+				if !mBlkSuccsSafe(mBlkID, hNd.block) {
 					continue
 				}
 				// Require mPhi to have hPhi as one of its inputs (bypass edge).
@@ -9766,137 +9802,389 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				if !hasBypass {
 					continue
 				}
-				// Require mPhi not used inside mBlk itself (neither nodes nor termCond).
-				usedInM := mBlk.termCond == mPhi
-				if !usedInM {
-					for _, nid := range mBlk.nodes {
-						un := &f.nodes[nid]
-						if un.dead {
-							continue
-						}
-						if un.op == irCall || un.op == irCallIndirect {
-							for ak := uint16(0); ak < un.arg1; ak++ {
-								if f.extraArgs[un.arg0+ak] == mPhi {
-									usedInM = true
-									break
-								}
+				// For register-allocated mPhi, require mPhi not used inside mBlk itself
+				// (otherwise demoting it to stack adds a reload inside mBlk).
+				// For already-spilled mPhi, coalescing homeSlots adds zero reloads.
+				if !mAlreadySpilled {
+					usedInM := mBlk.termCond == mPhi
+					if !usedInM {
+						for _, nid := range mBlk.nodes {
+							un := &f.nodes[nid]
+							if un.dead {
+								continue
 							}
-							if un.op == irCallIndirect && un.arg2 == mPhi {
+							if un.op == irCall || un.op == irCallIndirect {
+								for ak := uint16(0); ak < un.arg1; ak++ {
+									if f.extraArgs[un.arg0+ak] == mPhi {
+										usedInM = true
+										break
+									}
+								}
+								if un.op == irCallIndirect && un.arg2 == mPhi {
+									usedInM = true
+								}
+							} else if un.arg0 == mPhi || un.arg1 == mPhi || un.arg2 == mPhi {
 								usedInM = true
 							}
-						} else if un.arg0 == mPhi || un.arg1 == mPhi || un.arg2 == mPhi {
-							usedInM = true
-						}
-						if usedInM {
-							break
+							if usedInM {
+								break
+							}
 						}
 					}
-				}
-				if usedInM {
-					continue
+					if usedInM {
+						continue
+					}
 				}
 				seenM[mPhi] = true
+				seenH[hPhi] = true
 				candH = append(candH, hPhi)
 				candM = append(candM, mPhi)
 				candEnd = append(candEnd, 0)
+				break
 			}
 		}
-		if len(candH) > 0 {
-			for idx := range f.intervals {
-				iv := &f.intervals[idx]
-				for ci, mPhi := range candM {
-					if iv.val == mPhi && iv.end > candEnd[ci] {
-						candEnd[ci] = iv.end
+		if len(candH) == 0 {
+			return spills, spillVals, nil
+		}
+		for idx := range f.intervals {
+			iv := &f.intervals[idx]
+			for ci, mPhi := range candM {
+				if iv.val == mPhi && iv.end > candEnd[ci] {
+					candEnd[ci] = iv.end
+				}
+			}
+		}
+		// Verify each candidate hPhi has NO uses at rpoIdx >= rpoIdx[mBlk]
+		// other than as an input of mPhi itself.
+		badCand := make([]bool, len(candH))
+		candMap := make(map[uint16][]int, len(candH))
+		for ci, hPhi := range candH {
+			candMap[hPhi] = append(candMap[hPhi], ci)
+		}
+		checkHUse := func(v uint16, useBlk uint16, phiTarget uint16) {
+			cis, ok := candMap[v]
+			if !ok {
+				return
+			}
+			ur := rpoIdx[useBlk]
+			for _, ci := range cis {
+				if badCand[ci] {
+					continue
+				}
+				if phiTarget == candM[ci] {
+					continue
+				}
+				if ur >= rpoIdx[f.nodes[candM[ci]].block] {
+					badCand[ci] = true
+				}
+			}
+		}
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			if b.termCond != railIRNoVal {
+				checkHUse(b.termCond, bid, railIRNoVal)
+			}
+			for _, pnid := range b.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				pd := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					if v := f.phiInputs[pd.inStart+uint32(k)].val; v != railIRNoVal {
+						checkHUse(v, bid, pnid)
 					}
 				}
 			}
-			// Verify each candidate hPhi has NO uses at rpoIdx >= rpoIdx[mBlk]
-			// other than as an input of mPhi itself.
-			badCand := make([]bool, len(candH))
-			candMap := make(map[uint16][]int, len(candH))
-			for ci, hPhi := range candH {
-				candMap[hPhi] = append(candMap[hPhi], ci)
-			}
-			checkHUse := func(v uint16, useBlk uint16, phiTarget uint16) {
-				cis, ok := candMap[v]
-				if !ok {
-					return
+			for _, nid := range b.nodes {
+				un := &f.nodes[nid]
+				if un.dead {
+					continue
 				}
-				ur := rpoIdx[useBlk]
-				for _, ci := range cis {
-					if badCand[ci] {
-						continue
-					}
-					if phiTarget == candM[ci] {
-						continue
-					}
-					if ur >= rpoIdx[f.nodes[candM[ci]].block] {
-						badCand[ci] = true
-					}
-				}
-			}
-			for _, bid := range f.rpo {
-				b := &f.blocks[bid]
-				if b.termCond != railIRNoVal {
-					checkHUse(b.termCond, bid, railIRNoVal)
-				}
-				for _, pnid := range b.phis {
-					if f.nodes[pnid].dead {
-						continue
-					}
-					pd := &f.phis[f.nodes[pnid].arg0]
-					for k := uint16(0); k < pd.inCount; k++ {
-						if v := f.phiInputs[pd.inStart+uint32(k)].val; v != railIRNoVal {
-							checkHUse(v, bid, pnid)
+				if un.op == irCall || un.op == irCallIndirect {
+					for ak := uint16(0); ak < un.arg1; ak++ {
+						if v := f.extraArgs[un.arg0+ak]; v != railIRNoVal {
+							checkHUse(v, bid, railIRNoVal)
 						}
 					}
+					if un.op == irCallIndirect && un.arg2 != railIRNoVal {
+						checkHUse(un.arg2, bid, railIRNoVal)
+					}
+				} else {
+					if un.arg0 != railIRNoVal {
+						checkHUse(un.arg0, bid, railIRNoVal)
+					}
+					if un.arg1 != railIRNoVal {
+						checkHUse(un.arg1, bid, railIRNoVal)
+					}
+					if un.arg2 != railIRNoVal {
+						checkHUse(un.arg2, bid, railIRNoVal)
+					}
 				}
-				for _, nid := range b.nodes {
-					un := &f.nodes[nid]
-					if un.dead {
+			}
+		}
+		var dropped []bool
+		for ci := range candH {
+			if badCand[ci] {
+				continue
+			}
+			hPhi, mPhi := candH[ci], candM[ci]
+			hIdx := spillIdx[hPhi]
+			if uint32(candEnd[ci]+1) > spills[hIdx].EndInst {
+				spills[hIdx].EndInst = uint32(candEnd[ci] + 1)
+			}
+			if mIdx := spillIdx[mPhi]; mIdx >= 0 {
+				if spills[mIdx].EndInst > spills[hIdx].EndInst {
+					spills[hIdx].EndInst = spills[mIdx].EndInst
+				}
+				if dropped == nil {
+					dropped = make([]bool, len(spills))
+				}
+				dropped[mIdx] = true
+			}
+			f.nodes[mPhi].physReg = regNone
+			pairs = append(pairs, bypassCoalescePair{mPhi: mPhi, hPhi: hPhi})
+		}
+		if dropped != nil {
+			w := 0
+			for i := range spills {
+				if dropped[i] {
+					continue
+				}
+				spills[w] = spills[i]
+				spills[w].HomeID = uint16(w)
+				spillVals[w] = spillVals[i]
+				w++
+			}
+			spills = spills[:w]
+			spillVals = spillVals[:w]
+		}
+		return spills, spillVals, pairs
+	}
+	// Dual case: when loop-header Phi hPhi is in a register r and loop-bypass
+	// merge Phi mPhi is spilled (and mPhi's sole use is hPhi's backedge input
+	// from mBlk), promote mPhi into r if r is unallocated/unclobbered across mBlk.
+	promoteBypassToHeaderReg := func(spills []shared.HomeHull, spillVals []uint16, isFloat bool) ([]shared.HomeHull, []uint16) {
+		if !f.hasAnyLoop || len(spills) == 0 || len(f.phis) == 0 {
+			return spills, spillVals
+		}
+		spillIdx := irArenaMakeNoZero[int32](f.tmpArena, nNodes)
+		for i := range spillIdx {
+			spillIdx[i] = -1
+		}
+		for i, v := range spillVals {
+			spillIdx[v] = int32(i)
+		}
+		var candH, candM []uint16
+		seenM := make(map[uint16]bool, 8)
+		seenH := make(map[uint16]bool, 8)
+		for _, bid := range f.rpo {
+			hb := &f.blocks[bid]
+			if !hb.isLoopHdr {
+				continue
+			}
+			hdrRPO := rpoIdx[bid]
+			for _, hPhi := range hb.phis {
+				hNd := &f.nodes[hPhi]
+				if hNd.dead || hNd.remat || hNd.physReg == regNone || hNd.typ.isFloat() != isFloat || holeShared[hPhi] || seenH[hPhi] {
+					continue
+				}
+				hPd := &f.phis[hNd.arg0]
+				for k := uint16(0); k < hPd.inCount; k++ {
+					inp := f.phiInputs[hPd.inStart+uint32(k)]
+					if inp.val == railIRNoVal || int(inp.val) >= nNodes || rpoIdx[inp.pred] < hdrRPO {
 						continue
 					}
-					if un.op == irCall || un.op == irCallIndirect {
-						for ak := uint16(0); ak < un.arg1; ak++ {
-							if v := f.extraArgs[un.arg0+ak]; v != railIRNoVal {
-								checkHUse(v, bid, railIRNoVal)
+					mPhi := inp.val
+					if seenM[mPhi] || mPhi == hPhi || spillIdx[mPhi] < 0 {
+						continue
+					}
+					mNd := &f.nodes[mPhi]
+					if mNd.dead || mNd.op != irPhi || mNd.physReg != regNone || mNd.typ != hNd.typ {
+						continue
+					}
+					mBlkID := mNd.block
+					mBlk := &f.blocks[mBlkID]
+					if mBlk.isLoopHdr || mBlk.loopDepth != hb.loopDepth || rpoIdx[mBlkID] <= hdrRPO || !mBlkSuccsSafe(mBlkID, bid) {
+						continue
+					}
+					mPd := &f.phis[mNd.arg0]
+					hasBypass := false
+					for mk := uint16(0); mk < mPd.inCount; mk++ {
+						if f.phiInputs[mPd.inStart+uint32(mk)].val == hPhi {
+							hasBypass = true
+							break
+						}
+					}
+					if !hasBypass {
+						continue
+					}
+					// Check no call in mBlk if hNd.physReg is caller-saved.
+					csPool := calleeSavedGP
+					if isFloat {
+						csPool = calleeSavedFP
+					}
+					if !csPool.has(hNd.physReg) {
+						hasCall := false
+						for _, nid := range mBlk.nodes {
+							op := f.nodes[nid].op
+							if !f.nodes[nid].dead && (op == irCall || op == irCallIndirect) {
+								hasCall = true
+								break
 							}
 						}
-						if un.op == irCallIndirect && un.arg2 != railIRNoVal {
-							checkHUse(un.arg2, bid, railIRNoVal)
-						}
-					} else {
-						if un.arg0 != railIRNoVal {
-							checkHUse(un.arg0, bid, railIRNoVal)
-						}
-						if un.arg1 != railIRNoVal {
-							checkHUse(un.arg1, bid, railIRNoVal)
-						}
-						if un.arg2 != railIRNoVal {
-							checkHUse(un.arg2, bid, railIRNoVal)
+						if hasCall {
+							continue
 						}
 					}
+					seenM[mPhi] = true
+					seenH[hPhi] = true
+					candH = append(candH, hPhi)
+					candM = append(candM, mPhi)
+					break
 				}
+			}
+		}
+		if len(candH) == 0 {
+			return spills, spillVals
+		}
+		badCand := make([]bool, len(candH))
+		candHMap := make(map[uint16]int, len(candH))
+		candMMap := make(map[uint16]int, len(candM))
+		for ci := range candH {
+			candHMap[candH[ci]] = ci
+			candMMap[candM[ci]] = ci
+		}
+		// Reject if hPhi used at >= rpoIdx[mBlk] other than mPhi, OR if mPhi
+		// is used anywhere other than as hPhi's backedge input from mBlk.
+		checkUse := func(v uint16, useBlk uint16, phiTarget uint16, phiPred uint16) {
+			if ci, ok := candHMap[v]; ok && !badCand[ci] {
+				if phiTarget != candM[ci] && rpoIdx[useBlk] >= rpoIdx[f.nodes[candM[ci]].block] {
+					badCand[ci] = true
+				}
+			}
+			if ci, ok := candMMap[v]; ok && !badCand[ci] {
+				if phiTarget != candH[ci] || phiPred != f.nodes[candM[ci]].block {
+					badCand[ci] = true
+				}
+			}
+		}
+		for _, bid := range f.rpo {
+			b := &f.blocks[bid]
+			if b.termCond != railIRNoVal {
+				checkUse(b.termCond, bid, railIRNoVal, railIRNoBlock)
+			}
+			for _, pnid := range b.phis {
+				if f.nodes[pnid].dead {
+					continue
+				}
+				pd := &f.phis[f.nodes[pnid].arg0]
+				for k := uint16(0); k < pd.inCount; k++ {
+					in := f.phiInputs[pd.inStart+uint32(k)]
+					if in.val != railIRNoVal {
+						checkUse(in.val, bid, pnid, in.pred)
+					}
+				}
+			}
+			for _, nid := range b.nodes {
+				un := &f.nodes[nid]
+				if un.dead {
+					continue
+				}
+				if un.op == irCall || un.op == irCallIndirect {
+					for ak := uint16(0); ak < un.arg1; ak++ {
+						if v := f.extraArgs[un.arg0+ak]; v != railIRNoVal {
+							checkUse(v, bid, railIRNoVal, railIRNoBlock)
+						}
+					}
+					if un.op == irCallIndirect && un.arg2 != railIRNoVal {
+						checkUse(un.arg2, bid, railIRNoVal, railIRNoBlock)
+					}
+				} else {
+					if un.arg0 != railIRNoVal {
+						checkUse(un.arg0, bid, railIRNoVal, railIRNoBlock)
+					}
+					if un.arg1 != railIRNoVal {
+						checkUse(un.arg1, bid, railIRNoVal, railIRNoBlock)
+					}
+					if un.arg2 != railIRNoVal {
+						checkUse(un.arg2, bid, railIRNoVal, railIRNoBlock)
+					}
+				}
+			}
+		}
+		// Verify no other live interval uses hPhi's physReg across mBlk.
+		for idx := range f.intervals {
+			iv := &f.intervals[idx]
+			if iv.isFloat != isFloat {
+				continue
+			}
+			r := f.nodes[iv.val].physReg
+			if r == regNone {
+				continue
 			}
 			for ci := range candH {
 				if badCand[ci] {
 					continue
 				}
 				hPhi, mPhi := candH[ci], candM[ci]
-				hIdx := gpSpillIdx[hPhi]
-				if uint32(candEnd[ci]+1) > gpSpills[hIdx].EndInst {
-					gpSpills[hIdx].EndInst = uint32(candEnd[ci] + 1)
+				if iv.val == hPhi || iv.val == mPhi || r != f.nodes[hPhi].physReg {
+					continue
 				}
-				f.nodes[mPhi].physReg = regNone
-				bypassPairs = append(bypassPairs, bypassCoalescePair{mPhi: mPhi, hPhi: hPhi})
+				mb := &f.blocks[f.nodes[mPhi].block]
+				if iv.end >= mb.startPos && iv.start <= mb.endPos {
+					badCand[ci] = true
+				}
 			}
 		}
+		var dropped []bool
+		usedRegInBlk := make(map[uint32]bool, len(candH))
+		for ci := range candH {
+			if badCand[ci] {
+				continue
+			}
+			hPhi, mPhi := candH[ci], candM[ci]
+			r := f.nodes[hPhi].physReg
+			key := uint32(f.nodes[mPhi].block)<<8 | uint32(r)
+			if usedRegInBlk[key] {
+				continue
+			}
+			usedRegInBlk[key] = true
+			f.nodes[mPhi].physReg = r
+			f.nodes[mPhi].homeSlot = railIRNoSlot
+			if dropped == nil {
+				dropped = make([]bool, len(spills))
+			}
+			dropped[spillIdx[mPhi]] = true
+		}
+		if dropped != nil {
+			w := 0
+			for i := range spills {
+				if dropped[i] {
+					continue
+				}
+				spills[w] = spills[i]
+				spills[w].HomeID = uint16(w)
+				spillVals[w] = spillVals[i]
+				w++
+			}
+			spills = spills[:w]
+			spillVals = spillVals[:w]
+		}
+		return spills, spillVals
 	}
+	gpSpills, gpSpillVals = promoteBypassToHeaderReg(gpSpills, gpSpillVals, false)
+	fpSpills, fpSpillVals = promoteBypassToHeaderReg(fpSpills, fpSpillVals, true)
+	var bypassPairsGP, bypassPairsFP []bypassCoalescePair
+	gpSpills, gpSpillVals, bypassPairsGP = runBypassCoalesce(gpSpills, gpSpillVals)
+	fpSpills, fpSpillVals, bypassPairsFP = runBypassCoalesce(fpSpills, fpSpillVals)
 	f.numSpillGP = packCoalesced(gpSpills, gpSpillVals, 0)
-	for _, bp := range bypassPairs {
+	for _, bp := range bypassPairsGP {
 		f.nodes[bp.mPhi].homeSlot = f.nodes[bp.hPhi].homeSlot
 	}
 	f.numSpillFP = packCoalesced(fpSpills, fpSpillVals, f.numSpillGP)
+	for _, bp := range bypassPairsFP {
+		f.nodes[bp.mPhi].homeSlot = f.nodes[bp.hPhi].homeSlot
+	}
 
 	// Post-regalloc backedge/merge Phi-def coalescing to eliminate edge MOVs.
 	if !denseLiveness {
