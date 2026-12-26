@@ -8659,7 +8659,7 @@ func (f *irFunc) computeLoopLiveMasks() {
 				return
 			}
 			nd := &f.nodes[v]
-			if nd.dead || nd.op.isConst() {
+			if nd.dead {
 				return
 			}
 			if nd.physReg != regNone && nd.typ.isFloat() {
@@ -8676,8 +8676,11 @@ func (f *irFunc) computeLoopLiveMasks() {
 			iv := &f.intervals[idx]
 			if iv.start <= endPos && iv.end >= startPos {
 				markNode(iv.val)
-				if iv.start < startPos {
-					markEntryFP(iv.val)
+				if int(iv.val) < len(f.nodes) {
+					vnd := &f.nodes[iv.val]
+					if vnd.block != uint16(bi) || vnd.op == irPhi || vnd.pos == 0 {
+						markEntryFP(iv.val)
+					}
 				}
 			}
 		}
@@ -8688,8 +8691,6 @@ func (f *irFunc) computeLoopLiveMasks() {
 			}
 			if (nd.pos >= startPos && nd.pos <= endPos) || nd.pos == 0 || nd.op == irPhi || uint16(i) > maxIvVal {
 				markNode(uint16(i))
-			}
-			if nd.pos == 0 || nd.op == irPhi || uint16(i) > maxIvVal {
 				if nd.block != uint16(bi) || nd.op == irPhi || nd.pos == 0 {
 					markEntryFP(uint16(i))
 				}
