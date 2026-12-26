@@ -610,7 +610,7 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			return sp, false
 		}
 		flags := ld.sub & irMemFlagMask
-		if flags&^irMemConstBaseFlag != 0 && flags&^irMemScaledIdxFlag != 0 {
+		if flags&^(irMemConstBaseFlag|irMemScaledIdxFlag) != 0 {
 			return sp, false
 		}
 		sp.nodeID = ldID
