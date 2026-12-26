@@ -6809,6 +6809,7 @@ func tryCompileRailIR(
 		return nil, nil, 0, errRailIRFallback
 	}
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
+	lazyCompile := sc != nil && sc.lazyCompile
 	if !forceAll {
 		hasLoop := hints.flags.has(hintHasLoop)
 		if hints.flags.has(hintModuleEH|hintHasTailCall) ||
@@ -6817,14 +6818,18 @@ func tryCompileRailIR(
 		}
 		if !hasLoop {
 			hotLeaf := hints.calledInLoop() && sc != nil && len(sc.startGlobalConsts) > 0 && hints.flags.has(hintHasControlFlow)
-			if !hints.flags.has(hintHasCall) && len(body) < 80 && nLocals <= 10 && !hotLeaf {
-				return nil, nil, 0, errRailIRFallback
-			}
-			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
-				((!hints.calledInLoop() && (!hostAdapter || len(body) < 512)) ||
-					(!hints.flags.has(hintHasCall) && !hotLeaf && len(body) < 160 && nLocals < 10) ||
-					(len(m.Code) >= 256 && ((len(body) < 160 && nLocals < 10 && !hotLeaf) ||
-						(!hints.flags.has(hintHasCall) && !hotLeaf && len(body) < 256 && nLocals < 14)))) {
+			if !lazyCompile {
+				if !hints.flags.has(hintHasCall) && len(body) < 80 && nLocals <= 10 && !hotLeaf {
+					return nil, nil, 0, errRailIRFallback
+				}
+				if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
+					((!hints.calledInLoop() && (!hostAdapter || len(body) < 512)) ||
+						(!hints.flags.has(hintHasCall) && !hotLeaf && len(body) < 160 && nLocals < 10) ||
+						(len(m.Code) >= 256 && ((len(body) < 160 && nLocals < 10 && !hotLeaf) ||
+							(!hints.flags.has(hintHasCall) && !hotLeaf && len(body) < 256 && nLocals < 14)))) {
+					return nil, nil, 0, errRailIRFallback
+				}
+			} else if !hints.flags.has(hintHasCall) && len(body) < 48 && nLocals <= 8 && !hotLeaf {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -6908,10 +6913,10 @@ func tryCompileRailIR(
 	// allocator beyond their bounded admission range. Match ARM64's 2048-block
 	// cap and defer giant flat dispatchers to Level 1.
 	rpoCap := 2048
-	if len(m.Code) < 32 && ir.hasAnyLoop && len(ir.tableTargets) >= 32 {
+	if (len(m.Code) < 32 || lazyCompile) && ir.hasAnyLoop && len(ir.tableTargets) >= 32 {
 		rpoCap = railIRMaxBlocks
 	}
-	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) {
+	if !lazyCompile && len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) {
 		if len(m.Code) >= 256 && ir.hasAnyCall && (!ir.hasAnyLoop || len(body) > 4096) {
 			rpoCap = 256
 		} else if !ir.hasAnyLoop || len(body) > 8192 {
@@ -6926,9 +6931,15 @@ func tryCompileRailIR(
 		fastRPOCap = 256
 	}
 	isFastTier := func() bool {
-		return !forceAll && (len(ir.rpo) > fastRPOCap || len(ir.nodes) > 4096 ||
+		if forceAll {
+			return false
+		}
+		if lazyCompile {
+			return len(ir.rpo) > 2048 || len(ir.nodes) > 32768
+		}
+		return len(ir.rpo) > fastRPOCap || len(ir.nodes) > 4096 ||
 			(len(m.Code) >= 32 && len(ir.nodes) > 2048 && len(ir.rpo) > 128) ||
-			(ir.hasAnyCall && len(m.Code) >= 32 && (len(ir.rpo) > 96 || len(ir.nodes) > 1536)))
+			(ir.hasAnyCall && len(m.Code) >= 32 && (len(ir.rpo) > 96 || len(ir.nodes) > 1536))
 	}
 	fastTier := isFastTier()
 	if sc != nil && len(sc.privateGlobalOwner) > 0 && ir.opFlags&irFlagGlobal != 0 {

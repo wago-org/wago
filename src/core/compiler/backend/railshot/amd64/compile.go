@@ -920,6 +920,7 @@ type scratch struct {
 	stackCap              int    // deferred initial reservation for function-level fallback
 	mappedOperands        bool   // amortize mapping setup across a nontrivial module
 	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
+	lazyCompile           bool   // on-demand compilation of invoked functions only
 	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
 	skipRailIR            bool
 	railIR                *irFunc

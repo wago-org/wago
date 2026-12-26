@@ -19209,7 +19209,7 @@ func (f *irFunc) promoteSpilledLoopValues(
 				loopBlks = append(loopBlks, b)
 			}
 		}
-		if len(loopBlks) > 192 {
+		if len(loopBlks) > 512 {
 			for _, bid := range loopBlks {
 				inLoop[bid] = false
 			}
@@ -19298,6 +19298,11 @@ func (f *irFunc) promoteSpilledLoopValues(
 						continue
 					}
 					addValReg(int(nid))
+					switch nd.op {
+					case irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32, irMemGrow:
+						bodyUsedGP = bodyUsedGP.add(X0)
+						bodyUsedFP = bodyUsedFP.add(0).add(1)
+					}
 					if nd.op == irCall || nd.op == irCallIndirect {
 						ci := -1
 						if int(nid) < len(csByNode) {
@@ -19359,9 +19364,9 @@ func (f *irFunc) promoteSpilledLoopValues(
 			csSaveFP = csSaveFP[:0]
 			minCallSaveUses := 0
 			if len(loopCalls) > 0 && !hasUnknownCall {
-				if allCallsColdExit && len(loopCalls) <= 8 {
+				if allCallsColdExit && len(loopCalls) <= 64 {
 					minCallSaveUses = 1
-				} else if hotUncondCalls == 0 && len(loopCalls) <= 8 {
+				} else if hotUncondCalls == 0 && len(loopCalls) <= 32 {
 					minCallSaveUses = 2
 				} else if len(loopCalls) == 1 {
 					minCallSaveUses = 4
@@ -20344,7 +20349,7 @@ func (f *irFunc) lendLoopRegisters(
 				}
 			}
 		}
-		if len(loopBlks) > 192 {
+		if len(loopBlks) > 512 {
 			for _, bid := range loopBlks {
 				inLoop[bid] = false
 			}

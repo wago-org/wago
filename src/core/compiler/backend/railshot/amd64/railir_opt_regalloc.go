@@ -10540,6 +10540,12 @@ func (f *irFunc) promoteSpilledLoopValues(
 				loopBlks = append(loopBlks, b)
 			}
 		}
+		if len(loopBlks) > 512 {
+			for _, bid := range loopBlks {
+				inLoop[bid] = false
+			}
+			continue
+		}
 
 		reducible := true
 		hasEntry, hasBack := false, false
@@ -10691,14 +10697,8 @@ func (f *irFunc) promoteSpilledLoopValues(
 			csSaveGP := csSaveGPBuf[:0]
 			csSaveFP := csSaveFPBuf[:0]
 			minCallSaveUses := 0
-			if false && len(loopCalls) > 0 && !hasUnknownCall {
-				if allCallsColdExit && len(loopCalls) <= 8 {
-					minCallSaveUses = 1
-				} else if hotUncondCalls == 0 && len(loopCalls) <= 8 {
-					minCallSaveUses = 2
-				} else if len(loopCalls) == 1 {
-					minCallSaveUses = 4
-				}
+			if len(loopCalls) > 0 && !hasUnknownCall && allCallsColdExit && len(loopCalls) <= 64 {
+				minCallSaveUses = 1
 			}
 			if minCallSaveUses > 0 {
 				for _, r := range gpCallerRegs {

@@ -780,6 +780,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 	sc.startGlobalConsts = nil
 	sc.startReachable = nil
 	sc.startFuncIdx = -1
+		sc.lazyCompile = false
 		sc.skipRailIR = false
 		if sc.railIR != nil {
 			releaseIRFunc(sc.railIR)

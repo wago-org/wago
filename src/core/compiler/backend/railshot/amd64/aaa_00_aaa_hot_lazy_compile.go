@@ -819,6 +819,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 	sc := owner.prepare(stackCap)
 	sc.mappedOperands = shouldMapOperands(maxBody)
 	sc.taskDirectCalls = lc.taskDirectCalls
+	sc.lazyCompile = true
 	sc.amd64Features = lc.opts.AMD64Features
 	sc.asm.BitCountState = lc.opts.BitCountFeatures & 0x07
 	sc.policy = lc.policy
@@ -835,6 +836,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 		sc.calleeSavedGP = 0
 		sc.calleeSavedFP = 0
 		sc.guardVectorCache = false
+		sc.lazyCompile = false
 		sc.skipRailIR = false
 		sc.calleeClobbers = nil
 		sc.globalInitOnlyWriter = nil
