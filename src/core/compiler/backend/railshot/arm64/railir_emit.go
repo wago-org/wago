@@ -10079,7 +10079,7 @@ func tryCompileRailIR(
 	if len(m.Code) < 32 {
 		fastRPOCap = 512
 	}
-	fastTier := !forceAll && (len(ir.rpo) > fastRPOCap || len(ir.nodes) > 4096 || (len(m.Code) >= 32 && ir.hasAnyCall && len(ir.rpo) > 64))
+	fastTier := !forceAll && (len(ir.rpo) > fastRPOCap || len(ir.nodes) > 4096 || (len(m.Code) >= 128 && ir.hasAnyCall && len(ir.rpo) > 96))
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
 	// to Level 1 where v6AllocLoopDepth register-hoists AllocPtr/AllocLimit.
 	// Only defer when a struct.new actually occurs inside a loop!
@@ -10226,7 +10226,7 @@ func tryCompileRailIR(
 			if ir.mergeSinglePredBlocks() {
 				idomValid = false
 			}
-			if fastTier && len(ir.rpo) <= fastRPOCap && len(ir.nodes) <= 4096 && !(len(m.Code) >= 32 && ir.hasAnyCall && len(ir.rpo) > 64) {
+			if fastTier && len(ir.rpo) <= fastRPOCap && len(ir.nodes) <= 4096 && !(len(m.Code) >= 128 && ir.hasAnyCall && len(ir.rpo) > 96) {
 				fastTier = false
 			}
 		}
@@ -10261,7 +10261,7 @@ func tryCompileRailIR(
 			dceDirty = true
 		}
 	}
-	if fastTier && ifConverted && len(ir.rpo) <= fastRPOCap && len(ir.nodes) <= 4096 && !(len(m.Code) >= 32 && ir.hasAnyCall && len(ir.rpo) > 64) {
+	if fastTier && ifConverted && len(ir.rpo) <= fastRPOCap && len(ir.nodes) <= 4096 && !(len(m.Code) >= 128 && ir.hasAnyCall && len(ir.rpo) > 96) {
 		fastTier = false
 	}
 	if !fastTier {

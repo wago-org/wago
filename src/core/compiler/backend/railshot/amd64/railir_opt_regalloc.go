@@ -9870,14 +9870,18 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		f.fillBlockHoleRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 	}
 
-	// Post-regalloc loop-invariant spill promotion into unused loop registers.
+	// Post-regalloc loop-invariant spill promotion into unused loop registers,
+	// followed by live-through register lending (first for loop Phis/body values
+	// before edge-Phi coalescing, then for remaining spilled loop invariants
+	// after coalescing so newly created preheader copies never race with stale liveness).
 	if f.hasAnyLoop {
+		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 		if f.numSpillGP > 0 || f.numSpillFP > 0 {
-			if f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP) {
+			if f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, false) {
 				f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx)
 			}
+			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, true)
 		}
-		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 	}
 	// Recompute exact callee-saved register usage after evictions and coalescing
 	// so evicted/coalesced phantom registers are never saved/restored in prologues.
@@ -11200,6 +11204,7 @@ func (f *irFunc) lendLoopRegisters(
 	rpoIdx []int,
 	gpCallerRegs, csGP, fpCallerRegs, csFP []Reg,
 	calleeSavedGP, calleeSavedFP regMask,
+	invOnly bool,
 ) bool {
 	nBlocks := len(f.blocks)
 	nOrigNodes := len(f.nodes)
@@ -11402,7 +11407,7 @@ func (f *irFunc) lendLoopRegisters(
 				}
 			}
 		}
-		canLendInv := preCount == 1 && preID != railIRNoBlock && f.blocks[preID].term == irTermJump &&
+		canLendInv := invOnly && preCount == 1 && preID != railIRNoBlock && f.blocks[preID].term == irTermJump &&
 			len(f.nodes) < railIRMaxNodes-16
 		var invUseCount map[uint16]int
 		if canLendInv {
@@ -11834,27 +11839,29 @@ func (f *irFunc) lendLoopRegisters(
 				}
 				assignedAny := false
 				promotedInvVal := uint16(railIRNoVal)
-				for pi, pnid := range spilledPhis {
-					if !phiAssigned[pi] && f.nodes[pnid].typ.isFloat() == isFloat {
-						phiAssigned[pi] = true
-						f.nodes[pnid].physReg = lc.r
-						f.nodes[pnid].homeSlot = railIRNoSlot
-						assignedAny = true
-						break
-					}
-				}
-				if !assignedAny {
-					lastEnd := int32(-1)
-					for bi, bc := range spilledBody {
-						if bodyAssigned[bi] || bc.isFloat != isFloat {
-							continue
-						}
-						if bc.startPos > lastEnd {
-							bodyAssigned[bi] = true
-							f.nodes[bc.v].physReg = lc.r
-							f.nodes[bc.v].homeSlot = railIRNoSlot
-							lastEnd = bc.endPos
+				if !invOnly {
+					for pi, pnid := range spilledPhis {
+						if !phiAssigned[pi] && f.nodes[pnid].typ.isFloat() == isFloat {
+							phiAssigned[pi] = true
+							f.nodes[pnid].physReg = lc.r
+							f.nodes[pnid].homeSlot = railIRNoSlot
 							assignedAny = true
+							break
+						}
+					}
+					if !assignedAny {
+						lastEnd := int32(-1)
+						for bi, bc := range spilledBody {
+							if bodyAssigned[bi] || bc.isFloat != isFloat {
+								continue
+							}
+							if bc.startPos > lastEnd {
+								bodyAssigned[bi] = true
+								f.nodes[bc.v].physReg = lc.r
+								f.nodes[bc.v].homeSlot = railIRNoSlot
+								lastEnd = bc.endPos
+								assignedAny = true
+							}
 						}
 					}
 				}

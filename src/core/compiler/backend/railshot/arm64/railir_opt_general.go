@@ -6463,34 +6463,17 @@ func (f *irFunc) reassociateLoopAdds() bool {
 				}
 				continue
 			}
-			// Reassociate (inv - var) + C -> (inv + C) - var and (inv + var) + C -> (inv + C) + var,
-			// hoisting (inv + C) into preID so reverse/offset loop addressing drops the per-iter add.
-			if preID != railIRNoBlock && c2 != 0 && len(f.nodes) < railIRMaxNodes-16 {
-				var inv1, varID uint16 = railIRNoVal, railIRNoVal
-				isSubVar := false
-				if inNd.op == irI32Sub {
-					if isInvNonConst(inNd.arg0) && f.blocks[f.nodes[inNd.arg1].block].loopDepth >= bDepth {
-						inv1, varID, isSubVar = inNd.arg0, inNd.arg1, true
-					}
-				} else {
-					if isInvNonConst(inNd.arg0) && f.blocks[f.nodes[inNd.arg1].block].loopDepth >= bDepth {
-						inv1, varID = inNd.arg0, inNd.arg1
-					} else if isInvNonConst(inNd.arg1) && f.blocks[f.nodes[inNd.arg0].block].loopDepth >= bDepth {
-						inv1, varID = inNd.arg1, inNd.arg0
-					}
-				}
-				if inv1 != railIRNoVal {
+			// Reassociate (inv - var) + C -> (inv + C) - var, hoisting (inv + C) into preID
+			// so reverse-indexed loop addressing drops the per-iteration constant add.
+			// (Do not hoist (inv + var) + C, which competes with [base + disp] folding.)
+			if preID != railIRNoBlock && c2 != 0 && inNd.op == irI32Sub && len(f.nodes) < railIRMaxNodes-16 {
+				if isInvNonConst(inNd.arg0) && f.blocks[f.nodes[inNd.arg1].block].loopDepth >= bDepth {
+					inv1, varID := inNd.arg0, inNd.arg1
 					sumID := hoistInvPlusConst(preID, inv1, c2)
 					nd = &f.nodes[nid]
-					if isSubVar {
-						nd.op = irI32Sub
-						nd.arg0 = sumID
-						nd.arg1 = varID
-					} else {
-						nd.op = irI32Add
-						nd.arg0 = varID
-						nd.arg1 = sumID
-					}
+					nd.op = irI32Sub
+					nd.arg0 = sumID
+					nd.arg1 = varID
 					if newNodes != nil {
 						newNodes = append(newNodes, nid)
 					}
