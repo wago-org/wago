@@ -1780,17 +1780,24 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 
 	for _, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
-		if !hdr.isLoopHdr || hdr.loopEndBlk == railIRNoBlock {
+		if !hdr.isLoopHdr {
 			continue
 		}
 		hdrRPO := rpoIdx[hdrID]
 		endRPO := hdrRPO
+		hasBack := false
 		for _, p := range hdr.preds {
-			if rpoIdx[p] > endRPO {
-				endRPO = rpoIdx[p]
+			if rpoIdx[p] >= hdrRPO {
+				hasBack = true
+				if rpoIdx[p] > endRPO {
+					endRPO = rpoIdx[p]
+				}
 			}
 		}
-		if hdr.loopEndBlk != railIRNoBlock && rpoIdx[hdr.loopEndBlk] > endRPO {
+		if !hasBack {
+			continue
+		}
+		if hdr.loopEndBlk != railIRNoBlock && int(hdr.loopEndBlk) < len(rpoIdx) && rpoIdx[hdr.loopEndBlk] > endRPO {
 			endRPO = rpoIdx[hdr.loopEndBlk]
 		}
 		if hdrRPO <= 0 {
@@ -2163,6 +2170,11 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 							}
 							if safeDiv {
 								canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
+							}
+						} else if nd.op == irLoad && (loadDominatedAccess(nd) || loadNeverTraps(nd)) && loadUnaliased(nd) {
+							canHoist = isInvariant(nd.arg0)
+							if canHoist && loadNeverTraps(nd) {
+								hoistedConstLoad = true
 							}
 						} else if nd.op == irGlobalGet {
 							if nd.sub == 1 {

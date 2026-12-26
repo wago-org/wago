@@ -10576,6 +10576,9 @@ func tryCompileRailIR(
 		}
 		if ir.runDomGVN() {
 			postDirty = true
+			if ir.opFlags&irFlagMem != 0 {
+				ir.forwardDominatedLoads()
+			}
 		}
 		if ir.opFlags&irFlagFloat != 0 && ir.foldFPNaNOrCompares() {
 			postDirty = true
