@@ -13964,7 +13964,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	if crossWords == 0 {
 		crossWords = 1
 	}
-	const maxDenseLivenessWords = 16384
+	const maxDenseLivenessWords = 65536
 	bsLen := nBlocks * crossWords
 	denseLiveness := f.hasGCAlloc || bsLen <= maxDenseLivenessWords
 	allocU64 := func(buf *[]uint64, n int) []uint64 {
