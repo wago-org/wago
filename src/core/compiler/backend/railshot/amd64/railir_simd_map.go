@@ -41,6 +41,7 @@ const (
 	mapShrUImm
 	mapShrSImm
 	mapUmulh
+	mapSmulh
 	mapDivSPow2
 	mapRemSPow2
 	mapDivSConst
@@ -1945,7 +1946,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: mIdx, arg2: -1}
 				nDry++
 				return id
-			case irI32Umulh:
+			case irI32Umulh, irI32Smulh:
 				if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 || nd.sub > 31 {
 					return -1
 				}
@@ -3076,7 +3077,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				nodes[idx] = mapNode{kind: k, nid: nid, arg0: a0, arg1: -1, arg2: -1, shiftImm: byte(uint32(e.ir.nodes[nd.arg1].imm64) & 31)}
 				nNodes++
 				return int8(idx)
-			case irI32Umulh:
+			case irI32Umulh, irI32Smulh:
 				if nd.arg1 == railIRNoVal || e.ir.nodes[nd.arg1].op != irConstI32 || nd.sub > 31 {
 					dagOK = false
 					return -1
@@ -3090,8 +3091,12 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				if needScratch < 2 {
 					needScratch = 2
 				}
+				k := mapUmulh
+				if nd.op == irI32Smulh {
+					k = mapSmulh
+				}
 				idx := nNodes
-				nodes[idx] = mapNode{kind: mapUmulh, nid: nid, arg0: a0, arg1: a1, arg2: -1, shiftImm: nd.sub}
+				nodes[idx] = mapNode{kind: k, nid: nid, arg0: a0, arg1: a1, arg2: -1, shiftImm: nd.sub}
 				nNodes++
 				return int8(idx)
 			case irI32WrapI64:
@@ -5268,6 +5273,16 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			a.YPblendd(vd, scratch0, scratch1, 0xAA)
 			if n.shiftImm > 0 {
 				a.YPsrldImm(vd, vd, n.shiftImm)
+			}
+		case mapSmulh:
+			r0, r1 := getArg(n.arg0, cTmp0), getArg(n.arg1, cTmp1)
+			a.YPmuldq(scratch0, r0, r1)
+			a.YPsrlqImm(scratch0, scratch0, 32)
+			a.YPsrlqImm(scratch1, r0, 32)
+			a.YPmuldq(scratch1, scratch1, r1)
+			a.YPblendd(vd, scratch0, scratch1, 0xAA)
+			if n.shiftImm > 0 {
+				a.YPsradImm(vd, vd, n.shiftImm)
 			}
 		case mapDivSPow2:
 			r0 := getArg(n.arg0, cTmp0)

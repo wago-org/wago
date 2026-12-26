@@ -50,6 +50,7 @@ const (
 	rDagShrUImm
 	rDagShrSImm
 	rDagUmulh
+	rDagSmulh
 	rDagDivSPow2
 	rDagRemSPow2
 	rDagDivSConst
@@ -1318,7 +1319,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 			if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 || !checkDAG(nd.arg0) {
 				return false
 			}
-		case irI32Umulh:
+		case irI32Umulh, irI32Smulh:
 			if nd.arg1 == railIRNoVal || f.nodes[nd.arg1].op != irConstI32 || nd.sub > 31 || !checkDAG(nd.arg0) {
 				return false
 			}
@@ -1776,7 +1777,7 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			nodes[idx] = rDagNode{kind: k, nid: nid, arg0: a0, arg1: -1, arg2: -1, shImm: byte(uint32(e.ir.nodes[nd.arg1].imm64) & 31)}
 			nNodes++
 			return int8(idx)
-		case irI32Umulh:
+		case irI32Umulh, irI32Smulh:
 			if nd.arg1 == railIRNoVal || e.ir.nodes[nd.arg1].op != irConstI32 || nd.sub > 31 {
 				dagOK = false
 				return -1
@@ -1788,8 +1789,12 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				return -1
 			}
 			needScratch2 = true
+			k := rDagUmulh
+			if nd.op == irI32Smulh {
+				k = rDagSmulh
+			}
 			idx := nNodes
-			nodes[idx] = rDagNode{kind: rDagUmulh, nid: nid, arg0: a0, arg1: a1, arg2: -1, shImm: nd.sub}
+			nodes[idx] = rDagNode{kind: k, nid: nid, arg0: a0, arg1: a1, arg2: -1, shImm: nd.sub}
 			nNodes++
 			return int8(idx)
 		case irI32DivS, irI32RemS:
@@ -2972,6 +2977,16 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			a.YPblendd(dst, scratchYMM, scratch1YMM, 0xAA)
 			if nd.shImm > 0 {
 				a.YPsrldImm(dst, dst, nd.shImm)
+			}
+		case rDagSmulh:
+			r0, r1 := nodeVReg[nd.arg0], nodeVReg[nd.arg1]
+			a.YPmuldq(scratchYMM, r0, r1)
+			a.YPsrlqImm(scratch1YMM, r0, 32)
+			a.YPmuldq(scratch1YMM, scratch1YMM, r1)
+			a.YPsrlqImm(scratchYMM, scratchYMM, 32)
+			a.YPblendd(dst, scratchYMM, scratch1YMM, 0xAA)
+			if nd.shImm > 0 {
+				a.YPsradImm(dst, dst, nd.shImm)
 			}
 		case rDagDivSPow2:
 			r0 := nodeVReg[nd.arg0]

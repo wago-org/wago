@@ -108,6 +108,7 @@ const (
 	nmOpShrUImm
 	nmOpShrSImm
 	nmOpUmulh
+	nmOpSmulh
 	nmOpMinS
 	nmOpMaxS
 	nmOpMinU
@@ -1126,6 +1127,11 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 					return -1, false
 				}
 				kind, imm = nmOpUmulh, uint64(nd.sub)
+			case irI32Smulh:
+				if nd.sub >= 32 {
+					return -1, false
+				}
+				kind, imm = nmOpSmulh, uint64(nd.sub)
 			case irI32Eq:
 				kind = nmOpBoolEq
 			case irI32Ne:
@@ -1972,7 +1978,7 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	needsTmp := plan.elemSz < 4 || hasRamp
 	if !needsTmp {
 		for _, op := range plan.ops {
-			if op.kind == nmOpUmulh {
+			if op.kind == nmOpUmulh || op.kind == nmOpSmulh {
 				needsTmp = true
 				break
 			}
@@ -2575,6 +2581,15 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 			a.NeonUmull2DfromS(dst, r0, r1)
 			a.NeonUshrD(vTmp, vTmp, sh)
 			a.NeonUshrD(dst, dst, sh)
+			a.NeonXtnSfromD(vTmp, vTmp)
+			a.NeonXtn2SfromD(vTmp, dst)
+			a.NeonOrr16b(dst, vTmp, vTmp)
+		case nmOpSmulh:
+			sh := uint8(32 + op.imm64)
+			a.NeonSmullDfromS(vTmp, r0, r1)
+			a.NeonSmull2DfromS(dst, r0, r1)
+			a.NeonSshrD(vTmp, vTmp, sh)
+			a.NeonSshrD(dst, dst, sh)
 			a.NeonXtnSfromD(vTmp, vTmp)
 			a.NeonXtn2SfromD(vTmp, dst)
 			a.NeonOrr16b(dst, vTmp, vTmp)
