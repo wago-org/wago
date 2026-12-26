@@ -8337,6 +8337,203 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	allocateBank(false, gpCallerRegs, csGP)
 	allocateBank(true, fpCallerRegs, csFP)
 
+	// Second-chance spill reclamation: when a later hot loop evicts outer intervals
+	// that occupied all registers during an earlier prefix, intervals spilled during
+	// that prefix now have completely free register ranges. Reclaim them without
+	// adding any call-site saves or evictions, using un-truncated ivEnd[] bounds.
+	reclaimEvictedSpills := func(isFloat bool, callerPool, calleePool []Reg, spills *[]shared.HomeHull, spillVals *[]uint16) {
+		nS := len(*spillVals)
+		if nS == 0 {
+			return
+		}
+		type ivSeg struct {
+			start int32
+			end   int32
+		}
+		var occ [16][]ivSeg
+		valToIv := irArenaMake[int32](f.tmpArena, nNodes)
+		for i := range valToIv {
+			valToIv[i] = -1
+		}
+		for idx := range f.intervals {
+			iv := &f.intervals[idx]
+			if iv.isFloat != isFloat {
+				continue
+			}
+			valToIv[iv.val] = int32(idx)
+			r := f.nodes[iv.val].physReg
+			if r != regNone && int(r) < len(occ) {
+				end := iv.end
+				if ivEnd[iv.val] > end {
+					end = ivEnd[iv.val]
+				}
+				// f.intervals is sorted by start; coalesce overlapping segments on the fly.
+				segs := occ[r]
+				if n := len(segs); n > 0 && iv.start <= segs[n-1].end {
+					if end > segs[n-1].end {
+						segs[n-1].end = end
+					}
+				} else {
+					occ[r] = append(segs, ivSeg{start: iv.start, end: end})
+				}
+			}
+		}
+		order := irArenaMake[int](f.tmpArena, nS)
+		for i := 0; i < nS; i++ {
+			order[i] = i
+		}
+		sv := *spillVals
+		useSweep := nS > 512
+		if useSweep {
+			slices.SortFunc(order, func(a, b int) int {
+				ia, ib := valToIv[sv[a]], valToIv[sv[b]]
+				if ia < 0 || ib < 0 {
+					return cmp.Compare(ib, ia)
+				}
+				return cmp.Compare(f.intervals[ia].start, f.intervals[ib].start)
+			})
+		} else {
+			slices.SortFunc(order, func(a, b int) int {
+				ia, ib := valToIv[sv[a]], valToIv[sv[b]]
+				if ia < 0 || ib < 0 {
+					return cmp.Compare(ib, ia)
+				}
+				wa, wb := f.intervals[ia].weight, f.intervals[ib].weight
+				if wa != wb {
+					return cmp.Compare(wb, wa)
+				}
+				sa := ivEnd[sv[a]] - f.intervals[ia].start
+				sb := ivEnd[sv[b]] - f.intervals[ib].start
+				return cmp.Compare(sa, sb)
+			})
+		}
+		var sweepPtr [16]int
+		var sweepAddedEnd [16]int32
+		isFreeReg := func(r Reg, iv *irInterval, vEnd int32, clob regMask) bool {
+			if (!isFloat && excludeGP.has(r)) || (iv.crossCall && clob.has(r)) {
+				return false
+			}
+			segs := occ[r]
+			if useSweep {
+				if sweepAddedEnd[r] > iv.start {
+					return false
+				}
+				p := sweepPtr[r]
+				for p < len(segs) && segs[p].end <= iv.start {
+					p++
+				}
+				sweepPtr[r] = p
+				return p >= len(segs) || segs[p].start >= vEnd
+			}
+			// Binary search first segment with end > iv.start in disjoint sorted segs.
+			lo, hi := 0, len(segs)
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if segs[mid].end <= iv.start {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			return lo >= len(segs) || segs[lo].start >= vEnd
+		}
+		insertOcc := func(r Reg, start, end int32) {
+			if useSweep {
+				sweepAddedEnd[r] = end
+				return
+			}
+			segs := occ[r]
+			lo, hi := 0, len(segs)
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if segs[mid].start < start {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			segs = append(segs, ivSeg{})
+			copy(segs[lo+1:], segs[lo:])
+			segs[lo] = ivSeg{start: start, end: end}
+			occ[r] = segs
+		}
+		reclaimed := irArenaMake[bool](f.tmpArena, nS)
+		anyReclaimed := false
+		for _, si := range order {
+			v := sv[si]
+			ivIdx := valToIv[v]
+			if ivIdx < 0 {
+				continue
+			}
+			iv := &f.intervals[ivIdx]
+			vEnd := iv.end
+			if ivEnd[v] > vEnd {
+				vEnd = ivEnd[v]
+			}
+			clob := iv.clobGP
+			if isFloat {
+				clob = iv.clobFP
+			}
+			pick := regNone
+			for _, r := range callerPool {
+				if isFreeReg(r, iv, vEnd, clob) {
+					pick = r
+					break
+				}
+			}
+			if pick == regNone {
+				curCS := f.usedCSGP
+				if isFloat {
+					curCS = f.usedCSFP
+				}
+				for _, r := range calleePool {
+					if curCS.has(r) && isFreeReg(r, iv, vEnd, clob) {
+						pick = r
+						break
+					}
+				}
+			}
+			if pick == regNone && valWeight[v] >= 4 {
+				for _, r := range calleePool {
+					if isFreeReg(r, iv, vEnd, clob) {
+						pick = r
+						break
+					}
+				}
+			}
+			if pick != regNone {
+				f.nodes[v].physReg = pick
+				insertOcc(pick, iv.start, vEnd)
+				if isFloat {
+					if calleeSavedFP.has(pick) {
+						f.usedCSFP = f.usedCSFP.add(pick)
+					}
+				} else if calleeSavedGP.has(pick) {
+					f.usedCSGP = f.usedCSGP.add(pick)
+				}
+				reclaimed[si] = true
+				anyReclaimed = true
+			}
+		}
+		if anyReclaimed {
+			sp := *spills
+			w := 0
+			for i := 0; i < nS; i++ {
+				if reclaimed[i] {
+					continue
+				}
+				sp[w] = sp[i]
+				sp[w].HomeID = uint16(w)
+				sv[w] = sv[i]
+				w++
+			}
+			*spills = sp[:w]
+			*spillVals = sv[:w]
+		}
+	}
+	reclaimEvictedSpills(false, gpCallerRegs, csGP, &gpSpills, &gpSpillVals)
+	reclaimEvictedSpills(true, fpCallerRegs, csFP, &fpSpills, &fpSpillVals)
+
 	// Record live caller-saved registers that must be saved/restored around each call site
 	// by walking sparse set bits of csLive (O(callSites * livePerCall)).
 	if len(f.callSites) > 0 {
