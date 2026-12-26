@@ -1661,7 +1661,12 @@ func (e *irEmitter) computeUsesAndFusions() {
 						if isZeroTestOfNid(sn.arg0) && otherNotUsesNid(sn.arg1) {
 							usesFound++
 						} else if isZeroTestOfNid(sn.arg1) && otherNotUsesNid(sn.arg0) {
-							usesFound++
+							a0n := &e.ir.nodes[sn.arg0]
+							a0HasFused := (a0n.arg0 != railIRNoVal && int(a0n.arg0) < len(e.fused) && e.fused[a0n.arg0]) ||
+								(a0n.arg1 != railIRNoVal && int(a0n.arg1) < len(e.fused) && e.fused[a0n.arg1])
+							if !a0HasFused && a0n.op != irI32And && a0n.op != irI32Or {
+								usesFound++
+							}
 						}
 					}
 				}
