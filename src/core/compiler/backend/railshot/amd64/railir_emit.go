@@ -946,7 +946,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 		}
 		if an.remat {
 			if an.op == irLoad {
-				return m.op == irStore || m.op == irMemCopy || m.op == irMemFill || m.op == irMemGrow
+				return m.op == irStore || m.op == irMemCopy || m.op == irMemFill || m.op == irMemVecAddI32 || m.op == irMemGrow
 			}
 			return an.arg0 != railIRNoVal && clobbersArg(m, an.arg0)
 		}
@@ -4030,6 +4030,12 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irMemFill:
 		e.emitMemFill(nd)
 
+	case irMemScanI32:
+		e.emitMemScanI32(nid)
+
+	case irMemVecAddI32:
+		e.emitMemVecAddI32(nid)
+
 	case irCall:
 		e.emitCall(nid, nd)
 
@@ -5819,7 +5825,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 						okSW = false
 					}
 					hasCall = true
-				case irCallIndirect, irMemGrow, irMemCopy, irMemFill:
+				case irCallIndirect, irMemGrow, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32:
 					okSW = false
 				}
 			}
@@ -7164,6 +7170,18 @@ func tryCompileRailIR(
 		if unwrappedEqz {
 			ir.runDCE()
 		}
+	}
+	changedScan := ir.reversePriorityEncoderSelects()
+	if guardMode && features.Has(shared.AMD64AVX2) {
+		if ir.lowerContiguousMemSelectScans() {
+			changedScan = true
+		}
+		if ir.lowerContiguousMemVecAdds() {
+			changedScan = true
+		}
+	}
+	if changedScan {
+		ir.runDCE()
 	}
 	ir.clusterCondSelects()
 	ir.splitLoopExitBackedgeVals()

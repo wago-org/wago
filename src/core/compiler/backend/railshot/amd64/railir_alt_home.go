@@ -305,7 +305,7 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP reg
 			if nd.typ == mtI64 {
 				markNeeds64(nd.arg0, 0)
 			}
-		case irMemCopy, irMemFill:
+		case irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32:
 			markNeeds64(nd.arg0, 0)
 			markNeeds64(nd.arg1, 0)
 			markNeeds64(nd.arg2, 0)

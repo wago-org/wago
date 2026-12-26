@@ -89,7 +89,7 @@ func (e *irEmitter) planFastPathShrinkWrap() *fastShrinkWrapPlan {
 			return false
 		}
 		switch nd.op {
-		case irCall, irCallIndirect, irMemGrow, irMemCopy, irMemFill, irUnreachable, irSpillGap, irConstLUT32:
+		case irCall, irCallIndirect, irMemGrow, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32, irUnreachable, irSpillGap, irConstLUT32:
 			return false
 		}
 		return true

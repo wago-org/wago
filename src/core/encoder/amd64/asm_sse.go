@@ -628,6 +628,9 @@ func (a *Asm) YPcmpeqb(d, x, y Reg) {
 func (a *Asm) YPmovmskb(dst, src Reg) {
 	a.vex3RRReservedL(vexMap0F, 0b01, 0xD7, dst, src, 1)
 }
+func (a *Asm) YMovmskps(dst, src Reg) {
+	a.vex3RRReservedL(vexMap0F, 0b00, 0x50, dst, src, 1)
+}
 func (a *Asm) YInsertI128(dst, src256, src128 Reg, lane byte) {
 	a.vex3RRIMapL(vexMap0F3A, 0b01, 0x38, dst, src256, src128, lane, 1)
 }

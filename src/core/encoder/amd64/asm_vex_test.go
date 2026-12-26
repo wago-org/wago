@@ -232,6 +232,8 @@ func TestVexEncoding(t *testing.T) {
 		{"vpmovmskb eax,xmm1", func(a *Asm) { a.VPmovmskb(RAX, 1) }, []byte{0xC4, 0xE1, 0x79, 0xD7, 0xC1}},
 		{"vpmovmskb r9d,xmm10", func(a *Asm) { a.VPmovmskb(R9, 10) }, []byte{0xC4, 0x41, 0x79, 0xD7, 0xCA}},
 		{"vpmovmskb eax,xmm10", func(a *Asm) { a.VPmovmskb(RAX, 10) }, []byte{0xC4, 0xC1, 0x79, 0xD7, 0xC2}},
+		{"vmovmskps eax,ymm0", func(a *Asm) { a.YMovmskps(RAX, 0) }, []byte{0xC4, 0xE1, 0x7C, 0x50, 0xC0}},
+		{"vmovmskps edx,ymm1", func(a *Asm) { a.YMovmskps(RDX, 1) }, []byte{0xC4, 0xE1, 0x7C, 0x50, 0xD1}},
 		{"vpabsb xmm0,xmm1", func(a *Asm) { a.VPabsb(0, 1) }, []byte{0xC4, 0xE2, 0x79, 0x1C, 0xC1}},
 		{"vpabsb xmm8,xmm1", func(a *Asm) { a.VPabsb(8, 1) }, []byte{0xC4, 0x62, 0x79, 0x1C, 0xC1}},
 		{"vpabsb xmm0,xmm10", func(a *Asm) { a.VPabsb(0, 10) }, []byte{0xC4, 0xC2, 0x79, 0x1C, 0xC2}},
