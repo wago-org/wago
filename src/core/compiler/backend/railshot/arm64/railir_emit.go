@@ -10244,7 +10244,7 @@ func tryCompileRailIR(
 		ir.runDCE()
 		dceDirty = false
 	}
-	if !fastTier && ir.opFlags&irFlagBrTable != 0 && ir.foldConstBrTableToLUT() {
+	if ir.opFlags&irFlagBrTable != 0 && ir.foldConstBrTableToLUT() {
 		switched = true
 		idomValid = false
 		ir.computeRPO()
@@ -10264,6 +10264,9 @@ func tryCompileRailIR(
 			ir.forwardDominatedLoads()
 			dceDirty = true
 		}
+	}
+	if fastTier && switched && !isFastTier() {
+		fastTier = false
 	}
 	if !fastTier && ir.peepholeKnownBits() {
 		dceDirty = true
@@ -10413,7 +10416,12 @@ func tryCompileRailIR(
 			dceDirty = false
 		}
 		if ir.convertCmpChainToSwitch() {
+			ir.opFlags |= irFlagBrTable
 			idomValid = false
+			if ir.foldConstBrTableToLUT() {
+				ir.computeRPO()
+				ir.mergeSinglePredBlocks()
+			}
 			ir.runDCE()
 			dceDirty = false
 		}
