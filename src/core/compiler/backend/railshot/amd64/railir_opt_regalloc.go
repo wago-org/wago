@@ -3577,6 +3577,9 @@ func (f *irFunc) promoteLoopMemScalars(
 				for k := uint16(0); k < nd.arg1; k++ {
 					f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
 				}
+				if nd.op == irCallIndirect {
+					nd.arg2 = sub(nd.arg2)
+				}
 			case irSelect, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32:
 				nd.arg0 = sub(nd.arg0)
 				nd.arg1 = sub(nd.arg1)
@@ -4535,12 +4538,15 @@ func (f *irFunc) reduceLoopMulIVs(
 	if pre.term != irTermJump || len(hdr.phis) == 0 || len(hdr.phis) > 10 || len(f.nodes) >= railIRMaxNodes-32 {
 		return
 	}
-	// Only strength-reduce innermost loops so added recurrence Phis never stay
-	// live across a nested inner loop and steal registers from it.
+	hasInnerLoop := false
 	for ri := hdrRPO; ri <= endRPO; ri++ {
 		if f.blocks[f.rpo[ri]].loopDepth > hdr.loopDepth {
-			return
+			hasInnerLoop = true
+			break
 		}
+	}
+	if hasInnerLoop && len(hdr.phis) > 6 {
+		return
 	}
 	type ivInfo struct {
 		phiID    uint16
@@ -4629,15 +4635,19 @@ func (f *irFunc) reduceLoopMulIVs(
 		kVal    uint16
 		useNext bool
 	}
+	maxCands := 3
+	if hasInnerLoop {
+		maxCands = 2
+	}
 	var cands []mulCand
-	for ri := hdrRPO; ri <= endRPO && len(cands) < 3; ri++ {
+	for ri := hdrRPO; ri <= endRPO && len(cands) < maxCands; ri++ {
 		bid := f.rpo[ri]
 		b := &f.blocks[bid]
-		if b.loopDepth < hdr.loopDepth || !dominates(hdrID, bid) {
+		if b.loopDepth < hdr.loopDepth || (hasInnerLoop && b.loopDepth != hdr.loopDepth) || !dominates(hdrID, bid) {
 			continue
 		}
 		for _, nid := range b.nodes {
-			if len(cands) >= 3 {
+			if len(cands) >= maxCands {
 				break
 			}
 			nd := &f.nodes[nid]
@@ -4662,6 +4672,9 @@ func (f *irFunc) reduceLoopMulIVs(
 					useNext = true
 				}
 				if kVal == railIRNoVal {
+					continue
+				}
+				if hasInnerLoop && !f.nodes[kVal].op.isConst() {
 					continue
 				}
 				if kNd := &f.nodes[kVal]; kNd.op.isConst() {
@@ -4832,6 +4845,9 @@ func (f *irFunc) reduceLoopMulIVs(
 			case irCall, irCallIndirect:
 				for k := uint16(0); k < nd.arg1; k++ {
 					f.extraArgs[nd.arg0+k] = sub(f.extraArgs[nd.arg0+k])
+				}
+				if nd.op == irCallIndirect {
+					nd.arg2 = sub(nd.arg2)
 				}
 			case irSelect, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32:
 				nd.arg0 = sub(nd.arg0)
@@ -8637,13 +8653,102 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 			}
 		}
+		var swWeight []uint32
+		if f.opFlags&irFlagBrTable != 0 {
+			swWeight = irArenaMake[uint32](f.tmpArena, nBlocks)
+			armTag := irArenaMake[uint32](f.tmpArena, nBlocks)
+			seenTgt := irArenaMake[uint32](f.tmpArena, nBlocks)
+			var seenEpoch, nextArmTag uint32
+			swWeight[f.rpo[0]] = 4096
+			addSucc := func(s uint16, fromRI int, tag, add uint32) {
+				if s == railIRNoBlock || int(s) >= nBlocks || rpoIdx[s] <= fromRI {
+					return
+				}
+				if swWeight[s] == 0 {
+					armTag[s] = tag
+					swWeight[s] = add
+					return
+				}
+				if tag != 0 && armTag[s] == tag {
+					if add > swWeight[s] {
+						swWeight[s] = add
+					}
+					return
+				}
+				armTag[s] = 0
+				nw := swWeight[s] + add
+				if nw > 4096 {
+					nw = 4096
+				}
+				swWeight[s] = nw
+			}
+			for ri, bid := range f.rpo {
+				w := swWeight[bid]
+				if w == 0 {
+					continue
+				}
+				tag := armTag[bid]
+				b := &f.blocks[bid]
+				switch b.term {
+				case irTermJump:
+					addSucc(b.succ0, ri, tag, w)
+				case irTermBranch:
+					addSucc(b.succ0, ri, tag, w)
+					addSucc(b.succ1, ri, tag, w)
+				case irTermBrTable:
+					seenEpoch++
+					var k uint32
+					cnt := func(t uint16) {
+						if t != railIRNoBlock && int(t) < nBlocks && !coldTrap[t] && seenTgt[t] != seenEpoch {
+							seenTgt[t] = seenEpoch
+							k++
+						}
+					}
+					for i := uint32(0); i < b.tableCount; i++ {
+						cnt(f.tableTargets[b.tableStart+i])
+					}
+					cnt(b.succ0)
+					armW := w
+					split := k >= 4
+					if split {
+						armW = w / k
+						if armW < 1 {
+							armW = 1
+						}
+					}
+					seenEpoch++
+					prop := func(t uint16) {
+						if t != railIRNoBlock && int(t) < nBlocks && !coldTrap[t] && seenTgt[t] != seenEpoch {
+							seenTgt[t] = seenEpoch
+							tTag := tag
+							if split {
+								nextArmTag++
+								tTag = nextArmTag
+							}
+							addSucc(t, ri, tTag, armW)
+						}
+					}
+					for i := uint32(0); i < b.tableCount; i++ {
+						prop(f.tableTargets[b.tableStart+i])
+					}
+					prop(b.succ0)
+				}
+			}
+		}
 		csCallWeight = irArenaMakeNoZero[uint64](f.tmpArena, len(f.callSites))
 		for ci, cs := range f.callSites {
 			cb := f.nodes[cs.nodeID].block
 			if coldTrap[cb] {
 				csCallWeight[ci] = 0
 			} else {
-				csCallWeight[ci] = 2 * depthWeight(cs.loopDepth)
+				w := 2 * depthWeight(cs.loopDepth)
+				if swWeight != nil && swWeight[cb] > 0 && swWeight[cb] < 4096 {
+					w = (w*uint64(swWeight[cb]) + 2048) / 4096
+					if w == 0 {
+						w = 1
+					}
+				}
+				csCallWeight[ci] = w
 			}
 		}
 	}
