@@ -8665,7 +8665,9 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 	// Post-regalloc loop-invariant spill promotion into unused loop registers.
 	if f.hasAnyLoop {
 		if f.numSpillGP > 0 || f.numSpillFP > 0 {
-			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+			if f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP) {
+				f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx)
+			}
 		}
 		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, gpCallerRegs, csGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 	}
@@ -9677,12 +9679,13 @@ func (f *irFunc) lendLoopRegisters(
 	rpoIdx []int,
 	gpCallerRegs, csGP, fpCallerRegs, csFP []Reg,
 	calleeSavedGP, calleeSavedFP regMask,
-) {
+) bool {
 	nBlocks := len(f.blocks)
 	nOrigNodes := len(f.nodes)
-	if nBlocks < 3 || len(f.rpo) < 3 || f.numGapSlots >= 240 {
-		return
+	if nBlocks < 2 || len(f.rpo) < 2 {
+		return false
 	}
+	lentAny := false
 
 	var csByNode []int32
 	if len(f.callSites) > 0 {
@@ -9724,7 +9727,7 @@ func (f *irFunc) lendLoopRegisters(
 
 	for ri, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
-		if !hdr.isLoopHdr || f.numGapSlots >= 240 || len(f.nodes) >= railIRMaxNodes-16 {
+		if !hdr.isLoopHdr {
 			continue
 		}
 		var preID uint16 = railIRNoBlock
@@ -9747,7 +9750,7 @@ func (f *irFunc) lendLoopRegisters(
 				preCount++
 			}
 		}
-		if preCount != 1 || preID == railIRNoBlock || f.blocks[preID].term != irTermJump || len(loopBlks) < 1 {
+		if len(loopBlks) < 1 {
 			for _, bid := range loopBlks {
 				inLoop[bid] = false
 			}
@@ -9761,26 +9764,26 @@ func (f *irFunc) lendLoopRegisters(
 				}
 			}
 		}
-		okLoop := true
+		okEntry := true
+		hasSubLoop := false
 		for _, bid := range loopBlks {
 			if bid == hdrID {
 				continue
 			}
 			if f.blocks[bid].isLoopHdr {
-				okLoop = false
-				break
+				hasSubLoop = true
 			}
 			for _, p := range f.blocks[bid].preds {
 				if rpoIdx[p] >= 0 && !inLoop[p] {
-					okLoop = false
+					okEntry = false
 					break
 				}
 			}
-			if !okLoop {
+			if !okEntry {
 				break
 			}
 		}
-		if !okLoop {
+		if !okEntry {
 			for _, bid := range loopBlks {
 				inLoop[bid] = false
 			}
@@ -9789,54 +9792,50 @@ func (f *irFunc) lendLoopRegisters(
 
 		exitEpoch++
 		exitBlks = exitBlks[:0]
-		addExit := func(s uint16) bool {
+		allExitsSinglePred := true
+		addExit := func(s uint16) {
 			if s == railIRNoBlock || rpoIdx[s] < 0 || inLoop[s] {
-				return true
+				return
 			}
 			sb := &f.blocks[s]
 			if sb.term == irTermTrap {
-				return true
+				return
 			}
 			if len(sb.preds) != 1 {
-				return false
+				allIn := len(sb.preds) > 0
+				for _, ep := range sb.preds {
+					if rpoIdx[ep] >= 0 && !inLoop[ep] {
+						allIn = false
+						break
+					}
+				}
+				if !allIn {
+					allExitsSinglePred = false
+				}
 			}
 			if exitSeen[s] != exitEpoch {
 				exitSeen[s] = exitEpoch
 				exitBlks = append(exitBlks, s)
 			}
-			return true
 		}
 		for _, bid := range loopBlks {
 			b := &f.blocks[bid]
 			switch b.term {
 			case irTermJump:
-				if !addExit(b.succ0) {
-					okLoop = false
-				}
+				addExit(b.succ0)
 			case irTermBranch:
-				if !addExit(b.succ0) || !addExit(b.succ1) {
-					okLoop = false
-				}
+				addExit(b.succ0)
+				addExit(b.succ1)
 			case irTermBrTable:
-				if !addExit(b.succ0) {
-					okLoop = false
-				}
-				for k := uint32(0); okLoop && k < b.tableCount; k++ {
-					if !addExit(f.tableTargets[b.tableStart+k]) {
-						okLoop = false
-					}
+				addExit(b.succ0)
+				for k := uint32(0); k < b.tableCount; k++ {
+					addExit(f.tableTargets[b.tableStart+k])
 				}
 			}
-			if !okLoop {
-				break
-			}
 		}
-		if !okLoop || len(exitBlks) == 0 {
-			for _, bid := range loopBlks {
-				inLoop[bid] = false
-			}
-			continue
-		}
+		canLendLiveThrough := !hasSubLoop && allExitsSinglePred && len(exitBlks) > 0 &&
+			preCount == 1 && preID != railIRNoBlock && f.blocks[preID].term == irTermJump &&
+			hdr.loopDepth == 1 && f.numGapSlots < 240 && len(f.nodes) < railIRMaxNodes-16
 
 		hasSpillInLoop := false
 		for _, pnid := range hdr.phis {
@@ -10148,7 +10147,7 @@ func (f *irFunc) lendLoopRegisters(
 					continue
 				}
 				if u != regOwnerNone {
-					if hdr.loopDepth > 1 {
+					if !canLendLiveThrough {
 						continue
 					}
 					und := &f.nodes[u]
@@ -10235,6 +10234,7 @@ func (f *irFunc) lendLoopRegisters(
 				if !assignedAny {
 					continue
 				}
+				lentAny = true
 				if csMask.has(lc.r) {
 					if isFloat {
 						f.usedCSFP = f.usedCSFP.add(lc.r)
@@ -10298,6 +10298,7 @@ func (f *irFunc) lendLoopRegisters(
 			inLoop[bid] = false
 		}
 	}
+	return lentAny
 }
 
 // peepholeUmulh recognizes LLVM's standard 16-instruction software 64x64->128-bit

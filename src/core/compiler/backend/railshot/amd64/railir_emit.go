@@ -3628,10 +3628,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 					return
 				}
 				// General ordered FP compare -> VCMPSS/VCMPSD xmm0, a, b, imm + VBLENDVPS/VBLENDVPD.
-				// Only when at least one of (arg0, arg1) is in a register so XMM0 holds the mask safely.
+				// Safe whenever at least one of (arg0, arg1) is in a register OR dest d >= 2
+				// (so d can stage arg0 while XMM0 holds the mask and XMM1 stages arg1).
 				tReg := e.ir.nodes[nd.arg0].physReg
 				fReg := e.ir.nodes[nd.arg1].physReg
-				if e.fused[nd.arg2] && e.useCount[nd.arg2] == 1 && (tReg != regNone || fReg != regNone) {
+				if e.fused[nd.arg2] && e.useCount[nd.arg2] == 1 && (tReg != regNone || fReg != regNone || (d != 0 && d != 1)) {
 					var imm byte
 					switch cnd.op {
 					case irF32Lt, irF64Lt:
@@ -3648,7 +3649,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 					a.VFCmpS(0, rA, rB, isF64, imm)
 					rT := tReg
 					if rT == regNone {
-						rT = e.loadFP(nd.arg0, 1)
+						if fReg == regNone {
+							rT = e.loadFP(nd.arg0, d)
+						} else {
+							rT = e.loadFP(nd.arg0, 1)
+						}
 					}
 					rF := fReg
 					if rF == regNone {
