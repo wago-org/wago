@@ -244,6 +244,8 @@ func (f *irFunc) assignAltSpillHomes(
 		return
 	}
 
+	altMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(altMark)
 	nNodes := len(f.nodes)
 	nStart := len(f.raStart)
 
@@ -560,6 +562,82 @@ func (f *irFunc) assignAltSpillHomes(
 	}
 	var gpWrites [32][]gpWriteSite
 	var hi32Busy [32][]irPosRange
+
+	// Pre-count occupancy slices so all backing storage lives in f.tmpArena (0 Go heap allocs).
+	var fpBusyCnt, gpNonI32Cnt, gpWriteCnt [32]int
+	for i := 0; i < nNodes; i++ {
+		nd := &f.nodes[i]
+		if nd.dead || nd.remat || nd.physReg == regNone {
+			continue
+		}
+		r := nd.physReg
+		if r >= 32 {
+			continue
+		}
+		if irIsFPBank(nd.typ) {
+			if hasColdFPCand {
+				fpBusyCnt[r]++
+			}
+			continue
+		}
+		if !hasI32Cand {
+			continue
+		}
+		if nd.typ != mtI32 || nd.isGCRef || nd.op == irHostBase || nd.op == irHostConstBase {
+			gpNonI32Cnt[r]++
+		}
+		if nd.op == irPhi {
+			gpWriteCnt[r] += 1 + int(f.phis[nd.arg0].inCount)
+		} else {
+			gpWriteCnt[r]++
+		}
+	}
+	if hasI32Cand {
+		for ci := range f.callSites {
+			for m := f.callSites[ci].clobGP; m != 0; m &= m - 1 {
+				r := Reg(bits.TrailingZeros64(uint64(m)))
+				if r < 32 {
+					gpWriteCnt[r]++
+				}
+			}
+		}
+	}
+	totFP, totNonI32, totGW := 0, 0, 0
+	for r := 0; r < 32; r++ {
+		totFP += fpBusyCnt[r]
+		totNonI32 += gpNonI32Cnt[r]
+		totGW += gpWriteCnt[r]
+	}
+	if totFP > 0 {
+		pool := irArenaMakeNoZero[irPosRange](f.tmpArena, totFP)
+		off := 0
+		for r := 0; r < 32; r++ {
+			if c := fpBusyCnt[r]; c > 0 {
+				fpBusy[r] = pool[off : off : off+c]
+				off += c
+			}
+		}
+	}
+	if totNonI32 > 0 {
+		pool := irArenaMakeNoZero[irPosRange](f.tmpArena, totNonI32)
+		off := 0
+		for r := 0; r < 32; r++ {
+			if c := gpNonI32Cnt[r]; c > 0 {
+				gpNonI32Busy[r] = pool[off : off : off+c]
+				off += c
+			}
+		}
+	}
+	if totGW > 0 {
+		pool := irArenaMakeNoZero[gpWriteSite](f.tmpArena, totGW)
+		off := 0
+		for r := 0; r < 32; r++ {
+			if c := gpWriteCnt[r]; c > 0 {
+				gpWrites[r] = pool[off : off : off+c]
+				off += c
+			}
+		}
+	}
 
 	for i := 0; i < nNodes; i++ {
 		nd := &f.nodes[i]

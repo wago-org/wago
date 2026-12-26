@@ -23107,6 +23107,8 @@ func (f *irFunc) clusterCondSelects() {
 	if nNodes < 4 {
 		return
 	}
+	cMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(cMark)
 	var posInBlk []int32
 	var seenBlk []uint32
 	var blkEpoch uint32
@@ -23117,8 +23119,8 @@ func (f *irFunc) clusterCondSelects() {
 			continue
 		}
 		if posInBlk == nil {
-			posInBlk = make([]int32, nNodes)
-			seenBlk = make([]uint32, nNodes)
+			posInBlk = irArenaMakeNoZero[int32](f.tmpArena, nNodes)
+			seenBlk = irArenaMake[uint32](f.tmpArena, nNodes)
 		}
 		blkEpoch++
 		hasCandidate := false
@@ -23221,9 +23223,11 @@ func (f *irFunc) splitLoopExitBackedgeVals() {
 	if !f.hasAnyLoop || len(f.phis) == 0 || len(f.nodes) >= railIRMaxNodes-64 {
 		return
 	}
+	sMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(sMark)
 	nNodes := len(f.nodes)
 	nBlks := len(f.blocks)
-	rpoIdx := make([]int, nBlks)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
@@ -23257,7 +23261,7 @@ func (f *irFunc) splitLoopExitBackedgeVals() {
 			continue
 		}
 		if mark == nil {
-			mark = make([]int, nBlks)
+			mark = irArenaMake[int](f.tmpArena, nBlks)
 		}
 		epoch++
 		mark[hdrID] = epoch
@@ -23378,13 +23382,13 @@ func (f *irFunc) splitLoopExitBackedgeVals() {
 					continue
 				}
 				if candLoopIdx == nil {
-					candLoopIdx = make([]int16, nNodes)
+					candLoopIdx = irArenaMakeNoZero[int16](f.tmpArena, nNodes)
 					for i := range candLoopIdx {
 						candLoopIdx[i] = -1
 					}
 				}
 				if loopIdx < 0 {
-					inL := make([]bool, nBlks)
+					inL := irArenaMake[bool](f.tmpArena, nBlks)
 					for _, lb := range loopBlks {
 						inL[lb] = true
 					}

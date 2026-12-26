@@ -8315,7 +8315,12 @@ func (e *irEmitter) emitCallIndirect(nid uint16, nd *irNode) {
 	e.emitCallerSave(saveGP, saveFP)
 	a := e.f.a
 	typeIdx := nd.imm32
-	canon, _ := e.f.m.StructuralTypeKeyChecked(typeIdx)
+	var canon uint64
+	if e.ir.builder != nil && e.ir.builder.m == e.f.m {
+		canon, _ = e.ir.builder.cachedTypeKey(typeIdx)
+	} else {
+		canon, _ = e.f.m.StructuralTypeKeyChecked(typeIdx)
+	}
 	nArgs := nd.arg1 - 1
 	idxVal := e.ir.extraArgs[nd.arg0+nArgs]
 

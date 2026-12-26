@@ -1349,6 +1349,8 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 	if len(f.blocks) < 2 || len(f.nodes) >= railIRMaxNodes-32 {
 		return false
 	}
+	sMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(sMark)
 	// Fast pre-check: record call/memgrow blocks and require at least one candidate load/store in a loop.
 	hasCand := false
 	hasCallOrGrow := f.hasAnyCall
@@ -1363,7 +1365,7 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 			if nd.op == irCall || nd.op == irCallIndirect || nd.op == irMemGrow {
 				hasCallOrGrow = true
 				if blkHasCall == nil {
-					blkHasCall = make([]bool, len(f.blocks))
+					blkHasCall = irArenaMake[bool](f.tmpArena, len(f.blocks))
 				}
 				blkHasCall[bid] = true
 			}
@@ -1378,7 +1380,7 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 	}
 	nBlocks := len(f.blocks)
 	nNodes := len(f.nodes)
-	rpoIdx := make([]int, nBlocks)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlocks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
@@ -1386,7 +1388,7 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 		rpoIdx[bid] = i
 	}
 	// Compute immediate dominators (Cooper-Harvey-Kennedy).
-	idom := make([]int, nBlocks)
+	idom := irArenaMakeNoZero[int](f.tmpArena, nBlocks)
 	for i := range idom {
 		idom[i] = -1
 	}
@@ -1667,7 +1669,7 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 			return false
 		}
 		if bfsSeen == nil {
-			bfsSeen = make([]uint32, nBlocks)
+			bfsSeen = irArenaMake[uint32](f.tmpArena, nBlocks)
 		}
 		bfsEpoch++
 		bfsSeen[useBlk] = bfsEpoch

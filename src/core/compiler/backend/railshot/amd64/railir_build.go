@@ -133,6 +133,98 @@ type irBuilder struct {
 	ifCacheDepth   int
 	inlineCache        []int8 // 0=unknown, -1=no, 1=leaf, 2=1-call (reused per module)
 	partialInlineCache map[int]guardedFastPathMatch
+	typeKeyCache       []uint64        // cached StructuralTypeKeyChecked(typeIdx) per module
+	typeKeyState       []uint8         // 0=unknown, 1=valid, 2=invalid
+	monoTableBuilt     bool            // true once monoByTypeKey is populated for b.m
+	monoTableValid     bool            // false if table elements could not be statically scanned
+	monoByTypeKey      map[uint64]int32 // canon typeKey -> unique local funcIdx, or -1 if polymorphic
+}
+
+func (b *irBuilder) cachedTypeKey(typeIdx uint32) (uint64, bool) {
+	if int(typeIdx) < len(b.typeKeyState) {
+		switch b.typeKeyState[typeIdx] {
+		case 1:
+			return b.typeKeyCache[typeIdx], true
+		case 2:
+			return 0, false
+		}
+	}
+	canon, ok := b.m.StructuralTypeKeyChecked(typeIdx)
+	if int(typeIdx) < 16384 {
+		if int(typeIdx) >= len(b.typeKeyState) {
+			need := int(typeIdx) + 1
+			if need < len(b.m.Types) {
+				need = len(b.m.Types)
+			}
+			if need > 16384 {
+				need = 16384
+			}
+			nk := make([]uint64, need)
+			ns := make([]uint8, need)
+			copy(nk, b.typeKeyCache)
+			copy(ns, b.typeKeyState)
+			b.typeKeyCache = nk
+			b.typeKeyState = ns
+		}
+		if ok {
+			b.typeKeyCache[typeIdx] = canon
+			b.typeKeyState[typeIdx] = 1
+		} else {
+			b.typeKeyState[typeIdx] = 2
+		}
+	}
+	return canon, ok
+}
+
+func (b *irBuilder) cachedMonoIndirectTarget(canon uint64) int64 {
+	if !b.monoTableBuilt {
+		b.monoTableBuilt = true
+		b.monoTableValid = true
+		m := make(map[uint64]int32, 32)
+		for _, elem := range b.m.Elements {
+			if elem.Mode.Kind != wasm.ElemActive || elem.Mode.Table != 0 {
+				continue
+			}
+			if elem.Kind.Kind != wasm.ElemFuncs {
+				b.monoTableValid = false
+				break
+			}
+			for _, fIdx := range elem.Kind.Funcs {
+				local := int(fIdx)
+				if local < 0 || local >= len(b.m.Code) {
+					b.monoTableValid = false
+					break
+				}
+				declared, ok := b.m.FuncTypeIndex(uint32(local))
+				if !ok {
+					b.monoTableValid = false
+					break
+				}
+				cand, ok := b.cachedTypeKey(declared.Index)
+				if !ok {
+					continue
+				}
+				if prev, exists := m[cand]; !exists {
+					m[cand] = int32(local)
+				} else if prev != int32(local) {
+					m[cand] = -1
+				}
+			}
+			if !b.monoTableValid {
+				break
+			}
+		}
+		if b.monoTableValid {
+			b.monoByTypeKey = m
+		}
+	}
+	if !b.monoTableValid || b.monoByTypeKey == nil {
+		return -1
+	}
+	if v, ok := b.monoByTypeKey[canon]; ok && v >= 0 {
+		return int64(v)
+	}
+	return -1
 }
 
 func (b *irBuilder) carryCaches(fromBlk, toBlk uint16) {
@@ -599,10 +691,19 @@ func buildRailIR(
 	var cachedCls wasm.ModuleInstructionClassifier
 	var cachedIC []int8
 	var cachedPIC map[int]guardedFastPathMatch
+	var cachedTK []uint64
+	var cachedTKS []uint8
+	var cachedMonoBuilt, cachedMonoValid bool
+	var cachedMonoMap map[uint64]int32
 	if b.m == m {
 		cachedCls = b.classifier
 		cachedIC = b.inlineCache
 		cachedPIC = b.partialInlineCache
+		cachedTK = b.typeKeyCache
+		cachedTKS = b.typeKeyState
+		cachedMonoBuilt = b.monoTableBuilt
+		cachedMonoValid = b.monoTableValid
+		cachedMonoMap = b.monoByTypeKey
 	} else {
 		cachedCls = wasm.NewModuleInstructionClassifier(m, true)
 		if nCode := len(m.Code); nCode <= 8192 {
@@ -637,6 +738,11 @@ func buildRailIR(
 		defPool:              irf.raDefPool,
 		inlineCache:          cachedIC,
 		partialInlineCache:   cachedPIC,
+		typeKeyCache:         cachedTK,
+		typeKeyState:         cachedTKS,
+		monoTableBuilt:       cachedMonoBuilt,
+		monoTableValid:       cachedMonoValid,
+		monoByTypeKey:        cachedMonoMap,
 	}
 	for i := range b.gvn {
 		b.gvn[i].block = railIRNoBlock
@@ -2486,7 +2592,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	if target, tok := b.m.TypeSubType(typeIdx); !tok || !target.Final {
 		return errRailIRFallback
 	}
-	canon, ok := b.m.StructuralTypeKeyChecked(typeIdx)
+	canon, ok := b.cachedTypeKey(typeIdx)
 	if !ok {
 		return errRailIRFallback
 	}
@@ -2495,44 +2601,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 		if b.immutableTable.typed && b.immutableTable.typeKey == canon && b.immutableTable.monomorphicTarget >= 0 {
 			monoLocal = int64(b.immutableTable.monomorphicTarget)
 		} else if b.m.Tables[0].Init == nil {
-			found := -1
-			validScan := true
-			for _, elem := range b.m.Elements {
-				if elem.Mode.Kind != wasm.ElemActive || elem.Mode.Table != 0 {
-					continue
-				}
-				if elem.Kind.Kind != wasm.ElemFuncs {
-					validScan = false
-					break
-				}
-				for _, fIdx := range elem.Kind.Funcs {
-					local := int(fIdx)
-					if local < 0 || local >= len(b.m.Code) {
-						validScan = false
-						break
-					}
-					declared, ok := b.m.FuncTypeIndex(uint32(local))
-					if !ok {
-						validScan = false
-						break
-					}
-					cand, ok := b.m.StructuralTypeKeyChecked(declared.Index)
-					if !ok || cand != canon {
-						continue
-					}
-					if found >= 0 && found != local {
-						validScan = false
-						break
-					}
-					found = local
-				}
-				if !validScan {
-					break
-				}
-			}
-			if validScan && found >= 0 {
-				monoLocal = int64(found)
-			}
+			monoLocal = b.cachedMonoIndirectTarget(canon)
 		}
 	}
 	p := len(ft.Params)
