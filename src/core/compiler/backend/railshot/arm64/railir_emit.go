@@ -3525,7 +3525,8 @@ func (e *irEmitter) emitNode(nid uint16) {
 	case irI32Mul:
 		r0 := e.loadGP(nd.arg0, X1)
 		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI32 {
-			switch uint32(bNd.imm64) {
+			c := uint32(bNd.imm64)
+			switch c {
 			case 3:
 				d := e.destGP(nd, X1)
 				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, true)
@@ -3548,6 +3549,54 @@ func (e *irEmitter) emitNode(nid uint16) {
 				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, true)
 				e.commitGP(nd, d)
 				return
+			case 15:
+				d := e.destGP(nd, X1)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, true)
+				a.AddShiftedReg(d, d, d, a64.RegShiftLSL, 2, true)
+				e.commitGP(nd, d)
+				return
+			case 25:
+				d := e.destGP(nd, X1)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, true)
+				a.AddShiftedReg(d, d, d, a64.RegShiftLSL, 2, true)
+				e.commitGP(nd, d)
+				return
+			case 27:
+				d := e.destGP(nd, X1)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, true)
+				a.AddShiftedReg(d, d, d, a64.RegShiftLSL, 3, true)
+				e.commitGP(nd, d)
+				return
+			case 45:
+				d := e.destGP(nd, X1)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, true)
+				a.AddShiftedReg(d, d, d, a64.RegShiftLSL, 3, true)
+				e.commitGP(nd, d)
+				return
+			case 81:
+				d := e.destGP(nd, X1)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, true)
+				a.AddShiftedReg(d, d, d, a64.RegShiftLSL, 3, true)
+				e.commitGP(nd, d)
+				return
+			default:
+				if c > 0 && (c&1) == 0 {
+					tz := uint8(bits.TrailingZeros32(c))
+					odd := c >> tz
+					if odd == 3 || odd == 5 || odd == 9 {
+						sh := uint8(1)
+						if odd == 5 {
+							sh = 2
+						} else if odd == 9 {
+							sh = 3
+						}
+						d := e.destGP(nd, X1)
+						a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, sh, true)
+						a.LslImm(d, d, tz, true)
+						e.commitGP(nd, d)
+						return
+					}
+				}
 			}
 		}
 		r1 := e.loadGP(nd.arg1, X17)
@@ -3613,7 +3662,8 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		r0 := e.loadGP(nd.arg0, X1)
 		if bNd := &e.ir.nodes[nd.arg1]; bNd.op == irConstI64 {
-			switch bNd.imm64 {
+			c := bNd.imm64
+			switch c {
 			case 3:
 				d := e.destGP(nd, X1)
 				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, false)
@@ -3629,6 +3679,54 @@ func (e *irEmitter) emitNode(nid uint16) {
 				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, false)
 				e.commitGP(nd, d)
 				return
+			case 15:
+				d := e.destGP(nd, X1)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, false)
+				a.AddShiftedReg(d, d, d, a64.RegShiftLSL, 2, false)
+				e.commitGP(nd, d)
+				return
+			case 25:
+				d := e.destGP(nd, X1)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, false)
+				a.AddShiftedReg(d, d, d, a64.RegShiftLSL, 2, false)
+				e.commitGP(nd, d)
+				return
+			case 27:
+				d := e.destGP(nd, X1)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 1, false)
+				a.AddShiftedReg(d, d, d, a64.RegShiftLSL, 3, false)
+				e.commitGP(nd, d)
+				return
+			case 45:
+				d := e.destGP(nd, X1)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 2, false)
+				a.AddShiftedReg(d, d, d, a64.RegShiftLSL, 3, false)
+				e.commitGP(nd, d)
+				return
+			case 81:
+				d := e.destGP(nd, X1)
+				a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, 3, false)
+				a.AddShiftedReg(d, d, d, a64.RegShiftLSL, 3, false)
+				e.commitGP(nd, d)
+				return
+			default:
+				if c > 0 && (c&1) == 0 {
+					tz := uint8(bits.TrailingZeros64(c))
+					odd := c >> tz
+					if odd == 3 || odd == 5 || odd == 9 {
+						sh := uint8(1)
+						if odd == 5 {
+							sh = 2
+						} else if odd == 9 {
+							sh = 3
+						}
+						d := e.destGP(nd, X1)
+						a.AddShiftedReg(d, r0, r0, a64.RegShiftLSL, sh, false)
+						a.LslImm(d, d, tz, false)
+						e.commitGP(nd, d)
+						return
+					}
+				}
 			}
 		}
 		r1 := e.loadGP(nd.arg1, X17)
@@ -10592,7 +10690,13 @@ func tryCompileRailIR(
 			postDirty = true
 		}
 		ir.dupTinyLoopLatches()
+		if ir.opFlags&irFlagSelect != 0 && ir.opFlags&irFlagFloat != 0 {
+			ir.sinkExpensiveSelectsToBranch()
+		}
 		if ir.dedupConstants() {
+			postDirty = true
+		}
+		if ir.splitColdTrapOrBranches() {
 			postDirty = true
 		}
 		if ir.runLocalCSE() {

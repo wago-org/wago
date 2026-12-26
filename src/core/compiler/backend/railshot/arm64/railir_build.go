@@ -2673,7 +2673,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 		return true, 0, loops
 	}
 	if coldTraps > 0 && calls == 0 && loops == 0 {
-		if len(body) > 384 {
+		if len(body) > 512 {
 			return false, 0, 0
 		}
 		return true, -1, 0 // -1 = cold-trap-only leaf (no live calls)
@@ -2764,9 +2764,9 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		maxInlineNodes = 1024
 	}
 	maxInlineBlocks := railIRMaxBlocks - 16
-	if !b.v6GCMode {
+	if !b.v6GCMode && !b.lazyCompile {
 		maxInlineBlocks = 2560
-		if !b.lazyCompile && len(b.m.Code) >= 64 && (b.loopDepth == 0 || len(b.m.Code[b.funcIdx].BodyBytes) > 8192) {
+		if len(b.m.Code) >= 64 && (b.loopDepth == 0 || len(b.m.Code[b.funcIdx].BodyBytes) > 8192) {
 			maxInlineBlocks = 512
 		}
 	}
