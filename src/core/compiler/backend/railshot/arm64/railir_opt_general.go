@@ -5492,6 +5492,9 @@ func (f *irFunc) markNonTrappingDivs() {
 		}
 		if !is64 {
 			if !signed {
+				if condID == divArg && condTrue {
+					return true
+				}
 				if cn.op == irI32Eqz && cn.arg0 == divArg && !condTrue {
 					return true
 				}
@@ -5556,7 +5559,7 @@ func (f *irFunc) markNonTrappingDivs() {
 			}
 			return (op == irI32LeS && sc >= 0) || (op == irI32LtS && sc >= 1)
 		}
-		if !signed && cn.op == irI64Eqz && cn.arg0 == divArg && !condTrue {
+		if !signed && ((condID == divArg && condTrue) || (cn.op == irI64Eqz && cn.arg0 == divArg && !condTrue)) {
 			return true
 		}
 		if cn.arg0 == railIRNoVal || cn.arg1 == railIRNoVal {
@@ -5619,37 +5622,112 @@ func (f *irFunc) markNonTrappingDivs() {
 			default:
 				continue
 			}
-			cur := bid
-			for hop := 0; hop < 6; hop++ {
-				cb := &f.blocks[cur]
-				if len(cb.preds) == 1 {
-					p := cb.preds[0]
-					if p == cur {
+			walkDomProves := func(target uint16, reqSigned, targetIs64 bool) bool {
+				cur := bid
+				for hop := 0; hop < 8; hop++ {
+					cb := &f.blocks[cur]
+					if len(cb.preds) == 1 {
+						p := cb.preds[0]
+						if p == cur {
+							break
+						}
+						pb := &f.blocks[p]
+						if pb.term == irTermBranch && pb.succ0 != pb.succ1 {
+							if pb.succ0 == cur && provesSafe(pb.termCond, target, true, reqSigned, targetIs64) {
+								return true
+							}
+							if pb.succ1 == cur && provesSafe(pb.termCond, target, false, reqSigned, targetIs64) {
+								return true
+							}
+						}
+						cur = p
+					} else if len(cb.preds) == 2 {
+						p0, p1 := cb.preds[0], cb.preds[1]
+						if p0 != cur && p1 != cur &&
+							len(f.blocks[p0].preds) == 1 && len(f.blocks[p1].preds) == 1 &&
+							f.blocks[p0].preds[0] == f.blocks[p1].preds[0] {
+							cur = f.blocks[p0].preds[0]
+							continue
+						}
+						break
+					} else {
 						break
 					}
-					pb := &f.blocks[p]
-					if pb.term == irTermBranch && pb.succ0 != pb.succ1 {
-						if pb.succ0 == cur && provesSafe(pb.termCond, nd.arg1, true, signed, is64) {
-							nd.sub = 1
-							break
+				}
+				return false
+			}
+			if walkDomProves(nd.arg1, signed, is64) {
+				nd.sub = 1
+			}
+			if nd.sub == 0 {
+				dn := &f.nodes[nd.arg1]
+				if is64 && dn.op == irI64ExtendI32U && dn.arg0 != railIRNoVal {
+					if walkDomProves(dn.arg0, false, false) {
+						nd.sub = 1
+					} else if signed {
+						nd.sub = 2
+					}
+				} else if is64 && dn.op == irI64ExtendI32S && dn.arg0 != railIRNoVal {
+					if walkDomProves(dn.arg0, signed, false) {
+						nd.sub = 1
+					}
+				} else if signed && dn.op == irSelect && dn.arg0 != railIRNoVal && dn.arg1 != railIRNoVal && dn.arg2 != railIRNoVal {
+					checkGuard := func(cID, vID, condID uint16, wantEq bool) {
+						cn := &f.nodes[cID]
+						if is64 {
+							if cn.op != irConstI64 || int64(cn.imm64) == -1 {
+								return
+							}
+						} else {
+							if cn.op != irConstI32 || int32(cn.imm64) == -1 {
+								return
+							}
 						}
-						if pb.succ1 == cur && provesSafe(pb.termCond, nd.arg1, false, signed, is64) {
+						cond := &f.nodes[condID]
+						if cond.dead || cond.arg0 == railIRNoVal || cond.arg1 == railIRNoVal {
+							return
+						}
+						var xID uint16 = railIRNoVal
+						var xIs64 bool
+						if (wantEq && cond.op == irI32Eq) || (!wantEq && cond.op == irI32Ne) {
+							if f.nodes[cond.arg1].op == irConstI32 && int32(f.nodes[cond.arg1].imm64) == -1 {
+								xID = cond.arg0
+							} else if f.nodes[cond.arg0].op == irConstI32 && int32(f.nodes[cond.arg0].imm64) == -1 {
+								xID = cond.arg1
+							}
+						} else if (wantEq && cond.op == irI64Eq) || (!wantEq && cond.op == irI64Ne) {
+							xIs64 = true
+							if f.nodes[cond.arg1].op == irConstI64 && int64(f.nodes[cond.arg1].imm64) == -1 {
+								xID = cond.arg0
+							} else if f.nodes[cond.arg0].op == irConstI64 && int64(f.nodes[cond.arg0].imm64) == -1 {
+								xID = cond.arg1
+							}
+						}
+						if xID == railIRNoVal {
+							return
+						}
+						matchesVal := vID == xID
+						if !matchesVal && is64 && !xIs64 {
+							vn := &f.nodes[vID]
+							matchesVal = (vn.op == irI64ExtendI32S || vn.op == irI64ExtendI32U) && vn.arg0 == xID
+						}
+						if !matchesVal {
+							return
+						}
+						cNonZero := cn.imm64 != 0
+						if !is64 {
+							cNonZero = uint32(cn.imm64) != 0
+						}
+						if cNonZero && walkDomProves(xID, false, xIs64) {
 							nd.sub = 1
-							break
+						} else {
+							nd.sub = 2
 						}
 					}
-					cur = p
-				} else if len(cb.preds) == 2 {
-					p0, p1 := cb.preds[0], cb.preds[1]
-					if p0 != cur && p1 != cur &&
-						len(f.blocks[p0].preds) == 1 && len(f.blocks[p1].preds) == 1 &&
-						f.blocks[p0].preds[0] == f.blocks[p1].preds[0] {
-						cur = f.blocks[p0].preds[0]
-						continue
+					checkGuard(dn.arg0, dn.arg1, dn.arg2, true)
+					if nd.sub == 0 {
+						checkGuard(dn.arg1, dn.arg0, dn.arg2, false)
 					}
-					break
-				} else {
-					break
 				}
 			}
 			if nd.sub == 0 && signed {

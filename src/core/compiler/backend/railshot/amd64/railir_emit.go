@@ -4717,22 +4717,30 @@ func (e *irEmitter) emitDivRem(nid uint16, nd *irNode) {
 		}
 	}
 	divReg := e.ir.nodes[nd.arg1].physReg
-	pushedRCX := false
-	if divReg == regNone {
-		// arg1 is spilled or constant: load into RDX before touching RSP,
-		// then borrow RCX across IDIV/DIV so RCX stays allocatable!
-		tmp := e.loadGP(nd.arg1, RDX)
-		a.Push(RCX)
-		pushedRCX = true
-		if w {
-			a.MovReg64(RCX, tmp)
-		} else {
-			a.MovRegReg32(RCX, tmp)
-		}
-		divReg = RCX
-	}
 	noDivZero := nd.sub&1 != 0
 	noOvf := nd.sub != 0
+	divSpillOff := int32(-1)
+	pushedRCX := false
+	if divReg == regNone {
+		dn := &e.ir.nodes[nd.arg1]
+		if noDivZero && (!signed || noOvf) && dn.homeSlot >= 0 && !dn.remat && !dn.op.isConst() && e.nodeAltHome(dn).kind == irAltNone {
+			// Guard-free div/rem with a stack-spilled divisor: divide directly
+			// from the spill slot (IDIV/DIV [RSP+off]) with zero RCX push/pop!
+			divSpillOff = e.spillOff(dn.homeSlot)
+		} else {
+			// arg1 is spilled or constant: load into RDX before touching RSP,
+			// then borrow RCX across IDIV/DIV so RCX stays allocatable!
+			tmp := e.loadGP(nd.arg1, RDX)
+			a.Push(RCX)
+			pushedRCX = true
+			if w {
+				a.MovReg64(RCX, tmp)
+			} else {
+				a.MovRegReg32(RCX, tmp)
+			}
+			divReg = RCX
+		}
+	}
 	if !noDivZero {
 		// Divide-by-zero trap check.
 		a.TestSelf(divReg, w)
@@ -4745,7 +4753,11 @@ func (e *irEmitter) emitDivRem(nid uint16, nd *irNode) {
 	if signed {
 		if noOvf {
 			a.Cdq(w)
-			a.Idiv(divReg, w)
+			if divSpillOff >= 0 {
+				a.IdivDisp(RSP, divSpillOff, w)
+			} else {
+				a.Idiv(divReg, w)
+			}
 		} else {
 			// Check MIN_INT / -1 overflow (for div_s: trap; for rem_s: result is 0).
 			a.AluRI(7, divReg, -1, w)
@@ -4783,7 +4795,11 @@ func (e *irEmitter) emitDivRem(nid uint16, nd *irNode) {
 		}
 	} else {
 		a.XorSelf32(RDX)
-		a.Div(divReg, w)
+		if divSpillOff >= 0 {
+			a.DivDisp(RSP, divSpillOff, w)
+		} else {
+			a.Div(divReg, w)
+		}
 	}
 	if pushedRCX {
 		a.Pop(RCX)

@@ -1654,6 +1654,13 @@ func (a *Asm) Idiv(r Reg, w bool) {
 	a.emit(0xF7, 0xF8|byte(r&7)) // 0xF7 /7
 }
 
+func (a *Asm) IdivDisp(base Reg, disp int32, w bool) {
+	if regallocCheckEnabled {
+		a.regallocGPWrite(1<<RAX | 1<<RDX)
+	}
+	a.memOp(0xF7, 7, base, disp, w)
+}
+
 func (a *Asm) Div(r Reg, w bool) {
 	if regallocCheckEnabled {
 		a.regallocGPWrite(1<<RAX | 1<<RDX)
@@ -1663,6 +1670,13 @@ func (a *Asm) Div(r Reg, w bool) {
 		a.emit(a.rex(w, false, false, r >= 8))
 	}
 	a.emit(0xF7, 0xF0|byte(r&7)) // 0xF7 /6
+}
+
+func (a *Asm) DivDisp(base Reg, disp int32, w bool) {
+	if regallocCheckEnabled {
+		a.regallocGPWrite(1<<RAX | 1<<RDX)
+	}
+	a.memOp(0xF7, 6, base, disp, w)
 }
 
 // Mul computes RDX:RAX = RAX * r (unsigned); the high half lands in RDX. Used by
