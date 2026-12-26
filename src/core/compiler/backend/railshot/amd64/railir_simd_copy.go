@@ -37,10 +37,12 @@ type simdCopyPlan struct {
 	elemSz          int64
 	srcBaseNode     uint16
 	srcHostBase     uint16
-	srcConst        uint32
+	srcAddC         uint32
+	srcMemOff       uint32
 	dstBaseNode     uint16
 	dstHostBase     uint16
-	dstConst        uint32
+	dstAddC         uint32
+	dstMemOff       uint32
 }
 
 // isSIMDConstTripsTooSmall reports whether a loop with known constant start
@@ -411,82 +413,118 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		return plan, false
 	}
 
-	matchMem := func(nd *irNode, isCB bool, scale uint8, targetID uint16, step int64) (baseNode, hostBase uint16, baseConst uint32, ok bool) {
+	matchMem := func(nd *irNode, isCB bool, scale uint8, targetID uint16, step int64) (baseNode, hostBase uint16, addC, memOff uint32, ok bool) {
 		if isCB {
 			if nd.arg0 != targetID || nd.arg2 == railIRNoVal || int(nd.arg2) >= len(f.nodes) {
-				return railIRNoVal, railIRNoVal, 0, false
+				return railIRNoVal, railIRNoVal, 0, 0, false
 			}
 			hb := &f.nodes[nd.arg2]
 			if hb.dead || hb.block == hdrID || hb.block == bodyID {
-				return railIRNoVal, railIRNoVal, 0, false
+				return railIRNoVal, railIRNoVal, 0, 0, false
 			}
 			if step*(int64(1)<<scale) != elemSz {
-				return railIRNoVal, railIRNoVal, 0, false
+				return railIRNoVal, railIRNoVal, 0, 0, false
 			}
-			bc := nd.imm32
 			if hb.op == irHostConstBase {
-				return railIRNoVal, railIRNoVal, hb.imm32, true
+				return railIRNoVal, railIRNoVal, 0, hb.imm32, true
 			}
-			return railIRNoVal, nd.arg2, bc, true
+			return railIRNoVal, nd.arg2, 0, nd.imm32, true
 		}
 		if scale != 0 {
 			if nd.arg0 == targetID && step*(int64(1)<<scale) == elemSz {
-				return railIRNoVal, railIRNoVal, nd.imm32, true
+				return railIRNoVal, railIRNoVal, 0, nd.imm32, true
 			}
-			return railIRNoVal, railIRNoVal, 0, false
+			return railIRNoVal, railIRNoVal, 0, 0, false
 		}
-		bn, bc, okA := f.matchSIMDConstFillAddr(nd.arg0, targetID, hdrID, bodyID, elemSz, step, nd.imm32)
-		return bn, railIRNoVal, bc, okA
+		bn, ac, okA := f.matchSIMDConstFillAddr(nd.arg0, targetID, hdrID, bodyID, elemSz, step, 0)
+		return bn, railIRNoVal, ac, nd.imm32, okA
 	}
 
 	// Match all nStores pairs against (srcTarget, srcStep) and (dstTarget, dstStep)
 	// verifying contiguous coverage of offsets {0, unitSz, ..., (nStores-1)*unitSz}.
-	matchAllPairs := func(srcTarget uint16, srcStep int64, dstTarget uint16, dstStep int64) (sbn, shb uint16, sbc uint32, dbn, dhb uint16, dbc uint32, ok bool) {
-		var sOffs [4]uint32
-		var dOffs [4]uint32
+	matchAllPairs := func(srcTarget uint16, srcStep int64, dstTarget uint16, dstStep int64) (sbn, shb uint16, sac, smo uint32, dbn, dhb uint16, dac, dmo uint32, ok bool) {
+		var sACs, sMOs [4]uint32
+		var dACs, dMOs [4]uint32
 		for si := 0; si < nStores; si++ {
-			sb, sh, sc, okS := matchMem(pairLoad[si], pairLdCB[si], pairLdScale[si], srcTarget, srcStep)
+			sb, sh, sa, sm, okS := matchMem(pairLoad[si], pairLdCB[si], pairLdScale[si], srcTarget, srcStep)
 			if !okS {
-				return 0, 0, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, false
 			}
-			db, dh, dc, okD := matchMem(pairStore[si], pairStCB[si], pairStScale[si], dstTarget, dstStep)
+			db, dh, da, dm, okD := matchMem(pairStore[si], pairStCB[si], pairStScale[si], dstTarget, dstStep)
 			if !okD {
-				return 0, 0, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, false
 			}
 			if si == 0 {
 				sbn, shb, dbn, dhb = sb, sh, db, dh
 			} else if sb != sbn || sh != shb || db != dbn || dh != dhb {
-				return 0, 0, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, false
 			}
-			sOffs[si] = sc
-			dOffs[si] = dc
+			sACs[si], sMOs[si] = sa, sm
+			dACs[si], dMOs[si] = da, dm
 		}
 		if nStores == 1 {
-			return sbn, shb, sOffs[0], dbn, dhb, dOffs[0], true
+			return sbn, shb, sACs[0], sMOs[0], dbn, dhb, dACs[0], dMOs[0], true
 		}
-		minS, minD := sOffs[0], dOffs[0]
-		for si := 1; si < nStores; si++ {
-			if sOffs[si] < minS {
-				minS = sOffs[si]
+		checkContig := func(acs, mos *[4]uint32) (baseAC, baseMO uint32, lanes [4]uint64, okC bool) {
+			sameMO := true
+			sameAC := true
+			for si := 1; si < nStores; si++ {
+				if mos[si] != mos[0] {
+					sameMO = false
+				}
+				if acs[si] != acs[0] {
+					sameAC = false
+				}
 			}
-			if dOffs[si] < minD {
-				minD = dOffs[si]
+			if !sameMO && !sameAC {
+				return 0, 0, lanes, false
 			}
+			if sameMO {
+				minAC := acs[0]
+				for si := 1; si < nStores; si++ {
+					if int32(acs[si]-minAC) < 0 {
+						minAC = acs[si]
+					}
+				}
+				for si := 0; si < nStores; si++ {
+					d := uint64(acs[si] - minAC)
+					if d%uint64(unitSz) != 0 || d/uint64(unitSz) >= uint64(nStores) {
+						return 0, 0, lanes, false
+					}
+					lanes[si] = d / uint64(unitSz)
+				}
+				return minAC, mos[0], lanes, true
+			}
+			minMO := mos[0]
+			for si := 1; si < nStores; si++ {
+				if mos[si] < minMO {
+					minMO = mos[si]
+				}
+			}
+			for si := 0; si < nStores; si++ {
+				d := uint64(mos[si]) - uint64(minMO)
+				if d%uint64(unitSz) != 0 || d/uint64(unitSz) >= uint64(nStores) {
+					return 0, 0, lanes, false
+				}
+				lanes[si] = d / uint64(unitSz)
+			}
+			return acs[0], minMO, lanes, true
+		}
+		var sLanes, dLanes [4]uint64
+		var okS, okD bool
+		sac, smo, sLanes, okS = checkContig(&sACs, &sMOs)
+		dac, dmo, dLanes, okD = checkContig(&dACs, &dMOs)
+		if !okS || !okD {
+			return 0, 0, 0, 0, 0, 0, 0, 0, false
 		}
 		var seen uint8
 		for si := 0; si < nStores; si++ {
-			ds := uint64(sOffs[si]) - uint64(minS)
-			dd := uint64(dOffs[si]) - uint64(minD)
-			if ds != dd || ds%uint64(unitSz) != 0 {
-				return 0, 0, 0, 0, 0, 0, false
+			if sLanes[si] != dLanes[si] || (seen&(1<<sLanes[si])) != 0 {
+				return 0, 0, 0, 0, 0, 0, 0, 0, false
 			}
-			lane := ds / uint64(unitSz)
-			if lane >= uint64(nStores) || (seen&(1<<lane)) != 0 {
-				return 0, 0, 0, 0, 0, 0, false
-			}
-			seen |= 1 << lane
+			seen |= 1 << sLanes[si]
 		}
-		return sbn, shb, minS, dbn, dhb, minD, true
+		return sbn, shb, sac, smo, dbn, dhb, dac, dmo, true
 	}
 
 	if nStep == 1 {
@@ -509,7 +547,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		if matchStep < 0 {
 			matchStep = -matchStep
 		}
-		sbn, shb, sbc, dbn, dhb, dbc, okP := matchAllPairs(sp.phiID, matchStep, sp.phiID, matchStep)
+		sbn, shb, sac, smo, dbn, dhb, dac, dmo, okP := matchAllPairs(sp.phiID, matchStep, sp.phiID, matchStep)
 		if !okP {
 			return plan, false
 		}
@@ -529,10 +567,12 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			elemSz:          elemSz,
 			srcBaseNode:     sbn,
 			srcHostBase:     shb,
-			srcConst:        sbc,
+			srcAddC:         sac,
+			srcMemOff:       smo,
 			dstBaseNode:     dbn,
 			dstHostBase:     dhb,
-			dstConst:        dbc,
+			dstAddC:         dac,
+			dstMemOff:       dmo,
 		}
 		if stepPhis[0].stepNode == railIRNoVal && isSIMDConstTripsTooSmall(f, stepPhis[0].phiID, backPred, stepPhis[0].step, cmpOp, limNode, twoBlock, 32/elemSz) {
 			return plan, false
@@ -550,7 +590,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	var srcPhi, dstPhi uint16 = railIRNoVal, railIRNoVal
 	var cntPhi uint16 = railIRNoVal
 	var sbn, shb, dbn, dhb uint16 = railIRNoVal, railIRNoVal, railIRNoVal, railIRNoVal
-	var sbc, dbc uint32
+	var sac, smo, dac, dmo uint32
 	for i := 0; i < nStep; i++ {
 		sp := stepPhis[i]
 		if sp.step == -1 {
@@ -564,13 +604,13 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			return plan, false
 		}
 		if srcPhi == railIRNoVal {
-			if _, _, _, ok := matchMem(pairLoad[0], pairLdCB[0], pairLdScale[0], sp.phiID, elemSz); ok {
+			if _, _, _, _, ok := matchMem(pairLoad[0], pairLdCB[0], pairLdScale[0], sp.phiID, elemSz); ok {
 				srcPhi = sp.phiID
 				continue
 			}
 		}
 		if dstPhi == railIRNoVal {
-			if _, _, _, ok := matchMem(pairStore[0], pairStCB[0], pairStScale[0], sp.phiID, elemSz); ok {
+			if _, _, _, _, ok := matchMem(pairStore[0], pairStCB[0], pairStScale[0], sp.phiID, elemSz); ok {
 				dstPhi = sp.phiID
 				continue
 			}
@@ -583,7 +623,7 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	if nStep == 3 && cntPhi == railIRNoVal {
 		return plan, false
 	}
-	sbn, shb, sbc, dbn, dhb, dbc, okP := matchAllPairs(srcPhi, elemSz, dstPhi, elemSz)
+	sbn, shb, sac, smo, dbn, dhb, dac, dmo, okP := matchAllPairs(srcPhi, elemSz, dstPhi, elemSz)
 	if !okP {
 		return plan, false
 	}
@@ -603,10 +643,12 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		elemSz:          elemSz,
 		srcBaseNode:     sbn,
 		srcHostBase:     shb,
-		srcConst:        sbc,
+		srcAddC:         sac,
+		srcMemOff:       smo,
 		dstBaseNode:     dbn,
 		dstHostBase:     dhb,
-		dstConst:        dbc,
+		dstAddC:         dac,
+		dstMemOff:       dmo,
 	}
 	if isSIMDConstTripsTooSmall(f, stepPhis[condIdx].phiID, backPred, stepPhis[condIdx].step, cmpOp, limNode, twoBlock, 32/elemSz) {
 		return plan, false
@@ -824,9 +866,9 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		}
 		return r, bc, true
 	}
-	srcBaseReg, srcConst, ok1 := resolveBaseReg(plan.srcBaseNode, plan.srcConst)
+	srcBaseReg, srcAddC, ok1 := resolveBaseReg(plan.srcBaseNode, plan.srcAddC)
 	srcHostReg, ok2 := getInvReg(plan.srcHostBase)
-	dstBaseReg, dstConst, ok3 := resolveBaseReg(plan.dstBaseNode, plan.dstConst)
+	dstBaseReg, dstAddC, ok3 := resolveBaseReg(plan.dstBaseNode, plan.dstAddC)
 	dstHostReg, ok4 := getInvReg(plan.dstHostBase)
 	// stepReg is only read before RCX is modified, so RCX is safe for stepNode!
 	stepReg := regNone
@@ -842,8 +884,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 		return -1
 	}
-	plan.srcConst = srcConst
-	plan.dstConst = dstConst
+	plan.srcAddC = srcAddC
+	plan.dstAddC = dstAddC
 	// If either side uses an irHostBase/irHostConstBase, bail on overlap check simplicity unless both use RBX.
 	if srcHostReg != regNone || dstHostReg != regNone {
 		return -1
@@ -856,7 +898,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	}
 	a := e.f.a
 	a.Push(RCX) // RCX is allocatable in AMD64 RailIR; preserve across pre-loop & bails.
-	var bailPatches [48]int
+	var bailPatches [64]int
 	nBail := 0
 	addBail := func(j int) {
 		bailPatches[nBail] = j
@@ -963,7 +1005,11 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	}
 
 	// Step 3: Compute 32-bit Wasm linear addresses: srcAddr in ECX, dstAddr in EDX.
-	computeAddr := func(dstScratch, phiReg, baseReg Reg, baseConst uint32) {
+	// Wasm i32.add(phi, base + addC) wraps mod 2^32 (normal for LLVM negative-IV
+	// loops), while memOff is a non-wrapping Wasm offset; the accessed range
+	// [addr32, addr32 + kBytes) (and [addr32 + memOff, addr32 + memOff + kBytes))
+	// must not wrap 32-bit linear memory.
+	computeAddr := func(dstScratch, phiReg, baseReg Reg, addC, memOff uint32) {
 		a.MovRegReg32(dstScratch, phiReg)
 		if !plan.hasSeparatePtrs && scaleShift > 0 {
 			ovfMask := ^uint32(0) << (32 - scaleShift)
@@ -973,19 +1019,24 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		}
 		if baseReg != regNone {
 			a.AluRR(0x01, dstScratch, baseReg, false)
-			addBail(a.JccPlaceholder(condB))
 		}
-		if baseConst != 0 {
-			a.AluRI(0, dstScratch, int32(baseConst), false)
-			addBail(a.JccPlaceholder(condB))
+		if addC != 0 {
+			a.AluRI(0, dstScratch, int32(addC), false)
 		}
-		// Verify [addr, addr + kBytes) does not wrap 32-bit Wasm address space.
+		// Verify [addr32, addr32 + kBytes) does not wrap 32-bit Wasm address space.
 		a.AluRR(0x01, dstScratch, RAX, false)
 		addBail(a.JccPlaceholder(condB))
 		a.AluRR(0x29, dstScratch, RAX, false)
+		if memOff != 0 {
+			a.AluRI(0, dstScratch, int32(memOff), false)
+			addBail(a.JccPlaceholder(condB))
+			a.AluRR(0x01, dstScratch, RAX, false)
+			addBail(a.JccPlaceholder(condB))
+			a.AluRR(0x29, dstScratch, RAX, false)
+		}
 	}
-	computeAddr(RCX, srcReg, srcBaseReg, plan.srcConst)
-	computeAddr(RDX, dstReg, dstBaseReg, plan.dstConst)
+	computeAddr(RCX, srcReg, srcBaseReg, plan.srcAddC, plan.srcMemOff)
+	computeAddr(RDX, dstReg, dstBaseReg, plan.dstAddC, plan.dstMemOff)
 
 	// Step 4: Forward overlap check.
 	// Safe if dstAddr == srcAddr (no-op) OR uint32(dstAddr - srcAddr) >= chunk
@@ -1052,8 +1103,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		// (100% overlap-safe even for arbitrary memmove overlap!).
 		a.AluRI(7, RAX, 16, false)
 		addBail(a.JccPlaceholder(condB))
-		computeAddr(RCX, srcReg, srcBaseReg, plan.srcConst)
-		computeAddr(RDX, dstReg, dstBaseReg, plan.dstConst)
+		computeAddr(RCX, srcReg, srcBaseReg, plan.srcAddC, plan.srcMemOff)
+		computeAddr(RDX, dstReg, dstBaseReg, plan.dstAddC, plan.dstMemOff)
 		a.Add64(RCX, RBX)
 		a.Add64(RDX, RBX)
 		if plan.hasSeparatePtrs {
@@ -1142,31 +1193,41 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		a.AluRI(5, RDX, 1, false)
 		a.AluRR(0x39, condReg, RDX, false)
 		addBail(a.JccPlaceholder(condB))
-		// Compute srcLow = lowIdx + srcBase + srcConst (no 32-bit wrap over [srcLow, srcLow+kBytes)).
+		// Compute srcLow = lowIdx + srcBase + srcAddC (+ srcMemOff), no 32-bit wrap over kBytes.
 		a.MovRegReg32(RDX, RCX) // save lowIdx in RDX
 		if srcBaseReg != regNone {
 			a.AluRR(0x01, RCX, srcBaseReg, false)
-			addBail(a.JccPlaceholder(condB))
 		}
-		if plan.srcConst != 0 {
-			a.AluRI(0, RCX, int32(plan.srcConst), false)
-			addBail(a.JccPlaceholder(condB))
+		if plan.srcAddC != 0 {
+			a.AluRI(0, RCX, int32(plan.srcAddC), false)
 		}
 		a.AluRR(0x01, RCX, RAX, false)
 		addBail(a.JccPlaceholder(condB))
 		a.AluRR(0x29, RCX, RAX, false)
-		// Compute dstLow = lowIdx + dstBase + dstConst (no 32-bit wrap over [dstLow, dstLow+kBytes)).
+		if plan.srcMemOff != 0 {
+			a.AluRI(0, RCX, int32(plan.srcMemOff), false)
+			addBail(a.JccPlaceholder(condB))
+			a.AluRR(0x01, RCX, RAX, false)
+			addBail(a.JccPlaceholder(condB))
+			a.AluRR(0x29, RCX, RAX, false)
+		}
+		// Compute dstLow = lowIdx + dstBase + dstAddC (+ dstMemOff), no 32-bit wrap over kBytes.
 		if dstBaseReg != regNone {
 			a.AluRR(0x01, RDX, dstBaseReg, false)
-			addBail(a.JccPlaceholder(condB))
 		}
-		if plan.dstConst != 0 {
-			a.AluRI(0, RDX, int32(plan.dstConst), false)
-			addBail(a.JccPlaceholder(condB))
+		if plan.dstAddC != 0 {
+			a.AluRI(0, RDX, int32(plan.dstAddC), false)
 		}
 		a.AluRR(0x01, RDX, RAX, false)
 		addBail(a.JccPlaceholder(condB))
 		a.AluRR(0x29, RDX, RAX, false)
+		if plan.dstMemOff != 0 {
+			a.AluRI(0, RDX, int32(plan.dstMemOff), false)
+			addBail(a.JccPlaceholder(condB))
+			a.AluRR(0x01, RDX, RAX, false)
+			addBail(a.JccPlaceholder(condB))
+			a.AluRR(0x29, RDX, RAX, false)
+		}
 		// Backward overlap check: safe if uint32(srcLow - dstLow) >= chunk
 		// (covers both dst >= src + 1 and src >= dst + chunk; bails if 0 <= src - dst < chunk).
 		a.Push(RCX)
@@ -1210,26 +1271,36 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			a.MovRegReg32(RDX, RCX)
 			if srcBaseReg != regNone {
 				a.AluRR(0x01, RCX, srcBaseReg, false)
-				addBail(a.JccPlaceholder(condB))
 			}
-			if plan.srcConst != 0 {
-				a.AluRI(0, RCX, int32(plan.srcConst), false)
-				addBail(a.JccPlaceholder(condB))
+			if plan.srcAddC != 0 {
+				a.AluRI(0, RCX, int32(plan.srcAddC), false)
 			}
 			a.AluRR(0x01, RCX, RAX, false)
 			addBail(a.JccPlaceholder(condB))
 			a.AluRR(0x29, RCX, RAX, false)
+			if plan.srcMemOff != 0 {
+				a.AluRI(0, RCX, int32(plan.srcMemOff), false)
+				addBail(a.JccPlaceholder(condB))
+				a.AluRR(0x01, RCX, RAX, false)
+				addBail(a.JccPlaceholder(condB))
+				a.AluRR(0x29, RCX, RAX, false)
+			}
 			if dstBaseReg != regNone {
 				a.AluRR(0x01, RDX, dstBaseReg, false)
-				addBail(a.JccPlaceholder(condB))
 			}
-			if plan.dstConst != 0 {
-				a.AluRI(0, RDX, int32(plan.dstConst), false)
-				addBail(a.JccPlaceholder(condB))
+			if plan.dstAddC != 0 {
+				a.AluRI(0, RDX, int32(plan.dstAddC), false)
 			}
 			a.AluRR(0x01, RDX, RAX, false)
 			addBail(a.JccPlaceholder(condB))
 			a.AluRR(0x29, RDX, RAX, false)
+			if plan.dstMemOff != 0 {
+				a.AluRI(0, RDX, int32(plan.dstMemOff), false)
+				addBail(a.JccPlaceholder(condB))
+				a.AluRR(0x01, RDX, RAX, false)
+				addBail(a.JccPlaceholder(condB))
+				a.AluRR(0x29, RDX, RAX, false)
+			}
 			a.Add64(RCX, RBX)
 			a.Add64(RDX, RBX)
 			a.AluRR(0x29, condReg, RAX, false)
