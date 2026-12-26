@@ -19,10 +19,10 @@ import (
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
 
-// sinkColdPostLoopBlocksForLayout stably moves cold loopDepth==0 blocks that
-// cannot reach any loop (e.g. TeaVM/Rust/Go/Zig exception/panic/throw blocks
-// embedded inside loop diamonds by DFS RPO) to the end of f.rpo right before
-// machine-code emission, keeping hot loops compact and fallthrough-friendly.
+// sinkColdPostLoopBlocksForLayout stably moves cold blocks that cannot reach
+// any loop back-edge (e.g. TeaVM/Rust/Go/Zig exception/panic/throw/return blocks
+// embedded inside loop diamonds by DFS RPO) to the end of f.rpo, keeping hot
+// loops compact, fallthrough-friendly, and free of false call-clobber overlap.
 func (f *irFunc) sinkColdPostLoopBlocksForLayout() {
 	if !f.hasAnyLoop || len(f.rpo) < 4 {
 		return
@@ -30,12 +30,40 @@ func (f *irFunc) sinkColdPostLoopBlocksForLayout() {
 	n := len(f.blocks)
 	mark := f.tmpArena.Mark()
 	defer f.tmpArena.Rewind(mark)
+	rpoPos := irArenaMakeNoZero[int](f.tmpArena, n)
+	for i := range rpoPos {
+		rpoPos[i] = -1
+	}
+	for ri, bid := range f.rpo {
+		rpoPos[bid] = ri
+	}
 	reachesLoop := irArenaMake[bool](f.tmpArena, n)
 	queue := irArenaCap[uint16](f.tmpArena, n)
-	for _, bid := range f.rpo {
-		if f.blocks[bid].loopDepth > 0 {
+	markReach := func(bid uint16) {
+		if !reachesLoop[bid] {
 			reachesLoop[bid] = true
 			queue = append(queue, bid)
+		}
+	}
+	for ri, bid := range f.rpo {
+		b := &f.blocks[bid]
+		checkSucc := func(s uint16) bool {
+			return s != railIRNoBlock && int(s) < n && rpoPos[s] >= 0 && rpoPos[s] <= ri
+		}
+		isBack := false
+		switch b.term {
+		case irTermJump:
+			isBack = checkSucc(b.succ0)
+		case irTermBranch:
+			isBack = checkSucc(b.succ0) || checkSucc(b.succ1)
+		case irTermBrTable:
+			isBack = checkSucc(b.succ0)
+			for k := uint32(0); !isBack && k < b.tableCount; k++ {
+				isBack = checkSucc(f.tableTargets[b.tableStart+k])
+			}
+		}
+		if isBack {
+			markReach(bid)
 		}
 	}
 	if len(queue) == 0 {
@@ -44,7 +72,7 @@ func (f *irFunc) sinkColdPostLoopBlocksForLayout() {
 	for head := 0; head < len(queue); head++ {
 		bid := queue[head]
 		for _, pid := range f.blocks[bid].preds {
-			if !reachesLoop[pid] {
+			if int(pid) < n && rpoPos[pid] >= 0 && !reachesLoop[pid] {
 				reachesLoop[pid] = true
 				queue = append(queue, pid)
 			}
@@ -55,10 +83,11 @@ func (f *irFunc) sinkColdPostLoopBlocksForLayout() {
 	needReorder := false
 	for _, bid := range f.rpo {
 		if !reachesLoop[bid] {
+			f.blocks[bid].loopDepth = 0
+			f.blocks[bid].isLoopHdr = false
 			sawCold = true
 		} else if sawCold {
 			needReorder = true
-			break
 		}
 	}
 	if !needReorder {
@@ -75,6 +104,27 @@ func (f *irFunc) sinkColdPostLoopBlocksForLayout() {
 	}
 	copy(f.rpo, hot)
 	copy(f.rpo[len(hot):], cold)
+	for ri, bid := range f.rpo {
+		rpoPos[bid] = ri
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if !b.isLoopHdr || b.loopEndBlk == railIRNoBlock {
+			continue
+		}
+		if int(b.loopEndBlk) >= n || !reachesLoop[b.loopEndBlk] {
+			hdrPos := rpoPos[bid]
+			bestPos := -1
+			var bestBlk uint16 = railIRNoBlock
+			for _, p := range b.preds {
+				if int(p) < n && reachesLoop[p] && rpoPos[p] >= hdrPos && rpoPos[p] > bestPos {
+					bestPos = rpoPos[p]
+					bestBlk = p
+				}
+			}
+			b.loopEndBlk = bestBlk
+		}
+	}
 }
 
 func (f *irFunc) computeRPO() {

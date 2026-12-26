@@ -6896,14 +6896,18 @@ func tryCompileRailIR(
 	}
 	ir.foldDivRemPairs()
 	if ir.hasAnyLoop {
-		if features.Has(shared.AMD64POPCNT) && ir.recognizePopcountLoops() {
-			idomValid = false
-			ir.computeRPO()
-			ir.mergeSinglePredBlocks()
-			if ir.ifConvertDiamonds(allowCondStore) {
+		if features.Has(shared.AMD64POPCNT) {
+			p1 := ir.recognizePopcountLoops()
+			p2 := ir.recognizeBitParityLoops()
+			if p1 || p2 {
+				idomValid = false
+				ir.computeRPO()
 				ir.mergeSinglePredBlocks()
+				if ir.ifConvertDiamonds(allowCondStore) {
+					ir.mergeSinglePredBlocks()
+				}
+				ir.runDCE()
 			}
-			ir.runDCE()
 		}
 		if ir.recognizeLowbitLoops() {
 			idomValid = false
@@ -7057,6 +7061,7 @@ func tryCompileRailIR(
 		ir.foldFPNaNOrCompares()
 		ir.runDCE()
 		ir.scheduleTermCondEarly()
+		ir.sinkColdPostLoopBlocksForLayout()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
