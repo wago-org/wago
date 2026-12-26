@@ -1117,6 +1117,13 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		addBail(a.JccPlaceholder(condB))
 		computeAddr(RCX, srcReg, srcBaseReg, srcBaseSpill, plan.srcAddC, plan.srcMemOff)
 		computeAddr(RDX, dstReg, dstBaseReg, dstBaseSpill, plan.dstAddC, plan.dstMemOff)
+		// Forward overlap guard: bail to scalar if 0 <= dstAddr - srcAddr < chunk
+		// (forward byte-by-byte copy with 0 < dst - src < k repeats written bytes).
+		a.Push(RDX)
+		a.AluRR(0x29, RDX, RCX, false)
+		a.AluRI(7, RDX, chunk, false)
+		a.Pop(RDX)
+		addBail(a.JccPlaceholder(condB))
 		a.Add64(RCX, RBX)
 		a.Add64(RDX, RBX)
 		if plan.hasSeparatePtrs {
@@ -1325,6 +1332,12 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 				addBail(a.JccPlaceholder(condB))
 				a.AluRR(0x29, RDX, RAX, false)
 			}
+			// Backward overlap guard: bail to scalar if 0 <= srcLow - dstLow < chunk.
+			a.Push(RCX)
+			a.AluRR(0x29, RCX, RDX, false)
+			a.AluRI(7, RCX, chunk, false)
+			a.Pop(RCX)
+			addBail(a.JccPlaceholder(condB))
 			a.Add64(RCX, RBX)
 			a.Add64(RDX, RBX)
 			a.AluRR(0x29, condReg, RAX, false)

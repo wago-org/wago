@@ -4655,7 +4655,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				// Shared pointer register: signed distance = relDisp_s - relDisp_di.
 				signedDiff := int64(srcs[s].relDisp) - int64(srcs[di].relDisp)
 				vecBytes := int64(32) >> (elemShift - srcElemShift(srcs[di].elemSz))
-				if !bothStores {
+				if !bothStores && plan.nStores == 1 {
 					if signedDiff >= 0 || signedDiff <= -vecBytes {
 						continue
 					}
@@ -4667,7 +4667,9 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 					diff = -diff
 				}
 				if diff == 0 {
-					continue
+					// Two distinct stores (or a cross-store load) at the exact same address:
+					// cannot safely reorder loads before stores.
+					return -1
 				}
 				if diff < 0x7FFF_FFFF {
 					a.AluRI(7, RAX, int32(diff), false)
@@ -4684,7 +4686,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			if dDisp != 0 {
 				a.AluRI(0, dr, dDisp, true)
 			}
-			if !bothStores && srcs[s].elemSz == srcs[di].elemSz {
+			if !bothStores && plan.nStores == 1 && srcs[s].elemSz == srcs[di].elemSz {
 				// Safe iff sr >= dr (WAR) OR dr - sr >= vecBytes (RAW distance >= 1 vector).
 				vecBytes := int32(32) >> (elemShift - srcElemShift(srcs[di].elemSz))
 				a.Cmp64(sr, dr)
@@ -4713,7 +4715,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				continue
 			}
 			okEq := -1
-			if srcs[s].elemSz == srcs[di].elemSz {
+			if !bothStores && plan.nStores == 1 && srcs[s].elemSz == srcs[di].elemSz {
 				a.Cmp64(sr, dr)
 				okEq = a.JccPlaceholder(condE)
 			}

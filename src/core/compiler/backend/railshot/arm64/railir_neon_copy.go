@@ -640,7 +640,7 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 			addBail(a.Bcond(a64.CondNE))
 		}
 	}
-	a.CmpImm32(X17, chunkBytes)
+	a.CmpImm32(X17, chunkBytes+plan.step-1)
 	jFwdSmall16 := -1
 	if plan.step == 1 {
 		jFwdSmall16 = a.Bcond(a64.CondLS)
@@ -717,6 +717,12 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.Add64(X16, dstPtrReg, X17)
 		a.LsrImm(X16, X16, 32, false)
 		addBail(a.Cbnz64(X16))
+		// Forward-copy overlap guard: byte-by-byte forward copy with 0 < dst - src < k
+		// repeats written bytes (e.g. LZ4 RLE match copy); bail to scalar.
+		a.Sub32(X16, dstPtrReg, X1)
+		a.SubImm32(X16, X16, 1)
+		a.CmpImm32(X16, chunkBytes-1)
+		addBail(a.Bcond(a64.CondCC))
 		a.Add64(X1, linMemReg, X1)
 		a.Add64(dstPtrReg, linMemReg, dstPtrReg)
 		a.Add32(idxReg, idxReg, X17)
@@ -861,6 +867,11 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.Add64(X16, dstPtrReg, X17)
 		a.LsrImm(X16, X16, 32, false)
 		addBail(a.Cbnz64(X16))
+		// Backward-copy overlap guard: bail to scalar if 0 < srcLow - dstLow < 32.
+		a.Sub32(X16, X1, dstPtrReg)
+		a.SubImm32(X16, X16, 1)
+		a.CmpImm32(X16, chunkBytes-1)
+		addBail(a.Bcond(a64.CondCC))
 		a.Add64(X1, linMemReg, X1)
 		a.Add64(dstPtrReg, linMemReg, dstPtrReg)
 		a.Sub32(idxReg, idxReg, X17)
@@ -1455,7 +1466,7 @@ func (e *irEmitter) tryEmitNeonPtrCopyPreLoop(bid uint16) int {
 			a.LsrImm32(X17, X17, uint8(5-elemShift))
 		} else {
 			// X17 is in byte units (condStep == elemSz).
-			a.CmpImm32(X17, chunkBytes)
+			a.CmpImm32(X17, chunkBytes+plan.elemSz-1)
 			addBail(a.Bcond(a64.CondLS))
 			a.SubImm32(X17, X17, plan.elemSz)
 			a.LsrImm32(X17, X17, 5)

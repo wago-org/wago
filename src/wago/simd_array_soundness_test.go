@@ -344,4 +344,165 @@ func TestSIMDArrayPreLoopSoundnessRegressions(t *testing.T) {
 			t.Fatal("expected out-of-bounds trap for 33-bit EA 0x100000000, got nil")
 		}
 	})
+
+	// 6. 8-byte pointer wildcopy near 32B chunk boundary (diff in 33..39 must not compute vCnt=0 and wrap).
+	t.Run("Wildcopy8ByteNearChunkBoundary", func(t *testing.T) {
+		// params: (src i32, dst i32, lim i32)
+		// do { i64.store(dst, i64.load(src)); src += 8; dst += 8; } while (dst <u lim)
+		var b bytes.Buffer
+		b.Write([]byte{0x03, 0x40})
+		b.Write([]byte{0x20, 1, 0x20, 0})
+		simdEmitMemOp(&b, 0x29, 3, 0) // i64.load
+		simdEmitMemOp(&b, 0x37, 3, 0) // i64.store
+		b.Write([]byte{0x20, 0})
+		simdEmitI32Const(&b, 8)
+		b.Write([]byte{0x6a, 0x21, 0}) // src += 8
+		b.Write([]byte{0x20, 1})
+		simdEmitI32Const(&b, 8)
+		b.Write([]byte{0x6a, 0x22, 1, 0x20, 2, 0x49, 0x0d, 0x00}) // dst += 8; br_if (dst <u lim)
+		b.WriteByte(0x0b)
+
+		modBytes := simdBuildMemFuncModule([]byte{0x7f, 0x7f, 0x7f}, nil, b.Bytes())
+		mod, err := wago.Compile(nil, modBytes)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		inst, err := wago.Instantiate(mod, wago.InstantiateOptions{})
+		if err != nil {
+			t.Fatalf("instantiate: %v", err)
+		}
+		defer inst.Close()
+
+		mem := inst.Memory().UnsafeBytes()
+		const srcBase, dstBase = 64, 512
+		for i := 0; i < 128; i++ {
+			mem[srcBase+i] = byte(i*7 + 3)
+		}
+		for diff := 1; diff <= 80; diff++ {
+			for i := 0; i < 128; i++ {
+				mem[dstBase+i] = 0xAA
+			}
+			if _, err := inst.Invoke("run", wago.I32(srcBase), wago.I32(dstBase), wago.I32(int32(dstBase+diff))); err != nil {
+				t.Fatalf("diff=%d: invoke trapped: %v", diff, err)
+			}
+			copied := ((diff + 7) / 8) * 8
+			for i := 0; i < copied; i++ {
+				if mem[dstBase+i] != mem[srcBase+i] {
+					t.Fatalf("diff=%d byte %d: got %02x, want %02x", diff, i, mem[dstBase+i], mem[srcBase+i])
+				}
+			}
+			if mem[dstBase+copied] != 0xAA {
+				t.Fatalf("diff=%d overwrote sentinel at %d: got %02x", diff, copied, mem[dstBase+copied])
+			}
+		}
+	})
+
+	// 7. Forward byte-by-byte copy with small overlap (0 < dst-src < 32) must repeat written bytes (RLE),
+	// including for 17..32 byte counts handled by the 16..31B small-copy path.
+	t.Run("ForwardByteCopySmallOverlapRLE", func(t *testing.T) {
+		// params: (src i32, dst i32, n i32), local 3: i
+		// do { i32.store8(dst+i, i32.load8_u(src+i)); i += 1; } while (i != n)
+		var b bytes.Buffer
+		b.Write([]byte{0x03, 0x40})
+		b.Write([]byte{0x20, 1, 0x20, 3, 0x6a})
+		b.Write([]byte{0x20, 0, 0x20, 3, 0x6a})
+		simdEmitMemOp(&b, 0x2d, 0, 0) // i32.load8_u
+		simdEmitMemOp(&b, 0x3a, 0, 0) // i32.store8
+		b.Write([]byte{0x20, 3})
+		simdEmitI32Const(&b, 1)
+		b.Write([]byte{0x6a, 0x22, 3, 0x20, 2, 0x47, 0x0d, 0x00})
+		b.WriteByte(0x0b)
+
+		modBytes := simdBuildMemFuncModule([]byte{0x7f, 0x7f, 0x7f}, [][2]uint32{{1, 0x7f}}, b.Bytes())
+		mod, err := wago.Compile(nil, modBytes)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		inst, err := wago.Instantiate(mod, wago.InstantiateOptions{})
+		if err != nil {
+			t.Fatalf("instantiate: %v", err)
+		}
+		defer inst.Close()
+
+		mem := inst.Memory().UnsafeBytes()
+		for _, dist := range []int{1, 2, 3, 4, 7, 15, 16, 20} {
+			for _, n := range []int{17, 20, 24, 31, 32, 33, 48} {
+				const base = 1024
+				ref := make([]byte, dist+n+8)
+				for i := range ref {
+					ref[i] = byte(0x20 + i)
+					mem[base+i] = ref[i]
+				}
+				for i := 0; i < n; i++ {
+					ref[dist+i] = ref[i]
+				}
+				if _, err := inst.Invoke("run", wago.I32(base), wago.I32(int32(base+dist)), wago.I32(int32(n))); err != nil {
+					t.Fatalf("dist=%d n=%d: invoke: %v", dist, n, err)
+				}
+				for i := 0; i < dist+n; i++ {
+					if mem[base+i] != ref[i] {
+						t.Fatalf("dist=%d n=%d byte %d: got %02x, want %02x", dist, n, i, mem[base+i], ref[i])
+					}
+				}
+			}
+		}
+	})
+
+	// 8. Multi-store map loop with aliased equal destination pointers (p0 == p1) must apply both updates.
+	t.Run("MultiStoreAliasedEqualDst", func(t *testing.T) {
+		// params: (p0 i32, p1 i32, cnt i32)
+		// do {
+		//   mem[p0] = mem[p0] + 1;
+		//   mem[p1] = mem[p1] + 1;
+		//   p0 += 1; p1 += 1; cnt -= 1;
+		// } while (cnt != 0)
+		var b bytes.Buffer
+		b.Write([]byte{0x03, 0x40})
+		b.Write([]byte{0x20, 0, 0x20, 0})
+		simdEmitMemOp(&b, 0x2d, 0, 0)
+		simdEmitI32Const(&b, 1)
+		b.WriteByte(0x6a)
+		simdEmitMemOp(&b, 0x3a, 0, 0)
+		b.Write([]byte{0x20, 1, 0x20, 1})
+		simdEmitMemOp(&b, 0x2d, 0, 0)
+		simdEmitI32Const(&b, 1)
+		b.WriteByte(0x6a)
+		simdEmitMemOp(&b, 0x3a, 0, 0)
+		b.Write([]byte{0x20, 0})
+		simdEmitI32Const(&b, 1)
+		b.Write([]byte{0x6a, 0x21, 0})
+		b.Write([]byte{0x20, 1})
+		simdEmitI32Const(&b, 1)
+		b.Write([]byte{0x6a, 0x21, 1})
+		b.Write([]byte{0x20, 2})
+		simdEmitI32Const(&b, 1)
+		b.Write([]byte{0x6b, 0x22, 2, 0x0d, 0x00})
+		b.WriteByte(0x0b)
+
+		modBytes := simdBuildMemFuncModule([]byte{0x7f, 0x7f, 0x7f}, nil, b.Bytes())
+		mod, err := wago.Compile(nil, modBytes)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		inst, err := wago.Instantiate(mod, wago.InstantiateOptions{})
+		if err != nil {
+			t.Fatalf("instantiate: %v", err)
+		}
+		defer inst.Close()
+
+		mem := inst.Memory().UnsafeBytes()
+		const base, n = 2048, 40
+		for i := 0; i < n; i++ {
+			mem[base+i] = byte(i)
+		}
+		if _, err := inst.Invoke("run", wago.I32(base), wago.I32(base), wago.I32(n)); err != nil {
+			t.Fatalf("invoke: %v", err)
+		}
+		for i := 0; i < n; i++ {
+			want := byte(i + 2)
+			if mem[base+i] != want {
+				t.Fatalf("idx %d: got %d, want %d (aliased multi-store dropped second update!)", i, mem[base+i], want)
+			}
+		}
+	})
 }
