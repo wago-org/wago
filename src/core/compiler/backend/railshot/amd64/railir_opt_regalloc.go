@@ -9766,6 +9766,8 @@ func (f *irFunc) lendLoopRegisters(
 		}
 		return liveIn[int(bid)*words+int(c)/64]&(uint64(1)<<(uint(c)%64)) != 0
 	}
+	lentBlkGP := irArenaMake[regMask](f.tmpArena, nBlocks)
+	lentBlkFP := irArenaMake[regMask](f.tmpArena, nBlocks)
 
 	for ri, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
@@ -9875,9 +9877,10 @@ func (f *irFunc) lendLoopRegisters(
 				}
 			}
 		}
-		canLendLiveThrough := !hasSubLoop && allExitsSinglePred && len(exitBlks) > 0 &&
+		canLendLiveThrough := allExitsSinglePred && len(exitBlks) > 0 &&
 			preCount == 1 && preID != railIRNoBlock && f.blocks[preID].term == irTermJump &&
-			hdr.loopDepth == 1 && f.numGapSlots < 240 && len(f.nodes) < railIRMaxNodes-16
+			hdr.loopDepth >= 1 && f.numGapSlots < 240 && len(f.nodes) < railIRMaxNodes-16
+		_ = hasSubLoop
 
 		hasSpillInLoop := false
 		for _, pnid := range hdr.phis {
@@ -10179,9 +10182,9 @@ func (f *irFunc) lendLoopRegisters(
 			owner uint16
 		}
 		var gpLend, fpLend []lendCand
-		collectLend := func(pool []Reg, touched, clob regMask, owners *[16]uint16, out *[]lendCand) {
+		collectLend := func(pool []Reg, touched, clob, lent regMask, owners *[16]uint16, out *[]lendCand) {
 			for _, r := range pool {
-				if touched.has(r) || clob.has(r) || int(r) >= 16 {
+				if touched.has(r) || clob.has(r) || lent.has(r) || int(r) >= 16 {
 					continue
 				}
 				u := owners[r]
@@ -10200,10 +10203,10 @@ func (f *irFunc) lendLoopRegisters(
 				*out = append(*out, lendCand{r: r, owner: u})
 			}
 		}
-		collectLend(gpCallerRegs, touchedGP, callClobGP, &gpOwner, &gpLend)
-		collectLend(csGP, touchedGP, callClobGP, &gpOwner, &gpLend)
-		collectLend(fpCallerRegs, touchedFP, callClobFP, &fpOwner, &fpLend)
-		collectLend(csFP, touchedFP, callClobFP, &fpOwner, &fpLend)
+		collectLend(gpCallerRegs, touchedGP, callClobGP, lentBlkGP[hdrID], &gpOwner, &gpLend)
+		collectLend(csGP, touchedGP, callClobGP, lentBlkGP[hdrID], &gpOwner, &gpLend)
+		collectLend(fpCallerRegs, touchedFP, callClobFP, lentBlkFP[hdrID], &fpOwner, &fpLend)
+		collectLend(csFP, touchedFP, callClobFP, lentBlkFP[hdrID], &fpOwner, &fpLend)
 		slices.SortFunc(gpLend, func(a, b lendCand) int {
 			af := a.owner == regOwnerNone
 			bf := b.owner == regOwnerNone
@@ -10277,6 +10280,13 @@ func (f *irFunc) lendLoopRegisters(
 					continue
 				}
 				lentAny = true
+				for _, bid := range loopBlks {
+					if isFloat {
+						lentBlkFP[bid] = lentBlkFP[bid].add(lc.r)
+					} else {
+						lentBlkGP[bid] = lentBlkGP[bid].add(lc.r)
+					}
+				}
 				if csMask.has(lc.r) {
 					if isFloat {
 						f.usedCSFP = f.usedCSFP.add(lc.r)
