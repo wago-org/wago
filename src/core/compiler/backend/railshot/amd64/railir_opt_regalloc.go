@@ -2261,6 +2261,23 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 				}
 				if len(gCounts) > 0 {
 					var hoistedG map[gKey]uint16
+					// Pre-seed hoistedG with invariant irGlobalGets already present in preID
+					// so we deduplicate instead of duplicating them in the preheader.
+					for _, pid := range f.blocks[preID].nodes {
+						pnd := &f.nodes[pid]
+						if pnd.dead || pnd.op != irGlobalGet {
+							continue
+						}
+						pk := gKey{idx: pnd.imm32, typ: pnd.typ}
+						if gCounts[pk] >= 1 {
+							if hoistedG == nil {
+								hoistedG = make(map[gKey]uint16, 8)
+							}
+							if _, exists := hoistedG[pk]; !exists {
+								hoistedG[pk] = pid
+							}
+						}
+					}
 					var remapG map[uint16]uint16
 					for _, bid := range f.rpo {
 						if !inLoop[bid] || bid == hdrID || alwaysTraps[bid] {

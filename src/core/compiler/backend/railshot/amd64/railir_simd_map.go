@@ -4546,11 +4546,8 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			srcMasked[nodes[i].srcIdx] = true
 		}
 	}
-	checkWrapSrc := func(pr Reg, srcSh byte, masked bool) {
+	checkWrapSrc := func(pr Reg, srcSh byte) {
 		checkMemBound := func(extraPopRAX bool) {
-			if !masked {
-				return
-			}
 			tmp := RDX
 			if pr == RDX {
 				tmp = RCX
@@ -4591,21 +4588,20 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 	for s := 0; s < nSrcs; s++ {
 		srcSh := srcElemShift(srcs[s].elemSz)
-		masked := srcMasked[s]
 		if srcs[s].sharedIdx >= 0 {
 			pr := srcs[s].ptrReg
 			if srcs[s].relDisp > 0 {
 				a.AluRI(0, pr, srcs[s].relDisp, false)
 				addBail(a.JccPlaceholder(condB))
-				checkWrapSrc(pr, srcSh, masked)
+				checkWrapSrc(pr, srcSh)
 				a.AluRI(5, pr, srcs[s].relDisp, false)
 			} else if srcs[s].relDisp < 0 {
 				a.AluRI(5, pr, -srcs[s].relDisp, false)
 				addBail(a.JccPlaceholder(condB))
-				checkWrapSrc(pr, srcSh, masked)
+				checkWrapSrc(pr, srcSh)
 				a.AluRI(0, pr, -srcs[s].relDisp, false)
-			} else if masked {
-				checkWrapSrc(pr, srcSh, true)
+			} else if srcMasked[s] {
+				checkWrapSrc(pr, srcSh)
 			}
 			continue
 		}
@@ -4628,7 +4624,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			a.AluRI(0, pr, int32(srcs[s].memOff), false)
 			addBail(a.JccPlaceholder(condB))
 		}
-		checkWrapSrc(pr, srcSh, masked)
+		checkWrapSrc(pr, srcSh)
 	}
 
 	// Step 4: Vector dependence check between each dst store and every other src/dst:
