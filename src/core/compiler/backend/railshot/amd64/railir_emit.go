@@ -774,19 +774,53 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 			pending = pending[:len(pending)-1]
 			continue
 		}
-		// Pure cycle: swap two registers in-place without clobbering tmpReg.
+		// Pure cycle: break using scratch tmpReg (or XCHG for GP reg-reg).
 		m := pending[0]
 		if m.dst.kind == irLocReg && m.src.kind == irLocReg {
 			if !isFloat {
 				e.f.a.Xchg64(m.dst.reg, m.src.reg)
 			} else {
-				// Preserve RAX around FP cycle swaps so live incoming GP params
-				// (intArgRegs[0] == RAX) or live GP values are never clobbered.
-				e.f.a.Push(RAX)
-				e.f.a.MovXmmToGpr(RAX, m.dst.reg, true)
-				e.emitFMov(m.dst.reg, m.src.reg, true)
-				e.f.a.MovGprToXmm(m.src.reg, RAX, true)
-				e.f.a.Pop(RAX)
+				// Prefer a free scratch XMM register (XMM0/XMM1) to break FP
+				// cycles purely in the FP/VEX domain (zero stack traffic, zero
+				// GP<->XMM cross-domain stalls). On all CFG edges XMM0 and XMM1
+				// are never allocated, so tmpReg (XMM0) is always free.
+				tmpUsed := false
+				xmm1Used := false
+				for k := range moves {
+					if moves[k].dst.kind == irLocReg {
+						if moves[k].dst.reg == tmpReg {
+							tmpUsed = true
+						}
+						if moves[k].dst.reg == 1 {
+							xmm1Used = true
+						}
+					}
+					if moves[k].src.kind == irLocReg {
+						if moves[k].src.reg == tmpReg {
+							tmpUsed = true
+						}
+						if moves[k].src.reg == 1 {
+							xmm1Used = true
+						}
+					}
+				}
+				if !tmpUsed {
+					// Fall through to the k-cycle breaker using tmpReg (k+1 moves).
+					goto breakWithTmp
+				}
+				if !xmm1Used {
+					e.emitFMov(1, m.dst.reg, true)
+					e.emitFMov(m.dst.reg, m.src.reg, true)
+					e.emitFMov(m.src.reg, 1, true)
+				} else {
+					// Preserve RAX around FP cycle swaps so live incoming GP params
+					// (intArgRegs[0] == RAX) or live GP values are never clobbered.
+					e.f.a.Push(RAX)
+					e.f.a.MovXmmToGpr(RAX, m.dst.reg, true)
+					e.emitFMov(m.dst.reg, m.src.reg, true)
+					e.f.a.MovGprToXmm(m.src.reg, RAX, true)
+					e.f.a.Pop(RAX)
+				}
 			}
 			oldDst, oldSrc := m.dst, m.src
 			pending[0] = pending[len(pending)-1]
@@ -806,6 +840,7 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 			}
 			continue
 		}
+	breakWithTmp:
 		tmpTyp := mtI64
 		if isFloat {
 			tmpTyp = mtF64
