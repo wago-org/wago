@@ -1598,16 +1598,18 @@ func (e *irEmitter) computeUsesAndFusions() {
 			}
 			usesFound := 0
 			ok := true
+			firstNext := true
 			for j := idx + 1; j < len(b.nodes); j++ {
 				mid := b.nodes[j]
 				mn := &e.ir.nodes[mid]
 				if mn.dead || (mn.op.isConst() && mn.remat) || mn.op == irParam || mn.op == irPhi || mn.op == irNop || e.fused[mid] {
 					continue
 				}
-				if mn.op == irI32Eqz && mn.arg0 == nid {
+				if firstNext && nd.op.isCompare() && mn.op == irI32Eqz && mn.arg0 == nid {
 					usesFound++
 					break
 				}
+				firstNext = false
 				if mn.op == irSelect {
 					if (mn.arg2 == nid || (mn.arg2 != railIRNoVal && int(mn.arg2) < n && e.fused[mn.arg2] &&
 						e.ir.nodes[mn.arg2].op == irI32Eqz && e.ir.nodes[mn.arg2].arg0 == nid)) &&
