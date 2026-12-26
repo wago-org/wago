@@ -505,4 +505,70 @@ func TestSIMDArrayPreLoopSoundnessRegressions(t *testing.T) {
 			}
 		}
 	})
+
+	// 9. Top-tested header-indirected array store loop:
+	//    for (i = 0; i < n; i++) { ptr = mem[hdr+4]; mem[ptr + i*4] = val; }
+	// Must handle (a) disjoint fast path, (b) self-aliasing where store overwrites [hdr+4],
+	// and (c) 0-trip loop with OOB hdr (must NOT speculatively trap).
+	t.Run("HeaderIndirectedArrayLoopSoundness", func(t *testing.T) {
+		// params: (hdr i32, n i32, val i32), local 3: i i32
+		var b bytes.Buffer
+		b.Write([]byte{0x02, 0x40}) // block
+		b.Write([]byte{0x03, 0x40}) // loop
+		b.Write([]byte{0x20, 3, 0x20, 1, 0x4e, 0x0d, 0x01}) // if i >=s n break
+		// mem[i32.load(hdr+4) + (i << 2)] = val
+		b.Write([]byte{0x20, 0})
+		simdEmitMemOp(&b, 0x28, 2, 4) // i32.load offset=4
+		b.Write([]byte{0x20, 3})
+		simdEmitI32Const(&b, 2)
+		b.WriteByte(0x74) // i32.shl
+		b.WriteByte(0x6a) // i32.add
+		b.Write([]byte{0x20, 2})
+		simdEmitMemOp(&b, 0x36, 2, 0) // i32.store
+		// i = i + 1; br loop
+		b.Write([]byte{0x20, 3})
+		simdEmitI32Const(&b, 1)
+		b.Write([]byte{0x6a, 0x21, 3, 0x0c, 0x00})
+		b.Write([]byte{0x0b, 0x0b})
+
+		modBytes := simdBuildMemFuncModule([]byte{0x7f, 0x7f, 0x7f}, [][2]uint32{{1, 0x7f}}, b.Bytes())
+		mod, err := wago.Compile(nil, modBytes)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		inst, err := wago.Instantiate(mod, wago.InstantiateOptions{})
+		if err != nil {
+			t.Fatalf("instantiate: %v", err)
+		}
+		defer inst.Close()
+		mem := inst.Memory().UnsafeBytes()
+
+		// (a) Disjoint case: hdr=64 -> dataPtr=1024, n=16, val=0x12345678
+		binary.LittleEndian.PutUint32(mem[68:], 1024)
+		if _, err := inst.Invoke("run", wago.I32(64), wago.I32(16), wago.I32(0x12345678)); err != nil {
+			t.Fatalf("disjoint invoke: %v", err)
+		}
+		for i := 0; i < 16; i++ {
+			if got := binary.LittleEndian.Uint32(mem[1024+i*4:]); got != 0x12345678 {
+				t.Fatalf("disjoint idx %d: got 0x%x, want 0x12345678", i, got)
+			}
+		}
+
+		// (b) Self-aliasing case: hdr=2048 -> [hdr+4]=2052 starts at 2048, val=3072.
+		// iter 0 writes mem[2048]=3072; iter 1 writes mem[2052]=3072 (overwriting hdr+4!);
+		// iter 2 reads new ptr=3072 and writes mem[3072+8]=3072!
+		binary.LittleEndian.PutUint32(mem[2052:], 2048)
+		binary.LittleEndian.PutUint32(mem[3080:], 0)
+		if _, err := inst.Invoke("run", wago.I32(2048), wago.I32(3), wago.I32(3072)); err != nil {
+			t.Fatalf("aliasing invoke: %v", err)
+		}
+		if got := binary.LittleEndian.Uint32(mem[3080:]); got != 3072 {
+			t.Fatalf("aliasing redirect mem[3080]: got %d, want 3072", got)
+		}
+
+		// (c) Zero-trip with OOB hdr=0xFFFFFFF0 must NOT trap!
+		if _, err := inst.Invoke("run", wago.I32(-16), wago.I32(0), wago.I32(99)); err != nil {
+			t.Fatalf("zero-trip OOB hdr trapped unexpectedly: %v", err)
+		}
+	})
 }

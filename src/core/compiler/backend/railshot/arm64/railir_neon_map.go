@@ -939,6 +939,9 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 				inv = invFromArg2
 			}
 		}
+		if off != 0 && extraOff != 0 {
+			return -1, 0, false
+		}
 		total := off + extraOff
 		if total < -0x40000000 || total > 0x7FFFFFFF {
 			return -1, 0, false
@@ -1347,6 +1350,30 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 			return plan, false
 		}
 		plan.delayPhis[di].srcOp = sOp
+	}
+
+	// Ensure every live irLoad in loopBlks was consumed by the DAG or a trap guard;
+	// an unused/dropped irLoad can still trap OOB before a store executes.
+	for bi := 0; bi < nLoopBlks; bi++ {
+		for _, nid := range f.blocks[loopBlks[bi]].nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op != irLoad {
+				continue
+			}
+			if _, used := nodeToOp[nid]; used {
+				continue
+			}
+			isGuard := false
+			for gi := 0; gi < plan.nTrapGuards; gi++ {
+				if plan.trapGuards[gi].fromLoad && plan.trapGuards[gi].loadNID == nid {
+					isGuard = true
+					break
+				}
+			}
+			if !isGuard {
+				return plan, false
+			}
+		}
 	}
 
 	// Merge any base[j] whose invNode is outer-block (base[i].invNode +/- const)
@@ -2238,9 +2265,14 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	for bi := 0; bi < plan.nBases; bi++ {
 		bs := plan.bases[bi]
 		emitBaseStart32(X16, bi)
-		if bs.minOff != 0 {
-			a.MovImm32(X1, int32(bs.minOff))
-			a.Add32(X16, X16, X1)
+		if bs.minOff < 0 {
+			a.MovImm64(X1, uint64(-bs.minOff))
+			a.CmpReg64(X16, X1)
+			addBail(a.Bcond(a64.CondCC))
+			a.Sub64(X16, X16, X1)
+		} else if bs.minOff > 0 {
+			a.MovImm64(X1, uint64(bs.minOff))
+			a.Add64(X16, X16, X1)
 		}
 		spanOff := uint64(bs.maxOff - bs.minOff)
 		a.LslImm64(X1, X17, shB)

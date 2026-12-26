@@ -7219,6 +7219,7 @@ func tryCompileRailIR(
 		promotedDiamond, hoistedConstLoad := ir.runLICM(guardMode, memMinBytes, idomValid, calleeClobbers, false)
 		if ir.opFlags&irFlagMem != 0 && ir.hoistAliasedLoopInvariantDAG(memMinBytes) {
 			idomValid = false
+			hoistedConstLoad = true
 		}
 		if ir.unswitchInvariantLoops() {
 			idomValid = false
