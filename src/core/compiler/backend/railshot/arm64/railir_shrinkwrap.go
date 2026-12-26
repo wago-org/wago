@@ -461,7 +461,7 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 		rCS := Reg(bits.TrailingZeros32(uint32(m)))
 		pick := regNone
 		for _, cand := range callerGPPool {
-			if !f.reserved.has(cand) && !f.calleeSaveGP.has(cand) && !usedGP.has(cand) {
+			if !f.reserved.has(cand) && !f.calleeSavedGPMask.has(cand) && !f.calleeSaveGP.has(cand) && !usedGP.has(cand) {
 				pick = cand
 				break
 			}
@@ -477,7 +477,7 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 		rCS := Reg(bits.TrailingZeros32(uint32(m)))
 		pick := regNone
 		for _, cand := range callerFPPool {
-			if !f.calleeSaveFP.has(cand) && !usedFP.has(cand) {
+			if !f.calleeSavedFPMask.has(cand) && !f.calleeSaveFP.has(cand) && !usedFP.has(cand) {
 				pick = cand
 				break
 			}
