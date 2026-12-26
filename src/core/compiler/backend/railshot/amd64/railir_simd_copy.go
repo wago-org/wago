@@ -826,7 +826,9 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			} else if ln.physReg == regNone && ln.homeSlot != railIRNoSlot {
 				limSpillOff = e.spillOff(ln.homeSlot)
 			} else {
-				if isBadReg(ln.physReg) || ln.physReg == condReg {
+				// limReg is read in Step 1 before RCX is modified, and RCX is restored
+				// via Pop(RCX) before the canSkipTail check, so RCX is safe for limReg.
+				if ln.physReg == regNone || ln.physReg == RAX || ln.physReg == RDX || ln.physReg == RSP || ln.physReg == RBX || ln.physReg == condReg {
 					return -1
 				}
 				limReg = ln.physReg
@@ -915,7 +917,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	bwdJump := -1
 	exitBlk := uint16(railIRNoBlock)
 	canSkipTail := false
-	if !plan.twoBlock && !allowBwd && (plan.isCountDn || plan.step == 1 || plan.cmpOp == irI32Ne) {
+	if !plan.twoBlock && !allowBwd && (plan.isCountDn || plan.step > 0 || plan.cmpOp == irI32Ne) {
 		okPhis := []uint16{plan.srcPhiID, plan.dstPhiID, plan.cntPhiID, plan.condPhiID}
 		if eb, okE := e.canSkipScalarTail(hdrID, hdrID, []uint16{hdrID}, okPhis); okE {
 			exitBlk, canSkipTail = eb, true
