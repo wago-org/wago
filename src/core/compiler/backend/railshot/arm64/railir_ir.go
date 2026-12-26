@@ -828,8 +828,8 @@ var railIRScratchPool = sync.Pool{
 }
 
 var railIRFastSlot struct {
-	mu sync.Mutex
-	f  *irFunc
+	mu    sync.Mutex
+	funcs []*irFunc
 }
 
 func clearIRArenaSlices(f *irFunc) {
@@ -973,8 +973,12 @@ func resetIRFunc(f *irFunc) *irFunc {
 
 func acquireIRFunc() *irFunc {
 	railIRFastSlot.mu.Lock()
-	f := railIRFastSlot.f
-	railIRFastSlot.f = nil
+	var f *irFunc
+	if n := len(railIRFastSlot.funcs); n > 0 {
+		f = railIRFastSlot.funcs[n-1]
+		railIRFastSlot.funcs[n-1] = nil
+		railIRFastSlot.funcs = railIRFastSlot.funcs[:n-1]
+	}
 	railIRFastSlot.mu.Unlock()
 	if f == nil {
 		f = railIRScratchPool.Get().(*irFunc)
@@ -1012,9 +1016,10 @@ func releaseIRFunc(f *irFunc) {
 	if cap(f.blocks) > 1024 {
 		f.blocks = nil
 	}
+	maxKeep := irArenaPoolMax()
 	railIRFastSlot.mu.Lock()
-	if railIRFastSlot.f == nil {
-		railIRFastSlot.f = f
+	if len(railIRFastSlot.funcs) < maxKeep {
+		railIRFastSlot.funcs = append(railIRFastSlot.funcs, f)
 		railIRFastSlot.mu.Unlock()
 		return
 	}

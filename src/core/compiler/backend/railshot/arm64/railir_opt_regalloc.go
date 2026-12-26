@@ -1150,10 +1150,14 @@ func (f *irFunc) foldSafeAddOffsets(guardMode, memBelow4GiB bool) bool {
 	if !guardMode || len(f.blocks) == 0 {
 		return false
 	}
+	fMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(fMark)
+	var accessedEpoch []uint32
+	var curEpoch uint32
 	changed := false
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
-		var accessedBase map[uint16]bool
+		curEpoch++
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
 			if nd.dead || (nd.op != irLoad && nd.op != irStore) || nd.sub&irMemFlagMask != 0 {
@@ -1183,7 +1187,7 @@ func (f *irFunc) foldSafeAddOffsets(guardMode, memBelow4GiB bool) bool {
 								noWrap = true
 							} else if tz := f.irKnownTZ32(baseV, 0); tz >= 32 || (tz >= 1 && cVal < (uint32(1)<<uint(tz))) {
 								noWrap = true
-							} else if memBelow4GiB && cVal < 65536 && accessedBase != nil && accessedBase[baseV] {
+							} else if memBelow4GiB && cVal < 65536 && accessedEpoch != nil && int(baseV) < len(accessedEpoch) && accessedEpoch[baseV] == curEpoch {
 								noWrap = true
 							}
 							if noWrap {
@@ -1197,10 +1201,12 @@ func (f *irFunc) foldSafeAddOffsets(guardMode, memBelow4GiB bool) bool {
 				}
 			}
 			if memBelow4GiB && nd.imm32 <= 4096 && addrV != railIRNoVal && !f.nodes[addrV].op.isConst() {
-				if accessedBase == nil {
-					accessedBase = make(map[uint16]bool, 4)
+				if accessedEpoch == nil {
+					accessedEpoch = irArenaMake[uint32](f.tmpArena, len(f.nodes))
 				}
-				accessedBase[addrV] = true
+				if int(addrV) < len(accessedEpoch) {
+					accessedEpoch[addrV] = curEpoch
+				}
 			}
 		}
 	}
@@ -7713,6 +7719,37 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 	natEpoch := irArenaMake[uint32](f.tmpArena, len(f.blocks))
 	var curNatEpoch uint32
 	natBlks := irArenaCap[uint16](f.tmpArena, len(f.blocks))
+	var addUseCnt []int32
+	var addUseEp []uint32
+	var curAddEp uint32
+	resetAddUse := func() {
+		if len(addUseCnt) < len(f.nodes) {
+			sz := max(len(f.nodes)+256, len(addUseCnt)*2)
+			if sz > railIRMaxNodes {
+				sz = railIRMaxNodes
+			}
+			addUseCnt = irArenaMakeNoZero[int32](f.tmpArena, sz)
+			addUseEp = irArenaMake[uint32](f.tmpArena, sz)
+			curAddEp = 0
+		}
+		curAddEp++
+	}
+	bumpAddUse := func(v uint16) {
+		if v != railIRNoVal && int(v) < len(addUseCnt) {
+			if addUseEp[v] != curAddEp {
+				addUseEp[v] = curAddEp
+				addUseCnt[v] = 1
+			} else {
+				addUseCnt[v]++
+			}
+		}
+	}
+	getAddUse := func(v uint16) int32 {
+		if v != railIRNoVal && int(v) < len(addUseCnt) && addUseEp[v] == curAddEp {
+			return addUseCnt[v]
+		}
+		return 0
+	}
 	reassocChanged := false
 
 	for _, hdrID := range f.rpo {
@@ -8459,11 +8496,11 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 		// Only when (inv + var) is single-use inside the loop so it becomes dead
 		// (avoiding duplicating work when (inv + var) is also used by a bounds check).
 		if !loopHasCall && len(natBlks) <= 8 && len(f.nodes) < railIRMaxNodes-32 {
-			addUseCnt := make(map[uint16]int, 16)
+			resetAddUse()
 			for _, bid := range natBlks {
 				b := &f.blocks[bid]
 				if b.termCond != railIRNoVal {
-					addUseCnt[b.termCond]++
+					bumpAddUse(b.termCond)
 				}
 				for _, nid := range b.nodes {
 					nd := &f.nodes[nid]
@@ -8471,13 +8508,13 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 						continue
 					}
 					if nd.arg0 != railIRNoVal {
-						addUseCnt[nd.arg0]++
+						bumpAddUse(nd.arg0)
 					}
 					if nd.arg1 != railIRNoVal {
-						addUseCnt[nd.arg1]++
+						bumpAddUse(nd.arg1)
 					}
 					if nd.arg2 != railIRNoVal {
-						addUseCnt[nd.arg2]++
+						bumpAddUse(nd.arg2)
 					}
 				}
 			}
@@ -8507,7 +8544,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 						continue
 					}
 					if nd.op == irI32Shl && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
-						f.nodes[nd.arg1].op == irConstI32 && addUseCnt[nd.arg0] == 1 {
+						f.nodes[nd.arg1].op == irConstI32 && getAddUse(nd.arg0) == 1 {
 						sh := uint32(f.nodes[nd.arg1].imm64) & 31
 						if sh >= 1 && sh <= 3 {
 							an := &f.nodes[nd.arg0]
@@ -9012,11 +9049,11 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 				// for non-constant loop-invariant operands when `(var + inv1)` is single-use
 				// in the loop. Chains with distributive shift LICM above to collapse 2D
 				// array addressing `((col<<k) + (row<<k)_inv) + base_inv` into one add.
-				addUseCnt := make(map[uint16]int, 16)
+				resetAddUse()
 				for _, bid := range natBlks {
 					b := &f.blocks[bid]
 					if b.termCond != railIRNoVal {
-						addUseCnt[b.termCond]++
+						bumpAddUse(b.termCond)
 					}
 					for _, nid := range b.nodes {
 						nd := &f.nodes[nid]
@@ -9024,13 +9061,13 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 							continue
 						}
 						if nd.arg0 != railIRNoVal {
-							addUseCnt[nd.arg0]++
+							bumpAddUse(nd.arg0)
 						}
 						if nd.arg1 != railIRNoVal {
-							addUseCnt[nd.arg1]++
+							bumpAddUse(nd.arg1)
 						}
 						if nd.arg2 != railIRNoVal {
-							addUseCnt[nd.arg2]++
+							bumpAddUse(nd.arg2)
 						}
 					}
 				}
@@ -9067,7 +9104,7 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 						} else {
 							continue
 						}
-						if addUseCnt[innerID] != 1 {
+						if getAddUse(innerID) != 1 {
 							continue
 						}
 						inNd := &f.nodes[innerID]
@@ -12378,11 +12415,18 @@ func (f *irFunc) promoteBlockHostBases(guardMode bool) {
 
 // irOutUseIndex maps each non-constant SSA node v -> blocks bid != f.nodes[v].block
 // that reference v (in b.termCond, b.nodes, or b.phis). Built in O(N) on tmpArena.
+type irOutUseExtra struct {
+	bid  uint16
+	next int32
+}
+
 type irOutUseIndex struct {
-	origNodes int
-	off       []uint32
-	blks      []uint16
-	extra     map[uint16][]uint16
+	f          *irFunc
+	origNodes  int
+	off        []uint32
+	blks       []uint16
+	extraHead  []int32
+	extraNodes []irOutUseExtra
 }
 
 func (f *irFunc) forEachNodeUse(nd *irNode, visit func(uint16)) {
@@ -12498,20 +12542,41 @@ func (f *irFunc) buildOutUseIndex() irOutUseIndex {
 			f.forEachNodeUse(nd, func(v uint16) { fillUse(v, bid) })
 		}
 	}
-	return irOutUseIndex{origNodes: origN, off: off, blks: blks}
+	return irOutUseIndex{f: f, origNodes: origN, off: off, blks: blks}
 }
 
 func (idx *irOutUseIndex) addExtra(v, bid uint16) {
-	if v == railIRNoVal {
+	if v == railIRNoVal || idx.f == nil {
 		return
 	}
-	if idx.extra == nil {
-		idx.extra = make(map[uint16][]uint16, 16)
+	vi := int(v)
+	if vi >= len(idx.extraHead) {
+		newLen := max(len(idx.f.nodes)+256, vi+64)
+		if newLen > railIRMaxNodes {
+			newLen = railIRMaxNodes
+		}
+		nh := irArenaMakeNoZero[int32](idx.f.arena, newLen)
+		copy(nh, idx.extraHead)
+		for i := len(idx.extraHead); i < newLen; i++ {
+			nh[i] = -1
+		}
+		idx.extraHead = nh
+		if idx.extraNodes == nil {
+			idx.extraNodes = irArenaCap[irOutUseExtra](idx.f.arena, 256)
+		}
 	}
-	list := idx.extra[v]
-	if len(list) == 0 || list[len(list)-1] != bid {
-		idx.extra[v] = append(list, bid)
+	h := idx.extraHead[vi]
+	if h >= 0 && idx.extraNodes[h].bid == bid {
+		return
 	}
+	if len(idx.extraNodes) == cap(idx.extraNodes) {
+		nn := irArenaCap[irOutUseExtra](idx.f.arena, max(256, cap(idx.extraNodes)*2))
+		nn = append(nn, idx.extraNodes...)
+		idx.extraNodes = nn
+	}
+	ni := int32(len(idx.extraNodes))
+	idx.extraNodes = append(idx.extraNodes, irOutUseExtra{bid: bid, next: h})
+	idx.extraHead[vi] = ni
 }
 
 func (idx *irOutUseIndex) recordBlockUses(f *irFunc, bid uint16) {
@@ -12554,9 +12619,9 @@ func (idx *irOutUseIndex) forEachUseBlock(v uint16, fn func(uint16)) {
 			fn(idx.blks[i])
 		}
 	}
-	if idx.extra != nil {
-		for _, bid := range idx.extra[v] {
-			fn(bid)
+	if int(v) < len(idx.extraHead) {
+		for e := idx.extraHead[v]; e >= 0; e = idx.extraNodes[e].next {
+			fn(idx.extraNodes[e].bid)
 		}
 	}
 }

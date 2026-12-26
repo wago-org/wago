@@ -125,15 +125,20 @@ func (f *irFunc) rebuildPredsAndPrunePhis() {
 }
 
 func (f *irFunc) unswitchOneLoop(allowClone bool) (bool, bool) {
+	uMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(uMark)
 	nBlks := len(f.blocks)
 	nNodes := len(f.nodes)
-	rpoIdx := make([]int, nBlks)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
 	for ri, bid := range f.rpo {
 		rpoIdx[bid] = ri
 	}
+	inL := irArenaMake[bool](f.tmpArena, nBlks)
+	loopBlks := irArenaCap[uint16](f.tmpArena, 40)
+	stack := irArenaCap[uint16](f.tmpArena, 40)
 
 	for _, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
@@ -166,11 +171,13 @@ func (f *irFunc) unswitchOneLoop(allowClone bool) (bool, bool) {
 		}
 
 		// Collect natural loop body L via backward DFS from backedge preds.
-		inL := make([]bool, nBlks)
+		for _, lb := range loopBlks {
+			inL[lb] = false
+		}
+		loopBlks = loopBlks[:0]
+		stack = stack[:0]
 		inL[hdrID] = true
-		loopBlks := make([]uint16, 0, 16)
 		loopBlks = append(loopBlks, hdrID)
-		stack := make([]uint16, 0, 16)
 		for i := 0; i < nBack; i++ {
 			bp := backPreds[i]
 			if !inL[bp] {
@@ -935,15 +942,19 @@ func (f *irFunc) foldConstCmpSelectAndBranches() bool {
 }
 
 func (f *irFunc) fullUnrollOneSmallConstantLoop() bool {
+	uMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(uMark)
 	nBlks := len(f.blocks)
 	nNodes := len(f.nodes)
-	rpoIdx := make([]int, nBlks)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
 	for ri, bid := range f.rpo {
 		rpoIdx[bid] = ri
 	}
+	inLoop := irArenaMake[bool](f.tmpArena, nBlks)
+	loopBlks := irArenaCap[uint16](f.tmpArena, 40)
 
 	resolve := func(v uint16) uint16 {
 		for steps := 0; steps < 8 && v != railIRNoVal && int(v) < nNodes; steps++ {
@@ -984,10 +995,13 @@ func (f *irFunc) fullUnrollOneSmallConstantLoop() bool {
 		}
 
 		// Collect natural loop blocks via backward BFS from latchID stopping at hdrID.
-		inLoop := make([]bool, nBlks)
+		for _, lb := range loopBlks {
+			inLoop[lb] = false
+		}
+		loopBlks = loopBlks[:0]
 		inLoop[hdrID] = true
 		inLoop[latchID] = true
-		loopBlks := []uint16{hdrID, latchID}
+		loopBlks = append(loopBlks, hdrID, latchID)
 		for q := 1; q < len(loopBlks); q++ {
 			cur := loopBlks[q]
 			if cur == hdrID {

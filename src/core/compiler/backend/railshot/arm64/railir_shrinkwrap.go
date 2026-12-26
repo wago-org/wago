@@ -56,34 +56,71 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 		return nil
 	}
 
-	// Build exact incoming-edge counts from the threaded RPO CFG.
-	preds := make([][]uint16, nBlks)
+	swMark := ir.tmpArena.Mark()
+	defer ir.tmpArena.Rewind(swMark)
+	// Build exact incoming-edge CSR from the threaded RPO CFG (zero Go heap).
+	predOff := irArenaMake[uint32](ir.tmpArena, nBlks+1)
 	for _, bid := range ir.rpo {
 		b := &ir.blocks[bid]
 		switch b.term {
 		case irTermJump:
 			if b.succ0 != railIRNoBlock {
-				preds[b.succ0] = append(preds[b.succ0], bid)
+				predOff[b.succ0+1]++
 			}
 		case irTermBranch:
 			if b.succ0 != railIRNoBlock {
-				preds[b.succ0] = append(preds[b.succ0], bid)
+				predOff[b.succ0+1]++
 			}
 			if b.succ1 != railIRNoBlock && b.succ1 != b.succ0 {
-				preds[b.succ1] = append(preds[b.succ1], bid)
+				predOff[b.succ1+1]++
 			}
 		case irTermBrTable:
 			if b.succ0 != railIRNoBlock {
-				preds[b.succ0] = append(preds[b.succ0], bid)
+				predOff[b.succ0+1]++
 			}
 			for i := uint32(0); i < b.tableCount; i++ {
 				t := ir.tableTargets[b.tableStart+i]
-				preds[t] = append(preds[t], bid)
+				predOff[t+1]++
 			}
 		}
 	}
-	if len(preds[entryBlk]) != 0 {
+	if predOff[entryBlk+1] != 0 {
 		return nil
+	}
+	for i := 1; i <= nBlks; i++ {
+		predOff[i] += predOff[i-1]
+	}
+	predPool := irArenaMakeNoZero[uint16](ir.tmpArena, int(predOff[nBlks]))
+	predCur := irArenaMakeNoZero[uint32](ir.tmpArena, nBlks)
+	copy(predCur, predOff[:nBlks])
+	for _, bid := range ir.rpo {
+		b := &ir.blocks[bid]
+		switch b.term {
+		case irTermJump:
+			if b.succ0 != railIRNoBlock {
+				predPool[predCur[b.succ0]] = bid
+				predCur[b.succ0]++
+			}
+		case irTermBranch:
+			if b.succ0 != railIRNoBlock {
+				predPool[predCur[b.succ0]] = bid
+				predCur[b.succ0]++
+			}
+			if b.succ1 != railIRNoBlock && b.succ1 != b.succ0 {
+				predPool[predCur[b.succ1]] = bid
+				predCur[b.succ1]++
+			}
+		case irTermBrTable:
+			if b.succ0 != railIRNoBlock {
+				predPool[predCur[b.succ0]] = bid
+				predCur[b.succ0]++
+			}
+			for i := uint32(0); i < b.tableCount; i++ {
+				t := ir.tableTargets[b.tableStart+i]
+				predPool[predCur[t]] = bid
+				predCur[t]++
+			}
+		}
 	}
 
 	// Identify small SP-free non-call tail return blocks (including pure Phi/const
@@ -128,7 +165,7 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 		return false
 	}
 
-	pureRetBlk := make([]bool, nBlks)
+	pureRetBlk := irArenaMake[bool](ir.tmpArena, nBlks)
 	for pass := 0; pass < 3; pass++ {
 		changed := false
 		for _, bid := range ir.rpo {
@@ -198,8 +235,9 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 	}
 
 	// Grow acyclic fast-path prefix rooted at entryBlk.
-	fastBlk := make([]bool, nBlks)
-	var fastOrder []uint16
+	fastBlk := irArenaMake[bool](ir.tmpArena, nBlks)
+	var fastOrderBuf [6]uint16
+	fastOrder := fastOrderBuf[:0]
 	const maxFastBlks = 6
 	for _, bid := range ir.rpo {
 		if len(fastOrder) >= maxFastBlks {
@@ -207,12 +245,13 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 		}
 		b := &ir.blocks[bid]
 		if bid != entryBlk {
-			if b.isLoopHdr || len(preds[bid]) == 0 || pureRetBlk[bid] || len(b.phis) != 0 {
+			pStart, pEnd := predOff[bid], predOff[bid+1]
+			if b.isLoopHdr || pStart == pEnd || pureRetBlk[bid] || len(b.phis) != 0 {
 				continue
 			}
 			allFast := true
-			for _, p := range preds[bid] {
-				if !fastBlk[p] {
+			for pi := pStart; pi < pEnd; pi++ {
+				if !fastBlk[predPool[pi]] {
 					allFast = false
 					break
 				}
@@ -445,10 +484,16 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 	}
 
 	// Map every callee-saved register used in fastBlk to a free caller-saved register.
+	fastBlkOut := make([]bool, nBlks)
+	copy(fastBlkOut, fastBlk)
+	pureRetOut := make([]bool, nBlks)
+	copy(pureRetOut, pureRetBlk)
+	fastOrderOut := make([]uint16, len(fastOrder))
+	copy(fastOrderOut, fastOrder)
 	plan := &fastShrinkWrapPlan{
-		fastBlk:    fastBlk,
-		pureRetBlk: pureRetBlk,
-		fastOrder:  fastOrder,
+		fastBlk:    fastBlkOut,
+		pureRetBlk: pureRetOut,
+		fastOrder:  fastOrderOut,
 	}
 	for i := range plan.remapGP {
 		plan.remapGP[i] = regNone

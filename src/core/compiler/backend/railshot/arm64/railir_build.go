@@ -446,7 +446,7 @@ func (b *irBuilder) newBlock(loopDepth uint8) (uint16, error) {
 	}
 	id := uint16(len(b.fn.blocks))
 	preds := irArenaCap[uint16](b.fn.arena, 2)
-	nodes := irArenaCap[uint16](b.fn.arena, 8)
+	nodes := irArenaCap[uint16](b.fn.arena, 16)
 	if int(id) < cap(b.fn.blocks) {
 		b.fn.blocks = b.fn.blocks[:id+1]
 		b.fn.blocks[id] = irBlock{
@@ -902,7 +902,7 @@ func buildRailIR(
 	defer irf.tmpArena.Rewind(buildMark)
 	irf.raCurDefs = irArenaMake[uint16](irf.tmpArena, len(localTypes))
 	irf.raValStack = irArenaCap[uint16](irf.tmpArena, 128)
-	irf.raGVNUndo = irArenaCap[irGVNUndo](irf.tmpArena, 256)
+	irf.raGVNUndo = irArenaCap[irGVNUndo](irf.tmpArena, 1024)
 	irf.raDefPool = irArenaCap[uint16](irf.tmpArena, max(1024, len(localTypes)*32))
 
 	if irf.builder == nil {

@@ -417,7 +417,7 @@ func (b *irBuilder) newBlock(loopDepth uint8) (uint16, error) {
 	}
 	id := uint16(len(b.fn.blocks))
 	preds := irArenaCap[uint16](b.fn.arena, 2)
-	nodes := irArenaCap[uint16](b.fn.arena, 8)
+	nodes := irArenaCap[uint16](b.fn.arena, 16)
 	b.fn.blocks = append(b.fn.blocks, irBlock{
 		id:         id,
 		preds:      preds,
@@ -715,6 +715,20 @@ func buildRailIR(
 			}
 		}
 	}
+	var cachedCtrl []irCtrlFrame
+	if cap(b.ctrl) > 0 && cap(b.ctrl) <= 256 {
+		allCtrl := b.ctrl[:cap(b.ctrl)]
+		for i := range allCtrl {
+			allCtrl[i].ifEntryDef = nil
+			if cap(allCtrl[i].incoming) > 0 {
+				clear(allCtrl[i].incoming[:cap(allCtrl[i].incoming)])
+				allCtrl[i].incoming = allCtrl[i].incoming[:0]
+			}
+		}
+		cachedCtrl = b.ctrl[:0]
+	} else {
+		cachedCtrl = make([]irCtrlFrame, 0, 32)
+	}
 	*b = irBuilder{
 		fn:                   irf,
 		m:                    m,
@@ -732,9 +746,9 @@ func buildRailIR(
 		importedFuncs:        m.ImportedFuncCount(),
 		localTypes:           localTypes,
 		curDefs:              irArenaMake[uint16](irf.tmpArena, len(localTypes)),
-		valStack:             irArenaCap[uint16](irf.tmpArena, 64),
-		ctrl:                 make([]irCtrlFrame, 0, 32),
-		gvnUndo:              irArenaCap[irGVNUndo](irf.tmpArena, 128),
+		valStack:             irArenaCap[uint16](irf.tmpArena, 128),
+		ctrl:                 cachedCtrl,
+		gvnUndo:              irArenaCap[irGVNUndo](irf.tmpArena, 1024),
 		defPool:              irf.raDefPool,
 		inlineCache:          cachedIC,
 		partialInlineCache:   cachedPIC,

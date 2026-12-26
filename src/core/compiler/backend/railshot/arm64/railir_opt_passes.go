@@ -1427,10 +1427,20 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 		}
 	}
 
-	// For each block, collect max (off + width) of direct loads on each base ValueID.
+	// For each block, collect max (off + width) of direct loads on each base ValueID
+	// using a flat tmpArena-backed linked list per block (zero Go map allocations).
 	type hbKey struct{ blk, base uint16 }
-	hostBases := make(map[hbKey]uint16, 4)
-	blkMaxEnd := make([]map[uint16]uint64, nBlocks)
+	var hostBases map[hbKey]uint16
+	type blkEndNode struct {
+		base uint16
+		next int32
+		end  uint64
+	}
+	blkEndHead := irArenaMakeNoZero[int32](f.tmpArena, nBlocks)
+	for i := range blkEndHead {
+		blkEndHead[i] = -1
+	}
+	blkEndPool := irArenaCap[blkEndNode](f.tmpArena, max(64, nNodes/4))
 	for _, bid := range f.rpo {
 		for _, nid := range f.blocks[bid].nodes {
 			nd := &f.nodes[nid]
@@ -1442,18 +1452,28 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 				base = nd.arg0
 			} else if (nd.sub&irMemFlagMask) == irMemHostBaseFlag && f.nodes[nd.arg0].op == irHostBase && f.nodes[nd.arg0].arg0 != railIRNoVal {
 				base = f.nodes[nd.arg0].arg0
+				if hostBases == nil {
+					hostBases = make(map[hbKey]uint16, 4)
+				}
 				hostBases[hbKey{blk: bid, base: base}] = nd.arg0
 			} else {
 				continue
 			}
 			end := uint64(nd.imm32) + uint64(irMemSizeBytes(nd.sub&^irMemFlagMask))
-			m := blkMaxEnd[bid]
-			if m == nil {
-				m = make(map[uint16]uint64, 4)
-				blkMaxEnd[bid] = m
+			found := false
+			for idx := blkEndHead[bid]; idx >= 0; idx = blkEndPool[idx].next {
+				if blkEndPool[idx].base == base {
+					if end > blkEndPool[idx].end {
+						blkEndPool[idx].end = end
+					}
+					found = true
+					break
+				}
 			}
-			if end > m[base] {
-				m[base] = end
+			if !found {
+				ni := int32(len(blkEndPool))
+				blkEndPool = append(blkEndPool, blkEndNode{base: base, next: blkEndHead[bid], end: end})
+				blkEndHead[bid] = ni
 			}
 		}
 	}
@@ -1654,6 +1674,9 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 		db.nodes = append(db.nodes, 0)
 		copy(db.nodes[insIdx+1:], db.nodes[insIdx:])
 		db.nodes[insIdx] = hid
+		if hostBases == nil {
+			hostBases = make(map[hbKey]uint16, 4)
+		}
 		hostBases[k] = hid
 		return hid
 	}
@@ -1768,9 +1791,13 @@ func (f *irFunc) foldSafeScaledLoads(memBelow4GiB bool) bool {
 						break
 					}
 					cur = f.rpo[idom[cur]]
-					if m := blkMaxEnd[cur]; m != nil {
-						if domEnd, ok := m[base]; ok && domEnd >= needEnd && (maxByteOff < domEnd || memBelow4GiB) && noCallBetween(cur, bid) {
-							return cur, true
+					for ei := blkEndHead[cur]; ei >= 0; ei = blkEndPool[ei].next {
+						if blkEndPool[ei].base == base {
+							domEnd := blkEndPool[ei].end
+							if domEnd >= needEnd && (maxByteOff < domEnd || memBelow4GiB) && noCallBetween(cur, bid) {
+								return cur, true
+							}
+							break
 						}
 					}
 				}

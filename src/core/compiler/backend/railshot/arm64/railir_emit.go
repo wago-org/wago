@@ -9943,7 +9943,13 @@ func tryCompileRailIR(
 
 	// Build localTypes slice from params + declared locals in m.Code[funcIdx].
 	c := &m.Code[funcIdx]
-	localTypes := make([]machineType, 0, nLocals)
+	var localTypesBuf [32]machineType
+	var localTypes []machineType
+	if nLocals <= len(localTypesBuf) {
+		localTypes = localTypesBuf[:0]
+	} else {
+		localTypes = make([]machineType, 0, nLocals)
+	}
 	for _, pt := range ft.Params {
 		localTypes = append(localTypes, mtOf(pt))
 	}

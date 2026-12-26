@@ -3107,7 +3107,9 @@ func (f *irFunc) combineAdjacentByteLoads() bool {
 	if !hasByteLoad {
 		return false
 	}
-	useCnt := make([]uint16, nNodes)
+	cMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(cMark)
+	useCnt := irArenaMake[uint16](f.tmpArena, nNodes)
 	incUse := func(v uint16) {
 		if v != railIRNoVal && int(v) < nNodes && useCnt[v] < 0xFFFF {
 			useCnt[v]++
@@ -3140,7 +3142,7 @@ func (f *irFunc) combineAdjacentByteLoads() bool {
 			}
 		}
 	}
-	loadEpoch := make([]int32, nNodes)
+	loadEpoch := irArenaMake[int32](f.tmpArena, nNodes)
 	changed := false
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
@@ -5217,21 +5219,23 @@ func (f *irFunc) reassociateLoopAdds() bool {
 	if !f.hasAnyLoop || len(f.nodes) == 0 {
 		return false
 	}
+	rMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(rMark)
 	nBlks := len(f.blocks)
-	rpoIdx := make([]int, nBlks)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
 	for ri, bid := range f.rpo {
 		rpoIdx[bid] = ri
 	}
-	preOfBlk := make([]uint16, nBlks)
-	preDepth := make([]uint8, nBlks)
+	preOfBlk := irArenaMakeNoZero[uint16](f.tmpArena, nBlks)
+	preDepth := irArenaMake[uint8](f.tmpArena, nBlks)
 	for i := range preOfBlk {
 		preOfBlk[i] = railIRNoBlock
 	}
-	var natQ []uint16
-	inNat := make([]uint32, nBlks)
+	natQ := irArenaCap[uint16](f.tmpArena, nBlks)
+	inNat := irArenaMake[uint32](f.tmpArena, nBlks)
 	var natEpoch uint32
 	for _, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
@@ -5445,21 +5449,23 @@ func (f *irFunc) foldCompoundLoopBounds() bool {
 	if !f.hasAnyLoop || len(f.nodes) == 0 || len(f.nodes) >= railIRMaxNodes-32 {
 		return false
 	}
+	cMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(cMark)
 	nBlks := len(f.blocks)
-	rpoIdx := make([]int, nBlks)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, nBlks)
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
 	for ri, bid := range f.rpo {
 		rpoIdx[bid] = ri
 	}
-	preOfBlk := make([]uint16, nBlks)
-	preDepth := make([]uint8, nBlks)
+	preOfBlk := irArenaMakeNoZero[uint16](f.tmpArena, nBlks)
+	preDepth := irArenaMake[uint8](f.tmpArena, nBlks)
 	for i := range preOfBlk {
 		preOfBlk[i] = railIRNoBlock
 	}
-	var natQ []uint16
-	inNat := make([]uint32, nBlks)
+	natQ := irArenaCap[uint16](f.tmpArena, nBlks)
+	inNat := irArenaMake[uint32](f.tmpArena, nBlks)
 	var natEpoch uint32
 	for _, hdrID := range f.rpo {
 		hdr := &f.blocks[hdrID]
@@ -6443,7 +6449,9 @@ func (f *irFunc) foldConstantBoolLoopPhis() bool {
 	if !f.hasAnyLoop || len(f.rpo) < 2 {
 		return false
 	}
-	rpoIdx := make([]int, len(f.blocks))
+	bMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(bMark)
+	rpoIdx := irArenaMakeNoZero[int](f.tmpArena, len(f.blocks))
 	for i := range rpoIdx {
 		rpoIdx[i] = -1
 	}
