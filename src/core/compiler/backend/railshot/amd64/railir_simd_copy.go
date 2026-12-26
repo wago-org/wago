@@ -353,6 +353,12 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			if other != railIRNoVal && f.nodes[other].op == irConstI32 && uint32(f.nodes[other].imm64) == 0 && (op == irI32Ne || op == irI32GtU) {
 				return irI32Ne, railIRNoVal, true, true
 			}
+			if op == irI32Ne && other != railIRNoVal && int(other) < len(f.nodes) {
+				on := &f.nodes[other]
+				if !on.dead && (on.op.isConst() || (on.block != hdrID && on.block != bodyID)) {
+					return irI32Ne, other, false, true
+				}
+			}
 			return 0, railIRNoVal, false, false
 		}
 		// Positive count-to-zero: `br_if condNext` or `br_if (eqz condNext)`.
@@ -484,14 +490,26 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	}
 
 	if nStep == 1 {
-		if isCountDn {
-			return plan, false
-		}
 		sp := stepPhis[0]
+		if isCountDn {
+			if sp.step != -1 || sp.stepNode != railIRNoVal || elemSz != 1 || nStores != 1 || cmpOp != irI32Ne {
+				return plan, false
+			}
+			isCountDn = false
+		}
+		if sp.step < 0 {
+			if sp.step != -1 || sp.stepNode != railIRNoVal || elemSz != 1 || nStores != 1 || cmpOp != irI32Ne {
+				return plan, false
+			}
+		}
 		if sp.stepNode != railIRNoVal && elemSz != 1 {
 			return plan, false
 		}
-		sbn, shb, sbc, dbn, dhb, dbc, okP := matchAllPairs(sp.phiID, sp.step, sp.phiID, sp.step)
+		matchStep := sp.step
+		if matchStep < 0 {
+			matchStep = -matchStep
+		}
+		sbn, shb, sbc, dbn, dhb, dbc, okP := matchAllPairs(sp.phiID, matchStep, sp.phiID, matchStep)
 		if !okP {
 			return plan, false
 		}
@@ -844,7 +862,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		bailPatches[nBail] = j
 		nBail++
 	}
-	allowBwd := stepReg != regNone && !plan.isCountDn && plan.cmpOp == irI32Ne && plan.elemSz == 1 && !plan.hasSeparatePtrs && !limIsConst
+	isConstBwd := plan.step == -1 && stepReg == regNone && !plan.isCountDn && plan.cmpOp == irI32Ne && plan.elemSz == 1 && !plan.hasSeparatePtrs
+	allowBwd := isConstBwd || (stepReg != regNone && !plan.isCountDn && plan.cmpOp == irI32Ne && plan.elemSz == 1 && !plan.hasSeparatePtrs)
 	bwdJump := -1
 	exitBlk := uint16(railIRNoBlock)
 	canSkipTail := false
@@ -856,7 +875,9 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	}
 
 	// Step 1: Compute remaining step-units (- 1 if scalar tail required) in EAX.
-	if stepReg != regNone {
+	if isConstBwd {
+		bwdJump = a.JmpPlaceholder()
+	} else if stepReg != regNone {
 		a.AluRI(7, stepReg, 1, false)
 		if allowBwd {
 			bwdJump = a.JccPlaceholder(condNE)
@@ -1083,12 +1104,22 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	if allowBwd {
 		doneFwd := a.JmpPlaceholder()
 		a.PatchRel32(bwdJump, a.Len())
-		// Backward 32B/iter AVX2 (or 16B/iter SSE2) copy when stepReg == -1
-		// (e.g. memmove when dst > src): idx counts down from condReg to limReg.
-		a.AluRI(7, stepReg, -1, false)
-		addBail(a.JccPlaceholder(condNE))
+		// Backward 32B/iter AVX2 (or 16B/iter SSE2) copy when step == -1
+		// (e.g. memmove when dst > src): idx counts down from condReg to lim.
+		if stepReg != regNone {
+			a.AluRI(7, stepReg, -1, false)
+			addBail(a.JccPlaceholder(condNE))
+		}
 		a.MovRegReg32(RAX, condReg)
-		a.AluRR(0x29, RAX, limReg, false) // eax = condReg - limReg (mod 2^32)
+		if limIsConst {
+			if limConst == 0 {
+				a.TestSelf(RAX, false)
+			} else {
+				a.AluRI(5, RAX, int32(limConst), false)
+			}
+		} else {
+			a.AluRR(0x29, RAX, limReg, false) // eax = condReg - limReg (mod 2^32)
+		}
 		addBail(a.JccPlaceholder(condE))
 		if !plan.twoBlock {
 			a.AluRI(5, RAX, 1, false)

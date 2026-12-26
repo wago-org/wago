@@ -21,6 +21,7 @@ type neonIndexedCopyPlan struct {
 	idxNextID   uint16
 	step        uint32 // bytes copied per iteration (1, 2, 4, 8, or 16)
 	stepNode    uint16 // railIRNoVal for constant step, or loop-invariant node guarded to +1/-1
+	isConstBwd  bool   // true for constant step == -1 backward byte copy
 	cmpOp       irOp   // normalized continue condition: irI32Ne, irI32LtU, irI32LtS
 	limNode     uint16 // limit node or railIRNoVal (for != 0)
 	srcInvNode  uint16 // loop-invariant src base node (railIRNoVal if static)
@@ -57,6 +58,7 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 	var idxPhiID, idxNextID uint16 = railIRNoVal, railIRNoVal
 	var step uint32
 	var stepNode uint16 = railIRNoVal
+	isConstBwd := false
 	for _, pnid := range b.phis {
 		pnd := &f.nodes[pnid]
 		if pnd.dead || pnd.op != irPhi {
@@ -79,36 +81,48 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 			return plan, false
 		}
 		bn := &f.nodes[bv]
-		if bn.dead || bn.op != irI32Add {
+		if bn.dead || (bn.op != irI32Add && bn.op != irI32Sub) {
 			return plan, false
 		}
-		var st uint32
+		var st int32
 		var stNode uint16 = railIRNoVal
-		if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 {
-			st = uint32(f.nodes[bn.arg1].imm64)
-		} else if bn.arg1 == pnid && f.nodes[bn.arg0].op == irConstI32 {
-			st = uint32(f.nodes[bn.arg0].imm64)
-		} else if bn.arg0 == pnid && bn.arg1 != railIRNoVal && int(bn.arg1) < len(f.nodes) {
-			on := &f.nodes[bn.arg1]
-			if !on.dead && on.typ == mtI32 && on.block != hdrID {
-				st = 1
-				stNode = bn.arg1
-			}
-		} else if bn.arg1 == pnid && bn.arg0 != railIRNoVal && int(bn.arg0) < len(f.nodes) {
-			on := &f.nodes[bn.arg0]
-			if !on.dead && on.typ == mtI32 && on.block != hdrID {
-				st = 1
-				stNode = bn.arg0
+		if bn.op == irI32Add {
+			if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 {
+				st = int32(f.nodes[bn.arg1].imm64)
+			} else if bn.arg1 == pnid && f.nodes[bn.arg0].op == irConstI32 {
+				st = int32(f.nodes[bn.arg0].imm64)
+			} else if bn.arg0 == pnid && bn.arg1 != railIRNoVal && int(bn.arg1) < len(f.nodes) {
+				on := &f.nodes[bn.arg1]
+				if !on.dead && on.typ == mtI32 && on.block != hdrID {
+					st = 1
+					stNode = bn.arg1
+				}
+			} else if bn.arg1 == pnid && bn.arg0 != railIRNoVal && int(bn.arg0) < len(f.nodes) {
+				on := &f.nodes[bn.arg0]
+				if !on.dead && on.typ == mtI32 && on.block != hdrID {
+					st = 1
+					stNode = bn.arg0
+				}
+			} else {
+				return plan, false
 			}
 		} else {
-			return plan, false
+			if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 && int32(f.nodes[bn.arg1].imm64) == 1 {
+				st = -1
+			} else {
+				return plan, false
+			}
 		}
-		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 {
+		if st == -1 {
+			isConstBwd = true
+			step = 1
+		} else if st == 1 || st == 2 || st == 4 || st == 8 || st == 16 {
+			step = uint32(st)
+		} else {
 			return plan, false
 		}
 		idxPhiID = pnid
 		idxNextID = bv
-		step = st
 		stepNode = stNode
 	}
 	if idxPhiID == railIRNoVal {
@@ -394,7 +408,7 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 	if firstPair || nStores == 0 || nLoads != nStores || mask != uint16((uint32(1)<<step)-1) {
 		return plan, false
 	}
-	if stepNode != railIRNoVal && (nStores != 1 || elemSz != 1 || srcBaseOff != 0 || dstBaseOff != 0) {
+	if (stepNode != railIRNoVal || isConstBwd) && (nStores != 1 || elemSz != 1 || plan.cmpOp != irI32Ne || (stepNode != railIRNoVal && (srcBaseOff != 0 || dstBaseOff != 0))) {
 		return plan, false
 	}
 
@@ -402,6 +416,7 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 	plan.idxNextID = idxNextID
 	plan.step = step
 	plan.stepNode = stepNode
+	plan.isConstBwd = isConstBwd
 	plan.srcInvNode = srcInv
 	plan.srcConstOff = srcBaseOff
 	plan.dstInvNode = dstInv
@@ -556,7 +571,11 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 	}
 
 	bwdJump := -1
-	if stepReg != regNone {
+	bwdJumpIsB26 := false
+	if plan.isConstBwd {
+		bwdJump = a.Branch()
+		bwdJumpIsB26 = true
+	} else if stepReg != regNone {
 		a.CmpImm32(stepReg, 1)
 		bwdJump = a.Bcond(a64.CondNE)
 	}
@@ -685,13 +704,19 @@ func (e *irEmitter) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 
 	if bwdJump >= 0 {
 		doneFwd := a.Branch()
-		a.PatchBranch19(bwdJump, a.Len())
+		if bwdJumpIsB26 {
+			a.PatchBranch26(bwdJump, a.Len())
+		} else {
+			a.PatchBranch19(bwdJump, a.Len())
+		}
 
-		// Backward 32B/iter NEON LDP Q + STP Q pre-loop when stepReg == -1
+		// Backward 32B/iter NEON LDP Q + STP Q pre-loop when step == -1
 		// (e.g. Binaryen --lower-bulk-memory memmove when dst > src).
-		a.MovImm32(X16, -1)
-		a.CmpReg32(stepReg, X16)
-		addBail(a.Bcond(a64.CondNE))
+		if stepReg != regNone {
+			a.MovImm32(X16, -1)
+			a.CmpReg32(stepReg, X16)
+			addBail(a.Bcond(a64.CondNE))
+		}
 		if limIsConst {
 			if limConst == 0 {
 				a.MovReg32(X17, idxReg)
