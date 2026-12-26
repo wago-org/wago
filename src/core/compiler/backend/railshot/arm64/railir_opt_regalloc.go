@@ -16936,10 +16936,10 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				tmp[pos] = iv
 			}
 			for i := 1; i < nIv; i++ {
-				if tmp[i].start == tmp[i-1].start && tmp[i].end < tmp[i-1].end {
-					iv := tmp[i]
+				iv := tmp[i]
+				if iv.start == tmp[i-1].start && (tmp[i-1].weight < iv.weight || (tmp[i-1].weight == iv.weight && tmp[i-1].end > iv.end)) {
 					j := i - 1
-					for j >= 0 && tmp[j].start == iv.start && tmp[j].end > iv.end {
+					for j >= 0 && tmp[j].start == iv.start && (tmp[j].weight < iv.weight || (tmp[j].weight == iv.weight && tmp[j].end > iv.end)) {
 						tmp[j+1] = tmp[j]
 						j--
 					}
@@ -16953,12 +16953,18 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				if c := cmp.Compare(a.start, b.start); c != 0 {
 					return c
 				}
+				if c := cmp.Compare(b.weight, a.weight); c != 0 {
+					return c
+				}
 				return cmp.Compare(a.end, b.end)
 			})
 		}
 	} else {
 		slices.SortFunc(f.intervals, func(a, b irInterval) int {
 			if c := cmp.Compare(a.start, b.start); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.weight, a.weight); c != 0 {
 				return c
 			}
 			return cmp.Compare(a.end, b.end)
@@ -17667,14 +17673,14 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					}
 					if bestReg != regNone {
 						// Check if evicting a truly cold non-clobbered active interval (< half
-						// the real call-save cost) is strictly cheaper than saving/restoring
-						// bestReg at every hot loop call inside iv!
+						// the real call-save cost in matching raw weight units) is strictly
+						// cheaper than saving/restoring bestReg at every hot loop call inside iv!
 						cheaperVictim := false
 						for _, a := range active {
 							if a.pinnedUntil > iv.start || clob.has(a.reg) || (noCallee && calleeSavedGP.has(a.reg)) {
 								continue
 							}
-							if a.weight*2 < bestCost && a.weight*2 < iv.weight {
+							if valWeight[a.val]*2 < bestCost && a.weight*2 < iv.weight {
 								cheaperVictim = true
 								break
 							}

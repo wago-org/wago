@@ -8407,12 +8407,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				cnt[iv.start] = pos + 1
 				tmp[pos] = iv
 			}
-			// Tie-break equal-start intervals by ascending end.
+			// Tie-break equal-start intervals by descending weight, then ascending end
+			// so hot loop-header Phis and params claim callee-saved registers first.
 			for i := 1; i < nIv; i++ {
-				if tmp[i].start == tmp[i-1].start && tmp[i].end < tmp[i-1].end {
-					iv := tmp[i]
+				iv := tmp[i]
+				if iv.start == tmp[i-1].start && (tmp[i-1].weight < iv.weight || (tmp[i-1].weight == iv.weight && tmp[i-1].end > iv.end)) {
 					j := i - 1
-					for j >= 0 && tmp[j].start == iv.start && tmp[j].end > iv.end {
+					for j >= 0 && tmp[j].start == iv.start && (tmp[j].weight < iv.weight || (tmp[j].weight == iv.weight && tmp[j].end > iv.end)) {
 						tmp[j+1] = tmp[j]
 						j--
 					}
@@ -8426,12 +8427,18 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				if c := cmp.Compare(a.start, b.start); c != 0 {
 					return c
 				}
+				if c := cmp.Compare(b.weight, a.weight); c != 0 {
+					return c
+				}
 				return cmp.Compare(a.end, b.end)
 			})
 		}
 	} else {
 		slices.SortFunc(f.intervals, func(a, b irInterval) int {
 			if c := cmp.Compare(a.start, b.start); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.weight, a.weight); c != 0 {
 				return c
 			}
 			return cmp.Compare(a.end, b.end)
@@ -8889,39 +8896,84 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				}
 			}
 
-			// Call-site caller-save: pick the free caller-saved reg with the lowest
-			// weighted save/restore cost across the specific calls that clobber it.
-			allowCallerSave := false
-			if pick == regNone && iv.crossCall && !iv.isConst {
-				bestReg := regNone
-				bestCost := valWeight[iv.val]
-				for _, r := range callerPool {
-					if usedMask.has(r) {
-						continue
-					}
-					var cost uint64
-					for ci, cs := range f.callSites {
-						if valLiveAcrossCS(ci, iv.val) {
-							cMask := cs.clobGP
-							if isFloat {
-								cMask = cs.clobFP
-							}
-							if cMask.has(r) {
-								cost += 2 * depthWeight(cs.loopDepth)
-								if cost >= bestCost {
-									break
-								}
-							}
-						}
-					}
-					if cost < bestCost {
-						bestCost = cost
-						bestReg = r
+			// Call-site caller-save: compute per-reg save/restore cost in a single
+			// binary-searched pass over f.callSites in (iv.start, iv.end).
+			var callCostByReg [32]uint64
+			callCostDone := false
+			computeCallCosts := func() {
+				if callCostDone {
+					return
+				}
+				callCostDone = true
+				nCS := len(f.callSites)
+				lo, hi := 0, nCS
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					if f.callSites[mid].pos <= iv.start {
+						lo = mid + 1
+					} else {
+						hi = mid
 					}
 				}
-				if bestReg != regNone {
-					allowCallerSave = true
-					pick = bestReg
+				for ci := lo; ci < nCS; ci++ {
+					cs := f.callSites[ci]
+					if cs.pos >= iv.end {
+						break
+					}
+					if !valLiveAcrossCS(ci, iv.val) {
+						continue
+					}
+					cMask := cs.clobGP
+					if isFloat {
+						cMask = cs.clobFP
+					}
+					wCall := 2 * depthWeight(cs.loopDepth)
+					for m := uint32(cMask); m != 0; m &= m - 1 {
+						r := bits.TrailingZeros32(m)
+						callCostByReg[r] += wCall
+					}
+				}
+			}
+
+			allowCallerSave := false
+			ivOp := f.nodes[iv.val].op
+			if pick == regNone && iv.crossCall && !iv.isConst && ivOp != irHostBase && ivOp != irHostConstBase {
+				hasFreeCaller := false
+				for _, r := range callerPool {
+					if !usedMask.has(r) {
+						hasFreeCaller = true
+						break
+					}
+				}
+				if hasFreeCaller {
+					computeCallCosts()
+					bestReg := regNone
+					bestCost := valWeight[iv.val]
+					for _, r := range callerPool {
+						if usedMask.has(r) {
+							continue
+						}
+						if c := callCostByReg[r]; c < bestCost {
+							bestCost = c
+							bestReg = r
+						}
+					}
+					if bestReg != regNone {
+						cheaperVictim := false
+						for _, a := range active {
+							if a.pinnedUntil > iv.start || regCount[a.reg] > 1 || clob.has(a.reg) {
+								continue
+							}
+							if valWeight[a.val]*2 < bestCost && a.weight*2 < iv.weight {
+								cheaperVictim = true
+								break
+							}
+						}
+						if !cheaperVictim {
+							allowCallerSave = true
+							pick = bestReg
+						}
+					}
 				}
 			}
 
@@ -8972,27 +9024,13 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			// If no non-clobbered victim exists for a hot crossCall value, allow
 			// evicting a much colder caller-saved interval when call-site save/restore
 			// is cheaper than spilling iv.
-			if bestVictim < 0 && iv.crossCall && !allowCallerSave && !iv.isConst && f.nodes[iv.val].op != irHostBase && f.nodes[iv.val].op != irHostConstBase {
+			if bestVictim < 0 && iv.crossCall && !allowCallerSave && !iv.isConst && ivOp != irHostBase && ivOp != irHostConstBase {
 				for ai, a := range active {
 					if a.pinnedUntil > iv.start || regCount[a.reg] > 1 || !clob.has(a.reg) || a.weight*2 >= iv.weight {
 						continue
 					}
-					var cost uint64
-					for ci, cs := range f.callSites {
-						if valLiveAcrossCS(ci, iv.val) {
-							cMask := cs.clobGP
-							if isFloat {
-								cMask = cs.clobFP
-							}
-							if cMask.has(a.reg) {
-								cost += 2 * depthWeight(cs.loopDepth)
-								if cost >= valWeight[iv.val] {
-									break
-								}
-							}
-						}
-					}
-					if cost < valWeight[iv.val] {
+					computeCallCosts()
+					if callCostByReg[a.reg] < valWeight[iv.val] {
 						if bestVictim < 0 || a.weight < active[bestVictim].weight ||
 							(a.weight == active[bestVictim].weight && a.end > active[bestVictim].end) {
 							bestVictim = ai
