@@ -56,6 +56,8 @@ func (p *neonMapPlan) inLoop(blk uint16) bool {
 type neonMapStepPhi struct {
 	id     uint16
 	nextID uint16
+	step   uint32
+	scaled bool
 	reg    Reg
 }
 
@@ -428,12 +430,7 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		if plan.nStep >= len(plan.stepPhis) || (st != 1 && st != 2 && st != 4 && st != 8 && st != 16) {
 			return plan, false
 		}
-		if plan.nStep == 0 {
-			plan.step = st
-		} else if plan.step != st {
-			return plan, false
-		}
-		plan.stepPhis[plan.nStep] = neonMapStepPhi{id: pnid, nextID: bv, reg: pnd.physReg}
+		plan.stepPhis[plan.nStep] = neonMapStepPhi{id: pnid, nextID: bv, step: st, reg: pnd.physReg}
 		plan.nStep++
 	}
 	if plan.nStep == 0 {
@@ -782,16 +779,35 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		return plan, false
 	}
 	plan.preUnroll = 1
-	if plan.step == plan.elemSz {
-		plan.scaled = false
-	} else if plan.step == 1 {
-		plan.scaled = true
-	} else if (nStores == 2 || nStores == 4) && plan.nAccs == 0 && plan.nDelays == 0 && plan.step == uint32(nStores)*plan.elemSz && plan.lanes%uint32(nStores) == 0 {
-		plan.scaled = false
-		plan.preUnroll = uint32(nStores)
-	} else {
+	matchStepSet := func(u uint32) bool {
+		for i := 0; i < plan.nStep; i++ {
+			st := plan.stepPhis[i].step
+			if st != u*plan.elemSz && st != u {
+				return false
+			}
+		}
+		return true
+	}
+	if (nStores == 2 || nStores == 4) && plan.nAccs == 0 && plan.nDelays == 0 && plan.lanes%uint32(nStores) == 0 && matchStepSet(uint32(nStores)) {
+		hasUnrolledStep := false
+		for i := 0; i < plan.nStep; i++ {
+			if plan.stepPhis[i].step == uint32(nStores)*plan.elemSz {
+				hasUnrolledStep = true
+				break
+			}
+		}
+		if hasUnrolledStep {
+			plan.preUnroll = uint32(nStores)
+		}
+	}
+	if plan.preUnroll == 1 && !matchStepSet(1) {
 		return plan, false
 	}
+	for i := 0; i < plan.nStep; i++ {
+		plan.stepPhis[i].scaled = (plan.stepPhis[i].step == plan.preUnroll) && (plan.elemSz != 1)
+	}
+	plan.step = plan.stepPhis[plan.condPhi].step
+	plan.scaled = plan.stepPhis[plan.condPhi].scaled
 
 	wantShift := uint32(2)
 	if plan.elemSz == 8 {
@@ -825,12 +841,11 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 			}
 			return -1, v, 0, true
 		}
-		if !plan.scaled {
-			if si := findStepPhi(v); si >= 0 {
-				return si, railIRNoVal, 0, true
-			}
-		} else if nd.op == irI32Shl && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 && (uint32(f.nodes[nd.arg1].imm64)&31) == wantShift {
-			if si := findStepPhi(nd.arg0); si >= 0 {
+		if si := findStepPhi(v); si >= 0 && !plan.stepPhis[si].scaled {
+			return si, railIRNoVal, 0, true
+		}
+		if nd.op == irI32Shl && nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 && (uint32(f.nodes[nd.arg1].imm64)&31) == wantShift {
+			if si := findStepPhi(nd.arg0); si >= 0 && plan.stepPhis[si].scaled {
 				return si, railIRNoVal, 0, true
 			}
 		}
@@ -914,7 +929,7 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 		var inv uint16
 		var off int64
 		if isScaled {
-			if !plan.scaled || uint32(irMemSizeBytes(nd.sub&^irMemFlagMask)) != plan.elemSz {
+			if uint32(irMemSizeBytes(nd.sub&^irMemFlagMask)) != plan.elemSz {
 				return -1, 0, false
 			}
 			cur := nd.arg0
@@ -922,7 +937,7 @@ func (f *irFunc) matchNeonMapLoop(hdrID uint16) (neonMapPlan, bool) {
 				cur = f.nodes[cur].arg0
 			}
 			si = findStepPhi(cur)
-			if si < 0 {
+			if si < 0 || !plan.stepPhis[si].scaled {
 				return -1, 0, false
 			}
 			inv = invFromArg2
@@ -1917,6 +1932,7 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		rampRegs[i] = regNone
 	}
 	hasRamp := false
+	rampStepVal := uint32(0)
 	rampStepReg := regNone
 	nSplatNeed := 0
 	for i, op := range plan.ops {
@@ -1934,6 +1950,12 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 			}
 		} else if op.kind == nmOpRamp {
 			si := int(op.imm64)
+			st := plan.stepPhis[si].step / plan.preUnroll
+			if rampStepVal == 0 {
+				rampStepVal = st
+			} else if rampStepVal != st {
+				return -1
+			}
 			if rampRegs[si] == regNone {
 				r, okA := allocFP()
 				if !okA {
@@ -2240,7 +2262,7 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	emitBaseStart32 := func(dst Reg, bi int) {
 		bs := plan.bases[bi]
 		sr := plan.stepPhis[bs.stepIdx].reg
-		if plan.scaled {
+		if plan.stepPhis[bs.stepIdx].scaled {
 			sh := uint8(2)
 			if plan.elemSz == 8 {
 				sh = 3
@@ -2417,9 +2439,15 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 				a.Sxtw(X16, X16)
 				a.Sxtw(X1, X1)
 			}
-			// last = first + X17 * chunkStep - plan.step (all executed vector iterations).
-			a.AddShiftedReg(X16, X16, X17, a64.RegShiftLSL, totalShift, false)
-			a.SubImm64(X16, X16, plan.step)
+			// last = first + X17 * tgChunkStep - tgStep (all executed vector iterations).
+			tgStep := plan.stepPhis[tg.ivIdx].step
+			tgChunkStep := (tgStep / plan.preUnroll) * chunkLanes
+			tgShift := uint8(0)
+			for s := tgChunkStep; s > 1; s >>= 1 {
+				tgShift++
+			}
+			a.AddShiftedReg(X16, X16, X17, a64.RegShiftLSL, tgShift, false)
+			a.SubImm64(X16, X16, tgStep)
 			a.CmpReg64(X16, X1)
 			if tg.isSigned {
 				if tg.isLe {
@@ -2492,7 +2520,7 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		}
 	}
 	if hasRamp {
-		s := plan.step / plan.preUnroll
+		s := rampStepVal
 		a.NeonDupGprS(vTmp, a64.ZR)
 		a.MovImm32(X16, int32(s))
 		a.NeonInsS(vTmp, X16, 1)
@@ -2514,6 +2542,14 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 	}
 	for di := 0; di < plan.nDelays; di++ {
 		a.NeonDupGprS(delayRegs[di], plan.delayPhis[di].reg)
+	}
+	for si := 0; si < plan.nStep; si++ {
+		siChunkStep := (plan.stepPhis[si].step / plan.preUnroll) * chunkLanes
+		sh := uint8(0)
+		for s := siChunkStep; s > 1; s >>= 1 {
+			sh++
+		}
+		a.AddShiftedReg(plan.stepPhis[si].reg, plan.stepPhis[si].reg, X17, a64.RegShiftLSL, sh, true)
 	}
 
 	// 6. Emit the 128-bit NEON vector loop (1x or 2x unrolled).
@@ -2811,7 +2847,6 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 		a.AddImm64(baseRegs[bi], baseRegs[bi], chunkBytes)
 	}
 	for si := 0; si < plan.nStep; si++ {
-		a.AddImm32(plan.stepPhis[si].reg, plan.stepPhis[si].reg, chunkStep)
 		if rampRegs[si] != regNone {
 			a.NeonAddS(rampRegs[si], rampRegs[si], rampStepReg)
 			if unroll == 2 {
