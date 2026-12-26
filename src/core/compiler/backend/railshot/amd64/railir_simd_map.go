@@ -220,6 +220,20 @@ func matchSIMDMapMemAddr(
 		}
 		return -1, railIRNoVal, 0, 0, false
 	}
+	if (fl &^ irMemScaleMask) == 0 {
+		scale := (nd.sub & irMemScaleMask) >> irMemScaleShift
+		for k := 0; k < nIVs; k++ {
+			rawSt := ivs[k].step
+			if rawSt <= 0 || rawSt%preUnroll != 0 {
+				continue
+			}
+			st := rawSt / preUnroll
+			if st*(int64(1)<<scale) == elemSz && nd.arg0 == ivs[k].phiID {
+				return int8(k), railIRNoVal, 0, nd.imm32, true
+			}
+		}
+		return -1, railIRNoVal, 0, 0, false
+	}
 	if (fl &^ irMemScaleMask) != irMemConstBaseFlag {
 		return -1, railIRNoVal, 0, 0, false
 	}
@@ -898,7 +912,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		st := &f.nodes[storeIDs[si]]
 		stFlags := st.sub & irMemFlagMask
 		stSub := st.sub &^ irMemFlagMask
-		if (stFlags != 0 && (stFlags&^irMemScaleMask) != irMemConstBaseFlag) || st.arg1 == railIRNoVal {
+		if ((stFlags&^irMemScaleMask) != 0 && (stFlags&^irMemScaleMask) != irMemConstBaseFlag) || st.arg1 == railIRNoVal {
 			return plan, false
 		}
 		var et machineType
@@ -1708,7 +1722,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			ldFl := nd.sub & irMemFlagMask
 			ldSub := nd.sub &^ irMemFlagMask
 			ldElemSz, okSub := simdMapLoadElemSz(ldSub, wantMemSub)
-			if (ldFl != 0 && (ldFl&^irMemScaleMask) != irMemConstBaseFlag) || !okSub {
+			if ((ldFl&^irMemScaleMask) != 0 && (ldFl&^irMemScaleMask) != irMemConstBaseFlag) || !okSub {
 				return -1
 			}
 			if ldElemSz < elemSz && !isUncondBlk(nd.block) {
@@ -2664,7 +2678,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			fl := nd.sub & irMemFlagMask
 			ldSub := nd.sub &^ irMemFlagMask
 			ldElemSz, okSub := simdMapLoadElemSz(ldSub, wantMemSub)
-			if (fl != 0 && (fl&^irMemScaleMask) != irMemConstBaseFlag) || !okSub {
+			if ((fl&^irMemScaleMask) != 0 && (fl&^irMemScaleMask) != irMemConstBaseFlag) || !okSub {
 				dagOK = false
 				return -1
 			}

@@ -401,7 +401,7 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 			}
 			if nd.op == irLoad {
 				ldFl := nd.sub & irMemFlagMask
-				if nd.typ != mtI32 || (ldFl != 0 && (ldFl&^irMemScaleMask) != irMemConstBaseFlag) {
+				if nd.typ != mtI32 || ((ldFl&^irMemScaleMask) != 0 && (ldFl&^irMemScaleMask) != irMemConstBaseFlag) {
 					return plan, false
 				}
 				if _, ok := rDagLoadElemBytes(nd.sub &^ irMemFlagMask); !ok {
