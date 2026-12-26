@@ -28,9 +28,11 @@ func (f *irFunc) isNeonArrayVectorizable(hdrID uint16) bool {
 	if len(b.nodes) < 6 || len(b.nodes) > 128 {
 		return false
 	}
-	// Check all live Phis are mtI32 stepping by the same constant step in {4, 8, 16}.
+	// Check all live Phis are mtI32: 1..4 byte-stepping Phis sharing step in {4, 8, 16},
+	// plus at most 1 optional separate element-counter Phi with step in {1, 2}.
 	var step uint32
 	nStep := 0
+	var cntStep uint32
 	for _, pnid := range b.phis {
 		pnd := &f.nodes[pnid]
 		if pnd.dead {
@@ -64,6 +66,13 @@ func (f *irFunc) isNeonArrayVectorizable(hdrID uint16) bool {
 		} else {
 			return false
 		}
+		if st == 1 || st == 2 {
+			if cntStep != 0 {
+				return false
+			}
+			cntStep = st
+			continue
+		}
 		if st != 4 && st != 8 && st != 16 {
 			return false
 		}
@@ -75,6 +84,9 @@ func (f *irFunc) isNeonArrayVectorizable(hdrID uint16) bool {
 		nStep++
 	}
 	if nStep == 0 || nStep > 4 {
+		return false
+	}
+	if cntStep != 0 && !((cntStep == 2 && step == 16) || (cntStep == 1 && (step == 8 || step == 4))) {
 		return false
 	}
 	// Quick op/store check: 1..4 stores, all loads/stores i32 or f64 with flag==0,
@@ -155,7 +167,8 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		return -1
 	}
 
-	// Collect all live stepping mtI32 Phis (all must share the same step in {4, 8, 16}).
+	// Collect all live stepping mtI32 Phis: 1..4 byte-stepping Phis sharing step in {4, 8, 16},
+	// plus at most 1 optional separate element-counter Phi with step in {1, 2}.
 	type stepPhi struct {
 		id     uint16
 		nextID uint16
@@ -164,6 +177,8 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	var stepPhis [4]stepPhi
 	nStep := 0
 	var step uint32
+	var cntPhi stepPhi
+	var cntStep uint32
 	for _, pnid := range b.phis {
 		pnd := &e.ir.nodes[pnid]
 		if pnd.dead {
@@ -182,7 +197,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		if bv == pnid {
 			continue // self-looping invariant phi
 		}
-		if nStep >= len(stepPhis) || pnd.typ != mtI32 || pnd.physReg == regNone || bv == railIRNoVal {
+		if pnd.typ != mtI32 || pnd.physReg == regNone || bv == railIRNoVal {
 			return -1
 		}
 		r := pnd.physReg
@@ -201,7 +216,15 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		} else {
 			return -1
 		}
-		if st != 4 && st != 8 && st != 16 {
+		if st == 1 || st == 2 {
+			if cntStep != 0 {
+				return -1
+			}
+			cntStep = st
+			cntPhi = stepPhi{id: pnid, nextID: bv, reg: r}
+			continue
+		}
+		if nStep >= len(stepPhis) || (st != 4 && st != 8 && st != 16) {
 			return -1
 		}
 		if nStep == 0 {
@@ -215,8 +238,27 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	if nStep == 0 {
 		return -1
 	}
+	hasCntPhi := cntStep != 0
+	var cntByteShift uint8
+	if hasCntPhi {
+		if cntStep == 2 && step == 16 {
+			cntByteShift = 3
+		} else if cntStep == 1 && step == 8 {
+			cntByteShift = 3
+		} else if cntStep == 1 && step == 4 {
+			cntByteShift = 2
+		} else {
+			return -1
+		}
+		for i := 0; i < nStep; i++ {
+			if stepPhis[i].reg == cntPhi.reg {
+				return -1
+			}
+		}
+	}
 
-	// Match exit condition on one of the stepping Phis: jNext != limit / jNext != 0 / jNext <u limit.
+	// Match exit condition on one of the stepping Phis (or cntPhi when present):
+	// jNext != limit / jNext != 0 / jNext <u limit / jNext <s limit.
 	jReg := regNone
 	var limitConst uint32
 	limitReg := regNone
@@ -226,6 +268,12 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		return -1
 	}
 	findStepPhiByNext := func(nid uint16) Reg {
+		if hasCntPhi {
+			if cntPhi.nextID == nid {
+				return cntPhi.reg
+			}
+			return regNone
+		}
 		for i := 0; i < nStep; i++ {
 			if stepPhis[i].nextID == nid {
 				return stepPhis[i].reg
@@ -245,6 +293,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		if r == X1 || r == X16 || r == X17 {
 			return regNone, false
 		}
+		if hasCntPhi && r == cntPhi.reg {
+			return regNone, false
+		}
 		for i := 0; i < nStep; i++ {
 			if stepPhis[i].reg == r {
 				return regNone, false
@@ -254,6 +305,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	}
 
 	condIsLtU := false
+	condIsLtS := false
 	switch {
 	case backTrue && findStepPhiByNext(b.termCond) != regNone:
 		jReg = findStepPhiByNext(b.termCond)
@@ -261,8 +313,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	case condNd.op == irI32Eqz && backFalse && findStepPhiByNext(condNd.arg0) != regNone:
 		jReg = findStepPhiByNext(condNd.arg0)
 		hasLimitConst, limitConst = true, 0
-	case (condNd.op == irI32Ne && backTrue) || (condNd.op == irI32Eq && backFalse) || (condNd.op == irI32LtU && backTrue):
+	case (condNd.op == irI32Ne && backTrue) || (condNd.op == irI32Eq && backFalse) || (condNd.op == irI32LtU && backTrue) || (condNd.op == irI32LtS && backTrue):
 		condIsLtU = condNd.op == irI32LtU && backTrue
+		condIsLtS = condNd.op == irI32LtS && backTrue
 		jReg = findStepPhiByNext(condNd.arg0)
 		if jReg == regNone {
 			return -1
@@ -402,19 +455,77 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	}
 
 	emitRemAndVecBytes := func(a *a64.Asm) (skips []int) {
-		if hasLimitConst {
-			if limitConst == 0 {
-				a.Subs32(X1, a64.XZR, jReg)
-			} else {
+		if condIsLtS {
+			if hasLimitConst {
 				a.MovImm32(X1, int32(limitConst))
-				a.Subs32(X1, X1, jReg)
+				a.CmpReg32(jReg, X1)
+				skips = append(skips, a.Bcond(a64.CondGE))
+				a.Sub32(X1, X1, jReg)
+			} else {
+				a.CmpReg32(jReg, limitReg)
+				skips = append(skips, a.Bcond(a64.CondGE))
+				a.Sub32(X1, limitReg, jReg)
 			}
 		} else {
-			a.Subs32(X1, limitReg, jReg)
+			if hasLimitConst {
+				if limitConst == 0 {
+					a.Subs32(X1, a64.XZR, jReg)
+				} else {
+					a.MovImm32(X1, int32(limitConst))
+					a.Subs32(X1, X1, jReg)
+				}
+			} else {
+				a.Subs32(X1, limitReg, jReg)
+			}
+			if condIsLtU {
+				// For bottom-tested jNext <u limit: Subs32 clears C (CondCC) iff jReg >u limit.
+				skips = append(skips, a.Bcond(a64.CondCC))
+			}
 		}
-		if condIsLtU {
-			// For bottom-tested jNext <u limit: Subs32 clears C (CondCC) iff jReg >u limit.
-			skips = append(skips, a.Bcond(a64.CondCC))
+		if hasCntPhi {
+			// X1 holds element distance diff >= 0; require >= 1 vector + >= 1 scalar tail iter.
+			if !condIsLtU && !condIsLtS && cntStep == 2 {
+				if a.TstImm32(X1, 1) {
+					skips = append(skips, a.Bcond(a64.CondNE))
+				}
+			}
+			if cntStep == 2 && step == 16 {
+				// 1 iter = 2 elems = 16 bytes; nIter = (diff - 1) >> 1; vecBytes = nIter << 4.
+				a.SubsImm32(X1, X1, 1)
+				skips = append(skips, a.Bcond(a64.CondCC))
+				a.LsrImm(X1, X1, 1, false)
+				skips = append(skips, a.Cbz32(X1))
+				if a.TstImm32(X1, 0xF0000000) {
+					skips = append(skips, a.Bcond(a64.CondNE))
+				}
+				a.LslImm(X1, X1, 4, false)
+			} else if cntStep == 1 && step == 8 {
+				// 2 iters = 2 elems = 16 bytes.
+				a.CmpImm32(X1, 3)
+				skips = append(skips, a.Bcond(a64.CondCC))
+				a.SubImm32(X1, X1, 1)
+				a.AndImm32(X1, X1, ^uint32(1))
+				if a.TstImm32(X1, 0xE0000000) {
+					skips = append(skips, a.Bcond(a64.CondNE))
+				}
+				a.LslImm(X1, X1, 3, false)
+			} else { // cntStep == 1 && step == 4
+				// 4 iters = 4 elems = 16 bytes.
+				a.CmpImm32(X1, 5)
+				skips = append(skips, a.Bcond(a64.CondCC))
+				a.SubImm32(X1, X1, 1)
+				a.AndImm32(X1, X1, ^uint32(3))
+				if a.TstImm32(X1, 0xC0000000) {
+					skips = append(skips, a.Bcond(a64.CondNE))
+				}
+				a.LslImm(X1, X1, 2, false)
+			}
+			return skips
+		}
+		if !condIsLtU && !condIsLtS && step > 1 {
+			if a.TstImm32(X1, step-1) {
+				skips = append(skips, a.Bcond(a64.CondNE))
+			}
 		}
 		a.CmpImm32(X1, 16+step)
 		skips = append(skips, a.Bcond(a64.CondCC))
@@ -591,6 +702,11 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	advanceAllStepPhis := func(a *a64.Asm) {
 		for i := 0; i < nStep; i++ {
 			a.Add32(stepPhis[i].reg, stepPhis[i].reg, X1)
+		}
+		if hasCntPhi {
+			a.LsrImm(X1, X1, cntByteShift, false)
+			a.Add32(cntPhi.reg, cntPhi.reg, X1)
+			a.LslImm(X1, X1, cntByteShift, false)
 		}
 	}
 

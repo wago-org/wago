@@ -51,7 +51,7 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	if backTrue == backFalse {
 		return -1
 	}
-	if len(b.nodes) == 0 || len(b.nodes) > 24 {
+	if len(b.nodes) == 0 || len(b.nodes) > 32 {
 		return -1
 	}
 	// Require zero register-shuffling moves on the self-backedge so NEON updates
@@ -94,13 +94,17 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		}
 		phis = append(phis, livePhi{id: pnid, backVal: backVal, typ: pnd.typ, reg: pnd.physReg})
 	}
-	if len(phis) < 1 || len(phis) > 4 {
+	if len(phis) < 1 || len(phis) > 5 {
 		return -1
 	}
 	// Verify all Phi physical registers are distinct and not scratch registers.
 	for i := range phis {
 		r := phis[i].reg
-		if r == X1 || r == X16 || r == X17 {
+		if phis[i].typ.isFloat() {
+			if r == 15 || r == 31 {
+				return -1
+			}
+		} else if r == X1 || r == X16 || r == X17 {
 			return -1
 		}
 		for j := i + 1; j < len(phis); j++ {
@@ -140,7 +144,7 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	}
 
 	// Scan body nodes: reject calls/globals/traps/extra memory ops.
-	var loadsBuf [2]uint16
+	var loadsBuf [4]uint16
 	var storesBuf [2]uint16
 	loads := loadsBuf[:0]
 	stores := storesBuf[:0]
@@ -1394,7 +1398,350 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		return scalarOff
 	}
 
+	// =========================================================================
+	// Pattern 6: 2-Accumulator Bit-Exact f64x2 Dot-Product / Sum Pre-Loop
+	//   acc0 = acc0 +/- (a[0] * b[0])   (or acc0 +/- a[0])
+	//   acc1 = acc1 +/- (a[8] * b[8])   (or acc1 +/- a[8])
+	//   with ptrA += 16 (, ptrB += 16), optional separate counter (+1/+2/-1).
+	//   100% IEEE-754 bit-exact: lane 0 = acc0, lane 1 = acc1, zero reassociation.
+	// =========================================================================
+	if len(stores) == 0 && (len(loads) == 2 || len(loads) == 4) && len(phis) >= 3 && len(phis) <= 5 {
+		var accIdxs [2]int
+		nAcc := 0
+		for pi, lp := range phis {
+			if lp.typ == mtF64 {
+				if nAcc >= 2 {
+					nAcc = 3
+					break
+				}
+				accIdxs[nAcc] = pi
+				nAcc++
+			} else if lp.typ != mtI32 {
+				nAcc = 3
+				break
+			}
+		}
+		if nAcc == 2 {
+			acc0Phi := phis[accIdxs[0]]
+			acc1Phi := phis[accIdxs[1]]
+			n0 := &e.ir.nodes[acc0Phi.backVal]
+			n1 := &e.ir.nodes[acc1Phi.backVal]
+			isSub := false
+			opOK := false
+			var term0, term1 uint16 = railIRNoVal, railIRNoVal
+			if !n0.dead && !n1.dead && n0.block == bid && n1.block == bid && n0.op == n1.op {
+				switch n0.op {
+				case irF64Add:
+					if n0.arg0 == acc0Phi.id {
+						term0 = n0.arg1
+					} else if n0.arg1 == acc0Phi.id {
+						term0 = n0.arg0
+					}
+					if n1.arg0 == acc1Phi.id {
+						term1 = n1.arg1
+					} else if n1.arg1 == acc1Phi.id {
+						term1 = n1.arg0
+					}
+					opOK = term0 != railIRNoVal && term1 != railIRNoVal
+				case irF64Sub:
+					if n0.arg0 == acc0Phi.id && n1.arg0 == acc1Phi.id {
+						term0, term1 = n0.arg1, n1.arg1
+						isSub = true
+						opOK = term0 != railIRNoVal && term1 != railIRNoVal
+					}
+				}
+			}
+			// Helper: match a contiguous f64.load [ptrPhi + off] (flags == 0).
+			matchF64Load := func(nid uint16) (int, uint32, bool) {
+				if nid == railIRNoVal || int(nid) >= len(e.ir.nodes) {
+					return -1, 0, false
+				}
+				nd := &e.ir.nodes[nid]
+				if nd.dead || nd.op != irLoad || nd.sub != irMemF64 {
+					return -1, 0, false
+				}
+				for pi, lp := range phis {
+					if lp.typ == mtI32 && lp.id == nd.arg0 {
+						return pi, nd.imm32, true
+					}
+				}
+				return -1, 0, false
+			}
+			// Match either simple sum (term_k = loadA_k) or dot product (term_k = loadA_k * loadB_k).
+			isDot := false
+			ptrAIdx, ptrBIdx := -1, -1
+			var baseOffA, baseOffB uint32
+			swapAcc := false
+			matched := false
+			if opOK && len(loads) == 2 {
+				p0, o0, ok0 := matchF64Load(term0)
+				p1, o1, ok1 := matchF64Load(term1)
+				if ok0 && ok1 && p0 == p1 {
+					if uint64(o0)+8 == uint64(o1) && o0 <= 4096 {
+						ptrAIdx, baseOffA, matched = p0, o0, true
+					} else if uint64(o1)+8 == uint64(o0) && o1 <= 4096 {
+						ptrAIdx, baseOffA, swapAcc, matched = p0, o1, true, true
+					}
+				}
+			} else if opOK && (len(loads) == 4 || len(loads) == 2) {
+				t0, t1 := &e.ir.nodes[term0], &e.ir.nodes[term1]
+				if !t0.dead && !t1.dead && t0.block == bid && t1.block == bid && t0.op == irF64Mul && t1.op == irF64Mul {
+					pa0, oa0, oka0 := matchF64Load(t0.arg0)
+					pb0, ob0, okb0 := matchF64Load(t0.arg1)
+					pa1, oa1, oka1 := matchF64Load(t1.arg0)
+					pb1, ob1, okb1 := matchF64Load(t1.arg1)
+					tryPair := func(pA0 int, oA0 uint32, pB0 int, oB0 uint32, pA1 int, oA1 uint32, pB1 int, oB1 uint32) bool {
+						if pA0 != pA1 || pB0 != pB1 {
+							return false
+						}
+						if uint64(oA0)+8 == uint64(oA1) && uint64(oB0)+8 == uint64(oB1) && oA0 <= 4096 && oB0 <= 4096 {
+							ptrAIdx, baseOffA, ptrBIdx, baseOffB, swapAcc, isDot, matched = pA0, oA0, pB0, oB0, false, true, true
+							return true
+						}
+						if uint64(oA1)+8 == uint64(oA0) && uint64(oB1)+8 == uint64(oB0) && oA1 <= 4096 && oB1 <= 4096 {
+							ptrAIdx, baseOffA, ptrBIdx, baseOffB, swapAcc, isDot, matched = pA0, oA1, pB0, oB1, true, true, true
+							return true
+						}
+						return false
+					}
+					if oka0 && okb0 && oka1 && okb1 {
+						if !tryPair(pa0, oa0, pb0, ob0, pa1, oa1, pb1, ob1) {
+							tryPair(pa0, oa0, pb0, ob0, pb1, ob1, pa1, oa1)
+						}
+					}
+				}
+			}
+			// Verify pointer steps == +16 and all GP Phis are accounted for.
+			if matched {
+				stA, okStA := matchStep(phis[ptrAIdx].id, phis[ptrAIdx].backVal)
+				if !okStA || stA != 16 {
+					matched = false
+				}
+				if matched && isDot && ptrBIdx != ptrAIdx {
+					stB, okStB := matchStep(phis[ptrBIdx].id, phis[ptrBIdx].backVal)
+					if !okStB || stB != 16 {
+						matched = false
+					}
+				}
+				// Verify bound step matches either a pointer Phi (+16) or a separate counter (+1, +2, -1).
+				sepCnt := bound.idxPhiIdx != ptrAIdx && (!isDot || bound.idxPhiIdx != ptrBIdx)
+				if matched {
+					if sepCnt {
+						if bound.step != 1 && bound.step != 2 && bound.step != -1 {
+							matched = false
+						}
+					} else {
+						if bound.step != 16 {
+							matched = false
+						}
+					}
+				}
+				// Every Phi must be one of {acc0, acc1, ptrA, ptrB, bound.idxPhiIdx}.
+				if matched {
+					for pi := range phis {
+						if pi != accIdxs[0] && pi != accIdxs[1] && pi != ptrAIdx && (!isDot || pi != ptrBIdx) && pi != bound.idxPhiIdx {
+							matched = false
+							break
+						}
+					}
+				}
+			}
+			if matched {
+				if swapAcc {
+					acc0Phi, acc1Phi = acc1Phi, acc0Phi
+				}
+				a := e.f.a
+				var bailPatches [12]int
+				nBail := 0
+				addBail := func(p int) {
+					bailPatches[nBail] = p
+					nBail++
+				}
+
+				idxPhi := phis[bound.idxPhiIdx]
+				// 1. Compute nIter = floor((rem - 1) / step) in W1 (leaving >= 1 iter for scalar tail).
+				if bound.isCountDn {
+					a.SubsImm32(X1, idxPhi.reg, 1)
+					addBail(a.Bcond(a64.CondLS)) // idx <= 1 -> nIter == 0
+				} else {
+					var limReg Reg
+					if e.ir.nodes[bound.limNode].op.isConst() {
+						e.loadImmGP(X17, e.ir.nodes[bound.limNode].imm64, false)
+						limReg = X17
+					} else {
+						limReg = e.ir.nodes[bound.limNode].physReg
+					}
+					if bound.cmpOp == irI32LtS {
+						a.CmpReg32(idxPhi.reg, limReg)
+						addBail(a.Bcond(a64.CondGE))
+						a.Sub32(X1, limReg, idxPhi.reg)
+					} else if bound.cmpOp == irI32LtU {
+						a.Subs32(X1, limReg, idxPhi.reg)
+						addBail(a.Bcond(a64.CondLS))
+					} else { // irI32Ne
+						a.Subs32(X1, limReg, idxPhi.reg)
+						addBail(a.Bcond(a64.CondEQ))
+						if bound.step > 1 {
+							if !a.TstImm32(X1, uint32(bound.step-1)) {
+								return -1
+							}
+							addBail(a.Bcond(a64.CondNE))
+						}
+					}
+					a.SubsImm32(X1, X1, 1)
+					if bound.step == 1 {
+						addBail(a.Bcond(a64.CondEQ))
+					} else if bound.step == 2 {
+						a.LsrImm(X1, X1, 1, false)
+						addBail(a.Cbz32(X1))
+					} else { // bound.step == 16
+						a.LsrImm(X1, X1, 4, false)
+						addBail(a.Cbz32(X1))
+					}
+				}
+				// Ensure kBytes = nIter * 16 fits in 32-bit without overflow.
+				if !a.TstImm32(X1, 0xF0000000) {
+					return -1
+				}
+				addBail(a.Bcond(a64.CondNE))
+				a.LslImm(X17, X1, 4, false) // W17 = kBytes
+
+				// 2. Verify 32-bit Wasm pointer(s) + baseOff + kBytes won't wrap uint32.
+				ptrAPhi := phis[ptrAIdx]
+				if baseOffA == 0 {
+					a.Adds32(X16, ptrAPhi.reg, X17)
+					addBail(a.Bcond(a64.CondCS))
+				} else {
+					a.AddsImm32(X16, ptrAPhi.reg, baseOffA)
+					addBail(a.Bcond(a64.CondCS))
+					a.Adds32(X16, X16, X17)
+					addBail(a.Bcond(a64.CondCS))
+				}
+				if isDot && ptrBIdx != ptrAIdx {
+					ptrBPhi := phis[ptrBIdx]
+					if baseOffB == 0 {
+						a.Adds32(X16, ptrBPhi.reg, X17)
+						addBail(a.Bcond(a64.CondCS))
+					} else {
+						a.AddsImm32(X16, ptrBPhi.reg, baseOffB)
+						addBail(a.Bcond(a64.CondCS))
+						a.Adds32(X16, X16, X17)
+						addBail(a.Bcond(a64.CondCS))
+					}
+				}
+
+				// 3. Past all bailouts: materialize host pointers X16 (and X17) and advance Phis.
+				a.AddExtUXTW(X16, linMemReg, ptrAPhi.reg)
+				if baseOffA != 0 {
+					a.AddImm64(X16, X16, baseOffA)
+				}
+				a.Add32(ptrAPhi.reg, ptrAPhi.reg, X17)
+				if isDot && ptrBIdx != ptrAIdx {
+					ptrBPhi := phis[ptrBIdx]
+					a.Add32(ptrBPhi.reg, ptrBPhi.reg, X17)
+					a.Sub32(X17, ptrBPhi.reg, X17) // W17 = old ptrB
+					a.AddExtUXTW(X17, linMemReg, X17)
+					if baseOffB != 0 {
+						a.AddImm64(X17, X17, baseOffB)
+					}
+				}
+				if bound.idxPhiIdx != ptrAIdx && (!isDot || bound.idxPhiIdx != ptrBIdx) {
+					if bound.isCountDn {
+						a.Sub32(idxPhi.reg, idxPhi.reg, X1)
+					} else if bound.step == 1 {
+						a.Add32(idxPhi.reg, idxPhi.reg, X1)
+					} else { // bound.step == 2
+						a.Add32(idxPhi.reg, idxPhi.reg, X1)
+						a.Add32(idxPhi.reg, idxPhi.reg, X1)
+					}
+				}
+
+				// 4. Pack [acc0, acc1] into acc0Phi.reg, run 128-bit NEON f64x2 loop, unpack acc1.
+				a.NeonInsLaneD(acc0Phi.reg, 1, acc1Phi.reg)
+				innerOff := a.Len()
+				a.LdrQPost(15, X16, 16)
+				if isDot {
+					if ptrBIdx == ptrAIdx {
+						a.NeonFmul(15, 15, 15, true)
+					} else {
+						a.LdrQPost(31, X17, 16)
+						a.NeonFmul(15, 15, 31, true)
+					}
+				}
+				if isSub {
+					a.NeonFsub(acc0Phi.reg, acc0Phi.reg, 15, true)
+				} else {
+					a.NeonFadd(acc0Phi.reg, acc0Phi.reg, 15, true)
+				}
+				a.SubsImm32(X1, X1, 1)
+				brIn := a.Bcond(a64.CondNE)
+				a.PatchBranch19(brIn, innerOff)
+
+				a.NeonDupLaneD(acc1Phi.reg, acc0Phi.reg, 1)
+
+				scalarOff := a.Len()
+				for i := 0; i < nBail; i++ {
+					a.PatchBranch19(bailPatches[i], scalarOff)
+				}
+				e.clobberX16()
+				e.clobberScratchGP()
+				e.clobberScratchFP()
+				e.clobberFlags()
+				return scalarOff
+			}
+		}
+	}
+
 	return -1
+}
+
+// isNeonF64x2DotLoop reports whether 1-block self-loop hdrID matches Pattern 6
+// (2-accumulator bit-exact f64x2 dot-product/sum), so loop unrolling and host-ptr
+// IV promotion preserve its 1-block form for tryEmitNeonPreLoop.
+func (f *irFunc) isNeonF64x2DotLoop(hdrID uint16) bool {
+	b := &f.blocks[hdrID]
+	if !b.isLoopHdr || b.term != irTermBranch || len(b.preds) != 2 || b.termCond == railIRNoVal {
+		return false
+	}
+	if (b.succ0 == hdrID) == (b.succ1 == hdrID) {
+		return false
+	}
+	if len(b.nodes) < 6 || len(b.nodes) > 32 {
+		return false
+	}
+	nAcc, nGP := 0, 0
+	for _, pnid := range b.phis {
+		pnd := &f.nodes[pnid]
+		if pnd.dead {
+			continue
+		}
+		if pnd.typ == mtF64 {
+			nAcc++
+		} else if pnd.typ == mtI32 {
+			nGP++
+		} else {
+			return false
+		}
+	}
+	if nAcc != 2 || nGP < 1 || nGP > 3 {
+		return false
+	}
+	nF64Loads := 0
+	for _, nid := range b.nodes {
+		nd := &f.nodes[nid]
+		if nd.dead || nd.op.isConst() || nd.op == irNop || nd.op == irParam || nd.op == irPhi {
+			continue
+		}
+		if nd.op == irLoad {
+			if nd.sub != irMemF64 {
+				return false
+			}
+			nF64Loads++
+		} else if nd.op == irStore || !nd.op.isPure() {
+			return false
+		}
+	}
+	return nF64Loads == 2 || nF64Loads == 4
 }
 
 // tryEmitNeonMultiWordCopyPreLoop recognizes two general 16B/iter (4x i32)
