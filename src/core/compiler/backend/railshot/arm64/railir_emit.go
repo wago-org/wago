@@ -10029,7 +10029,7 @@ func tryCompileRailIR(
 		// in large multi-function modules on Level 1 (hot tiny leaves are still
 		// inlined directly into RailIR loop callers).
 		if !hasLoop {
-			hotLeaf := hints.flags.has(hintHasInlineLoopCall) && (len(body) >= 48 || hints.flags.has(hintHasControlFlow))
+			hotLeaf := hints.flags.has(hintHasInlineLoopCall) && sc != nil && len(sc.startGlobalConsts) > 0 && hints.flags.has(hintHasControlFlow)
 			if !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 80 && nLocals <= 10 && !hotLeaf {
 				return nil, nil, 0, errRailIRFallback
 			}
@@ -10119,14 +10119,14 @@ func tryCompileRailIR(
 	if !forceAll && !v6GCMode && len(ir.rpo) > rpoCap {
 		return nil, nil, 0, errRailIRFallback
 	}
-	fastRPOCap := 256
+	fastRPOCap := 192
 	if len(m.Code) < 32 {
-		fastRPOCap = 512
+		fastRPOCap = 256
 	}
 	isFastTier := func() bool {
 		return !forceAll && (len(ir.rpo) > fastRPOCap || len(ir.nodes) > 4096 ||
 			(len(m.Code) >= 32 && len(ir.nodes) > 2048 && len(ir.rpo) > 128) ||
-			(ir.hasAnyCall && len(m.Code) >= 128 && len(ir.rpo) > 96))
+			(ir.hasAnyCall && len(m.Code) >= 32 && (len(ir.rpo) > 96 || len(ir.nodes) > 1536)))
 	}
 	fastTier := isFastTier()
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
@@ -10197,10 +10197,10 @@ func tryCompileRailIR(
 	ir.elimRedundantZeroExt()
 	ir.runDCE()
 	dceDirty := false
-	if !fastTier || ir.hasAnyLoop {
+	if !fastTier {
 		dceDirty = ir.runLocalCSE()
 	}
-	if (!fastTier || len(m.Code) < 32 || (ir.hasAnyLoop && len(m.Code) < 256 && len(ir.rpo) <= 256)) && ir.opFlags&irFlagMem != 0 {
+	if !fastTier && ir.opFlags&irFlagMem != 0 {
 		ir.forwardDominatedLoads()
 		dceDirty = true
 	}
@@ -10271,19 +10271,16 @@ func tryCompileRailIR(
 			dceDirty = true
 		}
 	}
-	if (!fastTier || len(m.Code) < 256) && ir.peepholeKnownBits() {
+	if !fastTier && ir.peepholeKnownBits() {
 		dceDirty = true
 		if ir.threadConstBranchEdges(false) {
 			idomValid = false
 			if ir.mergeSinglePredBlocks() {
 				idomValid = false
 			}
-			if fastTier && !isFastTier() {
-				fastTier = false
-			}
 		}
 	}
-	if (!fastTier || len(m.Code) < 32) && ir.peepholeKnownNonNeg() {
+	if !fastTier && ir.peepholeKnownNonNeg() {
 		dceDirty = true
 		if ir.threadConstBranchEdges(false) {
 			idomValid = false
@@ -10299,7 +10296,7 @@ func tryCompileRailIR(
 		}
 	}
 	allowCondStore := len(m.Memories) == 0 || !m.Memories[0].Shared
-	ifConverted := ir.ifConvertDiamonds(allowCondStore)
+	ifConverted := (!fastTier || len(ir.rpo) <= 256) && ir.ifConvertDiamonds(allowCondStore)
 	if ifConverted {
 		ir.opFlags |= irFlagSelect
 		ir.foldPostIfConvertSelectShr31()
@@ -10385,12 +10382,12 @@ func tryCompileRailIR(
 			ir.runDCE()
 			dceDirty = false
 		}
-		ir.runLICM(guardMode, memBelow4GiB, memMinBytes, calleeClobbers, idomValid, v6ReadOnly)
+		ir.runLICM(guardMode, memBelow4GiB, memMinBytes, calleeClobbers, idomValid, v6ReadOnly, true)
 		if v6GCMode {
 			ir.elimGCV6BoundsChecks()
 			ir.promoteLoopStructFields()
 		}
-		if ir.dedupConstants() || ir.runLocalCSE() {
+		if ir.dedupConstants() {
 			ir.runDCE()
 		}
 		ir.scheduleTermCondEarly()
@@ -10471,7 +10468,8 @@ func tryCompileRailIR(
 			ir.runDCE()
 			dceDirty = false
 		}
-		promotedDiamond, hoistedConstLoad := ir.runLICM(guardMode, memBelow4GiB, memMinBytes, calleeClobbers, idomValid, v6ReadOnly)
+		ir.markConstRemat()
+		promotedDiamond, hoistedConstLoad := ir.runLICM(guardMode, memBelow4GiB, memMinBytes, calleeClobbers, idomValid, v6ReadOnly, false)
 		if ir.opFlags&irFlagMem != 0 && ir.hoistAliasedLoopInvariantDAG(memMinBytes) {
 			idomValid = false
 		}
@@ -10623,7 +10621,7 @@ func tryCompileRailIR(
 	if ir.opFlags&irFlagDivRem != 0 {
 		ir.markNonTrappingDivs()
 	}
-	if (!fastTier || len(m.Code) < 256) && ir.foldSignedOverflowChecks() {
+	if !fastTier && ir.foldSignedOverflowChecks() {
 		ir.runDCE()
 	}
 
@@ -10759,8 +10757,9 @@ func tryCompileRailIR(
 		}
 		ir.splitLoopExitBackedgeVals()
 	}
+	ir.markConstRemat()
 	ir.markPreRegAllocFusions()
-	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI, roModGlobals, guardMode, fastTier && !(ir.hasAnyLoop && len(m.Code) < 256)); err != nil {
+	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI, roModGlobals, guardMode, fastTier && !(ir.hasAnyLoop && len(m.Code) < 32 && len(ir.rpo) <= 512 && len(ir.nodes) <= 6144)); err != nil {
 		return nil, nil, 0, err
 	}
 

@@ -2342,26 +2342,6 @@ func (f *irFunc) runLocalCSE() bool {
 		a1    uint16
 		a2    uint16
 	}
-	isCSEOp := func(op irOp) (ok, comm bool) {
-		switch op {
-		case irI32Add, irI32Mul, irI32And, irI32Or, irI32Xor,
-			irI64Add, irI64Mul, irI64And, irI64Or, irI64Xor,
-			irF32Add, irF32Mul, irF64Add, irF64Mul:
-			return true, true
-		case irI32Sub, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
-			irI64Sub, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
-			irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
-			irI32Umulh, irI32Smulh, irI64Umulh, irI64Smulh,
-			irI64Clz, irI64Ctz, irI64Popcnt,
-			irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
-			irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
-			irF32Sub, irF32Div, irF64Sub, irF64Div,
-			irF32Abs, irF32Neg, irF32Sqrt, irF64Abs, irF64Neg, irF64Sqrt,
-			irHostBase, irHostConstBase, irSelect:
-			return true, false
-		}
-		return false, false
-	}
 	var remap []uint16
 	hasRemap := false
 	setRemap := func(oldV, newV uint16) {
@@ -2564,14 +2544,14 @@ func (f *irFunc) runLocalCSE() bool {
 					continue
 				}
 			}
-			ok, comm := isCSEOp(nd.op)
-			if !ok {
+			cseKind := irCSEOpKind[nd.op]
+			if cseKind == 0 {
 				continue
 			}
 			a0 := resolve(nd.arg0)
 			a1 := resolve(nd.arg1)
 			a2 := resolve(nd.arg2)
-			if comm && a0 > a1 {
+			if cseKind == 2 && a0 > a1 {
 				a0, a1 = a1, a0
 			}
 			k := cseKey{op: nd.op, typ: nd.typ, sub: nd.sub, imm32: nd.imm32, a0: a0, a1: a1, a2: a2}

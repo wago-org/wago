@@ -67,7 +67,7 @@ func releaseIRPair(main, tmp *coreruntime.ScratchArena) {
 		if a == nil {
 			return
 		}
-		if a.HighWater() >= 2<<20 {
+		if a.HighWater() >= 8<<20 {
 			a.Reclaim()
 		} else {
 			a.Reset()

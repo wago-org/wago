@@ -417,12 +417,14 @@ const (
 	irFlagGlobal
 	irFlagFloat
 	irFlagI64Mul
+	irFlagIntMul
 	irFlagShift
 	irFlagBitwise
 	irFlagBrTable
 )
 
 var irOpFlagTable [256]irOpFlags
+var irCSEOpKind [256]uint8 // 0=not CSE, 1=non-commutative, 2=commutative
 
 func init() {
 	for _, op := range []irOp{irLoad, irStore, irMemCopy, irMemFill} {
@@ -440,12 +442,34 @@ func init() {
 	}
 	irOpFlagTable[irConstF32] |= irFlagFloat
 	irOpFlagTable[irConstF64] |= irFlagFloat
-	irOpFlagTable[irI64Mul] |= irFlagI64Mul
+	irOpFlagTable[irI64Mul] |= irFlagI64Mul | irFlagIntMul
+	irOpFlagTable[irI32Mul] |= irFlagIntMul
 	for _, op := range []irOp{irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr} {
 		irOpFlagTable[op] |= irFlagShift
 	}
 	for _, op := range []irOp{irI32And, irI32Or, irI32Xor, irI64And, irI64Or, irI64Xor} {
 		irOpFlagTable[op] |= irFlagBitwise
+	}
+	for _, op := range []irOp{
+		irI32Add, irI32Mul, irI32And, irI32Or, irI32Xor,
+		irI64Add, irI64Mul, irI64And, irI64Or, irI64Xor,
+		irF32Add, irF32Mul, irF64Add, irF64Mul,
+	} {
+		irCSEOpKind[op] = 2
+	}
+	for _, op := range []irOp{
+		irI32Sub, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
+		irI64Sub, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
+		irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+		irI32Umulh, irI32Smulh, irI64Umulh, irI64Smulh,
+		irI64Clz, irI64Ctz, irI64Popcnt,
+		irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+		irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+		irF32Sub, irF32Div, irF64Sub, irF64Div,
+		irF32Abs, irF32Neg, irF32Sqrt, irF64Abs, irF64Neg, irF64Sqrt,
+		irHostBase, irHostConstBase, irSelect,
+	} {
+		irCSEOpKind[op] = 1
 	}
 }
 
