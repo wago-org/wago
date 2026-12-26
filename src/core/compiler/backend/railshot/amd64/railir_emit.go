@@ -642,7 +642,7 @@ func (e *irEmitter) commitFP(nd *irNode, r Reg) {
 			e.xmm0Val = e.curEmitNode
 			return
 		}
-		e.f.a.FStoreDisp(RSP, e.spillOff(nd.homeSlot), r, true)
+		e.f.a.FStoreDisp(RSP, e.spillOff(nd.homeSlot), r, nd.typ == mtF64)
 		if r == 0 {
 			e.xmm0Val = e.curEmitNode
 		}
@@ -710,18 +710,19 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 	case dst.kind == irLocReg && src.kind == irLocReg:
 		e.emitFMov(dst.reg, src.reg, true)
 	case dst.kind == irLocReg && src.kind == irLocSlot:
-		a.FLoadDisp(dst.reg, RSP, e.spillOff(src.slot), true)
+		a.FLoadDisp(dst.reg, RSP, e.spillOff(src.slot), src.typ == mtF64)
 	case dst.kind == irLocReg && src.kind == irLocConst:
 		e.loadImmFP(dst.reg, src.imm64, src.typ == mtF64)
 	case dst.kind == irLocSlot && src.kind == irLocReg:
-		a.FStoreDisp(RSP, e.spillOff(dst.slot), src.reg, true)
+		a.FStoreDisp(RSP, e.spillOff(dst.slot), src.reg, dst.typ == mtF64)
 	case dst.kind == irLocSlot && src.kind == irLocSlot:
 		// Use XMM1 (not XMM0!) so we never clobber emitParallelMoves's tmpReg (XMM0)!
-		a.FLoadDisp(1, RSP, e.spillOff(src.slot), true)
-		a.FStoreDisp(RSP, e.spillOff(dst.slot), 1, true)
+		f64 := src.typ == mtF64 || dst.typ == mtF64
+		a.FLoadDisp(1, RSP, e.spillOff(src.slot), f64)
+		a.FStoreDisp(RSP, e.spillOff(dst.slot), 1, f64)
 	case dst.kind == irLocSlot && src.kind == irLocConst:
 		e.loadImmFP(1, src.imm64, src.typ == mtF64)
-		a.FStoreDisp(RSP, e.spillOff(dst.slot), 1, true)
+		a.FStoreDisp(RSP, e.spillOff(dst.slot), 1, dst.typ == mtF64)
 	}
 }
 
@@ -3121,6 +3122,18 @@ func (e *irEmitter) emitNode(nid uint16) {
 				r1 := e.loadFP(nd.arg1, 0)
 				site := a.VFMemRipPlaceholder(sseOp, d, r1, f64)
 				e.recordFPConst(aNd.imm64, f64, site)
+			} else if nd.arg0 == nd.arg1 {
+				r0 := e.loadFP(nd.arg0, 0)
+				switch sseOp {
+				case 0x58:
+					a.VFAdd(d, r0, r0, f64)
+				case 0x5C:
+					a.VFSub(d, r0, r0, f64)
+				case 0x59:
+					a.VFMul(d, r0, r0, f64)
+				default:
+					a.VFDiv(d, r0, r0, f64)
+				}
 			} else if bSpilled {
 				r0 := e.loadFP(nd.arg0, 0)
 				a.VFMemDisp(sseOp, d, r0, RSP, e.spillOff(bNd.homeSlot), f64)
@@ -5868,7 +5881,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 						a.FLoadDisp(nd.physReg, RDI, off, mt == mtF64)
 					} else if nd.homeSlot >= 0 {
 						a.FLoadDisp(0, RDI, off, mt == mtF64)
-						a.FStoreDisp(RSP, e.spillOff(nd.homeSlot), 0, true)
+						a.FStoreDisp(RSP, e.spillOff(nd.homeSlot), 0, nd.typ == mtF64)
 					}
 				} else if nd.physReg == RDI {
 					rdiParamIdx = i

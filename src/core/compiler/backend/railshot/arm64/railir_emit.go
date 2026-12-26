@@ -723,6 +723,10 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 }
 
 func (e *irEmitter) loadFPPair(arg0, arg1 uint16) (Reg, Reg) {
+	if arg0 == arg1 {
+		r0 := e.loadFP(arg0, 1)
+		return r0, r0
+	}
 	if arg1 != railIRNoVal && e.ir.nodes[arg1].physReg == regNone &&
 		e.scratchFPVal[0] == arg1 && arg0 != arg1 {
 		r1 := e.loadFP(arg1, 1)

@@ -3218,7 +3218,8 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 			return false
 		}
 		switch nd.op {
-		case irParam, irPhi, irNop, irHostBase, irHostConstBase:
+		case irParam, irPhi, irNop, irHostBase, irHostConstBase,
+			irF32Div, irF64Div, irF32Sqrt, irF64Sqrt:
 			return false
 		}
 		return true
