@@ -886,6 +886,109 @@ func (f *irFunc) irKnownLZ32CountedPhi(phiID uint16) int {
 			}
 		}
 	}
+	// Check top-tested header branch (hdrID -> body / exit) comparing phiID against a constant.
+	if hdr.term == irTermBranch && hdr.termCond != railIRNoVal && int(hdr.termCond) < len(f.nodes) &&
+		hdr.succ0 != railIRNoBlock && hdr.succ1 != railIRNoBlock &&
+		int(hdr.succ0) < len(f.blocks) && int(hdr.succ1) < len(f.blocks) {
+		s0In := f.blocks[hdr.succ0].loopDepth >= hdr.loopDepth
+		s1In := f.blocks[hdr.succ1].loopDepth >= hdr.loopDepth
+		if s0In != s1In {
+			stayTrue := s0In
+			cnd := &f.nodes[hdr.termCond]
+			op := cnd.op
+			var lhs, rhs uint16
+			if cnd.arg0 == phiID {
+				lhs, rhs = cnd.arg0, cnd.arg1
+			} else if cnd.arg1 == phiID {
+				lhs, rhs = cnd.arg1, cnd.arg0
+				switch op {
+				case irI32LtS:
+					op = irI32GtS
+				case irI32LeS:
+					op = irI32GeS
+				case irI32GtS:
+					op = irI32LtS
+				case irI32GeS:
+					op = irI32LeS
+				case irI32LtU:
+					op = irI32GtU
+				case irI32LeU:
+					op = irI32GeU
+				case irI32GtU:
+					op = irI32LtU
+				case irI32GeU:
+					op = irI32LeU
+				}
+			}
+			if lhs == phiID && rhs != railIRNoVal && int(rhs) < len(f.nodes) && f.nodes[rhs].op == irConstI32 {
+				if !stayTrue {
+					switch op {
+					case irI32LtS:
+						op = irI32GeS
+					case irI32LeS:
+						op = irI32GtS
+					case irI32GtS:
+						op = irI32LeS
+					case irI32GeS:
+						op = irI32LtS
+					case irI32LtU:
+						op = irI32GeU
+					case irI32LeU:
+						op = irI32GtU
+					case irI32GtU:
+						op = irI32LeU
+					case irI32GeU:
+						op = irI32LtU
+					case irI32Eq:
+						op = irI32Ne
+					case irI32Ne:
+						op = irI32Eq
+					default:
+						op = irNop
+					}
+				}
+				limC := uint32(f.nodes[rhs].imm64)
+				switch op {
+				case irI32LtS:
+					if int32(limC) > 0 && uint64(limC)+uint64(step)-1 <= 0x7FFF_FFFF {
+						maxV := initC
+						if limC+step-1 > maxV {
+							maxV = limC + step - 1
+						}
+						return bits.LeadingZeros32(maxV)
+					}
+				case irI32LeS:
+					if int32(limC) >= 0 && uint64(limC)+uint64(step) <= 0x7FFF_FFFF {
+						maxV := initC
+						if limC+step > maxV {
+							maxV = limC + step
+						}
+						return bits.LeadingZeros32(maxV)
+					}
+				case irI32LtU:
+					if limC > 0 && uint64(limC)+uint64(step)-1 <= 0xFFFF_FFFF {
+						maxV := initC
+						if limC+step-1 > maxV {
+							maxV = limC + step - 1
+						}
+						return bits.LeadingZeros32(maxV)
+					}
+				case irI32LeU:
+					if uint64(limC)+uint64(step) <= 0xFFFF_FFFF {
+						maxV := initC
+						if limC+step > maxV {
+							maxV = limC + step
+						}
+						return bits.LeadingZeros32(maxV)
+					}
+				case irI32Ne:
+					if limC >= initC && (limC-initC)%step == 0 {
+						return bits.LeadingZeros32(limC)
+					}
+				}
+			}
+		}
+	}
 	return 0
 }
 
