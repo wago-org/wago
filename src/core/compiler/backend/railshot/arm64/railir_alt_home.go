@@ -226,6 +226,11 @@ type altCand struct {
 //	Tier B2 : multi-lane NEON V-register overflow (INS/UMOV, 4x i32 or 2x i64)
 //	Tier C  : cost-guarded lo32/hi32 symmetric halves (recurrence-vetoed)
 //	Tier D  : re-compact remaining GP stack spill slots
+type bypassCoalescePair struct {
+	mPhi uint16
+	hPhi uint16
+}
+
 func (f *irFunc) assignAltSpillHomes(
 	rpoIdx []int,
 	effDepth []uint8,
@@ -233,6 +238,8 @@ func (f *irFunc) assignAltSpillHomes(
 	calleeSavedGP, calleeSavedFP, excludeGP, rematBaseGP regMask,
 	fpSpills []shared.HomeHull,
 	fpSpillVals []uint16,
+	bypassPairsGP []bypassCoalescePair,
+	bypassPairsFP []bypassCoalescePair,
 	packCoalesced func([]shared.HomeHull, []uint16, int) int,
 ) {
 	if f.numSpillGP == 0 {
@@ -308,8 +315,29 @@ func (f *irFunc) assignAltSpillHomes(
 		candIdx[i] = -1
 	}
 
+	var bypassNoAlt, bypassMergedM []bool
+	var bypassExtEnd []int32
+	if len(bypassPairsGP) > 0 {
+		bypassNoAlt = irArenaMake[bool](f.tmpArena, nNodes)
+		bypassMergedM = irArenaMake[bool](f.tmpArena, nNodes)
+		bypassExtEnd = irArenaMake[int32](f.tmpArena, nNodes)
+		for _, bp := range bypassPairsGP {
+			if int(bp.hPhi) < nNodes && int(bp.mPhi) < nNodes {
+				bypassNoAlt[bp.hPhi] = true
+				bypassNoAlt[bp.mPhi] = true
+				bypassMergedM[bp.mPhi] = true
+				if nodeEnd[bp.mPhi] > bypassExtEnd[bp.hPhi] {
+					bypassExtEnd[bp.hPhi] = nodeEnd[bp.mPhi]
+				}
+			}
+		}
+	}
+
 	var spillFuncCounted bool
 	for i := 0; i < nNodes; i++ {
+		if bypassNoAlt != nil && bypassNoAlt[i] {
+			continue
+		}
 		nd := &f.nodes[i]
 		if nd.dead || nd.remat || nd.op.isConst() || irIsFPBank(nd.typ) {
 			continue
@@ -1032,6 +1060,9 @@ func (f *irFunc) assignAltSpillHomes(
 		remGPSpills := irArenaCap[shared.HomeHull](f.tmpArena, len(cands))
 		remGPValIDs := irArenaCap[uint16](f.tmpArena, len(cands))
 		for i := 0; i < nNodes; i++ {
+			if bypassMergedM != nil && bypassMergedM[i] {
+				continue
+			}
 			nd := &f.nodes[i]
 			if nd.dead || nd.remat || nd.op.isConst() || irIsFPBank(nd.typ) {
 				continue
@@ -1040,6 +1071,9 @@ func (f *irFunc) assignAltSpillHomes(
 				continue
 			}
 			st, en := nodeStart[i], nodeEnd[i]
+			if bypassExtEnd != nil && bypassExtEnd[i] > en {
+				en = bypassExtEnd[i]
+			}
 			if en < st {
 				en = st
 			}
@@ -1052,6 +1086,9 @@ func (f *irFunc) assignAltSpillHomes(
 			remGPValIDs = append(remGPValIDs, uint16(i))
 		}
 		f.numSpillGP = packCoalesced(remGPSpills, remGPValIDs, 0)
+		for _, bp := range bypassPairsGP {
+			f.nodes[bp.mPhi].homeSlot = f.nodes[bp.hPhi].homeSlot
+		}
 		// Re-base still-spilled FP slots after the compacted GP spill slots.
 		if len(fpSpillVals) > 0 {
 			var remFPSpills []shared.HomeHull
@@ -1068,6 +1105,9 @@ func (f *irFunc) assignAltSpillHomes(
 				}
 			}
 			f.numSpillFP = packCoalesced(remFPSpills, remFPValIDs, f.numSpillGP)
+			for _, bp := range bypassPairsFP {
+				f.nodes[bp.mPhi].homeSlot = f.nodes[bp.hPhi].homeSlot
+			}
 		}
 	}
 

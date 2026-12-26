@@ -9518,19 +9518,37 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 				if len(gCounts) > 0 {
 					var hoistedG map[gKey]uint16
 					// Pre-seed hoistedG with invariant irGlobalGets already present in preID
-					// (e.g. hoisted from hdr/bodyBlk) so we deduplicate instead of duplicating them.
+					// whose value is guaranteed live at the end of preID (invalidating on
+					// intervening irGlobalSet of that global or clobbering calls in preID).
 					for _, pid := range f.blocks[preID].nodes {
 						pnd := &f.nodes[pid]
-						if pnd.dead || pnd.op != irGlobalGet {
+						if pnd.dead {
 							continue
 						}
-						pk := gKey{idx: pnd.imm32, typ: pnd.typ}
-						if gCounts[pk] >= 1 {
-							if hoistedG == nil {
-								hoistedG = make(map[gKey]uint16, 8)
-							}
-							if _, exists := hoistedG[pk]; !exists {
+						switch pnd.op {
+						case irGlobalGet:
+							pk := gKey{idx: pnd.imm32, typ: pnd.typ}
+							if gCounts[pk] >= 1 {
+								if hoistedG == nil {
+									hoistedG = make(map[gKey]uint16, 8)
+								}
 								hoistedG[pk] = pid
+							}
+						case irGlobalSet:
+							if hoistedG != nil {
+								for pk := range hoistedG {
+									if pk.idx == pnd.imm32 {
+										delete(hoistedG, pk)
+									}
+								}
+							}
+						case irCall, irCallIndirect:
+							if hoistedG != nil {
+								for pk, hid := range hoistedG {
+									if f.nodes[hid].sub == 0 {
+										delete(hoistedG, pk)
+									}
+								}
 							}
 						}
 					}
@@ -18645,10 +18663,6 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 		return int(totalBytes / 8)
 	}
-	type bypassCoalescePair struct {
-		mPhi uint16
-		hPhi uint16
-	}
 	mBlkSuccsSafe := func(mBlkID, hBlkID uint16) bool {
 		mBlk := &f.blocks[mBlkID]
 		mRPO := rpoIdx[mBlkID]
@@ -19209,7 +19223,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		f.usedCSFP = realCSFP
 	}
 	if f.numSpillGP > 0 && len(f.rpo) <= 256 {
-		f.assignAltSpillHomes(rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, excludeGP, rematBaseGP, fpSpills, fpSpillVals, packCoalesced)
+		f.assignAltSpillHomes(rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, excludeGP, rematBaseGP, fpSpills, fpSpillVals, bypassPairsGP, bypassPairsFP, packCoalesced)
 	}
 	return nil
 }
