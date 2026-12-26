@@ -41,7 +41,7 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 	if firstNd.op != irLoad && firstNd.op != irI32Add {
 		return 0, false
 	}
-	if firstNd.op == irLoad && firstNd.sub != irMemF32 {
+	if firstNd.op == irLoad && (firstNd.sub&^irMemHostBaseFlag) != irMemF32 {
 		return 0, false
 	}
 
@@ -61,17 +61,17 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 		}
 		switch nd.op {
 		case irStore:
-			if nd.sub != irMemF32 {
+			if (nd.sub &^ irMemHostBaseFlag) != irMemF32 {
 				return 0, false
 			}
 			stNis[nSt] = ni
 			stIDs[nSt] = nid
 			nSt++
 		case irLoad:
-			if nd.sub != irMemF32 {
+			if (nd.sub &^ irMemHostBaseFlag) != irMemF32 {
 				return 0, false
 			}
-		case irI32Add, irF32Mul, irF32Add, irF32Sub:
+		case irI32Add, irF32Mul, irF32Add, irF32Sub, irHostBase:
 		default:
 			return 0, false
 		}
@@ -83,20 +83,85 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 
 	// Canonicalize an f32 load/store address into (base0, base1, off, viaAdd, addNodeID),
 	// normalizing both `(a + b) + c` and `a + (b + c)` (after LICM reassociation)
-	// to the same sorted base pair (base0, base1) + off.
+	// and unwrapping irCopy / loop-invariant self-loop irPhi (from loop reg promotion)
+	// and irMemHostBaseFlag to the same sorted base pair (base0, base1) + off.
 	unwrapCopy := func(v uint16) uint16 {
-		for steps := 0; steps < 4 && v != railIRNoVal && int(v) < len(ir.nodes) && ir.nodes[v].op == irCopy; steps++ {
-			v = ir.nodes[v].arg0
+		for steps := 0; steps < 6 && v != railIRNoVal && int(v) < len(ir.nodes); steps++ {
+			nd := &ir.nodes[v]
+			if nd.op == irCopy {
+				v = nd.arg0
+				continue
+			}
+			if nd.op == irReloadGap && nd.sub == 2 {
+				v = uint16(nd.imm64)
+				continue
+			}
+			if nd.op == irPhi && int(nd.arg0) < len(ir.phis) {
+				p := &ir.phis[nd.arg0]
+				var sole uint16 = railIRNoVal
+				ok := true
+				for k := uint16(0); k < p.inCount; k++ {
+					iv := ir.phiInputs[p.inStart+uint32(k)].val
+					if iv == v {
+						continue
+					}
+					if sole == railIRNoVal {
+						sole = iv
+					} else if sole != iv {
+						ok = false
+						break
+					}
+				}
+				if ok && sole != railIRNoVal {
+					v = sole
+					continue
+				}
+			}
+			break
 		}
 		return v
 	}
-	canonAddr := func(addrID uint16, imm32 uint32) (b0, b1 uint16, off uint32, viaAdd bool, addID uint16) {
-		b0, b1, off, viaAdd, addID = railIRNoVal, railIRNoVal, 0, false, railIRNoVal
+	regOf := func(orig, canon uint16) Reg {
+		if orig != railIRNoVal && int(orig) < len(ir.nodes) && ir.nodes[orig].physReg != regNone {
+			return ir.nodes[orig].physReg
+		}
+		if canon != railIRNoVal && int(canon) < len(ir.nodes) {
+			return ir.nodes[canon].physReg
+		}
+		return regNone
+	}
+	constI32Of := func(v uint16) (uint32, bool) {
+		u := unwrapCopy(v)
+		if u == railIRNoVal || int(u) >= len(ir.nodes) {
+			return 0, false
+		}
+		nd := &ir.nodes[u]
+		if nd.op == irConstI32 || (nd.op == irReloadGap && nd.sub == 1) {
+			return uint32(nd.imm64), true
+		}
+		return 0, false
+	}
+	canonAddr := func(addrID uint16, imm32 uint32, sub uint8) (b0, b1 uint16, r0, r1 Reg, off uint32, viaAdd bool, addID uint16) {
+		b0, b1, r0, r1, off, viaAdd, addID = railIRNoVal, railIRNoVal, regNone, regNone, 0, false, railIRNoVal
 		if addrID == railIRNoVal || int(addrID) >= len(ir.nodes) {
 			return
 		}
+		if sub&irMemHostBaseFlag != 0 {
+			hbID := addrID
+			hb := &ir.nodes[unwrapCopy(hbID)]
+			if hb.op != irHostBase || hb.arg0 == railIRNoVal {
+				return
+			}
+			u := unwrapCopy(hb.arg0)
+			b0, r0, off, viaAdd = u, regOf(hb.arg0, u), imm32, imm32 != 0
+			if hb.block == b.id && e.useCount[hbID] == 1 {
+				addID = hbID
+			}
+			return
+		}
 		if imm32 != 0 {
-			b0, off = addrID, imm32
+			u := unwrapCopy(addrID)
+			b0, r0, off = u, regOf(addrID, u), imm32
 			return
 		}
 		an := &ir.nodes[addrID]
@@ -104,45 +169,57 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 			a0, a1 := an.arg0, an.arg1
 			u0, u1 := unwrapCopy(a0), unwrapCopy(a1)
 			n0, n1 := &ir.nodes[u0], &ir.nodes[u1]
-			if n1.op == irConstI32 {
-				b0, off, viaAdd, addID = a0, uint32(n1.imm64), true, addrID
-			} else if n0.op == irConstI32 {
-				b0, off, viaAdd, addID = a1, uint32(n0.imm64), true, addrID
+			var raw0, raw1 uint16 = railIRNoVal, railIRNoVal
+			if c1, ok := constI32Of(a1); ok {
+				raw0, off, viaAdd, addID = a0, c1, true, addrID
+			} else if c0, ok := constI32Of(a0); ok {
+				raw0, off, viaAdd, addID = a1, c0, true, addrID
 			} else if n1.op == irI32Add && n1.arg0 != railIRNoVal && n1.arg1 != railIRNoVal {
-				if ir.nodes[unwrapCopy(n1.arg1)].op == irConstI32 {
-					b0, b1, off, viaAdd, addID = a0, n1.arg0, uint32(ir.nodes[unwrapCopy(n1.arg1)].imm64), true, addrID
-				} else if ir.nodes[unwrapCopy(n1.arg0)].op == irConstI32 {
-					b0, b1, off, viaAdd, addID = a0, n1.arg1, uint32(ir.nodes[unwrapCopy(n1.arg0)].imm64), true, addrID
+				if c, ok := constI32Of(n1.arg1); ok {
+					raw0, raw1, off, viaAdd, addID = a0, n1.arg0, c, true, addrID
+				} else if c, ok := constI32Of(n1.arg0); ok {
+					raw0, raw1, off, viaAdd, addID = a0, n1.arg1, c, true, addrID
 				}
 			} else if n0.op == irI32Add && n0.arg0 != railIRNoVal && n0.arg1 != railIRNoVal {
-				if ir.nodes[unwrapCopy(n0.arg1)].op == irConstI32 {
-					b0, b1, off, viaAdd, addID = a1, n0.arg0, uint32(ir.nodes[unwrapCopy(n0.arg1)].imm64), true, addrID
-				} else if ir.nodes[unwrapCopy(n0.arg0)].op == irConstI32 {
-					b0, b1, off, viaAdd, addID = a1, n0.arg1, uint32(ir.nodes[unwrapCopy(n0.arg0)].imm64), true, addrID
+				if c, ok := constI32Of(n0.arg1); ok {
+					raw0, raw1, off, viaAdd, addID = a1, n0.arg0, c, true, addrID
+				} else if c, ok := constI32Of(n0.arg0); ok {
+					raw0, raw1, off, viaAdd, addID = a1, n0.arg1, c, true, addrID
 				}
 			}
 			// Expand single base0 = (x + y) so `(x + y) + c` matches `x + (y + c)`.
-			if b0 != railIRNoVal && b1 == railIRNoVal {
-				bn := &ir.nodes[unwrapCopy(b0)]
-				if bn.op == irI32Add && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal &&
-					!ir.nodes[unwrapCopy(bn.arg0)].op.isConst() && !ir.nodes[unwrapCopy(bn.arg1)].op.isConst() {
-					b0, b1 = bn.arg0, bn.arg1
+			if raw0 != railIRNoVal && raw1 == railIRNoVal {
+				bn := &ir.nodes[unwrapCopy(raw0)]
+				_, c0 := constI32Of(bn.arg0)
+				_, c1 := constI32Of(bn.arg1)
+				if bn.op == irI32Add && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal && !c0 && !c1 {
+					raw0, raw1 = bn.arg0, bn.arg1
 				}
 			}
-			if b0 != railIRNoVal {
-				if b1 != railIRNoVal && b0 > b1 {
-					b0, b1 = b1, b0
+			if raw0 != railIRNoVal {
+				b0 = unwrapCopy(raw0)
+				r0 = regOf(raw0, b0)
+				if raw1 != railIRNoVal {
+					b1 = unwrapCopy(raw1)
+					r1 = regOf(raw1, b1)
+					if b0 > b1 {
+						b0, b1 = b1, b0
+						r0, r1 = r1, r0
+					}
 				}
 				return
 			}
 		}
-		b0 = addrID
+		u := unwrapCopy(addrID)
+		b0, r0 = u, regOf(addrID, u)
 		return
 	}
 
 	type laneInfo struct {
 		baseSrc0, baseSrc1 uint16
 		baseDst0, baseDst1 uint16
+		rSrc0, rSrc1       Reg
+		rDst0, rDst1       Reg
 		offSrc, offDst     uint32
 		viaAddSrc          bool
 		viaAddDst          bool
@@ -169,7 +246,7 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 		if res.dead || res.block != b.id || (res.op != irF32Add && res.op != irF32Sub) {
 			return 0, false
 		}
-		bDst0, bDst1, oDst, viaDst, addDstSt := canonAddr(st.arg0, st.imm32)
+		bDst0, bDst1, rDst0, rDst1, oDst, viaDst, addDstSt := canonAddr(st.arg0, st.imm32, st.sub)
 		if bDst0 == railIRNoVal {
 			return 0, false
 		}
@@ -183,8 +260,8 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 			if vn.dead || vn.block != b.id {
 				return 0, railIRNoVal, railIRNoVal, false
 			}
-			if vn.op == irLoad && vn.sub == irMemF32 {
-				b20, b21, o2, _, a2 := canonAddr(vn.arg0, vn.imm32)
+			if vn.op == irLoad && (vn.sub&^irMemHostBaseFlag) == irMemF32 {
+				b20, b21, _, _, o2, _, a2 := canonAddr(vn.arg0, vn.imm32, vn.sub)
 				if b20 == bDst0 && b21 == bDst1 && o2 == oDst {
 					return v, railIRNoVal, a2, true
 				}
@@ -196,10 +273,10 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 						return 0, railIRNoVal, railIRNoVal, false
 					}
 					ln := &ir.nodes[lCand]
-					if ln.dead || ln.block != b.id || ln.op != irLoad || ln.sub != irMemF32 {
+					if ln.dead || ln.block != b.id || ln.op != irLoad || (ln.sub&^irMemHostBaseFlag) != irMemF32 {
 						return 0, railIRNoVal, railIRNoVal, false
 					}
-					b20, b21, o2, _, a2 := canonAddr(ln.arg0, ln.imm32)
+					b20, b21, _, _, o2, _, a2 := canonAddr(ln.arg0, ln.imm32, ln.sub)
 					if b20 == bDst0 && b21 == bDst1 && o2 == oDst {
 						return lCand, sCand, a2, true
 					}
@@ -212,41 +289,42 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 			}
 			return 0, railIRNoVal, railIRNoVal, false
 		}
-		matchSrcTerm := func(v uint16) (ldID, alphaID, bSrc0, bSrc1 uint16, oSrc uint32, viaSrc bool, addID uint16, ok bool) {
+		matchSrcTerm := func(v uint16) (ldID, alphaID, bSrc0, bSrc1 uint16, rS0, rS1 Reg, oSrc uint32, viaSrc bool, addID uint16, ok bool) {
 			if v == railIRNoVal || e.useCount[v] != 1 {
-				return 0, railIRNoVal, railIRNoVal, railIRNoVal, 0, false, railIRNoVal, false
+				return 0, railIRNoVal, railIRNoVal, railIRNoVal, regNone, regNone, 0, false, railIRNoVal, false
 			}
 			vn := &ir.nodes[v]
 			if vn.dead || vn.block != b.id || vn.op != irF32Mul || vn.arg0 == railIRNoVal || vn.arg1 == railIRNoVal {
-				return 0, railIRNoVal, railIRNoVal, railIRNoVal, 0, false, railIRNoVal, false
+				return 0, railIRNoVal, railIRNoVal, railIRNoVal, regNone, regNone, 0, false, railIRNoVal, false
 			}
-			tryPair := func(lCand, sCand uint16) (uint16, uint16, uint16, uint16, uint32, bool, uint16, bool) {
+			tryPair := func(lCand, sCand uint16) (uint16, uint16, uint16, uint16, Reg, Reg, uint32, bool, uint16, bool) {
 				if e.useCount[lCand] != 1 {
-					return 0, railIRNoVal, railIRNoVal, railIRNoVal, 0, false, railIRNoVal, false
+					return 0, railIRNoVal, railIRNoVal, railIRNoVal, regNone, regNone, 0, false, railIRNoVal, false
 				}
 				ln := &ir.nodes[lCand]
-				if ln.dead || ln.block != b.id || ln.op != irLoad || ln.sub != irMemF32 {
-					return 0, railIRNoVal, railIRNoVal, railIRNoVal, 0, false, railIRNoVal, false
+				if ln.dead || ln.block != b.id || ln.op != irLoad || (ln.sub&^irMemHostBaseFlag) != irMemF32 {
+					return 0, railIRNoVal, railIRNoVal, railIRNoVal, regNone, regNone, 0, false, railIRNoVal, false
 				}
-				bs0, bs1, os, vs, as := canonAddr(ln.arg0, ln.imm32)
+				bs0, bs1, rs0, rs1, os, vs, as := canonAddr(ln.arg0, ln.imm32, ln.sub)
 				if bs0 == railIRNoVal {
-					return 0, railIRNoVal, railIRNoVal, railIRNoVal, 0, false, railIRNoVal, false
+					return 0, railIRNoVal, railIRNoVal, railIRNoVal, regNone, regNone, 0, false, railIRNoVal, false
 				}
-				return lCand, sCand, bs0, bs1, os, vs, as, true
+				return lCand, sCand, bs0, bs1, rs0, rs1, os, vs, as, true
 			}
-			if l, s, bs0, bs1, os, vs, as, ok := tryPair(vn.arg0, vn.arg1); ok {
-				return l, s, bs0, bs1, os, vs, as, true
+			if l, s, bs0, bs1, rs0, rs1, os, vs, as, ok := tryPair(vn.arg0, vn.arg1); ok {
+				return l, s, bs0, bs1, rs0, rs1, os, vs, as, true
 			}
 			return tryPair(vn.arg1, vn.arg0)
 		}
 
 		var ldDst, betaID, addDstLd, ldSrc, alphaID, bSrc0, bSrc1, addSrc, mulSrcID, mulDstID uint16
+		var rSrc0, rSrc1 Reg
 		var oSrc uint32
 		var viaSrc, matched bool
 		if res.op == irF32Sub {
 			if ld, bt, ad, okD := matchDstTerm(res.arg0); okD {
-				if ls, al, bs0, bs1, os, vs, as, okS := matchSrcTerm(res.arg1); okS {
-					ldDst, betaID, addDstLd, ldSrc, alphaID, bSrc0, bSrc1, oSrc, viaSrc, addSrc = ld, bt, ad, ls, al, bs0, bs1, os, vs, as
+				if ls, al, bs0, bs1, rs0, rs1, os, vs, as, okS := matchSrcTerm(res.arg1); okS {
+					ldDst, betaID, addDstLd, ldSrc, alphaID, bSrc0, bSrc1, rSrc0, rSrc1, oSrc, viaSrc, addSrc = ld, bt, ad, ls, al, bs0, bs1, rs0, rs1, os, vs, as
 					mulSrcID = res.arg1
 					if bt != railIRNoVal {
 						mulDstID = res.arg0
@@ -256,8 +334,8 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 			}
 		} else {
 			if ld, bt, ad, okD := matchDstTerm(res.arg0); okD {
-				if ls, al, bs0, bs1, os, vs, as, okS := matchSrcTerm(res.arg1); okS {
-					ldDst, betaID, addDstLd, ldSrc, alphaID, bSrc0, bSrc1, oSrc, viaSrc, addSrc = ld, bt, ad, ls, al, bs0, bs1, os, vs, as
+				if ls, al, bs0, bs1, rs0, rs1, os, vs, as, okS := matchSrcTerm(res.arg1); okS {
+					ldDst, betaID, addDstLd, ldSrc, alphaID, bSrc0, bSrc1, rSrc0, rSrc1, oSrc, viaSrc, addSrc = ld, bt, ad, ls, al, bs0, bs1, rs0, rs1, os, vs, as
 					mulSrcID = res.arg1
 					if bt != railIRNoVal {
 						mulDstID = res.arg0
@@ -267,8 +345,8 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 			}
 			if !matched {
 				if ld, bt, ad, okD := matchDstTerm(res.arg1); okD {
-					if ls, al, bs0, bs1, os, vs, as, okS := matchSrcTerm(res.arg0); okS {
-						ldDst, betaID, addDstLd, ldSrc, alphaID, bSrc0, bSrc1, oSrc, viaSrc, addSrc = ld, bt, ad, ls, al, bs0, bs1, os, vs, as
+					if ls, al, bs0, bs1, rs0, rs1, os, vs, as, okS := matchSrcTerm(res.arg0); okS {
+						ldDst, betaID, addDstLd, ldSrc, alphaID, bSrc0, bSrc1, rSrc0, rSrc1, oSrc, viaSrc, addSrc = ld, bt, ad, ls, al, bs0, bs1, rs0, rs1, os, vs, as
 						mulSrcID = res.arg0
 						if bt != railIRNoVal {
 							mulDstID = res.arg1
@@ -307,6 +385,7 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 
 		lanes[k] = laneInfo{
 			baseSrc0: bSrc0, baseSrc1: bSrc1, baseDst0: bDst0, baseDst1: bDst1,
+			rSrc0: rSrc0, rSrc1: rSrc1, rDst0: rDst0, rDst1: rDst1,
 			offSrc: oSrc, offDst: oDst,
 			viaAddSrc: viaSrc, viaAddDst: viaDst,
 			alpha: alphaID, beta: betaID,
@@ -343,6 +422,8 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 	}
 	usesAddSrc := l0.viaAddSrc || l0.baseSrc1 != railIRNoVal
 	usesAddDst := l0.viaAddDst || l0.baseDst1 != railIRNoVal
+	rSrc0, rSrc1 := l0.rSrc0, l0.rSrc1
+	rDst0, rDst1 := l0.rDst0, l0.rDst1
 	for k := 1; k < 4; k++ {
 		lk := lanes[k]
 		if lk.baseSrc0 != l0.baseSrc0 || lk.baseSrc1 != l0.baseSrc1 ||
@@ -355,6 +436,18 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 		}
 		usesAddSrc = usesAddSrc || lk.viaAddSrc
 		usesAddDst = usesAddDst || lk.viaAddDst
+		if rSrc0 == regNone {
+			rSrc0 = lk.rSrc0
+		}
+		if rSrc1 == regNone {
+			rSrc1 = lk.rSrc1
+		}
+		if rDst0 == regNone {
+			rDst0 = lk.rDst0
+		}
+		if rDst1 == regNone {
+			rDst1 = lk.rDst1
+		}
 	}
 	minSrc := l0.offSrc
 	if dirSrc < 0 {
@@ -378,8 +471,8 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 	} else if rAlpha == regNone {
 		return 0, false
 	}
-	if ir.nodes[l0.baseSrc0].physReg == regNone || (l0.baseSrc1 != railIRNoVal && ir.nodes[l0.baseSrc1].physReg == regNone) ||
-		ir.nodes[l0.baseDst0].physReg == regNone || (l0.baseDst1 != railIRNoVal && ir.nodes[l0.baseDst1].physReg == regNone) {
+	if rSrc0 == regNone || (l0.baseSrc1 != railIRNoVal && rSrc1 == regNone) ||
+		rDst0 == regNone || (l0.baseDst1 != railIRNoVal && rDst1 == regNone) {
 		return 0, false
 	}
 
@@ -390,14 +483,10 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 	e.clobberScratchFP()
 	e.clobberFlags()
 
-	rSrc0 := ir.nodes[l0.baseSrc0].physReg
-	rDst0 := ir.nodes[l0.baseDst0].physReg
-
 	// Compute 64-bit Wasm byte offsets in X16 (src) and X17 (dst), checking 32-bit wraparound if viaAdd.
 	var slowPatches [3]int
 	nSlow := 0
 	if l0.baseSrc1 != railIRNoVal {
-		rSrc1 := ir.nodes[l0.baseSrc1].physReg
 		a.Add32(X16, rSrc0, rSrc1)
 		if minSrc != 0 {
 			a.MovImm64(X1, uint64(minSrc))
@@ -416,7 +505,6 @@ func (e *irEmitter) tryEmitStraightLineF32AXPY4(b *irBlock, startNi int) (int, b
 		nSlow++
 	}
 	if l0.baseDst1 != railIRNoVal {
-		rDst1 := ir.nodes[l0.baseDst1].physReg
 		a.Add32(X17, rDst0, rDst1)
 		if minDst != 0 {
 			a.MovImm64(X1, uint64(minDst))
@@ -530,7 +618,7 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 	if firstNd.op != irLoad && firstNd.op != irI32Add {
 		return 0, false
 	}
-	if firstNd.op == irLoad && firstNd.sub != irMemF32 {
+	if firstNd.op == irLoad && (firstNd.sub&^irMemHostBaseFlag) != irMemF32 {
 		return 0, false
 	}
 
@@ -554,10 +642,10 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 			addIDs[nAdd] = nid
 			nAdd++
 		case irLoad:
-			if nd.sub != irMemF32 {
+			if (nd.sub &^ irMemHostBaseFlag) != irMemF32 {
 				return 0, false
 			}
-		case irI32Add, irF32Mul:
+		case irI32Add, irF32Mul, irHostBase:
 		default:
 			return 0, false
 		}
@@ -568,18 +656,82 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 	lastNi := addNis[3]
 
 	unwrapCopy := func(v uint16) uint16 {
-		for steps := 0; steps < 4 && v != railIRNoVal && int(v) < len(ir.nodes) && ir.nodes[v].op == irCopy; steps++ {
-			v = ir.nodes[v].arg0
+		for steps := 0; steps < 6 && v != railIRNoVal && int(v) < len(ir.nodes); steps++ {
+			nd := &ir.nodes[v]
+			if nd.op == irCopy {
+				v = nd.arg0
+				continue
+			}
+			if nd.op == irReloadGap && nd.sub == 2 {
+				v = uint16(nd.imm64)
+				continue
+			}
+			if nd.op == irPhi && int(nd.arg0) < len(ir.phis) {
+				p := &ir.phis[nd.arg0]
+				var sole uint16 = railIRNoVal
+				ok := true
+				for k := uint16(0); k < p.inCount; k++ {
+					iv := ir.phiInputs[p.inStart+uint32(k)].val
+					if iv == v {
+						continue
+					}
+					if sole == railIRNoVal {
+						sole = iv
+					} else if sole != iv {
+						ok = false
+						break
+					}
+				}
+				if ok && sole != railIRNoVal {
+					v = sole
+					continue
+				}
+			}
+			break
 		}
 		return v
 	}
-	canonAddr := func(addrID uint16, imm32 uint32) (b0, b1 uint16, off uint32, viaAdd bool, addID uint16) {
-		b0, b1, off, viaAdd, addID = railIRNoVal, railIRNoVal, 0, false, railIRNoVal
+	regOf := func(orig, canon uint16) Reg {
+		if orig != railIRNoVal && int(orig) < len(ir.nodes) && ir.nodes[orig].physReg != regNone {
+			return ir.nodes[orig].physReg
+		}
+		if canon != railIRNoVal && int(canon) < len(ir.nodes) {
+			return ir.nodes[canon].physReg
+		}
+		return regNone
+	}
+	constI32Of := func(v uint16) (uint32, bool) {
+		u := unwrapCopy(v)
+		if u == railIRNoVal || int(u) >= len(ir.nodes) {
+			return 0, false
+		}
+		nd := &ir.nodes[u]
+		if nd.op == irConstI32 || (nd.op == irReloadGap && nd.sub == 1) {
+			return uint32(nd.imm64), true
+		}
+		return 0, false
+	}
+	canonAddr := func(addrID uint16, imm32 uint32, sub uint8) (b0, b1 uint16, r0, r1 Reg, off uint32, viaAdd bool, addID uint16) {
+		b0, b1, r0, r1, off, viaAdd, addID = railIRNoVal, railIRNoVal, regNone, regNone, 0, false, railIRNoVal
 		if addrID == railIRNoVal || int(addrID) >= len(ir.nodes) {
 			return
 		}
+		if sub&irMemHostBaseFlag != 0 {
+			hbID := addrID
+			hb := &ir.nodes[unwrapCopy(hbID)]
+			if hb.op != irHostBase || hb.arg0 == railIRNoVal {
+				return
+			}
+			u := unwrapCopy(hb.arg0)
+			b0, r0, off, viaAdd = u, regOf(hb.arg0, u), imm32, imm32 != 0
+			if hb.block == b.id && e.useCount[hbID] == 1 {
+				addID = hbID
+			}
+			return
+		}
 		if imm32 != 0 {
-			b0, off = addrID, imm32
+			u := unwrapCopy(addrID)
+			b0, r0, off = u, regOf(addrID, u), imm32
 			return
 		}
 		an := &ir.nodes[addrID]
@@ -587,44 +739,56 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 			a0, a1 := an.arg0, an.arg1
 			u0, u1 := unwrapCopy(a0), unwrapCopy(a1)
 			n0, n1 := &ir.nodes[u0], &ir.nodes[u1]
-			if n1.op == irConstI32 {
-				b0, off, viaAdd, addID = a0, uint32(n1.imm64), true, addrID
-			} else if n0.op == irConstI32 {
-				b0, off, viaAdd, addID = a1, uint32(n0.imm64), true, addrID
+			var raw0, raw1 uint16 = railIRNoVal, railIRNoVal
+			if c1, ok := constI32Of(a1); ok {
+				raw0, off, viaAdd, addID = a0, c1, true, addrID
+			} else if c0, ok := constI32Of(a0); ok {
+				raw0, off, viaAdd, addID = a1, c0, true, addrID
 			} else if n1.op == irI32Add && n1.arg0 != railIRNoVal && n1.arg1 != railIRNoVal {
-				if ir.nodes[unwrapCopy(n1.arg1)].op == irConstI32 {
-					b0, b1, off, viaAdd, addID = a0, n1.arg0, uint32(ir.nodes[unwrapCopy(n1.arg1)].imm64), true, addrID
-				} else if ir.nodes[unwrapCopy(n1.arg0)].op == irConstI32 {
-					b0, b1, off, viaAdd, addID = a0, n1.arg1, uint32(ir.nodes[unwrapCopy(n1.arg0)].imm64), true, addrID
+				if c, ok := constI32Of(n1.arg1); ok {
+					raw0, raw1, off, viaAdd, addID = a0, n1.arg0, c, true, addrID
+				} else if c, ok := constI32Of(n1.arg0); ok {
+					raw0, raw1, off, viaAdd, addID = a0, n1.arg1, c, true, addrID
 				}
 			} else if n0.op == irI32Add && n0.arg0 != railIRNoVal && n0.arg1 != railIRNoVal {
-				if ir.nodes[unwrapCopy(n0.arg1)].op == irConstI32 {
-					b0, b1, off, viaAdd, addID = a1, n0.arg0, uint32(ir.nodes[unwrapCopy(n0.arg1)].imm64), true, addrID
-				} else if ir.nodes[unwrapCopy(n0.arg0)].op == irConstI32 {
-					b0, b1, off, viaAdd, addID = a1, n0.arg1, uint32(ir.nodes[unwrapCopy(n0.arg0)].imm64), true, addrID
+				if c, ok := constI32Of(n0.arg1); ok {
+					raw0, raw1, off, viaAdd, addID = a1, n0.arg0, c, true, addrID
+				} else if c, ok := constI32Of(n0.arg0); ok {
+					raw0, raw1, off, viaAdd, addID = a1, n0.arg1, c, true, addrID
 				}
 			}
-			if b0 != railIRNoVal && b1 == railIRNoVal {
-				bn := &ir.nodes[unwrapCopy(b0)]
-				if bn.op == irI32Add && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal &&
-					!ir.nodes[unwrapCopy(bn.arg0)].op.isConst() && !ir.nodes[unwrapCopy(bn.arg1)].op.isConst() {
-					b0, b1 = bn.arg0, bn.arg1
+			if raw0 != railIRNoVal && raw1 == railIRNoVal {
+				bn := &ir.nodes[unwrapCopy(raw0)]
+				_, c0 := constI32Of(bn.arg0)
+				_, c1 := constI32Of(bn.arg1)
+				if bn.op == irI32Add && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal && !c0 && !c1 {
+					raw0, raw1 = bn.arg0, bn.arg1
 				}
 			}
-			if b0 != railIRNoVal {
-				if b1 != railIRNoVal && b0 > b1 {
-					b0, b1 = b1, b0
+			if raw0 != railIRNoVal {
+				b0 = unwrapCopy(raw0)
+				r0 = regOf(raw0, b0)
+				if raw1 != railIRNoVal {
+					b1 = unwrapCopy(raw1)
+					r1 = regOf(raw1, b1)
+					if b0 > b1 {
+						b0, b1 = b1, b0
+						r0, r1 = r1, r0
+					}
 				}
 				return
 			}
 		}
-		b0 = addrID
+		u := unwrapCopy(addrID)
+		b0, r0 = u, regOf(addrID, u)
 		return
 	}
 
 	type dotLane struct {
 		bA0, bA1 uint16
 		bB0, bB1 uint16
+		rA0, rA1 Reg
+		rB0, rB1 Reg
 		offA     uint32
 		offB     uint32
 		viaA     bool
@@ -646,38 +810,39 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 		if fadd.arg0 == railIRNoVal || fadd.arg1 == railIRNoVal || fadd.physReg == regNone {
 			return 0, false
 		}
-		matchMul := func(mID, accID uint16) (uint16, uint16, uint16, uint16, uint32, uint32, bool, bool, uint16, uint16, uint16, uint16, bool) {
+		matchMul := func(mID, accID uint16) (uint16, uint16, uint16, uint16, Reg, Reg, Reg, Reg, uint32, uint32, bool, bool, uint16, uint16, uint16, uint16, bool) {
 			if e.useCount[mID] != 1 {
-				return 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
 			}
 			mn := &ir.nodes[mID]
 			if mn.dead || mn.block != b.id || mn.op != irF32Mul || mn.arg0 == railIRNoVal || mn.arg1 == railIRNoVal {
-				return 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
 			}
 			l0ID, l1ID := mn.arg0, mn.arg1
 			if e.useCount[l0ID] != 1 || e.useCount[l1ID] != 1 {
-				return 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
 			}
 			l0, l1 := &ir.nodes[l0ID], &ir.nodes[l1ID]
-			if l0.dead || l1.dead || l0.block != b.id || l1.block != b.id || l0.op != irLoad || l1.op != irLoad || l0.sub != irMemF32 || l1.sub != irMemF32 {
-				return 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
+			if l0.dead || l1.dead || l0.block != b.id || l1.block != b.id || l0.op != irLoad || l1.op != irLoad || (l0.sub&^irMemHostBaseFlag) != irMemF32 || (l1.sub&^irMemHostBaseFlag) != irMemF32 {
+				return 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
 			}
-			a0, a1, oa, va, addA := canonAddr(l0.arg0, l0.imm32)
-			b0, b1, ob, vb, addB := canonAddr(l1.arg0, l1.imm32)
+			a0, a1, ra0, ra1, oa, va, addA := canonAddr(l0.arg0, l0.imm32, l0.sub)
+			b0, b1, rb0, rb1, ob, vb, addB := canonAddr(l1.arg0, l1.imm32, l1.sub)
 			if a0 == railIRNoVal || b0 == railIRNoVal {
-				return 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
 			}
 			if (addA != railIRNoVal && e.useCount[addA] != 1) || (addB != railIRNoVal && e.useCount[addB] != 1) {
-				return 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
+				return 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, 0, 0, 0, false
 			}
-			return a0, a1, b0, b1, oa, ob, va, vb, l0ID, l1ID, addA, addB, true
+			return a0, a1, b0, b1, ra0, ra1, rb0, rb1, oa, ob, va, vb, l0ID, l1ID, addA, addB, true
 		}
 		var a0, a1, b0, b1, l0ID, l1ID, addA, addB, mulID, accID uint16
+		var ra0, ra1, rb0, rb1 Reg
 		var oa, ob uint32
 		var va, vb, ok bool
-		if a0, a1, b0, b1, oa, ob, va, vb, l0ID, l1ID, addA, addB, ok = matchMul(fadd.arg1, fadd.arg0); ok {
+		if a0, a1, b0, b1, ra0, ra1, rb0, rb1, oa, ob, va, vb, l0ID, l1ID, addA, addB, ok = matchMul(fadd.arg1, fadd.arg0); ok {
 			mulID, accID = fadd.arg1, fadd.arg0
-		} else if a0, a1, b0, b1, oa, ob, va, vb, l0ID, l1ID, addA, addB, ok = matchMul(fadd.arg0, fadd.arg1); ok {
+		} else if a0, a1, b0, b1, ra0, ra1, rb0, rb1, oa, ob, va, vb, l0ID, l1ID, addA, addB, ok = matchMul(fadd.arg0, fadd.arg1); ok {
 			mulID, accID = fadd.arg0, fadd.arg1
 		} else {
 			return 0, false
@@ -693,6 +858,7 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 		addLN(addB)
 		lanes[k] = dotLane{
 			bA0: a0, bA1: a1, bB0: b0, bB1: b1,
+			rA0: ra0, rA1: ra1, rB0: rb0, rB1: rb1,
 			offA: oa, offB: ob, viaA: va, viaB: vb,
 			accIn: accID, accOut: faddID,
 		}
@@ -720,6 +886,8 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 			!(lk.bA0 == l0.bA0 && lk.bA1 == l0.bA1) {
 			lk.bA0, lk.bB0 = lk.bB0, lk.bA0
 			lk.bA1, lk.bB1 = lk.bB1, lk.bA1
+			lk.rA0, lk.rB0 = lk.rB0, lk.rA0
+			lk.rA1, lk.rB1 = lk.rB1, lk.rA1
 			lk.offA, lk.offB = lk.offB, lk.offA
 			lk.viaA, lk.viaB = lk.viaB, lk.viaA
 		}
@@ -735,6 +903,8 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 	}
 	usesAddA := l0.viaA || l0.bA1 != railIRNoVal
 	usesAddB := l0.viaB || l0.bB1 != railIRNoVal
+	rA0, rA1 := l0.rA0, l0.rA1
+	rB0, rB1 := l0.rB0, l0.rB1
 	for k := 1; k < 4; k++ {
 		lk := lanes[k]
 		if lk.bA0 != l0.bA0 || lk.bA1 != l0.bA1 || lk.bB0 != l0.bB0 || lk.bB1 != l0.bB1 {
@@ -745,6 +915,18 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 		}
 		usesAddA = usesAddA || lk.viaA
 		usesAddB = usesAddB || lk.viaB
+		if rA0 == regNone {
+			rA0 = lk.rA0
+		}
+		if rA1 == regNone {
+			rA1 = lk.rA1
+		}
+		if rB0 == regNone {
+			rB0 = lk.rB0
+		}
+		if rB1 == regNone {
+			rB1 = lk.rB1
+		}
 	}
 	// Require all 4 accumulators to be independent (no accIn in laneNodes, no dst/src reg collision).
 	for k := 0; k < 4; k++ {
@@ -758,8 +940,8 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 			}
 		}
 	}
-	if ir.nodes[l0.bA0].physReg == regNone || (l0.bA1 != railIRNoVal && ir.nodes[l0.bA1].physReg == regNone) ||
-		ir.nodes[l0.bB0].physReg == regNone || (l0.bB1 != railIRNoVal && ir.nodes[l0.bB1].physReg == regNone) {
+	if rA0 == regNone || (l0.bA1 != railIRNoVal && rA1 == regNone) ||
+		rB0 == regNone || (l0.bB1 != railIRNoVal && rB1 == regNone) {
 		return 0, false
 	}
 
@@ -781,9 +963,8 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 
 	var slowPatches [2]int
 	nSlow := 0
-	rA0 := ir.nodes[l0.bA0].physReg
 	if l0.bA1 != railIRNoVal {
-		a.Add32(X16, rA0, ir.nodes[l0.bA1].physReg)
+		a.Add32(X16, rA0, rA1)
 		if minA != 0 {
 			a.MovImm64(X1, uint64(minA))
 			a.Add64(X16, X16, X1)
@@ -800,9 +981,8 @@ func (e *irEmitter) tryEmitStraightLineF32Dot4(b *irBlock, startNi int) (int, bo
 		slowPatches[nSlow] = a.Cbnz64(X1)
 		nSlow++
 	}
-	rB0 := ir.nodes[l0.bB0].physReg
 	if l0.bB1 != railIRNoVal {
-		a.Add32(X17, rB0, ir.nodes[l0.bB1].physReg)
+		a.Add32(X17, rB0, rB1)
 		if minB != 0 {
 			a.MovImm64(X1, uint64(minB))
 			a.Add64(X17, X17, X1)

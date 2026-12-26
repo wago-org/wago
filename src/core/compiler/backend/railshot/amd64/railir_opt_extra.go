@@ -6146,10 +6146,25 @@ func (f *irFunc) foldUnrolledConstants() bool {
 				if has0 && has1 && nd.sub < 32 {
 					setConst32(uint32((uint64(uint32(c0)) * uint64(uint32(c1))) >> (32 + uint(nd.sub))))
 				}
+			case irI32Smulh:
+				if has0 && has1 && nd.sub < 32 {
+					setConst32(uint32(int32((int64(int32(c0)) * int64(int32(c1))) >> (32 + uint(nd.sub)))))
+				}
 			case irI64Umulh:
 				if has0 && has1 && nd.sub < 64 {
 					hi, _ := bits.Mul64(c0, c1)
 					setConst64(hi >> uint(nd.sub))
+				}
+			case irI64Smulh:
+				if has0 && has1 && nd.sub < 64 {
+					hi, _ := bits.Mul64(c0, c1)
+					if int64(c0) < 0 {
+						hi -= c1
+					}
+					if int64(c1) < 0 {
+						hi -= c0
+					}
+					setConst64(uint64(int64(hi) >> uint(nd.sub)))
 				}
 			case irI64ShrS:
 				if has0 && has1 {

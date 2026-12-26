@@ -3317,8 +3317,8 @@ func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, impo
 				allHints[li].inlineCallSites |= 0x40
 			}
 		}
-		propHop(384, 1536)
-		propHop(1024, 384)
+		propHop(512, 4096)
+		propHop(2048, 512)
 	}
 	for i := range allHints {
 		// Preserve only source tails that could otherwise gain the reference ABI.

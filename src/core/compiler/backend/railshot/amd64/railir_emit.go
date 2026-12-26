@@ -2483,7 +2483,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 					r0 := e.loadGP(nd.arg0, RAX)
 					d := e.destGP(nd, RAX)
 					srcOp := e.ir.nodes[nd.arg0].op
-					needsZext := srcOp == irParam || srcOp == irPhi || srcOp == irGlobalGet || srcOp == irCall || srcOp == irCallIndirect || srcOp == irI32WrapI64 || srcOp == irCopy
+					needsZext := srcOp == irParam || srcOp == irPhi || srcOp == irGlobalGet || srcOp == irCall || srcOp == irCallIndirect || srcOp == irI32WrapI64 || srcOp == irCopy || srcOp == irI32Smulh
 					if mag <= 0x7FFF_FFFF {
 						if needsZext {
 							a.MovRegReg32(d, r0)
@@ -2543,6 +2543,55 @@ func (e *irEmitter) emitNode(nid uint16) {
 			} else {
 				a.MovRegReg32(d, RDX)
 			}
+		}
+		e.commitGP(nd, d)
+
+	case irI32Smulh, irI64Smulh:
+		w := nd.op == irI64Smulh
+		if !w && nd.arg1 != railIRNoVal {
+			if cNd := &e.ir.nodes[nd.arg1]; cNd.op == irConstI32 && nd.sub < 32 {
+				r0 := e.loadGP(nd.arg0, RAX)
+				d := e.destGP(nd, RAX)
+				a.Movsxd(d, r0)
+				a.ImulRRI(d, d, int32(cNd.imm64), true)
+				a.ShiftImm(7, d, byte(32)+nd.sub, true)
+				e.commitGP(nd, d)
+				return
+			}
+		}
+		r1 := e.loadGP(nd.arg1, RDX)
+		if r1 == RAX {
+			e.rdxVal = railIRNoVal
+			a.MovReg64(RDX, RAX)
+			r1 = RDX
+		}
+		r0 := e.loadGP(nd.arg0, RAX)
+		if !w {
+			e.raxVal = railIRNoVal
+			e.rdxVal = railIRNoVal
+			a.Movsxd(RAX, r0)
+			a.Movsxd(RDX, r1)
+			a.IMul(RAX, RDX, true)
+			a.ShiftImm(7, RAX, byte(32)+nd.sub, true)
+			d := e.destGP(nd, RAX)
+			if d != RAX {
+				a.MovRegReg32(d, RAX)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+		if r0 != RAX {
+			a.MovReg64(RAX, r0)
+		}
+		e.raxVal = railIRNoVal
+		e.rdxVal = railIRNoVal
+		a.IMulHigh(r1, true)
+		if nd.sub > 0 {
+			a.ShiftImm(7, RDX, nd.sub, true)
+		}
+		d := e.destGP(nd, RDX)
+		if d != RDX {
+			a.MovReg64(d, RDX)
 		}
 		e.commitGP(nd, d)
 
@@ -3052,7 +3101,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadGP(nd.arg0, RAX)
 		d := e.destGP(nd, RAX)
 		srcOp := e.ir.nodes[nd.arg0].op
-		if d != r0 || srcOp == irParam || srcOp == irPhi || srcOp == irGlobalGet || srcOp == irCall || srcOp == irCallIndirect {
+		if d != r0 || srcOp == irParam || srcOp == irPhi || srcOp == irGlobalGet || srcOp == irCall || srcOp == irCallIndirect || srcOp == irI32Smulh {
 			a.MovRegReg32(d, r0)
 		}
 		e.commitGP(nd, d)
@@ -6772,9 +6821,9 @@ func tryCompileRailIR(
 			}
 			if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
 				((!hints.calledInLoop() && (!hostAdapter || len(body) < 512)) ||
-					(len(body) < 64 && nLocals < 10) ||
-					(len(m.Code) >= 256 && len(body) < 160 && nLocals < 10) ||
-					(!hints.flags.has(hintHasCall) && len(body) < 256 && nLocals < 14)) {
+					(!hints.flags.has(hintHasCall) && len(body) < 160 && nLocals < 10) ||
+					(len(m.Code) >= 256 && ((len(body) < 160 && nLocals < 10) ||
+						(!hints.flags.has(hintHasCall) && len(body) < 256 && nLocals < 14)))) {
 				return nil, nil, 0, errRailIRFallback
 			}
 		}
@@ -6859,7 +6908,7 @@ func tryCompileRailIR(
 	// cap and defer giant flat dispatchers to Level 1.
 	rpoCap := 2048
 	if len(m.Code) >= 32 && !(ir.hasAnyLoop && len(ir.tableTargets) >= 32) {
-		if len(m.Code) >= 128 && ir.hasAnyCall {
+		if len(m.Code) >= 256 && ir.hasAnyCall && (!ir.hasAnyLoop || len(body) > 4096) {
 			rpoCap = 256
 		} else if !ir.hasAnyLoop || len(body) > 8192 {
 			rpoCap = 384
@@ -6875,7 +6924,7 @@ func tryCompileRailIR(
 	isFastTier := func() bool {
 		return !forceAll && (len(ir.rpo) > fastRPOCap || len(ir.nodes) > 4096 ||
 			(len(m.Code) >= 32 && len(ir.nodes) > 2048 && len(ir.rpo) > 128) ||
-			(ir.hasAnyCall && len(m.Code) >= 128 && len(ir.rpo) > 64))
+			(ir.hasAnyCall && len(m.Code) >= 128 && len(ir.rpo) > 96))
 	}
 	fastTier := isFastTier()
 	if sc != nil && len(sc.privateGlobalOwner) > 0 && ir.opFlags&irFlagGlobal != 0 {
@@ -6918,10 +6967,10 @@ func tryCompileRailIR(
 	ir.elimRedundantZeroExt()
 	ir.runDCE()
 	dceDirty := false
-	if !fastTier && ir.hasAnyLoop && ir.opFlags&irFlagMem != 0 {
+	if !fastTier || ir.hasAnyLoop {
 		dceDirty = ir.runLocalCSE()
 	}
-	if !fastTier && ir.opFlags&irFlagMem != 0 {
+	if (!fastTier || len(m.Code) < 32 || (ir.hasAnyLoop && len(m.Code) < 256 && len(ir.rpo) <= 256)) && ir.opFlags&irFlagMem != 0 {
 		ir.forwardDominatedLoads()
 		dceDirty = true
 	}
@@ -6963,16 +7012,19 @@ func tryCompileRailIR(
 			dceDirty = true
 		}
 	}
-	if !fastTier && ir.peepholeKnownBits() {
+	if (!fastTier || len(m.Code) < 256) && ir.peepholeKnownBits() {
 		dceDirty = true
 		if ir.threadConstBranchEdges(false) {
 			idomValid = false
 			if ir.mergeSinglePredBlocks() {
 				idomValid = false
 			}
+			if fastTier && !isFastTier() {
+				fastTier = false
+			}
 		}
 	}
-	if !fastTier && ir.peepholeKnownNonNeg() {
+	if (!fastTier || len(m.Code) < 32) && ir.peepholeKnownNonNeg() {
 		dceDirty = true
 		if ir.threadConstBranchEdges(false) {
 			idomValid = false
@@ -7300,7 +7352,7 @@ func tryCompileRailIR(
 	if ir.opFlags&irFlagDivRem != 0 {
 		ir.markNonTrappingDivs()
 	}
-	if !fastTier && ir.foldSignedOverflowChecks() {
+	if (!fastTier || len(m.Code) < 256) && ir.foldSignedOverflowChecks() {
 		ir.runDCE()
 	}
 
@@ -7428,7 +7480,7 @@ func tryCompileRailIR(
 		ir.splitLoopExitBackedgeVals()
 	}
 	ir.markPreRegAllocFusions()
-	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI, features.Has(shared.AMD64SSE41), features.Has(shared.AMD64BMI2), guardMode, fastTier); err != nil {
+	if err := ir.runRegAlloc(csGP, csFP, excludeGP, clobbers, csABI, features.Has(shared.AMD64SSE41), features.Has(shared.AMD64BMI2), guardMode, fastTier && !(ir.hasAnyLoop && len(m.Code) < 256)); err != nil {
 		return nil, nil, 0, err
 	}
 

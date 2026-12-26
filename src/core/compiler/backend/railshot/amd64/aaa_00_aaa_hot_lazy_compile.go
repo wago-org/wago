@@ -948,8 +948,8 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 					calleeHints[li].inlineCallSites |= 0x40
 				}
 			}
-			propHop(384, 1536)
-			propHop(1024, 384)
+			propHop(512, 4096)
+			propHop(2048, 512)
 		}
 		if !lc.modGlobalsReady {
 			if lc.nGlobals > 0 && lc.totalBodyBytes <= 512<<10 && len(batch)*2 < lc.numFuncs {

@@ -1206,10 +1206,27 @@ func evalConstIntOp(op irOp, sub uint8, c0, c1 uint64, ok0, ok1 bool) (uint64, b
 			return uint64(uint32((uint64(a32) * uint64(b32)) >> (32 + uint(sub)))), true
 		}
 		return 0, false
+	case irI32Smulh:
+		if sub < 32 {
+			return uint64(uint32(int32((int64(int32(a32)) * int64(int32(b32))) >> (32 + uint(sub))))), true
+		}
+		return 0, false
 	case irI64Umulh:
 		if sub < 64 {
 			hi, _ := bits.Mul64(c0, c1)
 			return hi >> uint(sub), true
+		}
+		return 0, false
+	case irI64Smulh:
+		if sub < 64 {
+			hi, _ := bits.Mul64(c0, c1)
+			if int64(c0) < 0 {
+				hi -= c1
+			}
+			if int64(c1) < 0 {
+				hi -= c0
+			}
+			return uint64(int64(hi) >> uint(sub)), true
 		}
 		return 0, false
 	case irI32Shl:
