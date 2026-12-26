@@ -4473,6 +4473,36 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		var newNodes []uint16
 		for i, nid := range b.nodes {
 			nd := &f.nodes[nid]
+			if !nd.dead && (nd.op == irI32Eq || nd.op == irI32Ne) &&
+				nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal &&
+				int(nd.arg0) < nNodes && int(nd.arg1) < nNodes {
+				var xID, cID uint16 = railIRNoVal, railIRNoVal
+				if f.nodes[nd.arg1].op == irConstI32 && f.nodes[nd.arg0].op != irConstI32 {
+					xID, cID = nd.arg0, nd.arg1
+				} else if f.nodes[nd.arg0].op == irConstI32 && f.nodes[nd.arg1].op != irConstI32 {
+					xID, cID = nd.arg1, nd.arg0
+				}
+				if xID != railIRNoVal {
+					uc := uint32(f.nodes[cID].imm64)
+					tz := f.irKnownTZ32(xID, 0)
+					if (tz >= 32 && uc != 0) || (tz > 0 && tz < 32 && (uc&((uint32(1)<<uint(tz))-1)) != 0) {
+						res := uint64(0)
+						if nd.op == irI32Ne {
+							res = 1
+						}
+						nd.op = irConstI32
+						nd.typ = mtI32
+						nd.imm64 = res
+						nd.arg0, nd.arg1 = railIRNoVal, railIRNoVal
+						nd.remat = true
+						changed = true
+						if newNodes != nil {
+							newNodes = append(newNodes, nid)
+						}
+						continue
+					}
+				}
+			}
 			if nd.dead || nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes || !isNonNegInBlk(nd.arg0, bid) {
 				if newNodes != nil {
 					newNodes = append(newNodes, nid)
@@ -4940,6 +4970,81 @@ func (f *irFunc) foldDivRemPairs() bool {
 		dfs = func(bid uint16) {
 			b := &f.blocks[bid]
 			var added []pairKey
+			if len(b.phis) > 0 && len(b.preds) == 2 {
+				p0, p1 := b.preds[0], b.preds[1]
+				if len(f.blocks[p0].preds) == 1 && len(f.blocks[p1].preds) == 1 && f.blocks[p0].preds[0] == f.blocks[p1].preds[0] {
+					brBlk := &f.blocks[f.blocks[p0].preds[0]]
+					if brBlk.term == irTermBranch && brBlk.termCond != railIRNoVal && int(brBlk.termCond) < len(f.nodes) {
+						cn := &f.nodes[brBlk.termCond]
+						var cmpY uint16 = railIRNoVal
+						var eqPred uint16 = railIRNoBlock
+						var cmpIs64 bool
+						if !cn.dead && (cn.op == irI32Eq || cn.op == irI32Ne || cn.op == irI64Eq || cn.op == irI64Ne) &&
+							cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
+							is64 := cn.op == irI64Eq || cn.op == irI64Ne
+							isEq := cn.op == irI32Eq || cn.op == irI64Eq
+							isNeg1 := func(id uint16) bool {
+								n := &f.nodes[id]
+								if is64 {
+									return n.op == irConstI64 && int64(n.imm64) == -1
+								}
+								return n.op == irConstI32 && int32(n.imm64) == -1
+							}
+							if isNeg1(cn.arg1) {
+								cmpY, cmpIs64 = cn.arg0, is64
+							} else if isNeg1(cn.arg0) {
+								cmpY, cmpIs64 = cn.arg1, is64
+							}
+							if cmpY != railIRNoVal {
+								if isEq {
+									eqPred = brBlk.succ0
+								} else {
+									eqPred = brBlk.succ1
+								}
+							}
+						}
+						if cmpY != railIRNoVal && (eqPred == p0 || eqPred == p1) {
+							for _, pnid := range b.phis {
+								pnd := &f.nodes[pnid]
+								if pnd.dead || pnd.op != irPhi {
+									continue
+								}
+								pd := &f.phis[pnd.arg0]
+								if pd.inCount != 2 {
+									continue
+								}
+								var eqVal, neVal uint16 = railIRNoVal, railIRNoVal
+								for k := uint16(0); k < 2; k++ {
+									inp := f.phiInputs[pd.inStart+uint32(k)]
+									if inp.pred == eqPred {
+										eqVal = inp.val
+									} else {
+										neVal = inp.val
+									}
+								}
+								if eqVal == railIRNoVal || neVal == railIRNoVal || int(eqVal) >= len(f.nodes) || int(neVal) >= len(f.nodes) {
+									continue
+								}
+								dNd := &f.nodes[neVal]
+								negNd := &f.nodes[eqVal]
+								wantDivOp, wantSubOp, wantConstOp, grp := irI32DivS, irI32Sub, irConstI32, uint8(0)
+								if cmpIs64 {
+									wantDivOp, wantSubOp, wantConstOp, grp = irI64DivS, irI64Sub, irConstI64, 2
+								}
+								if !dNd.dead && dNd.op == wantDivOp && dNd.arg1 == cmpY &&
+									!negNd.dead && negNd.op == wantSubOp && negNd.arg1 == dNd.arg0 &&
+									negNd.arg0 != railIRNoVal && f.nodes[negNd.arg0].op == wantConstOp && f.nodes[negNd.arg0].imm64 == 0 {
+									key := pairKey{grp, false, dNd.arg0, uint64(cmpY)}
+									if _, exists := domDiv[key]; !exists {
+										domDiv[key] = pnid
+										added = append(added, key)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			var newNodes []uint16
 			for i, nid := range b.nodes {
 				nd := &f.nodes[nid]
@@ -5733,19 +5838,28 @@ func (f *irFunc) markNonTrappingDivs() {
 			if nd.sub == 0 && signed {
 				dn := &f.nodes[nd.arg1]
 				if !is64 {
-					switch dn.op {
-					case irI32Shl, irI32ShrU:
-						if dn.arg1 != railIRNoVal && f.nodes[dn.arg1].op == irConstI32 && (uint32(f.nodes[dn.arg1].imm64)&31) != 0 {
-							nd.sub = 2
-						}
-					case irI32And:
-						if (dn.arg1 != railIRNoVal && f.nodes[dn.arg1].op == irConstI32 && uint32(f.nodes[dn.arg1].imm64) != 0xFFFFFFFF) ||
-							(dn.arg0 != railIRNoVal && f.nodes[dn.arg0].op == irConstI32 && uint32(f.nodes[dn.arg0].imm64) != 0xFFFFFFFF) {
-							nd.sub = 2
+					if f.irKnownTZ32(nd.arg1, 0) >= 1 {
+						nd.sub = 2
+					}
+					if nd.sub == 0 {
+						switch dn.op {
+						case irI32Shl, irI32ShrU:
+							if dn.arg1 != railIRNoVal && f.nodes[dn.arg1].op == irConstI32 && (uint32(f.nodes[dn.arg1].imm64)&31) != 0 {
+								nd.sub = 2
+							}
+						case irI32And:
+							if (dn.arg1 != railIRNoVal && f.nodes[dn.arg1].op == irConstI32 && uint32(f.nodes[dn.arg1].imm64) != 0xFFFFFFFF) ||
+								(dn.arg0 != railIRNoVal && f.nodes[dn.arg0].op == irConstI32 && uint32(f.nodes[dn.arg0].imm64) != 0xFFFFFFFF) {
+								nd.sub = 2
+							}
 						}
 					}
 				} else {
 					switch dn.op {
+					case irI64Add:
+						if dn.arg0 == dn.arg1 {
+							nd.sub = 2
+						}
 					case irI64Shl, irI64ShrU:
 						if dn.arg1 != railIRNoVal && f.nodes[dn.arg1].op == irConstI64 && (f.nodes[dn.arg1].imm64&63) != 0 {
 							nd.sub = 2
@@ -5756,6 +5870,9 @@ func (f *irFunc) markNonTrappingDivs() {
 							nd.sub = 2
 						}
 					}
+				}
+				if nd.sub == 2 && walkDomProves(nd.arg1, false, is64) {
+					nd.sub = 1
 				}
 			}
 		}

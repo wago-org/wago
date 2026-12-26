@@ -1317,39 +1317,53 @@ func (e *irEmitter) emitMemScanI32(nid uint16) {
 		}
 	}
 
-	// Array A -> maskA in EAX (bits 0..n-1).
-	broadcastRhs(nd.arg0, desc.rhsAConst)
-	emitChunkMask(RAX, desc.offA, 0, desc.cmpA)
+	// For 2-array AND scans, scan a dynamic-RHS array before a constant-RHS array
+	// (e.g. `key[k] == var` before `cnt[k] > 0`) and short-circuit on mask1 == 0.
+	// This skips loading the second array on misses and hides store-to-load
+	// forwarding latency when the second array was recently updated by scalar stores.
+	arg1, rhs1, off1, cmp1 := nd.arg0, desc.rhsAConst, desc.offA, desc.cmpA
+	arg2, rhs2, off2, cmp2 := nd.arg1, desc.rhsBConst, desc.offB, desc.cmpB
+	if desc.hasB && nd.arg0 == railIRNoVal && nd.arg1 != railIRNoVal {
+		arg1, rhs1, off1, cmp1, arg2, rhs2, off2, cmp2 = arg2, rhs2, off2, cmp2, arg1, rhs1, off1, cmp1
+	}
+
+	// First array -> mask1 in EAX (bits 0..n-1).
+	broadcastRhs(arg1, rhs1)
+	emitChunkMask(RAX, off1, 0, cmp1)
 	if use256 {
 		if n > 8 {
 			shift := n - 8
-			emitChunkMask(RDX, desc.offA, shift, desc.cmpA)
+			emitChunkMask(RDX, off1, shift, cmp1)
 			a.ShiftImm(4, RDX, byte(shift), false) // shl edx, shift
 			a.AluRR(0x09, RAX, RDX, false)         // or eax, edx
 		}
 	} else if n > 4 {
 		shift := n - 4
-		emitChunkMask(RDX, desc.offA, shift, desc.cmpA)
+		emitChunkMask(RDX, off1, shift, cmp1)
 		a.ShiftImm(4, RDX, byte(shift), false)
 		a.AluRR(0x09, RAX, RDX, false)
 	}
 
-	// Array B (optional AND) -> pack maskB into bits 16..16+n-1 of EAX, then AND!
+	// Second array (optional AND) -> short-circuit if mask1 == 0, else pack mask2
+	// into bits 16..16+n-1 of EAX and AND.
+	jSkipSecond := -1
 	if desc.hasB {
-		broadcastRhs(nd.arg1, desc.rhsBConst)
-		emitChunkMask(RDX, desc.offB, 0, desc.cmpB)
+		a.TestSelf(RAX, false)
+		jSkipSecond = a.JccPlaceholder(condE)
+		broadcastRhs(arg2, rhs2)
+		emitChunkMask(RDX, off2, 0, cmp2)
 		a.ShiftImm(4, RDX, 16, false)
 		a.AluRR(0x09, RAX, RDX, false)
 		if use256 {
 			if n > 8 {
 				shift := n - 8
-				emitChunkMask(RDX, desc.offB, shift, desc.cmpB)
+				emitChunkMask(RDX, off2, shift, cmp2)
 				a.ShiftImm(4, RDX, byte(16+shift), false)
 				a.AluRR(0x09, RAX, RDX, false)
 			}
 		} else if n > 4 {
 			shift := n - 4
-			emitChunkMask(RDX, desc.offB, shift, desc.cmpB)
+			emitChunkMask(RDX, off2, shift, cmp2)
 			a.ShiftImm(4, RDX, byte(16+shift), false)
 			a.AluRR(0x09, RAX, RDX, false)
 		}
@@ -1358,6 +1372,9 @@ func (e *irEmitter) emitMemScanI32(nid uint16) {
 		a.AluRR(0x21, RAX, RDX, false) // and eax, edx
 	}
 
+	if jSkipSecond >= 0 {
+		a.PatchRel32(jSkipSecond, a.Len())
+	}
 	if use256 {
 		a.VZeroUpper()
 	}

@@ -1029,6 +1029,13 @@ func (f *irFunc) irKnownTZ32(v uint16, depth int) int {
 		}
 		return tz
 	case irI32Add, irI32Sub:
+		if nd.op == irI32Add && nd.arg0 == nd.arg1 {
+			t := f.irKnownTZ32(nd.arg0, depth+1) + 1
+			if t > 32 {
+				t = 32
+			}
+			return t
+		}
 		t0 := f.irKnownTZ32(nd.arg0, depth+1)
 		if t0 == 0 {
 			return 0
@@ -16405,26 +16412,32 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			sz         uint64
 		}
 		var memWrites []memWriteEntry
-		var maxUsePos []int32
+		maxUsePos := irArenaMake[int32](f.tmpArena, nNodes)
+		otherBlkUse := irArenaMake[bool](f.tmpArena, nNodes)
 		var noLoadRemat []bool
-		if hasConstLoadCand {
-			maxUsePos = irArenaMake[int32](f.tmpArena, nNodes)
-			noLoadRemat = irArenaMake[bool](f.tmpArena, nNodes)
-			for pi := range f.phis {
-				p := &f.phis[pi]
-				if f.nodes[p.valID].dead {
-					continue
-				}
-				for k := uint16(0); k < p.inCount; k++ {
-					if v := f.phiInputs[p.inStart+uint32(k)].val; v != railIRNoVal && int(v) < nNodes {
-						noLoadRemat[v] = true
-					}
+		for pi := range f.phis {
+			p := &f.phis[pi]
+			if f.nodes[p.valID].dead {
+				continue
+			}
+			for k := uint16(0); k < p.inCount; k++ {
+				if v := f.phiInputs[p.inStart+uint32(k)].val; v != railIRNoVal && int(v) < nNodes {
+					otherBlkUse[v] = true
 				}
 			}
 		}
-		bumpUsePos := func(u uint16, p int32) {
-			if hasConstLoadCand && u != railIRNoVal && int(u) < nNodes && p > maxUsePos[u] {
-				maxUsePos[u] = p
+		if hasConstLoadCand {
+			noLoadRemat = irArenaMake[bool](f.tmpArena, nNodes)
+			copy(noLoadRemat, otherBlkUse)
+		}
+		bumpUsePos := func(u uint16, p int32, useBlk uint16) {
+			if u != railIRNoVal && int(u) < nNodes {
+				if p > maxUsePos[u] {
+					maxUsePos[u] = p
+				}
+				if f.nodes[u].block != useBlk {
+					otherBlkUse[u] = true
+				}
 			}
 		}
 		for _, bid := range f.rpo {
@@ -16447,22 +16460,29 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					case irCall, irCallIndirect, irMemCopy, irMemFill, irMemGrow:
 						memWrites = append(memWrites, memWriteEntry{pos: nd.pos})
 					}
-					if nd.op == irCall || nd.op == irCallIndirect {
-						for k := uint16(0); k < nd.arg1; k++ {
-							u := f.extraArgs[nd.arg0+k]
-							bumpUsePos(u, nd.pos)
-							if u != railIRNoVal && int(u) < nNodes {
+				}
+				useP := nd.pos
+				if int(nid) < len(f.fused) && f.fused[nid] {
+					useP = b.endPos
+				}
+				if nd.op == irCall || nd.op == irCallIndirect {
+					for k := uint16(0); k < nd.arg1; k++ {
+						u := f.extraArgs[nd.arg0+k]
+						bumpUsePos(u, useP, bid)
+						if u != railIRNoVal && int(u) < nNodes {
+							otherBlkUse[u] = true
+							if hasConstLoadCand {
 								noLoadRemat[u] = true
 							}
 						}
-					} else if !nd.op.isConst() {
-						bumpUsePos(nd.arg0, nd.pos)
-						if nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
-							bumpUsePos(nd.arg1, nd.pos)
-						}
-						if nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irV128Ternary || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0) {
-							bumpUsePos(nd.arg2, nd.pos)
-						}
+					}
+				} else if !nd.op.isConst() {
+					bumpUsePos(nd.arg0, useP, bid)
+					if nd.op != irCopy && nd.op != irHostBase && nd.op != irGlobalSet && nd.op != irSpillGap && nd.op != irI32Eqz && nd.op != irI64Eqz {
+						bumpUsePos(nd.arg1, useP, bid)
+					}
+					if nd.op == irSelect || nd.op == irMemCopy || nd.op == irMemFill || nd.op == irV128Ternary || ((nd.op == irLoad || nd.op == irStore) && nd.sub&irMemConstBaseFlag != 0) {
+						bumpUsePos(nd.arg2, useP, bid)
 					}
 				}
 				if nd.op == irCopy || nd.op == irSpillGap {
@@ -16475,8 +16495,8 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					}
 				}
 			}
-			if hasConstLoadCand && b.termCond != railIRNoVal {
-				bumpUsePos(b.termCond, b.endPos)
+			if b.termCond != railIRNoVal {
+				bumpUsePos(b.termCond, b.endPos, bid)
 			}
 		}
 		hasAliasingMemWrite := func(ea, sz uint64, lo, hi int32) bool {
@@ -16517,9 +16537,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				int(nd.arg0) < nNodes && int(nd.arg1) < nNodes {
 				bNd := &f.nodes[nd.arg0]
 				cNd := &f.nodes[nd.arg1]
-				if !bNd.dead && bNd.physReg != regNone && !phiCoalesced[nd.arg0] &&
-					(bNd.op == irParam || (bNd.op != irPhi && f.blocks[bNd.block].loopDepth == 0)) &&
-					cNd.op.isConst() && finalEnd[nd.arg0] >= finalEnd[v] {
+				if !bNd.dead && bNd.physReg != regNone && cNd.op.isConst() {
 					d32 := int32(cNd.imm64)
 					if nd.op == irI32Sub {
 						d32 = -d32
@@ -16533,18 +16551,47 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						immOK = d64 >= -0xFFFFFF && d64 <= 0xFFFFFF
 					}
 					if immOK {
-						callSafe := true
-						if len(f.callSites) > 0 && !(calleeSavedABI && calleeSavedGP.has(bNd.physReg)) {
-							for ci, cs := range f.callSites {
-								if cs.clobGP.has(bNd.physReg) && csHasVal(ci, v) {
-									if !csHasVal(ci, nd.arg0) {
-										callSafe = false
-										break
+						if !phiCoalesced[nd.arg0] &&
+							(bNd.op == irParam || (bNd.op != irPhi && f.blocks[bNd.block].loopDepth == 0)) &&
+							finalEnd[nd.arg0] >= finalEnd[v] {
+							callSafe := true
+							if len(f.callSites) > 0 && !(calleeSavedABI && calleeSavedGP.has(bNd.physReg)) {
+								for ci, cs := range f.callSites {
+									if cs.clobGP.has(bNd.physReg) && csHasVal(ci, v) {
+										if !csHasVal(ci, nd.arg0) {
+											callSafe = false
+											break
+										}
 									}
 								}
 							}
+							canRemat = callSafe
+						} else if !otherBlkUse[v] && maxUsePos[v] > nd.pos {
+							sameSafe := true
+							blk := &f.blocks[nd.block]
+							for _, unid := range blk.nodes {
+								un := &f.nodes[unid]
+								if un.dead || un.pos <= nd.pos {
+									continue
+								}
+								if un.pos > maxUsePos[v] {
+									break
+								}
+								if !un.remat && !un.typ.isFloat() && un.physReg == bNd.physReg {
+									sameSafe = false
+									break
+								}
+								switch un.op {
+								case irCall, irCallIndirect, irSpillGap, irReloadGap,
+									irMemCopy, irMemFill, irMemGrow:
+									sameSafe = false
+								}
+								if !sameSafe {
+									break
+								}
+							}
+							canRemat = sameSafe
 						}
-						canRemat = callSafe
 					}
 				}
 			} else if hasConstLoadCand && !noRemat[v] && !noLoadRemat[v] && nd.op == irLoad &&
