@@ -6625,6 +6625,7 @@ func tryCompileRailIR(
 		idomValid = false
 		if ir.mergeSinglePredBlocks() {
 			idomValid = false
+			ir.forwardDominatedLoads()
 		}
 		if ir.foldConstSelectChainToLUT() {
 			ir.runDCE()
