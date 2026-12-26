@@ -1992,6 +1992,44 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 				dry[nDry] = dryNode{nid: nid, arg0: a0, arg1: -1, arg2: -1}
 				nDry++
 				return id
+			case irF32ConvertI32S:
+				ldID := nd.arg0
+				if ldID == railIRNoVal || int(ldID) >= len(f.nodes) {
+					return -1
+				}
+				ld := &f.nodes[ldID]
+				if ld.dead || ld.op != irLoad || !isUncondBlk(ld.block) {
+					return -1
+				}
+				ldFl := ld.sub & irMemFlagMask
+				ldSub := ld.sub &^ irMemFlagMask
+				if ldSub != irMemI32 || ((ldFl&^irMemScaleMask) != 0 && (ldFl&^irMemScaleMask) != irMemConstBaseFlag) {
+					return -1
+				}
+				if _, _, _, _, okL := matchSIMDMapMemAddr(f, ld, &ivs, nIVs, inLoop, 4, preUnroll); !okL {
+					return -1
+				}
+				foundL := false
+				for i := 0; i < nSeenLoads; i++ {
+					if seenLoads[i] == ldID {
+						foundL = true
+						break
+					}
+				}
+				if !foundL {
+					if nSeenLoads >= len(seenLoads) {
+						return -1
+					}
+					seenLoads[nSeenLoads] = ldID
+					nSeenLoads++
+				}
+				if nDry >= len(dry) {
+					return -1
+				}
+				id := int8(nDry)
+				dry[nDry] = dryNode{nid: nid, arg0: -1, arg1: -1, arg2: -1}
+				nDry++
+				return id
 			case irSelect:
 				a0 := checkVal(nd.arg0, depth+1)
 				a1 := checkVal(nd.arg1, depth+1)
@@ -2011,6 +2049,44 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 			}
 		case mtF64:
 			switch nd.op {
+			case irF64ConvertI32S:
+				ldID := nd.arg0
+				if ldID == railIRNoVal || int(ldID) >= len(f.nodes) {
+					return -1
+				}
+				ld := &f.nodes[ldID]
+				if ld.dead || ld.op != irLoad || !isUncondBlk(ld.block) {
+					return -1
+				}
+				ldFl := ld.sub & irMemFlagMask
+				ldSub := ld.sub &^ irMemFlagMask
+				if ldSub != irMemI32 || ((ldFl&^irMemScaleMask) != 0 && (ldFl&^irMemScaleMask) != irMemConstBaseFlag) {
+					return -1
+				}
+				if _, _, _, _, okL := matchSIMDMapMemAddr(f, ld, &ivs, nIVs, inLoop, 4, preUnroll); !okL {
+					return -1
+				}
+				foundL := false
+				for i := 0; i < nSeenLoads; i++ {
+					if seenLoads[i] == ldID {
+						foundL = true
+						break
+					}
+				}
+				if !foundL {
+					if nSeenLoads >= len(seenLoads) {
+						return -1
+					}
+					seenLoads[nSeenLoads] = ldID
+					nSeenLoads++
+				}
+				if nDry >= len(dry) {
+					return -1
+				}
+				id := int8(nDry)
+				dry[nDry] = dryNode{nid: nid, arg0: -1, arg1: -1, arg2: -1}
+				nDry++
+				return id
 			case irF64Add, irF64Sub, irF64Mul, irF64Div:
 				a0 := checkVal(nd.arg0, depth+1)
 				a1 := checkVal(nd.arg1, depth+1)
@@ -3113,6 +3189,35 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				return -1
 			}
 		case mtF32, mtF64:
+			if (plan.elemTyp == mtF64 && nd.op == irF64ConvertI32S) || (plan.elemTyp == mtF32 && nd.op == irF32ConvertI32S) {
+				ldID := nd.arg0
+				if ldID == railIRNoVal || int(ldID) >= len(e.ir.nodes) {
+					dagOK = false
+					return -1
+				}
+				ld := &e.ir.nodes[ldID]
+				ldFl := ld.sub & irMemFlagMask
+				ldSub := ld.sub &^ irMemFlagMask
+				if ld.dead || ld.op != irLoad || ldSub != irMemI32 ||
+					((ldFl&^irMemScaleMask) != 0 && (ldFl&^irMemScaleMask) != irMemConstBaseFlag) {
+					dagOK = false
+					return -1
+				}
+				liv, bn, addC, lmo, okL := matchSIMDMapMemAddr(e.ir, ld, &plan.ivs, plan.nIVs, inLoop, 4, plan.preUnroll)
+				if !okL {
+					dagOK = false
+					return -1
+				}
+				sIdx, okS := findOrAddSrc(liv, bn, addC, lmo, irMemI32, 4)
+				if !okS || nNodes >= len(nodes) {
+					dagOK = false
+					return -1
+				}
+				idx := nNodes
+				nodes[idx] = mapNode{kind: mapLoad, nid: nid, arg0: -1, arg1: -1, arg2: -1, srcIdx: sIdx}
+				nNodes++
+				return int8(idx)
+			}
 			if nd.op == irSelect {
 				var buildFPMask func(cid uint16) int8
 				buildFPMask = func(cid uint16) int8 {
@@ -3341,21 +3446,8 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		return -1
 	}
 
-	// Allocate YMM registers for DAG nodes from free XMM pool.
-	usedFP := uint32(hdr.loopLiveFP)
-	var freeYMM [16]Reg
-	nFreeYMM := 0
-	freeYMM[nFreeYMM] = 0
-	nFreeYMM++
-	freeYMM[nFreeYMM] = 1
-	nFreeYMM++
-	for r := Reg(2); r <= 15; r++ {
-		if !e.f.calleeSavedFPMask.has(r) && (usedFP&(1<<uint(r))) == 0 {
-			freeYMM[nFreeYMM] = r
-			nFreeYMM++
-		}
-	}
-
+	// Precompute DAG node uses and peak temp YMM demand before assembling the
+	// YMM pool so we can borrow & save/restore live XMMs only when needed.
 	for i := 0; i < nNodes; i++ {
 		if nodes[i].arg0 >= 0 {
 			nodes[nodes[i].arg0].uses++
@@ -3373,6 +3465,110 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	for ai := 0; ai < plan.nAccs; ai++ {
 		nodes[accDeltaIdx[ai]].uses++
 	}
+	if hasNarrowStore && needScratch < 2 {
+		needScratch = 2
+	}
+	isHoisted := func(k mapOpKind) bool {
+		return k == mapConst || k == mapInv || k == mapIdx
+	}
+	var tmpRem [124]int16
+	for i := 0; i < nNodes; i++ {
+		tmpRem[i] = nodes[i].uses
+	}
+	liveTemp, peakTemp := 0, 0
+	nConstInv := 0
+	nIdxCount := 0
+	for i := 0; i < nNodes; i++ {
+		k := nodes[i].kind
+		if k == mapConst || k == mapInv {
+			nConstInv++
+			continue
+		}
+		if k == mapIdx {
+			nIdxCount++
+			continue
+		}
+		freed := 0
+		dec := func(arg int8) {
+			if arg >= 0 {
+				tmpRem[arg]--
+				if tmpRem[arg] == 0 && !isHoisted(nodes[arg].kind) {
+					freed++
+				}
+			}
+		}
+		dec(nodes[i].arg0)
+		dec(nodes[i].arg1)
+		dec(nodes[i].arg2)
+		if freed == 0 {
+			liveTemp++
+			if liveTemp > peakTemp {
+				peakTemp = liveTemp
+			}
+		} else if freed > 1 {
+			liveTemp -= freed - 1
+		}
+	}
+	extraMasks := 0
+	if needAllOnes {
+		extraMasks++
+	}
+	if needZero {
+		extraMasks++
+	}
+	baseYMMNeed := needScratch + plan.nAccs + nIdxCount
+	if hasNeg {
+		baseYMMNeed++
+	}
+	if usesIdx && nIdxCount == 1 {
+		baseYMMNeed++
+	}
+	wantYMM := baseYMMNeed + peakTemp + nConstInv + extraMasks
+	if wantYMM > 16 {
+		wantYMM = 16
+	}
+
+	// Allocate YMM registers for DAG nodes from free XMM pool, borrowing live or
+	// callee-saved XMMs via 128-bit VMovdqu save/restore outside the loop when needed.
+	usedFP := uint32(hdr.loopLiveFP)
+	var freeYMM [16]Reg
+	nFreeYMM := 0
+	freeYMM[nFreeYMM] = 0
+	nFreeYMM++
+	freeYMM[nFreeYMM] = 1
+	nFreeYMM++
+	for r := Reg(2); r <= 15; r++ {
+		if !e.f.calleeSavedFPMask.has(r) && (usedFP&(1<<uint(r))) == 0 {
+			freeYMM[nFreeYMM] = r
+			nFreeYMM++
+		}
+	}
+	var savedXMMs [16]Reg
+	var savedXMMIdx [16]int8
+	for i := range savedXMMIdx {
+		savedXMMIdx[i] = -1
+	}
+	nSavedXMM := 0
+	if nFreeYMM < wantYMM {
+		for r := Reg(2); r <= 15 && nFreeYMM < wantYMM; r++ {
+			if !e.f.calleeSavedFPMask.has(r) && (usedFP&(1<<uint(r))) != 0 {
+				savedXMMIdx[r] = int8(nSavedXMM)
+				savedXMMs[nSavedXMM] = r
+				nSavedXMM++
+				freeYMM[nFreeYMM] = r
+				nFreeYMM++
+			}
+		}
+		for r := Reg(2); r <= 15 && nFreeYMM < wantYMM; r++ {
+			if e.f.calleeSavedFPMask.has(r) {
+				savedXMMIdx[r] = int8(nSavedXMM)
+				savedXMMs[nSavedXMM] = r
+				nSavedXMM++
+				freeYMM[nFreeYMM] = r
+				nFreeYMM++
+			}
+		}
+	}
 
 	pool := freeYMM[:nFreeYMM]
 	popV := func() (Reg, bool) {
@@ -3385,9 +3581,6 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 	pushV := func(r Reg) { pool = append(pool, r) }
 
-	if hasNarrowStore && needScratch < 2 {
-		needScratch = 2
-	}
 	var scratch0, scratch1 Reg = regNone, regNone
 	if needScratch >= 1 {
 		r, okV := popV()
@@ -3420,48 +3613,6 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		negMaskReg = r
 	}
 
-	isHoisted := func(k mapOpKind) bool {
-		return k == mapConst || k == mapInv || k == mapIdx
-	}
-
-	// Precompute peak temp YMMs needed by non-hoisted DAG nodes.
-	var tmpRem [124]int16
-	for i := 0; i < nNodes; i++ {
-		tmpRem[i] = nodes[i].uses
-	}
-	liveTemp, peakTemp := 0, 0
-	nConstInv := 0
-	for i := 0; i < nNodes; i++ {
-		k := nodes[i].kind
-		if k == mapConst || k == mapInv {
-			nConstInv++
-			continue
-		}
-		if k == mapIdx {
-			continue
-		}
-		freed := 0
-		dec := func(arg int8) {
-			if arg >= 0 {
-				tmpRem[arg]--
-				if tmpRem[arg] == 0 && !isHoisted(nodes[arg].kind) {
-					freed++
-				}
-			}
-		}
-		dec(nodes[i].arg0)
-		dec(nodes[i].arg1)
-		dec(nodes[i].arg2)
-		if freed == 0 {
-			liveTemp++
-			if liveTemp > peakTemp {
-				peakTemp = liveTemp
-			}
-		} else if freed > 1 {
-			liveTemp -= freed - 1
-		}
-	}
-
 	var nodeVReg [124]Reg
 	var spillSlot [124]int16
 	for i := 0; i < nNodes; i++ {
@@ -3487,13 +3638,6 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			return -1
 		}
 		step8YMM = r
-	}
-	extraMasks := 0
-	if needAllOnes {
-		extraMasks++
-	}
-	if needZero {
-		extraMasks++
 	}
 	var cTmp0, cTmp1 Reg = regNone, regNone
 	nSpilled := 0
@@ -3882,10 +4026,10 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		}
 	}
 
-	// Mark all used YMM registers as clobbered by SIMD.
+	// Mark all non-saved YMM registers as clobbered by SIMD.
 	for i := 0; i < nNodes; i++ {
-		if nodeVReg[i] != regNone {
-			e.ir.simdClobFP = e.ir.simdClobFP.add(nodeVReg[i])
+		if r := nodeVReg[i]; r != regNone && savedXMMIdx[r] < 0 {
+			e.ir.simdClobFP = e.ir.simdClobFP.add(r)
 		}
 	}
 	stepTmp := step8YMM
@@ -3899,7 +4043,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		}
 	}
 	for _, r := range [...]Reg{scratch0, scratch1, cTmp0, cTmp1, negMaskReg, allOnesYMM, zeroYMM, step8YMM, stepTmp, accYMM[0], accYMM[1]} {
-		if r != regNone {
+		if r != regNone && savedXMMIdx[r] < 0 {
 			e.ir.simdClobFP = e.ir.simdClobFP.add(r)
 		}
 	}
@@ -4404,8 +4548,16 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 		}
 	}
 
-	// Step 5: Load all scalar constants/invariants into XMM low lanes FIRST (clean upper YMMs -> zero AVX-SSE stalls!),
+	// Step 5: Save any borrowed XMM registers (all bail checks have passed!), then
+	// load scalar constants/invariants into XMM low lanes FIRST (clean upper YMMs -> zero AVX-SSE stalls!),
 	// then splat to 256-bit YMM and initialize masks/idxVec with pure VEX instructions.
+	savedXMMBytes := int32(nSavedXMM * 16)
+	if savedXMMBytes > 0 {
+		a.AluRI(5, RSP, savedXMMBytes, true)
+		for i := 0; i < nSavedXMM; i++ {
+			a.VMovdquStoreDisp(RSP, int32(i*16), savedXMMs[i])
+		}
+	}
 	a.Push(RAX)
 	if hasNeg {
 		if plan.elemTyp == mtF32 {
@@ -4442,17 +4594,27 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				if nodes[i].invReg != regNone {
 					a.MovGprToXmm(vd, nodes[i].invReg, false)
 				} else {
-					extraOff := int32(8 + 8*nSaved)
+					extraOff := int32(8+8*nSaved) + savedXMMBytes
 					a.Load32(RAX, RSP, nodes[i].invOff+extraOff)
 					a.MovGprToXmm(vd, RAX, false)
 				}
 			} else if nodes[i].invReg == regNone {
-				extraOff := int32(8 + 8*nSaved)
+				extraOff := int32(8+8*nSaved) + savedXMMBytes
 				if plan.elemSz == 4 {
 					a.Load32(RAX, RSP, nodes[i].invOff+extraOff)
 					a.MovGprToXmm(vd, RAX, false)
 				} else {
 					a.Load64(RAX, RSP, nodes[i].invOff+extraOff)
+					a.MovGprToXmm(vd, RAX, true)
+				}
+			} else if si := savedXMMIdx[nodes[i].invReg]; si >= 0 {
+				// Read original scalar invariant from saved XMM slot so overwrite order cannot clobber it.
+				savedOff := int32(8) + int32(si)*16
+				if plan.elemSz == 4 {
+					a.Load32(RAX, RSP, savedOff)
+					a.MovGprToXmm(vd, RAX, false)
+				} else {
+					a.Load64(RAX, RSP, savedOff)
 					a.MovGprToXmm(vd, RAX, true)
 				}
 			}
@@ -4492,7 +4654,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 			}
 		} else if nodes[i].kind == mapInv {
 			src := vd
-			if plan.elemTyp.isFloat() && nodes[i].invReg != regNone {
+			if plan.elemTyp.isFloat() && nodes[i].invReg != regNone && savedXMMIdx[nodes[i].invReg] < 0 {
 				src = nodes[i].invReg
 			}
 			if plan.elemTyp == mtI32 || plan.elemTyp == mtF32 {
@@ -4562,12 +4724,32 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 					if nodes[i].invReg != regNone {
 						a.Store32(RSP, off, nodes[i].invReg)
 					} else {
-						extraOff := poolBytes + int32(8+8*nSaved)
+						extraOff := poolBytes + int32(8+8*nSaved) + savedXMMBytes
 						a.Load32(RAX, RSP, nodes[i].invOff+extraOff)
 						a.Store32(RSP, off, RAX)
 					}
+				} else if nodes[i].invReg != regNone {
+					if si := savedXMMIdx[nodes[i].invReg]; si >= 0 {
+						savedOff := poolBytes + int32(8) + int32(si)*16
+						if plan.elemTyp == mtF64 {
+							a.LoadRsp64(RAX, savedOff)
+							a.StoreRsp64(off, RAX)
+						} else {
+							a.Load32(RAX, RSP, savedOff)
+							a.Store32(RSP, off, RAX)
+						}
+					} else {
+						a.FStoreDisp(RSP, off, nodes[i].invReg, plan.elemTyp == mtF64)
+					}
 				} else {
-					a.FStoreDisp(RSP, off, nodes[i].invReg, plan.elemTyp == mtF64)
+					extraOff := poolBytes + int32(8+8*nSaved) + savedXMMBytes
+					if plan.elemTyp == mtF64 {
+						a.LoadRsp64(RAX, nodes[i].invOff+extraOff)
+						a.StoreRsp64(off, RAX)
+					} else {
+						a.Load32(RAX, RSP, nodes[i].invOff+extraOff)
+						a.Store32(RSP, off, RAX)
+					}
 				}
 			}
 		}
@@ -4647,6 +4829,14 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 				a.YPmovzxwdLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
 			case irMemI16S:
 				a.YPmovsxwdLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
+			case irMemI32:
+				if plan.elemTyp == mtF64 {
+					a.YCvtdq2pdLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
+				} else if plan.elemTyp == mtF32 {
+					a.YCvtdq2psLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
+				} else {
+					a.YMovdquLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
+				}
 			default:
 				a.YMovdquLoadIdx(vd, RBX, s.ptrReg, s.relDisp)
 			}
@@ -4970,6 +5160,12 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	}
 	if poolBytes > 0 {
 		a.AluRI(0, RSP, poolBytes+8, true) // pop pool + saved RAX slot
+	}
+	if savedXMMBytes > 0 {
+		for i := 0; i < nSavedXMM; i++ {
+			a.VMovdquLoadDisp(savedXMMs[i], RSP, int32(i*16))
+		}
+		a.AluRI(0, RSP, savedXMMBytes, true)
 	}
 	if canSkipTail {
 		for i := nSaved - 1; i >= 0; i-- {

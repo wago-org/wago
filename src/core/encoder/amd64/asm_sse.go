@@ -560,6 +560,12 @@ func (a *Asm) YPmovzxwdLoadIdx(dst, base, index Reg, disp int32) {
 func (a *Asm) YPmovsxwdLoadIdx(dst, base, index Reg, disp int32) {
 	a.vex3MemIdxL(vexMap0F38, 0b01, 0x23, dst, 0, false, base, index, disp, 1)
 }
+func (a *Asm) YCvtdq2pdLoadIdx(dst, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F, 0b10, 0xE6, dst, 0, false, base, index, disp, 1)
+}
+func (a *Asm) YCvtdq2psLoadIdx(dst, base, index Reg, disp int32) {
+	a.vex3MemIdxL(vexMap0F, 0b00, 0x5B, dst, 0, false, base, index, disp, 1)
+}
 func (a *Asm) YMovdqu(dst, src Reg) {
 	a.vex3RRReservedL(vexMap0F, 0b10, 0x6F, dst, src, 1)
 }
