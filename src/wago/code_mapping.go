@@ -627,6 +627,9 @@ func (c *Compiled) materializeCodeRef() (uintptr, error) {
 	if err := c.mapCodeLocked(); err != nil {
 		return 0, err
 	}
+	if functionCodeForImage && cc.mem != nil && cc.base == 0 {
+		return 0, fmt.Errorf("compiled module code sealing failed")
+	}
 	if !functionCodeForImage || cc.mem == nil && c.hasNoFunctionCode() {
 		return 0, nil
 	}
@@ -669,6 +672,9 @@ func (c *Compiled) acquireCode() (uintptr, error) {
 	}
 	if err := c.mapCodeLocked(); err != nil {
 		return 0, err
+	}
+	if functionCodeForImage && cc.mem != nil && cc.base == 0 {
+		return 0, fmt.Errorf("compiled module code sealing failed")
 	}
 	if !functionCodeForImage || cc.mem == nil && c.hasNoFunctionCode() {
 		// Instance ownership must still keep metadata and attached resources
@@ -713,6 +719,10 @@ func (c *Compiled) releaseCode() {
 			}
 			cc.base = 0
 		}
+		if compilerCodeStaging {
+			_ = c.releaseCodeStagingLocked()
+		}
+		c.code = nil
 		_ = c.releaseHostThunksLocked()
 		_ = c.releaseFailedMappingsLocked()
 		_ = railshotRetryNativeTail(c)
@@ -888,9 +898,6 @@ func (c *Compiled) Close() error {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	cc.closed = true
-	if cc.mem != nil || c.lazyState() != nil {
-		c.code = nil
-	}
 	if indexes := c.loadCompileIndexes(); indexes != nil && indexes.pendingFinalizer != nil {
 		indexes.pendingFinalizer = nil
 	} else {

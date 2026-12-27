@@ -59,6 +59,11 @@ func (c *Compiled) ensureLazyInitFuncs() error {
 	if c.HasTableInitFunc && int(c.TableInitFunc) >= c.NumImports {
 		roots = append(roots, int(c.TableInitFunc)-c.NumImports)
 	}
+	for i := range c.extraTables {
+		if c.extraTables[i].HasInitFunc && int(c.extraTables[i].InitFunc) >= c.NumImports {
+			roots = append(roots, int(c.extraTables[i].InitFunc)-c.NumImports)
+		}
+	}
 	appendElem := func(elems []ElemInit) {
 		for i := range elems {
 			for _, v := range elems[i].Values {

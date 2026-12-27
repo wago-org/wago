@@ -9,8 +9,11 @@ package wago
 
 import (
 	"math"
+	"sync/atomic"
 	"unsafe"
 )
+
+var dirtyTrackingEverEnabled atomic.Uint32
 
 // Typed little-endian accessors over an instance's linear memory.
 //
@@ -95,8 +98,30 @@ func (in *Instance) readUint64LeNoLease(offset uint32) (uint64, bool) {
 	return *(*uint64)(p), true
 }
 
+func (in *Instance) disarmDirtyTrackingForHostWrite() {
+	if !guardPageBuilt || dirtyTrackingEverEnabled.Load() == 0 {
+		return
+	}
+	jm := in.jm
+	if in.c != nil && in.c.threadedMemory0() && in.memory != nil {
+		jm = in.memory.jobMemory()
+	}
+	if jm != nil && jm.DirtyTrackingActive() {
+		_ = jm.DisableDirtyTracking()
+	}
+}
+
+func (in *Instance) memWritePtr(offset uint32, size int) (unsafe.Pointer, bool) {
+	p, ok := in.memPtr(offset, size)
+	if !ok {
+		return nil, false
+	}
+	in.disarmDirtyTrackingForHostWrite()
+	return p, true
+}
+
 func (in *Instance) writeUint8NoLease(offset uint32, v uint8) bool {
-	p, ok := in.memPtr(offset, 1)
+	p, ok := in.memWritePtr(offset, 1)
 	if !ok {
 		return false
 	}
@@ -105,7 +130,7 @@ func (in *Instance) writeUint8NoLease(offset uint32, v uint8) bool {
 }
 
 func (in *Instance) writeUint16LeNoLease(offset uint32, v uint16) bool {
-	p, ok := in.memPtr(offset, 2)
+	p, ok := in.memWritePtr(offset, 2)
 	if !ok {
 		return false
 	}
@@ -114,7 +139,7 @@ func (in *Instance) writeUint16LeNoLease(offset uint32, v uint16) bool {
 }
 
 func (in *Instance) writeUint32LeNoLease(offset uint32, v uint32) bool {
-	p, ok := in.memPtr(offset, 4)
+	p, ok := in.memWritePtr(offset, 4)
 	if !ok {
 		return false
 	}
@@ -123,7 +148,7 @@ func (in *Instance) writeUint32LeNoLease(offset uint32, v uint32) bool {
 }
 
 func (in *Instance) writeUint64LeNoLease(offset uint32, v uint64) bool {
-	p, ok := in.memPtr(offset, 8)
+	p, ok := in.memWritePtr(offset, 8)
 	if !ok {
 		return false
 	}
@@ -272,6 +297,9 @@ func (in *Instance) Write(offset uint32, b []byte) bool {
 	mem := in.mem()
 	if uint64(offset)+uint64(len(b)) > uint64(len(mem)) {
 		return false
+	}
+	if len(b) > 0 {
+		in.disarmDirtyTrackingForHostWrite()
 	}
 	copy(mem[offset:], b)
 	return true

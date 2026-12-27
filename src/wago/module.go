@@ -703,8 +703,14 @@ func (m *Module) closeOwned() error {
 		}
 	}
 	m.identity.Store(nil)
-	if m.ownsCompiled && m.c != nil {
-		errs = append(errs, m.c.Close())
+	if m.ownsCompiled {
+		compiled := m.Compiled()
+		if compiled != nil {
+			errs = append(errs, compiled.Close())
+		}
+		if m.c != nil && m.c != compiled {
+			errs = append(errs, m.c.Close())
+		}
 	}
 	return errors.Join(errs...)
 }

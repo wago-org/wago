@@ -195,6 +195,96 @@ func (in *Instance) unparkV6StoreOnly() {
 	}
 }
 
+type v6EnteredStores struct {
+	inline [4]*gc.Collector
+	extra  []*gc.Collector
+	n      int
+}
+
+func (e *v6EnteredStores) add(collector *gc.Collector) {
+	if e.n < len(e.inline) {
+		e.inline[e.n] = collector
+	} else {
+		e.extra = append(e.extra, collector)
+	}
+	e.n++
+}
+
+func (e *v6EnteredStores) at(i int) *gc.Collector {
+	if i < len(e.inline) {
+		return e.inline[i]
+	}
+	return e.extra[i-len(e.inline)]
+}
+
+func (in *Instance) enterV6NativeImportedDomains() v6EnteredStores {
+	var entered v6EnteredStores
+	if !collectorRuntimeForImage || in == nil || in.executionFlags.Load()&executionFlagImportedGCDomain == 0 {
+		return entered
+	}
+	domains := in.gcInvocationDomains()
+	for i := 0; i < domains.len(); i++ {
+		domain := domains.at(i)
+		if domain == nil || domain.collector == nil || domain.collector == in.gc {
+			continue
+		}
+		if st := domain.collector.V6Store(); st != nil && !st.IsNativeHeld() {
+			st.EnterNative()
+			entered.add(domain.collector)
+		}
+	}
+	return entered
+}
+
+func (e *v6EnteredStores) leave() {
+	for i := e.n - 1; i >= 0; i-- {
+		if st := e.at(i).V6Store(); st != nil {
+			st.LeaveNative()
+		}
+	}
+}
+
+func (in *Instance) snapshotV6ImportedDomains(excludeA, excludeB *Instance) v6EnteredStores {
+	var snap v6EnteredStores
+	if !collectorRuntimeForImage || in == nil || in.executionFlags.Load()&executionFlagImportedGCDomain == 0 {
+		return snap
+	}
+	var gcA, gcB *gc.Collector
+	if excludeA != nil {
+		gcA = excludeA.gc
+	}
+	if excludeB != nil {
+		gcB = excludeB.gc
+	}
+	domains := in.gcInvocationDomains()
+	for i := 0; i < domains.len(); i++ {
+		domain := domains.at(i)
+		if domain == nil || domain.collector == nil || domain.collector == gcA || domain.collector == gcB {
+			continue
+		}
+		if st := domain.collector.V6Store(); st != nil && st.IsNativeHeld() {
+			snap.add(domain.collector)
+		}
+	}
+	return snap
+}
+
+func (e *v6EnteredStores) park() {
+	for i := 0; i < e.n; i++ {
+		if st := e.at(i).V6Store(); st != nil {
+			st.ParkForHostCall()
+		}
+	}
+}
+
+func (e *v6EnteredStores) unpark() {
+	for i := e.n - 1; i >= 0; i-- {
+		if st := e.at(i).V6Store(); st != nil {
+			st.UnparkFromHostCall()
+		}
+	}
+}
+
 func (in *Instance) unparkV6FromHostCall(activation gcHostActivationToken, results []uint64) {
 	if in == nil || in.gc == nil {
 		return

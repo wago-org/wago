@@ -29,7 +29,8 @@ func TestQueuedInvocationChecksCancellationAfterGate(t *testing.T) {
 				if entry == "invoke" {
 					_, err = in.invokeEntry("unused", nil, contexts)
 				} else {
-					_, err = in.invokeWithToken("unused", nil, contexts, newInvocationID(), false, false, nil)
+					var noReservation pluginReservation
+					_, err = in.invokeWithToken("unused", nil, contexts, newInvocationID(), false, false, noReservation)
 				}
 				done <- err
 			}()

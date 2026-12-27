@@ -396,10 +396,24 @@ func preferredGCCollectorFromImports(c *Compiled, imports resolvedImports, store
 			if i >= len(c.importFuncSigs) || !(c.needsOwnedExceptionReferences() || wasmGCBuilt && funcSigHasGCRefs(c.importFuncSigs[i])) {
 				continue
 			}
-			v, ok := imports[c.functionImportBindingKey(i)].(*InstanceExport)
-			if ok && v != nil {
-				if err := consider(v.inst); err != nil {
-					return nil, fmt.Errorf("import %q: %w", displayKey, err)
+			switch v := imports[c.functionImportBindingKey(i)].(type) {
+			case *InstanceExport:
+				if v != nil {
+					if err := consider(v.inst); err != nil {
+						return nil, fmt.Errorf("import %q: %w", displayKey, err)
+					}
+				}
+			case *HostFuncRef:
+				if v != nil && v.allowsGCBridge() {
+					v.mu.Lock()
+					boundCollector, _ := v.binding.gcDomain()
+					v.mu.Unlock()
+					if boundCollector != nil {
+						if collector != nil && collector != boundCollector {
+							return nil, fmt.Errorf("import %q: wago: imports require the same Runtime GC domain", displayKey)
+						}
+						collector = boundCollector
+					}
 				}
 			}
 		}

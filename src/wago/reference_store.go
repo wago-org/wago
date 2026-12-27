@@ -1508,7 +1508,7 @@ func (s *referenceStore) allClosedInstancesQuiescedLocked() bool {
 }
 
 func (s *referenceStore) canReleaseEntriesLocked() bool {
-	return s.runtimeClosed && s.liveInstances == 0 && s.liveObjects == 0 && !s.hasObjectTokensLocked() && s.allClosedInstancesQuiescedLocked()
+	return s.runtimeClosed && s.liveInstances == 0 && s.liveObjects == 0 && s.allClosedInstancesQuiescedLocked()
 }
 
 func (s *referenceStore) maybeReleaseEntriesLocked() referenceTokenEntries {
@@ -1701,6 +1701,12 @@ func (s *referenceStore) issueResultMode(source *Instance, descriptor uint64, at
 	if descriptor == 0 {
 		return 0, nil, nil
 	}
+	var rollbackRoot *Instance
+	defer func() {
+		if rollbackRoot != nil {
+			rollbackRoot.releaseResourceRoot()
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	existing := func(entry *funcrefTokenEntry) (uint64, *funcrefTokenEntry, error) {
@@ -1781,7 +1787,7 @@ func (s *referenceStore) issueResultMode(source *Instance, descriptor uint64, at
 	}
 	token, err := s.newTokenLocked()
 	if err != nil {
-		owner.releaseResourceRoot()
+		rollbackRoot = owner
 		return 0, nil, err
 	}
 	entry := &funcrefTokenEntry{token: token, descriptor: canonical, owner: owner, published: !provisional}
@@ -1803,7 +1809,7 @@ func (s *referenceStore) issueResultMode(source *Instance, descriptor uint64, at
 			delete(s.byIdentity, identity)
 		}
 		delete(s.byToken, token)
-		owner.releaseResourceRoot()
+		rollbackRoot = owner
 		return 0, nil, fmt.Errorf("host funcref owner closed during token issue")
 	}
 	return token, entry, nil
@@ -2453,11 +2459,13 @@ func (in *Instance) FuncRefMatchesFunction(ref FuncRef, index uint32) bool {
 		return railshotFuncRefMatchesFunction(in, ref, index)
 	}
 	in.lifeMu.Lock()
-	defer in.lifeMu.Unlock()
-	if in.closed || in.resourcesClosed || in.refStore == nil || int(index) >= len(in.c.FuncTypeID) {
+	store := in.refStore
+	closed := in.closed || in.resourcesClosed
+	in.lifeMu.Unlock()
+	if closed || store == nil || int(index) >= len(in.c.FuncTypeID) {
 		return false
 	}
-	descriptor, ok := in.refStore.resolve(ref.token)
+	descriptor, ok := store.resolve(ref.token)
 	if !ok || descriptor == 0 {
 		return false
 	}
@@ -2477,18 +2485,36 @@ func (in *Instance) referenceStoreForBoundary() (*referenceStore, error) {
 	}
 	in.revokePrivateGCEntry()
 	in.lifeMu.Lock()
-	defer in.lifeMu.Unlock()
 	if in.closed {
+		in.lifeMu.Unlock()
 		return nil, fmt.Errorf("instance is closed")
 	}
-	if in.refStore == nil {
-		store := newReferenceStore(true)
-		if err := store.registerInstance(in); err != nil {
-			return nil, err
-		}
-		in.refStore = store
+	if in.refStore != nil {
+		store := in.refStore
+		in.lifeMu.Unlock()
+		return store, nil
 	}
-	return in.refStore, nil
+	in.lifeMu.Unlock()
+
+	store := newReferenceStore(true)
+	if err := store.registerInstance(in); err != nil {
+		return nil, err
+	}
+	in.lifeMu.Lock()
+	if in.closed {
+		in.lifeMu.Unlock()
+		store.abortRegisteredInstance(in)
+		return nil, fmt.Errorf("instance is closed")
+	}
+	if in.refStore != nil {
+		existing := in.refStore
+		in.lifeMu.Unlock()
+		store.abortRegisteredInstance(in)
+		return existing, nil
+	}
+	in.refStore = store
+	in.lifeMu.Unlock()
+	return store, nil
 }
 
 func (in *Instance) retainResourceRoot() bool {

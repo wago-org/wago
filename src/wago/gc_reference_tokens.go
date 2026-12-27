@@ -15,29 +15,40 @@ import (
 )
 
 func (s *referenceStore) issueGCRef(source *Instance, ref gc.Ref, required ValueTypeDescriptor) (uint64, error) {
-	return s.issueGCRefModePending(source, -1, ref, required, false)
+	return s.issueGCRefModePending(source, -1, ref, required, nil, false)
+}
+
+func (s *referenceStore) issueGCRefWithTypes(source *Instance, ref gc.Ref, required ValueTypeDescriptor, requiredTypes []DefinedTypeDescriptor) (uint64, error) {
+	return s.issueGCRefModePending(source, -1, ref, required, requiredTypes, false)
 }
 
 func (s *referenceStore) issuePendingGCRef(source *Instance, pendingIdx int, ref gc.Ref, required ValueTypeDescriptor) (uint64, error) {
-	return s.issueGCRefModePending(source, pendingIdx, ref, required, false)
+	return s.issueGCRefModePending(source, pendingIdx, ref, required, nil, false)
 }
 
 // Callback arguments may originate in a logically closed native producer held
 // by the current invocation. The callback generation and physical root retain
 // keep this narrow publication path separate from public result publication.
 func (s *referenceStore) issueCallbackGCRef(caller instanceHostModule, ref gc.Ref, required ValueTypeDescriptor) (uint64, error) {
-	if caller.scope == nil || caller.generation == 0 || !caller.valid() || caller.in == nil || caller.in.refStore != s {
-		return 0, fmt.Errorf("GC callback reference is outside its active host scope")
-	}
-	return s.issueGCRefModePending(caller.in, -1, ref, required, true)
+	return s.issueCallbackGCRefWithTypes(caller, ref, required, nil)
 }
 
-func (s *referenceStore) issueGCRefModePending(source *Instance, pendingIdx int, ref gc.Ref, required ValueTypeDescriptor, retained bool) (uint64, error) {
+func (s *referenceStore) issueCallbackGCRefWithTypes(caller instanceHostModule, ref gc.Ref, required ValueTypeDescriptor, requiredTypes []DefinedTypeDescriptor) (uint64, error) {
+	if caller.scope == nil || caller.generation == 0 || !caller.valid() || caller.in == nil || caller.in.gc == nil || caller.in.refStore != s {
+		return 0, fmt.Errorf("GC callback reference is outside its active host scope")
+	}
+	return s.issueGCRefModePending(caller.in, -1, ref, required, requiredTypes, true)
+}
+
+func (s *referenceStore) issueGCRefModePending(source *Instance, pendingIdx int, ref gc.Ref, required ValueTypeDescriptor, requiredTypes []DefinedTypeDescriptor, retained bool) (uint64, error) {
 	if !collectorObjectTokensBuilt || source == nil || (pendingIdx < 0 && (ref.IsNull() || !ref.IsObj())) {
 		return 0, fmt.Errorf("invalid non-null GC result")
 	}
 	if source.c == nil {
 		return 0, fmt.Errorf("public GC result ownership is outside exact collector execution")
+	}
+	if source.gc == nil {
+		return 0, fmt.Errorf("public GC result has no live collector")
 	}
 	unlockNative := source.lockInstanceNativeStateForHostAccess()
 	defer unlockNative()
@@ -46,21 +57,24 @@ func (s *referenceStore) issueGCRefModePending(source *Instance, pendingIdx int,
 	state := source.publicGCState()
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	return s.issueGCRefLockedModePending(source, state, pendingIdx, ref, required, retained)
+	return s.issueGCRefLockedModePending(source, state, pendingIdx, ref, required, requiredTypes, retained)
 }
 
 // issueGCRefLocked publishes a retained public token while the caller holds
 // native execution, the collector domain, and state.mu, in that order.
 func (s *referenceStore) issueGCRefLocked(source *Instance, state *gcPublicState, ref gc.Ref, required ValueTypeDescriptor) (uint64, error) {
-	return s.issueGCRefLockedModePending(source, state, -1, ref, required, false)
+	return s.issueGCRefLockedModePending(source, state, -1, ref, required, nil, false)
 }
 
-func (s *referenceStore) issueGCRefLockedModePending(source *Instance, state *gcPublicState, pendingIdx int, ref gc.Ref, required ValueTypeDescriptor, retained bool) (uint64, error) {
+func (s *referenceStore) issueGCRefLockedModePending(source *Instance, state *gcPublicState, pendingIdx int, ref gc.Ref, required ValueTypeDescriptor, requiredTypes []DefinedTypeDescriptor, retained bool) (uint64, error) {
 	if !collectorObjectTokensBuilt || source == nil {
 		return 0, fmt.Errorf("invalid non-null GC result")
 	}
 	if source.c == nil {
 		return 0, fmt.Errorf("public GC result ownership is outside exact collector execution")
+	}
+	if source.gc == nil {
+		return 0, fmt.Errorf("public GC result has no live collector")
 	}
 	var admittedArray, legacyStruct bool
 	if wasmGCBuilt {
@@ -77,9 +91,6 @@ func (s *referenceStore) issueGCRefLockedModePending(source *Instance, state *gc
 	}
 	slots := state.resultSlots()
 	ownerIndex := slots.nextResultSlot()
-	if source.gc == nil {
-		return 0, fmt.Errorf("public GC result has no live collector")
-	}
 	s.mu.Lock()
 	_, registered := s.instances[source]
 	s.mu.Unlock()
@@ -133,7 +144,7 @@ func (s *referenceStore) issueGCRefLockedModePending(source *Instance, state *gc
 		}
 		exact = ValueTypeDescriptor{Kind: ValueTypeReference, Ref: ReferenceTypeDescriptor{Exact: true, Heap: HeapTypeDescriptor{Defined: true, TypeIndex: localType}}}
 	}
-	if required.Kind != ValueTypeReference || !source.gcRefMatchesValueType(ref, required) {
+	if required.Kind != ValueTypeReference || !source.gcRefMatchesValueTypeWithTypes(ref, required, requiredTypes) {
 		source.gc.V6LeaveRunning(v6Held)
 		return 0, fmt.Errorf("public GC result type %d does not match its exact structural result type", localType)
 	}
@@ -234,7 +245,7 @@ func (s *referenceStore) releaseGCRef(source *Instance, token uint64) error {
 	var release referenceTokenEntries
 	topology := s.lockGCDomainTopology()
 	s.mu.Lock()
-	if s.runtimeClosed && s.liveInstances == 0 && s.liveObjects == 0 && !s.hasObjectTokensLocked() {
+	if s.canReleaseEntriesLocked() {
 		release = s.releaseEntriesLocked()
 	}
 	s.mu.Unlock()
@@ -454,6 +465,10 @@ func (in *Instance) rootGCHostArguments(token gcHostActivationToken, dispatch ui
 }
 
 func (s *referenceStore) stageGCHostResult(target *Instance, parked gcHostActivationToken, token uint64, required ValueTypeDescriptor, resultSlot uint8) (gc.Ref, error) {
+	return s.stageGCHostResultWithTypes(target, parked, token, required, nil, resultSlot)
+}
+
+func (s *referenceStore) stageGCHostResultWithTypes(target *Instance, parked gcHostActivationToken, token uint64, required ValueTypeDescriptor, requiredTypes []DefinedTypeDescriptor, resultSlot uint8) (gc.Ref, error) {
 	parkedState, activation := gcHostActivationRootState(parked)
 	if !collectorObjectTokensBuilt || s == nil || target == nil || target.gc == nil || target.c == nil || parkedState == nil || token == 0 {
 		return gc.Null(), fmt.Errorf("invalid GC host result token")
@@ -495,7 +510,7 @@ func (s *referenceStore) stageGCHostResult(target *Instance, parked gcHostActiva
 	if liveRef == gc.Null() {
 		liveRef = current.ref
 	}
-	if required.Kind != ValueTypeReference || !target.gcRefMatchesValueType(liveRef, required) {
+	if required.Kind != ValueTypeReference || !target.gcRefMatchesValueTypeWithTypes(liveRef, required, requiredTypes) {
 		return gc.Null(), fmt.Errorf("GC host result token does not match the required structural result type")
 	}
 	// Multiple public roots can park on the same producer control frame. The

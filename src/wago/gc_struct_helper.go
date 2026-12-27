@@ -290,7 +290,7 @@ func (in *Instance) dispatchGCStructHelperLocked(helper uint32, args, results []
 			}
 			panic(gcHelperTrap(coreruntime.TrapCastFailure))
 		}
-		if ref.IsI31() {
+		if ref.IsI31() || in.gc.V6IsExternValRef(ref) {
 			panic(gcHelperTrap(coreruntime.TrapCastFailure))
 		}
 		if int(typeID) >= len(in.c.Types) || int(typeID) >= len(in.c.GCTypeDescs) || !in.c.Types[typeID].Final || in.c.Types[typeID].Kind != CompositeTypeStruct || int(fieldID) >= len(in.c.Types[typeID].Fields) || int(fieldID) >= len(in.c.GCTypeDescs[typeID].Fields) {
@@ -366,7 +366,7 @@ func (in *Instance) dispatchGCStructHelperLocked(helper uint32, args, results []
 			}
 			panic(gcHelperTrap(coreruntime.TrapCastFailure))
 		}
-		if ref.IsI31() {
+		if ref.IsI31() || in.gc.V6IsExternValRef(ref) {
 			panic(gcHelperTrap(coreruntime.TrapCastFailure))
 		}
 		if int(typeID) >= len(in.c.Types) || int(typeID) >= len(in.c.GCTypeDescs) || !in.c.Types[typeID].Final || in.c.Types[typeID].Kind != CompositeTypeArray || in.c.GCTypeDescs[typeID].Kind != gc.KindArray {
@@ -448,6 +448,9 @@ func (in *Instance) gcDefinedRefCast(bits uint64, heap int64, nullable, exact bo
 	}
 	ref := gc.Ref(uint32(bits))
 	if bits != uint64(ref) {
+		if in.isForeignAnyref(bits) {
+			return 0, true, gc.ErrCastFailure
+		}
 		return 0, true, fmt.Errorf("gc ref.cast contains non-compact reference %#x", bits)
 	}
 	if ref.IsNull() {
@@ -456,7 +459,7 @@ func (in *Instance) gcDefinedRefCast(bits uint64, heap int64, nullable, exact bo
 		}
 		return 0, true, gc.ErrCastFailure
 	}
-	if ref.IsI31() {
+	if ref.IsI31() || in.gc.V6IsExternValRef(ref) {
 		return 0, true, gc.ErrCastFailure
 	}
 	actual, err := in.gc.ObjectType(ref)

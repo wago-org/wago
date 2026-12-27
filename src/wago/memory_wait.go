@@ -35,8 +35,32 @@ type memoryWaitShard struct {
 }
 
 type memoryWaitTable struct {
-	active atomic.Int32
-	shards [memoryWaitShards]memoryWaitShard
+	active    atomic.Int32
+	pendingMu sync.Mutex
+	shards    [memoryWaitShards]memoryWaitShard
+}
+
+func (wt *memoryWaitTable) incActive(jm *coreruntime.JobMemory) {
+	if !atomicNotifyPendingForImage || jm == nil {
+		wt.active.Add(1)
+		return
+	}
+	wt.pendingMu.Lock()
+	wt.active.Add(1)
+	jm.SetSharedNotifyPending(true)
+	wt.pendingMu.Unlock()
+}
+
+func (wt *memoryWaitTable) decActive(s *memoryState, jm *coreruntime.JobMemory) {
+	if !atomicNotifyPendingForImage || jm == nil {
+		wt.active.Add(-1)
+		return
+	}
+	wt.pendingMu.Lock()
+	if wt.active.Add(-1) == 0 {
+		jm.SetSharedNotifyPending(s.closed.Load())
+	}
+	wt.pendingMu.Unlock()
 }
 
 type memoryWaitQueue struct {
@@ -146,10 +170,7 @@ func (m *Memory) wait(ctx context.Context, closeCh <-chan struct{}, offset, expe
 
 	// Publish pending BEFORE comparing the value so any concurrent native
 	// store+notify observes pending==true and serializes on shard.mu.
-	wt.active.Add(1)
-	if atomicNotifyPendingForImage {
-		jm.SetSharedNotifyPending(true)
-	}
+	wt.incActive(jm)
 	p := unsafe.Pointer(&b[offset])
 	var actual uint64
 	if size == 4 {
@@ -158,16 +179,12 @@ func (m *Memory) wait(ctx context.Context, closeCh <-chan struct{}, offset, expe
 		actual = atomic.LoadUint64((*uint64)(p))
 	}
 	if actual != expected {
-		if wt.active.Add(-1) == 0 && atomicNotifyPendingForImage && !s.closed.Load() {
-			jm.SetSharedNotifyPending(false)
-		}
+		wt.decActive(s, jm)
 		shard.mu.Unlock()
 		return memoryWaitNotEqual, nil
 	}
 	if timeout == 0 {
-		if wt.active.Add(-1) == 0 && atomicNotifyPendingForImage && !s.closed.Load() {
-			jm.SetSharedNotifyPending(false)
-		}
+		wt.decActive(s, jm)
 		shard.mu.Unlock()
 		return memoryWaitTimedOut, nil
 	}
@@ -256,11 +273,11 @@ func unlinkMemoryWaiterLocked(s *memoryState, wt *memoryWaitTable, shard *memory
 	} else {
 		w.next.prev = w.prev
 	}
-	w.queue, w.prev, w.next = nil, nil, nil
-	rem := wt.active.Add(-1)
-	if atomicNotifyPendingForImage && backing != nil {
-		backing.SetSharedNotifyPending(rem != 0 || s.closed.Load())
+	if q.head == nil {
+		delete(shard.byOffset, w.offset)
 	}
+	w.queue, w.prev, w.next = nil, nil, nil
+	wt.decActive(s, backing)
 	return true
 }
 

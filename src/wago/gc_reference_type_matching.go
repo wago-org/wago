@@ -75,3 +75,52 @@ func (in *Instance) gcHeapRefMatchesValueType(ref gc.Ref, required ValueTypeDesc
 	matched, err := in.gc.RefTest(ref, target)
 	return err == nil && matched
 }
+
+// gcRefMatchesValueTypeWithTypes resolves required defined-type indexes against
+// requiredTypes when required originates from a foreign HostFuncRef signature
+// whose type table differs from in.c.Types.
+func (in *Instance) gcRefMatchesValueTypeWithTypes(ref gc.Ref, required ValueTypeDescriptor, requiredTypes []DefinedTypeDescriptor) bool {
+	if required.Kind != ValueTypeReference || !required.Ref.Heap.Defined || len(requiredTypes) == 0 ||
+		(in != nil && in.c != nil && len(in.c.Types) == len(requiredTypes) && &in.c.Types[0] == &requiredTypes[0]) {
+		return in.gcRefMatchesValueType(ref, required)
+	}
+	if !collectorObjectTokensBuilt || !wasmGCBuilt || in == nil || in.gc == nil {
+		return false
+	}
+	if ref.IsNull() {
+		return required.Ref.Nullable
+	}
+	if ref.IsI31() || in.gc.V6IsExternValRef(ref) {
+		return false
+	}
+	if _, handled := ownedExceptionReferenceMatches(in.gc, ref, required); handled {
+		return false
+	}
+	if _, handled := compactForeignAnyMatches(in.gc, ref, required); handled {
+		return false
+	}
+	actualDomainType, err := in.gc.ObjectType(ref)
+	if err != nil {
+		return false
+	}
+	var actualTypes []DefinedTypeDescriptor
+	var actualIndex uint32
+	if localType, ok := in.gcLocalType(actualDomainType); ok && in.c != nil && int(localType) < len(in.c.Types) {
+		actualTypes, actualIndex = in.c.Types, localType
+	} else if in.refStore != nil {
+		in.refStore.mu.Lock()
+		if domain := in.refStore.gcTopologyLocked().domainForCollectorLocked(in.gc); domain != nil && int(actualDomainType) < len(domain.typeReps) {
+			rep := domain.typeReps[actualDomainType]
+			actualTypes, actualIndex = rep.types, rep.index
+		}
+		in.refStore.mu.Unlock()
+	}
+	if len(actualTypes) == 0 || int(actualIndex) >= len(actualTypes) {
+		return false
+	}
+	actual := ValueTypeDescriptor{
+		Kind: ValueTypeReference,
+		Ref:  ReferenceTypeDescriptor{Exact: true, Heap: HeapTypeDescriptor{Defined: true, TypeIndex: actualIndex}},
+	}
+	return valueTypeSubtype(actual, actualTypes, required, requiredTypes)
+}

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	wruntime "github.com/wago-org/wago/src/core/runtime"
 )
@@ -66,10 +67,11 @@ type InstanceSnapshot struct {
 	imports     resolvedImports
 	rawImports  *Imports
 	syncMode    bool
-	memories    []snapshotMemory
-	globals     []snapshotGlobal
-	tables      []snapshotTable
-	passiveData []byte
+	memories        []snapshotMemory
+	globals         []snapshotGlobal
+	tables          []snapshotTable
+	passiveData     []byte
+	passiveElemLens []uint32
 
 	mu     sync.RWMutex
 	closed atomic.Bool
@@ -168,25 +170,12 @@ func (in *Instance) Snapshot() (*InstanceSnapshot, error) {
 		}
 	}
 
-	// 2. Capture globals (local and imported values for mutable state restoration).
-	if len(in.globalCells) > 0 {
-		snap.globals = make([]snapshotGlobal, len(in.globalCells))
-		for i, g := range in.globalCells {
-			if g == nil || len(g.cell) == 0 {
-				continue
-			}
-			n := len(g.cell)
-			if n > len(snap.globals[i].raw) {
-				n = len(snap.globals[i].raw)
-			}
-			sg := snapshotGlobal{
-				typ:     g.Type,
-				mutable: g.Mutable,
-				size:    n,
-			}
-			copy(sg.raw[:n], g.cell[:n])
-			snap.globals[i] = sg
-		}
+	// 2. Capture globals (local and imported values for mutable state restoration),
+	// translating funcref descriptors into portable function indices.
+	snap.globals, err = in.captureSnapshotGlobals()
+	if err != nil {
+		cleanupMemories()
+		return nil, err
 	}
 
 	// 3. Capture local tables (mapping funcref descriptors to portable function indices).
@@ -253,11 +242,10 @@ func (in *Instance) Snapshot() (*InstanceSnapshot, error) {
 		}
 	}
 
-	// 4. Capture passive data-segment descriptors (data.drop state).
-	if len(in.passiveDataDesc) > 0 {
-		snap.passiveData = make([]byte, len(in.passiveDataDesc))
-		copy(snap.passiveData, in.passiveDataDesc)
-	}
+	// 4. Capture passive data-segment lengths (data.drop state) and passive
+	// element-segment lengths (elem.drop state) without retaining raw pointers.
+	snap.passiveData = in.capturePassiveDataDesc()
+	snap.passiveElemLens = in.capturePassiveElemLens()
 
 	// Retain compiled code ownership for the lifetime of the snapshot.
 	if err := in.c.retainCodeRef(); err != nil {
@@ -265,6 +253,96 @@ func (in *Instance) Snapshot() (*InstanceSnapshot, error) {
 		return nil, fmt.Errorf("wago: snapshot retain compiled code: %w", err)
 	}
 	return snap, nil
+}
+
+func (in *Instance) lookupSnapshotFuncRefIndex(descriptor uint64) (int32, bool) {
+	if descriptor == 0 {
+		return -1, true
+	}
+	functionCount := in.c.NumImports + len(in.c.Funcs)
+	for fi := 0; fi < functionCount; fi++ {
+		off := (fi + 1) * wruntime.FuncRefDescBytes
+		if off+wruntime.FuncRefDescBytes > len(in.funcRefDescs) {
+			break
+		}
+		if binary.LittleEndian.Uint64(in.funcRefDescs[off+wruntime.TableEntryRefSlotOffset:]) == descriptor ||
+			uint64(uintptr(unsafe.Pointer(&in.funcRefDescs[off]))) == descriptor {
+			return int32(fi), true
+		}
+	}
+	return -1, false
+}
+
+func (in *Instance) captureSnapshotGlobals() ([]snapshotGlobal, error) {
+	if len(in.globalCells) == 0 {
+		return nil, nil
+	}
+	out := make([]snapshotGlobal, len(in.globalCells))
+	for i, g := range in.globalCells {
+		if g == nil || len(g.cell) == 0 {
+			continue
+		}
+		if g.Type == ValFuncRef {
+			if len(g.cell) < 8 {
+				return nil, fmt.Errorf("wago: snapshot global %d funcref cell truncated", i)
+			}
+			desc := binary.LittleEndian.Uint64(g.cell[:8])
+			fi, ok := in.lookupSnapshotFuncRefIndex(desc)
+			if !ok {
+				if g.Mutable {
+					return nil, fmt.Errorf("wago: snapshot global %d references external funcref: %w", i, ErrUnsupported)
+				}
+				fi = -1
+			}
+			sg := snapshotGlobal{
+				typ:     g.Type,
+				mutable: g.Mutable,
+				size:    8,
+			}
+			binary.LittleEndian.PutUint64(sg.raw[:8], uint64(int64(fi)))
+			out[i] = sg
+			continue
+		}
+		n := len(g.cell)
+		if n > len(out[i].raw) {
+			n = len(out[i].raw)
+		}
+		sg := snapshotGlobal{
+			typ:     g.Type,
+			mutable: g.Mutable,
+			size:    n,
+		}
+		copy(sg.raw[:n], g.cell[:n])
+		out[i] = sg
+	}
+	return out, nil
+}
+
+func (in *Instance) capturePassiveDataDesc() []byte {
+	if len(in.passiveDataDesc) == 0 {
+		return nil
+	}
+	out := make([]byte, len(in.passiveDataDesc))
+	for off := 0; off+wruntime.PassiveDataDescBytes <= len(in.passiveDataDesc); off += wruntime.PassiveDataDescBytes {
+		copy(out[off+8:off+12], in.passiveDataDesc[off+8:off+12])
+	}
+	return out
+}
+
+func (in *Instance) capturePassiveElemLens() []uint32 {
+	if !passiveElementsForImage || len(in.c.passiveElems) == 0 || in.jm == nil {
+		return nil
+	}
+	base := in.jm.PassiveElemPtr()
+	if base == 0 {
+		return nil
+	}
+	lens := make([]uint32, len(in.c.passiveElems))
+	for i := range in.c.passiveElems {
+		desc := unsafe.Slice((*byte)(offHeapPtr(base+uintptr(i*wruntime.PassiveElemDescBytes))), wruntime.PassiveElemDescBytes)
+		lens[i] = binary.LittleEndian.Uint32(desc[8:12])
+	}
+	return lens
 }
 
 func cloneResolvedImports(src resolvedImports) resolvedImports {
@@ -350,15 +428,44 @@ func (s *InstanceSnapshot) Fork(ctx context.Context, opts ...InstantiateOption) 
 	syncMode := s.syncMode
 	s.mu.RUnlock()
 
-	iopts := InstantiateOptions{
-		Imports:         rawImports,
-		resolvedImports: baseImports,
-		ownedImports:    baseImports != nil,
-		forceSyncHost:   syncMode,
-		skipStart:       true,
+	var iopts InstantiateOptions
+	var runtimeReservation *runtimeInstanceReservation
+	if rt != nil {
+		_, operation, err := rt.beginOperationGeneration("Fork", false)
+		if err != nil {
+			return nil, fmt.Errorf("wago: fork: %w", err)
+		}
+		defer operation.end()
+		if !standaloneBareImage {
+			runtimeReservation, err = rt.reserveRuntimeInstance(&Module{c: compiled, rt: rt}, InstantiateDirect)
+			if err != nil {
+				return nil, fmt.Errorf("wago: fork: %w", err)
+			}
+			defer func() {
+				if runtimeReservation != nil && !runtimeReservation.registered.Load() {
+					runtimeReservation.release()
+				}
+			}()
+		}
+		if cfg := rt.Config(); cfg != nil {
+			iopts = cfg.instanceExecutionOptions(cfg.independentInstances)
+		}
+		iopts.runtime = rt
+		iopts.store = rt.references()
+		iopts.origin = InstantiateDirect
+		iopts.operationReservation = operation.reservation
+		iopts.runtimeReservation = runtimeReservation
 	}
+	iopts.Imports = rawImports
+	iopts.resolvedImports = baseImports
+	iopts.ownedImports = baseImports != nil
+	iopts.forceSyncHost = syncMode || (rt != nil && rt.callerResolverActive.Load())
+	iopts.skipStart = true
 	if len(opts) > 0 {
 		cfg := applyInstantiateOptions(opts)
+		if cfg.importErr != nil {
+			return nil, fmt.Errorf("wago: fork: %w", cfg.importErr)
+		}
 		if cfg.imports != nil {
 			iopts.Imports = cfg.imports
 			iopts.resolvedImports = nil
@@ -370,12 +477,8 @@ func (s *InstanceSnapshot) Fork(ctx context.Context, opts ...InstantiateOption) 
 		if cfg.invokeCacheSlots != 0 {
 			iopts.InvokeCacheSlots = cfg.invokeCacheSlots
 		}
-	}
-	if rt != nil {
-		iopts.runtime = rt
-		if cfg := rt.Config(); cfg != nil {
-			iopts.independentInstances = cfg.independentInstances
-			iopts.hasExecutionPolicy = true
+		if cfg.nativeStackBytes != 0 {
+			iopts.nativeStackBytes = cfg.nativeStackBytes
 		}
 	}
 
@@ -386,6 +489,9 @@ func (s *InstanceSnapshot) Fork(ctx context.Context, opts ...InstantiateOption) 
 	if err := inst.Restore(s); err != nil {
 		_ = inst.Close()
 		return nil, fmt.Errorf("wago: fork hydrate: %w", err)
+	}
+	if !standaloneStopsBeforeInstance && rt != nil && rt.isClosed() {
+		return nil, joinPrimary(fmt.Errorf("wago: fork: runtime closed during instantiation"), inst.Close())
 	}
 	return inst, nil
 }
@@ -452,18 +558,54 @@ func (in *Instance) Restore(s *InstanceSnapshot) error {
 		if g == nil || !sg.mutable || sg.size == 0 || len(g.cell) < sg.size {
 			continue
 		}
+		if sg.typ == ValFuncRef {
+			if sg.size < 8 || len(g.cell) < 8 {
+				return fmt.Errorf("wago: restore global %d funcref truncated", i)
+			}
+			fi := int64(binary.LittleEndian.Uint64(sg.raw[:8]))
+			var desc uint64
+			if fi >= 0 {
+				off := (int(fi) + 1) * wruntime.FuncRefDescBytes
+				if off < wruntime.FuncRefDescBytes || off+wruntime.FuncRefDescBytes > len(in.funcRefDescs) {
+					return fmt.Errorf("wago: restore global %d funcref %d out of range", i, fi)
+				}
+				desc = binary.LittleEndian.Uint64(in.funcRefDescs[off+wruntime.TableEntryRefSlotOffset:])
+				if desc == 0 {
+					desc = uint64(uintptr(unsafe.Pointer(&in.funcRefDescs[off])))
+				}
+			}
+			binary.LittleEndian.PutUint64(g.cell[:8], desc)
+			continue
+		}
 		copy(g.cell[:sg.size], sg.raw[:sg.size])
 	}
 
 	// 3. Restore tables.
 	for _, st := range s.tables {
+		if st.index < 0 || st.index >= in.c.tableCount() {
+			return fmt.Errorf("wago: restore table %d out of range", st.index)
+		}
+		expectedStride := in.c.tableEntryBytes(st.index)
+		if st.stride <= 0 || st.stride != expectedStride {
+			return fmt.Errorf("wago: restore table %d invalid stride %d (want %d)", st.index, st.stride, expectedStride)
+		}
+		if st.isFunc != (in.c.tableElementType(st.index) == ValFuncRef) {
+			return fmt.Errorf("wago: restore table %d element type mismatch", st.index)
+		}
 		desc := in.tableDescriptor(st.index)
 		if len(desc) < 8 {
 			return fmt.Errorf("wago: restore table %d descriptor invalid", st.index)
 		}
 		maxCap := (len(desc) - 8) / st.stride
-		if int(st.size) > maxCap {
+		if uint64(st.size) > uint64(maxCap) {
 			return fmt.Errorf("wago: restore table %d size %d exceeds capacity %d", st.index, st.size, maxCap)
+		}
+		if st.isFunc {
+			if len(st.funcIdxs) != int(st.size) {
+				return fmt.Errorf("wago: restore table %d funcref count %d does not match size %d", st.index, len(st.funcIdxs), st.size)
+			}
+		} else if len(st.raw) != int(st.size)*st.stride {
+			return fmt.Errorf("wago: restore table %d raw bytes %d does not match size %d*stride %d", st.index, len(st.raw), st.size, st.stride)
 		}
 		oldSize := binary.LittleEndian.Uint32(desc[0:4])
 		binary.LittleEndian.PutUint32(desc[0:4], st.size)
@@ -500,12 +642,33 @@ func (in *Instance) Restore(s *InstanceSnapshot) error {
 		}
 	}
 
-	// 4. Restore passive data descriptors (data.drop state).
+	// 4. Restore passive data lengths (data.drop state), preserving target pointers.
 	if len(s.passiveData) > 0 {
 		if len(in.passiveDataDesc) != len(s.passiveData) {
 			return fmt.Errorf("wago: restore passive data descriptor length mismatch")
 		}
-		copy(in.passiveDataDesc, s.passiveData)
+		for i, off := 0, 0; off+wruntime.PassiveDataDescBytes <= len(s.passiveData); i, off = i+1, off+wruntime.PassiveDataDescBytes {
+			segLen := binary.LittleEndian.Uint32(s.passiveData[off+8 : off+12])
+			if i < len(in.c.PassiveData) && segLen != 0 && int(segLen) != len(in.c.PassiveData[i].Bytes) {
+				return fmt.Errorf("wago: restore passive data %d length %d invalid", i, segLen)
+			}
+			binary.LittleEndian.PutUint32(in.passiveDataDesc[off+8:off+12], segLen)
+		}
+	}
+
+	// 5. Restore passive element segment lengths (elem.drop state), preserving target pointers.
+	if len(s.passiveElemLens) > 0 {
+		if !passiveElementsForImage || len(in.c.passiveElems) != len(s.passiveElemLens) || in.jm == nil || in.jm.PassiveElemPtr() == 0 {
+			return fmt.Errorf("wago: restore passive elem descriptor mismatch")
+		}
+		base := in.jm.PassiveElemPtr()
+		for i, elemLen := range s.passiveElemLens {
+			if elemLen != 0 && int(elemLen) != len(in.c.passiveElems[i].Values) {
+				return fmt.Errorf("wago: restore passive elem %d length %d invalid", i, elemLen)
+			}
+			desc := unsafe.Slice((*byte)(offHeapPtr(base+uintptr(i*wruntime.PassiveElemDescBytes))), wruntime.PassiveElemDescBytes)
+			binary.LittleEndian.PutUint32(desc[8:12], elemLen)
+		}
 	}
 
 	// 5. Clear any residual trap state.

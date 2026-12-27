@@ -368,7 +368,7 @@ func (in *Instance) WasmFunc(export string) (*WasmFunc, error) {
 		boundedBulkLimit:    uint32(in.c.boundedBulkArgumentPlan(ic.li) >> 32),
 		boundedBulkArgument: uint8(in.c.boundedBulkArgumentPlan(ic.li)),
 	}
-	fn.guardedMemoryGrow = guardedGrowthForImage && guardedMemoryGrowEntry(in.c.InternalEntry[ic.li])
+	fn.guardedMemoryGrow = guardedGrowthForImage && ic.li >= 0 && ic.li < len(in.c.InternalEntry) && guardedMemoryGrowEntry(in.c.InternalEntry[ic.li])
 	if scalarFast && preparedCallEnabled && preparedPrivateEntryEnabled {
 		entryMode := in.preparedEntryMode()
 		if entryMode != preparedEntryGeneral {
@@ -473,6 +473,13 @@ func (fn *WasmFunc) invokeIsolatedZeroArg() ([]uint64, error) {
 }
 
 func (fn *WasmFunc) invokeGuardedMemoryGrow(args []uint64) ([]uint64, error) {
+	if fn == nil || fn.in == nil {
+		return nil, fmt.Errorf("wago: invoke closed Wasm function")
+	}
+	if err := fn.in.beginInvocation(); err != nil {
+		return nil, fmt.Errorf("wago: invoke Wasm function: %w", err)
+	}
+	defer fn.in.endInvocation()
 	defer fn.in.commitGuardedGrowth()
 	return fn.invoke(args)
 }

@@ -9,6 +9,8 @@ package wago
 
 import (
 	"errors"
+	"math"
+	goruntime "runtime"
 
 	wruntime "github.com/wago-org/wago/src/core/runtime"
 )
@@ -30,7 +32,7 @@ func (in *Instance) decorateTrap(err error) error {
 			trap.Frames[index].FunctionName = owner.c.functionDisplayName(trap.Frames[index].FunctionIndex)
 		}
 		if nameSectionForImage && trap.Frames[index].File == "" && trap.Frames[index].HasProgramCounter {
-			if file, line, col, ok := owner.c.LookupSourceLocation(trap.Frames[index].ProgramCounter); ok {
+			if file, line, col, ok := owner.c.lookupTrapSourceLocation(trap.Frames[index].FunctionIndex, trap.Frames[index].ProgramCounter); ok {
 				trap.Frames[index].File = file
 				trap.Frames[index].Line = line
 				trap.Frames[index].Column = col
@@ -38,6 +40,32 @@ func (in *Instance) decorateTrap(err error) error {
 		}
 	}
 	return err
+}
+
+// lookupTrapSourceLocation translates a function-body-relative trap PC into a
+// Wasm code-section-relative DWARF offset before consulting the line table.
+func (c *Compiled) lookupTrapSourceLocation(funcIdx, bodyPC uint32) (file string, line, col int, ok bool) {
+	if !nameSectionForImage || c == nil {
+		return "", 0, 0, false
+	}
+	dwarfMu.RLock()
+	idx, found := dwarfRegistry[compiledDWARFKey(c)]
+	dwarfMu.RUnlock()
+	goruntime.KeepAlive(c)
+	if !found || idx == nil {
+		return "", 0, 0, false
+	}
+	if len(idx.funcOffsets) != 0 {
+		localIdx := int(funcIdx) - c.NumImports
+		if localIdx >= 0 && localIdx < len(idx.funcOffsets) {
+			sum := uint64(idx.funcOffsets[localIdx].bodyStart) + uint64(bodyPC)
+			if sum <= math.MaxUint32 {
+				return idx.lookupPC(uint32(sum))
+			}
+			return "", 0, 0, false
+		}
+	}
+	return idx.lookupPC(bodyPC)
 }
 
 func (c *Compiled) functionDisplayName(index uint32) string {

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 )
 
 type fuelError string
@@ -32,8 +33,14 @@ const (
 // compiled with this RuntimeConfig. When disabled (the default), compiled code
 // incurs zero metering overhead.
 func (c *RuntimeConfig) WithFuelMetering(enable bool) *RuntimeConfig {
-	c.fuelMetering = enable
-	return c
+	var n RuntimeConfig
+	if c != nil {
+		n = *c
+	} else {
+		n = *NewRuntimeConfig()
+	}
+	n.fuelMetering = enable
+	return &n
 }
 
 // FuelMetering reports whether deterministic fuel metering is enabled.
@@ -55,16 +62,42 @@ func (in *Instance) fuelGlobalCell() ([]byte, bool) {
 		return nil, false
 	}
 	in.fuelResolved = true
-	idx, ok := in.c.GlobalExports[fuelGlobalExportName]
-	if !ok || int(idx) >= len(in.globalCells) {
+	lastIdx := len(in.globalCells) - 1
+	if idx, ok := in.c.GlobalExports[fuelGlobalExportName]; ok && idx >= 0 && idx < len(in.globalCells) {
+		if g := in.globalCells[idx]; g != nil && g.Type == ValI64 && g.Mutable && len(g.cell) >= 8 {
+			if idx == lastIdx {
+				in.fuelCell = g.cell[:8]
+				return in.fuelCell, true
+			}
+			// Check whether a disambiguated fuel export was injected at lastIdx.
+			if alt, found := in.findDisambiguatedFuelCell(lastIdx); found {
+				in.fuelCell = alt
+				return in.fuelCell, true
+			}
+			in.fuelCell = g.cell[:8]
+			return in.fuelCell, true
+		}
+	}
+	if alt, found := in.findDisambiguatedFuelCell(lastIdx); found {
+		in.fuelCell = alt
+		return in.fuelCell, true
+	}
+	return nil, false
+}
+
+func (in *Instance) findDisambiguatedFuelCell(lastIdx int) ([]byte, bool) {
+	if lastIdx < 0 || lastIdx >= len(in.globalCells) {
 		return nil, false
 	}
-	g := in.globalCells[idx]
-	if g == nil || g.Type != ValI64 || !g.Mutable || len(g.cell) < 8 {
-		return nil, false
+	prefix := fuelGlobalExportName + "_"
+	for name, idx := range in.c.GlobalExports {
+		if idx == lastIdx && strings.HasPrefix(name, prefix) {
+			if g := in.globalCells[idx]; g != nil && g.Type == ValI64 && g.Mutable && len(g.cell) >= 8 {
+				return g.cell[:8], true
+			}
+		}
 	}
-	in.fuelCell = g.cell[:8]
-	return in.fuelCell, true
+	return nil, false
 }
 
 // SetFuel sets the deterministic fuel budget for a fuel-metered Instance.
@@ -73,11 +106,17 @@ func (in *Instance) SetFuel(fuel uint64) error {
 	if in == nil {
 		return fmt.Errorf("wago: SetFuel on nil instance")
 	}
+	if err := in.beginInvocation(); err != nil {
+		return fmt.Errorf("wago: SetFuel: %w", err)
+	}
+	defer in.endInvocation()
 	if in.hasLazyBacking() {
 		if err := in.ensureMaterialized(); err != nil {
 			return err
 		}
 	}
+	unlockNative := in.lockInstanceNativeStateForHostAccess()
+	defer unlockNative()
 	cell, ok := in.fuelGlobalCell()
 	if !ok {
 		return fmt.Errorf("wago: instance was not compiled with fuel metering: %w", ErrUnsupported)
@@ -94,11 +133,17 @@ func (in *Instance) AddFuel(delta uint64) (uint64, error) {
 	if in == nil {
 		return 0, fmt.Errorf("wago: AddFuel on nil instance")
 	}
+	if err := in.beginInvocation(); err != nil {
+		return 0, fmt.Errorf("wago: AddFuel: %w", err)
+	}
+	defer in.endInvocation()
 	if in.hasLazyBacking() {
 		if err := in.ensureMaterialized(); err != nil {
 			return 0, err
 		}
 	}
+	unlockNative := in.lockInstanceNativeStateForHostAccess()
+	defer unlockNative()
 	cell, ok := in.fuelGlobalCell()
 	if !ok {
 		return 0, fmt.Errorf("wago: instance was not compiled with fuel metering: %w", ErrUnsupported)
@@ -121,11 +166,17 @@ func (in *Instance) RemainingFuel() (uint64, bool) {
 	if in == nil {
 		return 0, false
 	}
+	if err := in.beginInvocation(); err != nil {
+		return 0, false
+	}
+	defer in.endInvocation()
 	if in.hasLazyBacking() {
 		if err := in.ensureMaterialized(); err != nil {
 			return 0, false
 		}
 	}
+	unlockNative := in.lockInstanceNativeStateForHostAccess()
+	defer unlockNative()
 	cell, ok := in.fuelGlobalCell()
 	if !ok {
 		return 0, false
@@ -158,6 +209,12 @@ func (in *Instance) normalizeFuelError(err error) error {
 	if !errors.As(err, &trapErr) || trapErr.Code != TrapUnreachable {
 		return err
 	}
+	if in.beginInvocation() != nil {
+		return err
+	}
+	defer in.endInvocation()
+	unlockNative := in.lockInstanceNativeStateForHostAccess()
+	defer unlockNative()
 	cell, ok := in.fuelGlobalCell()
 	if !ok {
 		return err
@@ -193,7 +250,7 @@ func instrumentWasmFuel(data []byte) ([]byte, error) {
 			return nil, err
 		}
 		pos += n
-		if pos+int(size) > len(data) {
+		if uint64(size) > uint64(len(data)-pos) {
 			return nil, fmt.Errorf("section %d truncated", id)
 		}
 		secs = append(secs, fuelRawSection{id: id, payload: data[pos : pos+int(size)]})
@@ -241,12 +298,14 @@ func instrumentWasmFuel(data []byte) ([]byte, error) {
 		newGlobalPayload = buf.Bytes()
 	}
 
-	// Build updated export section (append export "__wago_fuel" kind=global(3) idx=fuelGlobalIdx).
+	// Build updated export section, choosing a collision-free export name if
+	// the module already exports "__wago_fuel".
 	var newExportPayload []byte
 	{
 		var buf bytes.Buffer
 		var oldCount uint32
 		var oldRest []byte
+		exportName := fuelGlobalExportName
 		for _, sec := range secs {
 			if sec.id == 7 {
 				cnt, n, err := fuelReadULEB32(sec.payload, 0)
@@ -255,13 +314,26 @@ func instrumentWasmFuel(data []byte) ([]byte, error) {
 				}
 				oldCount = cnt
 				oldRest = sec.payload[n:]
+				existing, err := parseExportNames(sec.payload)
+				if err != nil {
+					return nil, err
+				}
+				if _, taken := existing[exportName]; taken {
+					for k := 1; ; k++ {
+						cand := fmt.Sprintf("%s_%d", fuelGlobalExportName, k)
+						if _, used := existing[cand]; !used {
+							exportName = cand
+							break
+						}
+					}
+				}
 				break
 			}
 		}
 		fuelAppendULEB32(&buf, oldCount+1)
 		buf.Write(oldRest)
-		fuelAppendULEB32(&buf, uint32(len(fuelGlobalExportName)))
-		buf.WriteString(fuelGlobalExportName)
+		fuelAppendULEB32(&buf, uint32(len(exportName)))
+		buf.WriteString(exportName)
 		buf.WriteByte(0x03) // kind = global
 		fuelAppendULEB32(&buf, fuelGlobalIdx)
 		newExportPayload = buf.Bytes()
@@ -280,18 +352,23 @@ func instrumentWasmFuel(data []byte) ([]byte, error) {
 		}
 	}
 
-	// Reassemble sections in canonical order (inserting sections 6 and 7 if absent).
+	// Reassemble sections in canonical Wasm order:
+	// Type(1) < Import(2) < Function(3) < Table(4) < Memory(5) < Tag(13) <
+	// Global(6) < Export(7) < Start(8) < Element(9) < DataCount(12) < Code(10) < Data(11).
 	var out bytes.Buffer
 	out.Grow(len(data) + len(newGlobalPayload) + len(newExportPayload) + len(newCodePayload) + 64)
 	out.Write([]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00})
 	wroteGlobal := false
 	wroteExport := false
+	globalOrder := fuelSectionOrder(6)
+	exportOrder := fuelSectionOrder(7)
 	for _, sec := range secs {
-		if !wroteGlobal && sec.id > 6 && sec.id != 0 {
+		ord := fuelSectionOrder(sec.id)
+		if !wroteGlobal && ord > globalOrder {
 			fuelWriteSection(&out, 6, newGlobalPayload)
 			wroteGlobal = true
 		}
-		if !wroteExport && sec.id > 7 && sec.id != 0 {
+		if !wroteExport && ord > exportOrder {
 			fuelWriteSection(&out, 7, newExportPayload)
 			wroteExport = true
 		}
@@ -317,6 +394,69 @@ func instrumentWasmFuel(data []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+func fuelSectionOrder(id byte) int {
+	switch id {
+	case 1: // Type
+		return 1
+	case 2: // Import
+		return 2
+	case 3: // Function
+		return 3
+	case 4: // Table
+		return 4
+	case 5: // Memory
+		return 5
+	case 13: // Tag
+		return 6
+	case 6: // Global
+		return 7
+	case 7: // Export
+		return 8
+	case 8: // Start
+		return 9
+	case 9: // Element
+		return 10
+	case 12: // DataCount
+		return 11
+	case 10: // Code
+		return 12
+	case 11: // Data
+		return 13
+	default: // Custom (0) or unknown
+		return 0
+	}
+}
+
+func parseExportNames(payload []byte) (map[string]struct{}, error) {
+	cnt, pos, err := fuelReadULEB32(payload, 0)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]struct{}, cnt)
+	for i := uint32(0); i < cnt; i++ {
+		nlen, n, err := fuelReadULEB32(payload, pos)
+		if err != nil {
+			return nil, err
+		}
+		pos += n
+		if uint64(nlen) > uint64(len(payload)-pos) {
+			return nil, fmt.Errorf("export %d name truncated", i)
+		}
+		names[string(payload[pos:pos+int(nlen)])] = struct{}{}
+		pos += int(nlen)
+		if pos >= len(payload) {
+			return nil, fmt.Errorf("export %d kind truncated", i)
+		}
+		pos++ // kind
+		_, n, err = fuelReadULEB32(payload, pos)
+		if err != nil {
+			return nil, err
+		}
+		pos += n
+	}
+	return names, nil
+}
+
 func countImportedGlobals(payload []byte) (uint32, error) {
 	cnt, pos, err := fuelReadULEB32(payload, 0)
 	if err != nil {
@@ -329,13 +469,21 @@ func countImportedGlobals(payload []byte) (uint32, error) {
 		if err != nil {
 			return 0, err
 		}
-		pos += n + int(mlen)
+		pos += n
+		if uint64(mlen) > uint64(len(payload)-pos) {
+			return 0, fmt.Errorf("import %d module name truncated", i)
+		}
+		pos += int(mlen)
 		// field name
 		flen, n, err := fuelReadULEB32(payload, pos)
 		if err != nil {
 			return 0, err
 		}
-		pos += n + int(flen)
+		pos += n
+		if uint64(flen) > uint64(len(payload)-pos) {
+			return 0, fmt.Errorf("import %d field name truncated", i)
+		}
+		pos += int(flen)
 		if pos >= len(payload) {
 			return 0, fmt.Errorf("import %d truncated", i)
 		}
@@ -348,23 +496,38 @@ func countImportedGlobals(payload []byte) (uint32, error) {
 				return 0, err
 			}
 			pos += n
-		case 0x01: // table: elemtype + limits
-			pos++ // elemtype
-			n, err := skipLimits(payload, pos)
+		case 0x01: // table: reftype + limits
+			n, err := fuelSkipValType(payload, pos)
 			if err != nil {
 				return 0, err
 			}
 			pos += n
-		case 0x02: // memory: limits
-			n, err := skipLimits(payload, pos)
+			n, err = skipLimits(payload, pos, false)
+			if err != nil {
+				return 0, err
+			}
+			pos += n
+		case 0x02: // memory: limits (may carry custom page size flag 0x08)
+			n, err := skipLimits(payload, pos, true)
 			if err != nil {
 				return 0, err
 			}
 			pos += n
 		case 0x03: // global: valtype + mut
-			pos += 2
+			n, err := fuelSkipValType(payload, pos)
+			if err != nil {
+				return 0, err
+			}
+			pos += n
+			if pos >= len(payload) {
+				return 0, fmt.Errorf("import %d global mutability truncated", i)
+			}
+			pos++ // mut
 			globals++
 		case 0x04: // tag: attr + typeidx
+			if pos >= len(payload) {
+				return 0, fmt.Errorf("import %d tag attr truncated", i)
+			}
 			pos++
 			_, n, err := fuelReadULEB32(payload, pos)
 			if err != nil {
@@ -378,7 +541,7 @@ func countImportedGlobals(payload []byte) (uint32, error) {
 	return globals, nil
 }
 
-func skipLimits(data []byte, pos int) (int, error) {
+func skipLimits(data []byte, pos int, isMemory bool) (int, error) {
 	if pos >= len(data) {
 		return 0, fmt.Errorf("limits truncated")
 	}
@@ -392,6 +555,13 @@ func skipLimits(data []byte, pos int) (int, error) {
 	pos += n
 	if flags&0x01 != 0 {
 		_, n, err := fuelReadULEB64(data, pos)
+		if err != nil {
+			return 0, err
+		}
+		pos += n
+	}
+	if isMemory && flags&0x08 != 0 {
+		_, n, err := fuelReadULEB32(data, pos)
 		if err != nil {
 			return 0, err
 		}
@@ -477,18 +647,11 @@ func instrumentFuncBody(body []byte, fuelGlobalIdx uint32) ([]byte, error) {
 			return nil, err
 		}
 		pos += n
-		if pos >= len(body) {
-			return nil, fmt.Errorf("local decl truncated")
+		vn, err := fuelSkipValType(body, pos)
+		if err != nil {
+			return nil, err
 		}
-		vt := body[pos]
-		pos++
-		if vt == 0x63 || vt == 0x64 { // typed ref (ref null? ht)
-			_, n, err := fuelReadSLEB33(body, pos)
-			if err != nil {
-				return nil, err
-			}
-			pos += n
-		}
+		pos += vn
 	}
 
 	var out bytes.Buffer
@@ -552,16 +715,67 @@ func instrumentFuncBody(body []byte, fuelGlobalIdx uint32) ([]byte, error) {
 			}
 			pos += n
 			for j := uint32(0); j < cnt; j++ {
-				vt := body[pos]
-				pos++
-				if vt == 0x63 || vt == 0x64 {
-					_, n, err := fuelReadSLEB33(body, pos)
-					if err != nil {
-						return nil, err
-					}
-					pos += n
+				vn, err := fuelSkipValType(body, pos)
+				if err != nil {
+					return nil, err
 				}
+				pos += vn
 			}
+		case 0x1f: // try_table: blocktype + vec(catch)
+			bn, err := skipBlockType(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += bn
+			cn, err := fuelSkipCatchVec(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += cn
+		case 0xe0, 0xe2: // cont.new, suspend: 1 ULEB32
+			_, n, err := fuelReadULEB32(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += n
+		case 0xe1, 0xe6: // cont.bind, switch: 2 ULEB32s
+			_, n1, err := fuelReadULEB32(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += n1
+			_, n2, err := fuelReadULEB32(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += n2
+		case 0xe3, 0xe5: // resume, resume_throw_ref: typeidx + on_clauses
+			_, n1, err := fuelReadULEB32(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += n1
+			on, err := fuelSkipOnClauses(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += on
+		case 0xe4: // resume_throw: typeidx + tagidx + on_clauses
+			_, n1, err := fuelReadULEB32(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += n1
+			_, n2, err := fuelReadULEB32(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += n2
+			on, err := fuelSkipOnClauses(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += on
 		case 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
 			0x30, 0x31, 0x32, 0x33, 0x34, 0x35,
 			0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e: // memarg
@@ -605,7 +819,13 @@ func instrumentFuncBody(body []byte, fuelGlobalIdx uint32) ([]byte, error) {
 		case 0x44: // f64.const
 			pos += 8
 		case 0xd0: // ref.null heaptype
-			_, n, err := fuelReadSLEB33(body, pos)
+			n, err := fuelSkipRefHeapType(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += n
+		case 0xfb: // WasmGC prefix
+			n, err := fuelSkipFB(body, pos)
 			if err != nil {
 				return nil, err
 			}
@@ -705,13 +925,187 @@ func skipMemArg(body []byte, pos int) (int, error) {
 	return pos - start, nil
 }
 
+func fuelSkipRefHeapType(data []byte, pos int) (int, error) {
+	if pos >= len(data) {
+		return 0, fmt.Errorf("heaptype truncated")
+	}
+	start := pos
+	if data[pos] == 0x62 { // exact ref heaptype
+		pos++
+	}
+	_, n, err := fuelReadSLEB33(data, pos)
+	if err != nil {
+		return 0, err
+	}
+	return (pos - start) + n, nil
+}
+
+func fuelSkipValType(data []byte, pos int) (int, error) {
+	if pos >= len(data) {
+		return 0, fmt.Errorf("valtype truncated")
+	}
+	b := data[pos]
+	if b == 0x63 || b == 0x64 {
+		n, err := fuelSkipRefHeapType(data, pos+1)
+		if err != nil {
+			return 0, err
+		}
+		return 1 + n, nil
+	}
+	return 1, nil
+}
+
+func fuelSkipCatchVec(data []byte, pos int) (int, error) {
+	start := pos
+	cnt, n, err := fuelReadULEB32(data, pos)
+	if err != nil {
+		return 0, err
+	}
+	pos += n
+	for i := uint32(0); i < cnt; i++ {
+		if pos >= len(data) {
+			return 0, fmt.Errorf("try_table catch truncated")
+		}
+		kind := data[pos]
+		pos++
+		switch kind {
+		case 0x00, 0x01: // catch, catch_ref: tagidx + labelidx
+			_, n1, err := fuelReadULEB32(data, pos)
+			if err != nil {
+				return 0, err
+			}
+			pos += n1
+			_, n2, err := fuelReadULEB32(data, pos)
+			if err != nil {
+				return 0, err
+			}
+			pos += n2
+		case 0x02, 0x03: // catch_all, catch_all_ref: labelidx
+			_, n1, err := fuelReadULEB32(data, pos)
+			if err != nil {
+				return 0, err
+			}
+			pos += n1
+		default:
+			return 0, fmt.Errorf("unknown try_table catch kind %#x", kind)
+		}
+	}
+	return pos - start, nil
+}
+
+func fuelSkipOnClauses(data []byte, pos int) (int, error) {
+	start := pos
+	cnt, n, err := fuelReadULEB32(data, pos)
+	if err != nil {
+		return 0, err
+	}
+	pos += n
+	for i := uint32(0); i < cnt; i++ {
+		if pos >= len(data) {
+			return 0, fmt.Errorf("on_clause truncated")
+		}
+		kind := data[pos]
+		pos++
+		switch kind {
+		case 0x00: // on $tag $label
+			_, n1, err := fuelReadULEB32(data, pos)
+			if err != nil {
+				return 0, err
+			}
+			pos += n1
+			_, n2, err := fuelReadULEB32(data, pos)
+			if err != nil {
+				return 0, err
+			}
+			pos += n2
+		case 0x01: // on $tag switch
+			_, n1, err := fuelReadULEB32(data, pos)
+			if err != nil {
+				return 0, err
+			}
+			pos += n1
+		default:
+			return 0, fmt.Errorf("unknown on_clause kind %#x", kind)
+		}
+	}
+	return pos - start, nil
+}
+
+func fuelSkipFB(data []byte, pos int) (int, error) {
+	start := pos
+	sub, n, err := fuelReadULEB32(data, pos)
+	if err != nil {
+		return 0, err
+	}
+	pos += n
+	switch sub {
+	case 0, 1, 6, 7, 11, 12, 13, 14, 16, 32, 33, 34, 0x82: // 1 ULEB32
+		_, n1, err := fuelReadULEB32(data, pos)
+		if err != nil {
+			return 0, err
+		}
+		pos += n1
+	case 2, 3, 4, 5, 8, 9, 10, 17, 18, 19: // 2 ULEB32s
+		_, n1, err := fuelReadULEB32(data, pos)
+		if err != nil {
+			return 0, err
+		}
+		pos += n1
+		_, n2, err := fuelReadULEB32(data, pos)
+		if err != nil {
+			return 0, err
+		}
+		pos += n2
+	case 20, 21: // ref.test / ref.test null: heaptype
+		_, n1, err := fuelReadSLEB33(data, pos)
+		if err != nil {
+			return 0, err
+		}
+		pos += n1
+	case 22, 23, 35, 36: // ref.cast / ref.cast_desc_eq: ref heaptype
+		n1, err := fuelSkipRefHeapType(data, pos)
+		if err != nil {
+			return 0, err
+		}
+		pos += n1
+	case 24, 25: // br_on_cast / br_on_cast_fail: flags + labelidx + ht1 + ht2
+		if pos >= len(data) {
+			return 0, fmt.Errorf("br_on_cast truncated")
+		}
+		pos++ // flags
+		_, n1, err := fuelReadULEB32(data, pos)
+		if err != nil {
+			return 0, err
+		}
+		pos += n1
+		_, n2, err := fuelReadSLEB33(data, pos)
+		if err != nil {
+			return 0, err
+		}
+		pos += n2
+		_, n3, err := fuelReadSLEB33(data, pos)
+		if err != nil {
+			return 0, err
+		}
+		pos += n3
+	case 15, 26, 27, 28, 29, 30, 31, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7:
+		// 0 immediates
+	default:
+		return 0, fmt.Errorf("unknown 0xfb subopcode %#x", sub)
+	}
+	return pos - start, nil
+}
+
 func skipBlockType(body []byte, pos int) (int, error) {
 	if pos >= len(body) {
 		return 0, fmt.Errorf("blocktype truncated")
 	}
 	b := body[pos]
-	if b == 0x40 || b == 0x7f || b == 0x7e || b == 0x7d || b == 0x7c || b == 0x7b || b == 0x70 || b == 0x6f {
+	if b == 0x40 {
 		return 1, nil
+	}
+	if b == 0x63 || b == 0x64 {
+		return fuelSkipValType(body, pos)
 	}
 	_, n, err := fuelReadSLEB33(body, pos)
 	return n, err

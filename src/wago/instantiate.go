@@ -201,7 +201,8 @@ func isZeroInstantiateOptions(opts *InstantiateOptions) bool {
 		opts.pluginGC == nil && opts.pluginGCImports == nil &&
 		!opts.hasExecutionPolicy && opts.origin == InstantiateDirect &&
 		opts.memoryLimitPages == 0 && opts.maxInstanceMetadataBytes == 0 &&
-		opts.nativeStackBytes == 0 && opts.moduleIdentity == (ModuleIdentity{})
+		opts.nativeStackBytes == 0 && opts.moduleIdentity == (ModuleIdentity{}) &&
+		!opts.skipStart
 }
 
 func instantiateArgs(args []any) (InstantiateOptions, error) {
@@ -282,7 +283,7 @@ func instantiateCoreWithModuleLease(c, mappingOwner *Compiled, opts InstantiateO
 		opts.MaxCompiledMetadataBytes == 0 && opts.maxInstanceMetadataBytes == 0 &&
 		opts.memoryLimitPages == 0 && opts.nativeStackBytes == 0 &&
 		opts.InvokeCacheSlots == 0 && opts.startContext == nil &&
-		opts.runtime == nil && moduleUse.release == nil {
+		opts.runtime == nil && moduleUse.release == nil && !opts.skipStart {
 		if memo := c.loadValidateMemo(); memo != nil && memo.fastLazyEligible {
 			if snapshot := memo.executionView(); snapshot != nil {
 				if indexes := mappingOwner.loadCompileIndexes(); indexes == nil || indexes.sealCode == nil {
@@ -611,7 +612,7 @@ func (b *instanceBuilder) rollbackPreparedState() {
 	}
 	if b.registeredInstance != nil && b.registeredInstance.refStore != nil {
 		cleanup.run(func() {
-			b.registeredInstance.referenceLifetime().notifyStore(b.registeredInstance.refStore, referenceLifetimeClosed)
+			b.registeredInstance.refStore.abortRegisteredInstance(b.registeredInstance)
 		})
 	}
 	if collectorRuntimeForImage {
@@ -1044,7 +1045,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 	// absent metadata cannot inherit another tenant's arena pointers.
 	var finishMemoryContext func(bool)
 	nativeImportedTableContext := tableImportsForImage && c.nativeTableContextABI && c.tableImportCount() != 0
-	if (memoryImportsForImage && c.memoryImport != "" || nativeImportedTableContext) && !threadedControl {
+	if (memoryImportsForImage && c.memoryImportCount() != 0 || tableImportsForImage && c.tableImportCount() != 0) && !threadedControl {
 		// Shared collector activations acquire domain then native execution.
 		// Construction already owns the domain through store registration.
 		nativeExecutionMu.Lock()
@@ -1106,7 +1107,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			if !def.Shared || def.Addr64 || pages != memoryJM.MaxPages() {
 				sharedMemoryDirStable = false
 			}
-			binary.LittleEndian.PutUint64(entry[abi.MemoryDirCurrentBytesOffset:], uint64(pages)<<16)
+			binary.LittleEndian.PutUint64(entry[abi.MemoryDirCurrentBytesOffset:], uint64(pages)<<memoryJM.PageSizeLog2())
 			binary.LittleEndian.PutUint32(entry[abi.MemoryDirCurrentPagesOffset:], pages)
 			binary.LittleEndian.PutUint32(entry[abi.MemoryDirPolicyMaxPagesOffset:], opts.memoryLimitPages)
 		}
@@ -2203,6 +2204,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		finishMemoryContext = nil
 	}
 	var in *Instance
+	var targetRegisteredStore *referenceStore
 	if target != nil {
 		in = target
 		in.lifeMu.Lock()
@@ -2227,7 +2229,50 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 		in.results = results
 		in.trap = trap
 		in.nativeContext = nativeContextPtr
+		if functionCodeForImage && len(in.trap) >= 4 && in.invocationState.Load()&instanceInvocationClosed != 0 {
+			if closeState := in.closeState.Load(); closeState != nil && closeState.interruptStop == nil {
+				closeState.interruptStop = runtime.RequestInterruptAsync(in.trap)
+			}
+		}
 		in.lifeMu.Unlock()
+		defer func() {
+			if b.success {
+				return
+			}
+			if targetRegisteredStore != nil {
+				targetRegisteredStore.abortRegisteredInstance(target)
+			}
+			target.stopCloseInterrupt()
+			target.lifeMu.Lock()
+			target.eng = nil
+			target.jm = nil
+			target.memory = nil
+			target.ar = nil
+			target.base = 0
+			target.hostEvents = nil
+			target.hostLog = nil
+			target.ctrl = nil
+			target.syncHosts = nil
+			target.globals = nil
+			target.globalCells = nil
+			target.table = nil
+			target.tableDescPtr = 0
+			target.tableDescLen = 0
+			target.funcRefDescs = nil
+			target.passiveDataDesc = nil
+			target.thunkMem = nil
+			target.gc = nil
+			target.serArgs = nil
+			target.results = nil
+			target.trap = nil
+			target.nativeContext = 0
+			target.memoryDir = nil
+			target.resultVals = nil
+			if targetRegisteredStore != nil && target.refStore == targetRegisteredStore {
+				target.refStore = nil
+			}
+			target.lifeMu.Unlock()
+		}()
 	} else {
 		in = &Instance{
 			c: c, eng: eng, jm: jm, memory: memObj, ownsMem: ownsMem, ar: ar, base: base, hostEvents: hostEvents, imports: imports, hostLog: hostLog, syncMode: syncMode, ctrl: ctrl, syncHosts: syncHosts, globals: globals, globalCells: globalCells, tableDescPtr: tableDescPtr, tableDescLen: len(tableDesc), funcRefDescs: funcRefDescs, passiveDataDesc: passiveDataDesc, thunkMem: thunkMem, gc: collector,
@@ -2398,19 +2443,19 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			collector.SetPretenureAlloc(false)
 		}
 		if initErr != nil {
-			target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
 			return nil, initErr
 		}
 		if referenceStoreForImage && opts.store != nil && in.refStore == nil {
 			if err := opts.store.registerInstance(in); err != nil {
-				target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
 				return nil, err
 			}
+			in.lifeMu.Lock()
 			in.refStore = opts.store
+			in.lifeMu.Unlock()
+			targetRegisteredStore = opts.store
 		}
-		if startFunctionForImage && localStartForImage && c.HasStart && !c.StartIsImport {
+		if startFunctionForImage && localStartForImage && c.HasStart && !c.StartIsImport && !opts.skipStart {
 			if c.StartLocalFunc < 0 || c.StartLocalFunc >= len(c.Entry) {
-				target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
 				return nil, fmt.Errorf("start function index %d out of range", c.StartLocalFunc)
 			}
 			startEntry := base + uintptr(c.Entry[c.StartLocalFunc])
@@ -2418,7 +2463,6 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 			// can enter in.eng until clearLazyBacking() runs. Do NOT call lockInvocation()
 			// here because Invoke() acquires invocationGate before beginInvocation().
 			if startErr := in.invokeVoidEntry(opts.startContext, startEntry, in.constructionReservationSnapshot()); startErr != nil {
-				target.jm, target.memory, target.ar, target.eng, target.base = nil, nil, nil, nil, 0
 				return nil, wrapContextError("start function trapped", startErr)
 			}
 		}
@@ -2720,7 +2764,7 @@ func (b *instanceBuilder) instantiateWithCleanupTarget(mappingOwner *Compiled, c
 				// descriptor capacity rather than by failed-instantiation count.
 				return nil, wrapContextError("start function trapped", startErr)
 			}
-			if guardedGrowthForImage && guardedMemoryGrowEntry(c.InternalEntry[c.StartLocalFunc]) {
+			if guardedGrowthForImage && c.StartLocalFunc >= 0 && c.StartLocalFunc < len(c.InternalEntry) && guardedMemoryGrowEntry(c.InternalEntry[c.StartLocalFunc]) {
 				in.commitGuardedGrowth()
 			}
 		}
@@ -2823,11 +2867,27 @@ func callImportedStart(fn syncHostBinding, caller instanceHostModule) (err error
 }
 
 func (c *Compiled) needsPublicFuncrefHostReentry() bool {
-	if !tablesForImage || c == nil || !c.hasFuncrefTable() {
+	if c == nil {
 		return false
 	}
 	for _, sig := range c.Funcs {
 		if hasValType(sig.Params, ValFuncRef) {
+			return true
+		}
+	}
+	if tablesForImage && c.hasFuncrefTable() {
+		if c.hasTableExportMetadata {
+			for _, tableIdx := range c.tableExports {
+				if c.tableElementType(tableIdx) == ValFuncRef {
+					return true
+				}
+			}
+		} else if c.HasTable && c.tableElementType(0) == ValFuncRef {
+			return true
+		}
+	}
+	for i := range c.Globals {
+		if c.Globals[i].Type == ValFuncRef {
 			return true
 		}
 	}

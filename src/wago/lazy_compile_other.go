@@ -26,11 +26,13 @@ func (*compiledLazyState) preparedIsolatedTables() bool { return false }
 
 func (*compiledLazyState) compactCode([]byte)             {}
 func (*compiledLazyState) trimAfterMetadata(*wasm.Module) {}
-func (*compiledLazyState) entrySlices() ([]int, []int)    { return nil, nil }
-func (*compiledLazyState) reserveBase() (uintptr, error)  { return 0, nil }
-func (*compiledLazyState) usedBytes() int                 { return 0 }
-func (*compiledLazyState) ensureCompiled(...int) error    { return nil }
-func (*compiledLazyState) ensureCompiled1(int) error      { return nil }
-func (*compiledLazyState) ensureCompiledStart(int) error  { return nil }
-func (*compiledLazyState) compiledCount() int             { return 0 }
-func (*compiledLazyState) close() error                   { return nil }
+func (*compiledLazyState) entrySlices() ([]int, []int)      { return nil, nil }
+func (*compiledLazyState) reserveBase() (uintptr, error)    { return 0, nil }
+func (*compiledLazyState) publishedSpan() ([]byte, uintptr) { return nil, 0 }
+func (*compiledLazyState) usedBytes() int                   { return 0 }
+func (*compiledLazyState) ensureCompiled(...int) error      { return nil }
+func (*compiledLazyState) ensureCompiled1(int) error        { return nil }
+func (*compiledLazyState) ensureCompiledStart(int) error    { return nil }
+func (*compiledLazyState) isCompiled(int) bool              { return false }
+func (*compiledLazyState) compiledCount() int               { return 0 }
+func (*compiledLazyState) close() error                     { return nil }

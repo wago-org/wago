@@ -332,6 +332,11 @@ func (m *ManagedInstance) ValidateVoidTableEntry(index uint32) error {
 }
 
 func validateVoidTableEntry(in *Instance, index uint32) error {
+	if in == nil || in.c == nil || !in.c.HasTable || in.c.tableElementType(0) != ValFuncRef {
+		return fmt.Errorf("wago: instance has no funcref table")
+	}
+	unlockNative := in.lockInstanceNativeStateForHostAccess()
+	defer unlockNative()
 	desc := railshotManagedTableDescriptor(in)
 	if len(desc) < 8 {
 		return fmt.Errorf("wago: instance has no table")

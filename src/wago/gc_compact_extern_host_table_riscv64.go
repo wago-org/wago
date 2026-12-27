@@ -464,9 +464,7 @@ func (d *managedFunctionMarkDomain) clearUnreachableHostExternRoots() error {
 		if ref.IsNull() {
 			continue
 		}
-		index := uint32(ref) >> 1
-		word, bit := index>>6, uint64(1)<<(index&63)
-		if int(word) < len(d.seen) && d.seen[word]&bit != 0 {
+		if d.isSeen(ref) {
 			continue
 		}
 		if err := d.state.collector.SetGlobalSlot(slot, gc.Null()); err != nil {

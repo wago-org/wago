@@ -33,7 +33,7 @@ func (r *gcNativeFrameRoots) rangeSuspendedRoots(owner *Instance, state *gcPubli
 	if state != nil && state.hostRootPlan != nil {
 		for i := int(state.hostActivationCount) - 1; i >= 0; i-- {
 			activation := &state.hostActivations[i]
-			if activation.noFrame {
+			if activation.noFrame || activation.stack == nil {
 				continue
 			}
 			if int(activation.callsite) >= len(state.hostRootPlan.callsites) {

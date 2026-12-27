@@ -10,7 +10,10 @@ package wago
 import "github.com/wago-org/wago/src/core/compiler/wasm"
 
 func funcSigHasGCRefs(sig FuncSig) bool {
-	return hasValType(sig.Params, ValAnyRef) || hasValType(sig.Params, ValI31Ref) || hasValType(sig.Results, ValAnyRef) || hasValType(sig.Results, ValI31Ref)
+	if hasValType(sig.Params, ValAnyRef) || hasValType(sig.Params, ValI31Ref) || hasValType(sig.Results, ValAnyRef) || hasValType(sig.Results, ValI31Ref) {
+		return true
+	}
+	return ownedExceptionReferencesRuntime() && (hasValType(sig.Params, ValExnRef) || hasValType(sig.Results, ValExnRef))
 }
 
 func collectorObjectFrameRefType(m *wasm.Module, t wasm.ValType) bool {

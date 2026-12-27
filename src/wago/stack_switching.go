@@ -410,8 +410,12 @@ func (in *stackSwitchingInstance) evalConstExpr(expr wasm.Expr) (uint64, error) 
 	return v, nil
 }
 
-func (in *stackSwitchingInstance) allocCont(funcIdx, contTypeIdx uint32, boundArgs []uint64) uint32 {
+func (in *stackSwitchingInstance) allocCont(funcIdx, contTypeIdx uint32, boundArgs []uint64) (uint32, error) {
 	in.contMu.Lock()
+	if in.conts == nil {
+		in.contMu.Unlock()
+		return 0, errors.New("wago: instance is closed")
+	}
 	id := in.nextCont
 	in.nextCont++
 	c := &ssContinuation{
@@ -424,18 +428,22 @@ func (in *stackSwitchingInstance) allocCont(funcIdx, contTypeIdx uint32, boundAr
 	}
 	in.conts[id] = c
 	in.contMu.Unlock()
-	return id
+	return id, nil
 }
 
-func (in *stackSwitchingInstance) rewrapCont(existing *ssContinuation, newTypeIdx uint32, prependedArgs []uint64) uint32 {
+func (in *stackSwitchingInstance) rewrapCont(existing *ssContinuation, newTypeIdx uint32, newBoundArgs []uint64) (uint32, error) {
 	in.contMu.Lock()
+	if in.conts == nil {
+		in.contMu.Unlock()
+		return 0, errors.New("wago: instance is closed")
+	}
 	id := in.nextCont
 	in.nextCont++
 	var bound []uint64
-	if len(prependedArgs) > 0 || len(existing.boundArgs) > 0 {
-		bound = make([]uint64, 0, len(prependedArgs)+len(existing.boundArgs))
-		bound = append(bound, prependedArgs...)
+	if len(existing.boundArgs) > 0 || len(newBoundArgs) > 0 {
+		bound = make([]uint64, 0, len(existing.boundArgs)+len(newBoundArgs))
 		bound = append(bound, existing.boundArgs...)
+		bound = append(bound, newBoundArgs...)
 	}
 	c := &ssContinuation{
 		id:          id,
@@ -448,7 +456,7 @@ func (in *stackSwitchingInstance) rewrapCont(existing *ssContinuation, newTypeId
 	}
 	in.conts[id] = c
 	in.contMu.Unlock()
-	return id
+	return id, nil
 }
 
 func (in *stackSwitchingInstance) consumeCont(handle uint32) (*ssContinuation, error) {
@@ -457,6 +465,9 @@ func (in *stackSwitchingInstance) consumeCont(handle uint32) (*ssContinuation, e
 	}
 	in.contMu.Lock()
 	c := in.conts[handle]
+	if c != nil {
+		delete(in.conts, handle)
+	}
 	in.contMu.Unlock()
 	if c == nil || !c.consumed.CompareAndSwap(false, true) {
 		return nil, errors.New("wasm trap: continuation already consumed")
@@ -465,9 +476,19 @@ func (in *stackSwitchingInstance) consumeCont(handle uint32) (*ssContinuation, e
 }
 
 func (in *stackSwitchingInstance) invoke(ctx context.Context, name string, args []uint64) ([]uint64, error) {
+	in.contMu.Lock()
+	closed := in.conts == nil
+	in.contMu.Unlock()
+	if closed {
+		return nil, errors.New("wago: instance is closed")
+	}
 	exp, ok := in.mod.exports[name]
 	if !ok || exp.Index.Kind != wasm.ExternFunc {
 		return nil, fmt.Errorf("wago: export %q not found", name)
+	}
+	ft := in.funcSig(exp.Index.Index)
+	if len(args) != len(ft.Params) {
+		return nil, fmt.Errorf("wago: export %q expects %d argument(s), got %d", name, len(ft.Params), len(args))
 	}
 	return in.callFunc(nil, exp.Index.Index, args)
 }
@@ -539,7 +560,7 @@ func (in *stackSwitchingInstance) callFunc(fiber *ssContinuation, funcIdx uint32
 		locals := make([]uint64, totalLocals)
 		copy(locals, args)
 		var stack []uint64
-		br, ret, tail, exn, err := in.execInstrs(fiber, in.mod.funcBody[localIdx], locals, &stack)
+		br, ret, tail, exn, err := in.execInstrs(fiber, in.mod.funcBody[localIdx], locals, &stack, []int{len(ft.Results)})
 		if err != nil {
 			return nil, err
 		}
@@ -581,20 +602,30 @@ func (in *stackSwitchingInstance) resumeLoop(
 	for {
 		if !cur.started {
 			cur.started = true
+			bound := cur.boundArgs
+			cur.boundArgs = nil
 			if msg.kind == contResumeThrow {
 				// Per spec, resume_throw on an unstarted continuation throws
 				// immediately before entering its function body.
 				return -1, nil, nil, msg.exn, nil
 			}
 			fullArgs := args
-			if len(cur.boundArgs) > 0 {
-				fullArgs = make([]uint64, 0, len(cur.boundArgs)+len(args))
-				fullArgs = append(fullArgs, cur.boundArgs...)
+			if len(bound) > 0 {
+				fullArgs = make([]uint64, 0, len(bound)+len(args))
+				fullArgs = append(fullArgs, bound...)
 				fullArgs = append(fullArgs, args...)
 			}
 			w := acquireContWorker()
 			w.jobCh <- contWorkerJob{inst: in, cont: cur, funcIdx: cur.funcIdx, args: fullArgs}
 		} else {
+			bound := cur.boundArgs
+			cur.boundArgs = nil
+			if msg.kind == contResumeValues && len(bound) > 0 {
+				fullVals := make([]uint64, 0, len(bound)+len(msg.values))
+				fullVals = append(fullVals, bound...)
+				fullVals = append(fullVals, msg.values...)
+				msg = contResumeMsg{kind: contResumeValues, values: fullVals}
+			}
 			cur.resumeCh <- msg
 		}
 
@@ -613,7 +644,11 @@ func (in *stackSwitchingInstance) resumeLoop(
 			for _, cl := range clauses {
 				if cl.Kind == wasm.OnLabel && cl.Tag == yield.tagIdx {
 					// Create a fresh single-shot handle for the suspended continuation.
-					newHandle := in.rewrapCont(cur, cur.contTypeIdx, nil)
+					newHandle, rErr := in.rewrapCont(cur, cur.contTypeIdx, nil)
+					if rErr != nil {
+						cur.resumeCh <- contResumeMsg{kind: contResumeAbort}
+						return -1, nil, nil, nil, rErr
+					}
 					vals := make([]uint64, len(yield.values)+1)
 					copy(vals, yield.values)
 					vals[len(yield.values)] = uint64(newHandle)
@@ -653,7 +688,14 @@ func (in *stackSwitchingInstance) resumeLoop(
 					return -1, nil, nil, nil, cErr
 				}
 				// Wrap current suspended continuation as last arg to targetCont.
-				retContHandle := in.rewrapCont(cur, cur.contTypeIdx, nil)
+				retContHandle, rErr := in.rewrapCont(cur, cur.contTypeIdx, nil)
+				if rErr != nil {
+					cur.resumeCh <- contResumeMsg{kind: contResumeAbort}
+					if targetCont.started {
+						targetCont.resumeCh <- contResumeMsg{kind: contResumeAbort}
+					}
+					return -1, nil, nil, nil, rErr
+				}
 				nextArgs := make([]uint64, len(yield.values)+1)
 				copy(nextArgs, yield.values)
 				nextArgs[len(yield.values)] = uint64(retContHandle)
@@ -677,11 +719,35 @@ func (in *stackSwitchingInstance) resumeLoop(
 	}
 }
 
+func ssFuncTypesEqual(a, b *wasm.CompType) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.Kind != wasm.CompFunc || b.Kind != wasm.CompFunc {
+		return false
+	}
+	if len(a.Params) != len(b.Params) || len(a.Results) != len(b.Results) {
+		return false
+	}
+	for i := range a.Params {
+		if a.Params[i] != b.Params[i] {
+			return false
+		}
+	}
+	for i := range a.Results {
+		if a.Results[i] != b.Results[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (in *stackSwitchingInstance) execInstrs(
 	fiber *ssContinuation,
 	instrs []wasm.Instruction,
 	locals []uint64,
 	stack *[]uint64,
+	labelArities []int,
 ) (*ssBranch, *ssReturn, *ssTailCall, *ssException, error) {
 	pop := func() uint64 {
 		s := *stack
@@ -705,6 +771,22 @@ func (in *stackSwitchingInstance) execInstrs(
 	pushAll := func(vals []uint64) {
 		*stack = append(*stack, vals...)
 	}
+	branchValues := func(depth uint32) ([]uint64, error) {
+		idx := len(labelArities) - 1 - int(depth)
+		if idx < 0 || idx >= len(labelArities) {
+			return nil, errors.New("wasm trap: invalid branch depth")
+		}
+		arity := labelArities[idx]
+		if len(*stack) < arity {
+			return nil, errors.New("wasm trap: stack underflow")
+		}
+		if arity == 0 {
+			return nil, nil
+		}
+		vals := make([]uint64, arity)
+		copy(vals, (*stack)[len(*stack)-arity:])
+		return vals, nil
+	}
 
 	for idx := range instrs {
 		instr := &instrs[idx]
@@ -715,8 +797,11 @@ func (in *stackSwitchingInstance) execInstrs(
 
 		case wasm.InstrBlock:
 			p, r := in.blockArity(instr.BlockType())
+			if len(*stack) < p {
+				return nil, nil, nil, nil, errors.New("wasm trap: stack underflow")
+			}
 			base := len(*stack) - p
-			br, ret, tail, exn, err := in.execInstrs(fiber, instr.Body().Instrs, locals, stack)
+			br, ret, tail, exn, err := in.execInstrs(fiber, instr.Body().Instrs, locals, stack, append(labelArities, r))
 			if err != nil || exn != nil || ret != nil || tail != nil {
 				return nil, ret, tail, exn, err
 			}
@@ -737,9 +822,13 @@ func (in *stackSwitchingInstance) execInstrs(
 
 		case wasm.InstrLoop:
 			p, r := in.blockArity(instr.BlockType())
+			if len(*stack) < p {
+				return nil, nil, nil, nil, errors.New("wasm trap: stack underflow")
+			}
 			base := len(*stack) - p
+			loopLabels := append(labelArities, p)
 			for {
-				br, ret, tail, exn, err := in.execInstrs(fiber, instr.Body().Instrs, locals, stack)
+				br, ret, tail, exn, err := in.execInstrs(fiber, instr.Body().Instrs, locals, stack, loopLabels)
 				if err != nil || exn != nil || ret != nil || tail != nil {
 					return nil, ret, tail, exn, err
 				}
@@ -762,12 +851,15 @@ func (in *stackSwitchingInstance) execInstrs(
 		case wasm.InstrIf:
 			cond := uint32(pop())
 			p, r := in.blockArity(instr.BlockType())
+			if len(*stack) < p {
+				return nil, nil, nil, nil, errors.New("wasm trap: stack underflow")
+			}
 			base := len(*stack) - p
 			body := instr.Else()
 			if cond != 0 {
 				body = instr.Then()
 			}
-			br, ret, tail, exn, err := in.execInstrs(fiber, body, locals, stack)
+			br, ret, tail, exn, err := in.execInstrs(fiber, body, locals, stack, append(labelArities, r))
 			if err != nil || exn != nil || ret != nil || tail != nil {
 				return nil, ret, tail, exn, err
 			}
@@ -788,8 +880,11 @@ func (in *stackSwitchingInstance) execInstrs(
 
 		case wasm.InstrTryTable:
 			p, r := in.blockArity(instr.BlockType())
+			if len(*stack) < p {
+				return nil, nil, nil, nil, errors.New("wasm trap: stack underflow")
+			}
 			base := len(*stack) - p
-			br, ret, tail, exn, err := in.execInstrs(fiber, instr.Body().Instrs, locals, stack)
+			br, ret, tail, exn, err := in.execInstrs(fiber, instr.Body().Instrs, locals, stack, append(labelArities, r))
 			if err != nil || ret != nil || tail != nil {
 				return nil, ret, tail, nil, err
 			}
@@ -857,12 +952,18 @@ func (in *stackSwitchingInstance) execInstrs(
 			return nil, nil, nil, exn, nil
 
 		case wasm.InstrBr:
-			vals := append([]uint64(nil), (*stack)...)
+			vals, err := branchValues(instr.Index)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
 			return &ssBranch{depth: instr.Index, values: vals}, nil, nil, nil, nil
 
 		case wasm.InstrBrIf:
 			if uint32(pop()) != 0 {
-				vals := append([]uint64(nil), (*stack)...)
+				vals, err := branchValues(instr.Index)
+				if err != nil {
+					return nil, nil, nil, nil, err
+				}
 				return &ssBranch{depth: instr.Index, values: vals}, nil, nil, nil, nil
 			}
 
@@ -873,11 +974,22 @@ func (in *stackSwitchingInstance) execInstrs(
 			if int(i) < len(labels) {
 				target = labels[i]
 			}
-			vals := append([]uint64(nil), (*stack)...)
+			vals, err := branchValues(target)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
 			return &ssBranch{depth: target, values: vals}, nil, nil, nil, nil
 
 		case wasm.InstrReturn:
-			vals := append([]uint64(nil), (*stack)...)
+			arity := labelArities[0]
+			if len(*stack) < arity {
+				return nil, nil, nil, nil, errors.New("wasm trap: stack underflow")
+			}
+			var vals []uint64
+			if arity > 0 {
+				vals = make([]uint64, arity)
+				copy(vals, (*stack)[len(*stack)-arity:])
+			}
 			return nil, &ssReturn{values: vals}, nil, nil, nil
 
 		case wasm.InstrCall:
@@ -908,7 +1020,13 @@ func (in *stackSwitchingInstance) execInstrs(
 				return nil, nil, nil, nil, errors.New("wasm trap: uninitialized element")
 			}
 			fidx := uint32(fref - 1)
+			if int(fidx) >= len(in.mod.funcTypes) {
+				return nil, nil, nil, nil, errors.New("wasm trap: indirect call type mismatch")
+			}
 			ft := &in.mod.flatTypes[instr.Index].Comp
+			if in.mod.funcTypes[fidx] != instr.Index && !ssFuncTypesEqual(in.funcSig(fidx), ft) {
+				return nil, nil, nil, nil, errors.New("wasm trap: indirect call type mismatch")
+			}
 			args := popN(len(ft.Params))
 			res, err := in.callFunc(fiber, fidx, args)
 			if err != nil {
@@ -942,7 +1060,10 @@ func (in *stackSwitchingInstance) execInstrs(
 			if fref == 0 {
 				return nil, nil, nil, nil, errors.New("wasm trap: null function reference")
 			}
-			handle := in.allocCont(uint32(fref-1), instr.Index, nil)
+			handle, err := in.allocCont(uint32(fref-1), instr.Index, nil)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
 			push(uint64(handle))
 
 		case wasm.InstrContBind:
@@ -955,7 +1076,10 @@ func (in *stackSwitchingInstance) execInstrs(
 			if err != nil {
 				return nil, nil, nil, nil, err
 			}
-			dstHandle := in.rewrapCont(src, instr.Index2, boundArgs)
+			dstHandle, err := in.rewrapCont(src, instr.Index2, boundArgs)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
 			push(uint64(dstHandle))
 
 		case wasm.InstrSuspend:
@@ -1115,7 +1239,10 @@ func (in *stackSwitchingInstance) execInstrs(
 		case wasm.InstrBrOnNull:
 			v := pop()
 			if v == 0 {
-				vals := append([]uint64(nil), (*stack)...)
+				vals, err := branchValues(instr.Index)
+				if err != nil {
+					return nil, nil, nil, nil, err
+				}
 				return &ssBranch{depth: instr.Index, values: vals}, nil, nil, nil, nil
 			}
 			push(v)
@@ -1123,7 +1250,10 @@ func (in *stackSwitchingInstance) execInstrs(
 			v := pop()
 			if v != 0 {
 				push(v)
-				vals := append([]uint64(nil), (*stack)...)
+				vals, err := branchValues(instr.Index)
+				if err != nil {
+					return nil, nil, nil, nil, err
+				}
 				return &ssBranch{depth: instr.Index, values: vals}, nil, nil, nil, nil
 			}
 

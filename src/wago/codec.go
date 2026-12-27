@@ -210,6 +210,13 @@ func compiledMetadataBytes(c *Compiled, checkRoots bool) ([]byte, error) {
 	w.bool(c.HasMemory)
 	w.u32(c.MemMinPages)
 	w.u32(c.MemMaxPages)
+	if c.MemHasPageSize && c.MemPageSizeLog2 >= 64 {
+		return nil, fmt.Errorf("compiled metadata primary memory page size log2 %d exceeds uint64 shift range", c.MemPageSizeLog2)
+	}
+	w.bool(c.MemHasPageSize)
+	if c.MemHasPageSize {
+		w.u8(c.MemPageSizeLog2)
+	}
 	if memoriesForImage {
 		w.stringIntMap(c.memoryExportMap())
 	} else {
@@ -527,6 +534,13 @@ func (w *compiledWriter) memories(c *Compiled) error {
 		w.bool(def.HasMax)
 		w.bool(def.Addr64)
 		w.bool(def.Shared)
+		if def.HasPageSize && def.PageSizeLog2 >= 64 {
+			return fmt.Errorf("compiled metadata memory %d page size log2 %d exceeds uint64 shift range", i, def.PageSizeLog2)
+		}
+		w.bool(def.HasPageSize)
+		if def.HasPageSize {
+			w.u8(def.PageSizeLog2)
+		}
 	}
 	return nil
 }

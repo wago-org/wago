@@ -25,7 +25,16 @@ func (batch *gcResultReleaseBatch) releaseGCResultRoots(cleanup *resourceCleanup
 	for i, entry := range batch.gcRoots {
 		batch.gcRoots[i] = gcResultRoot{}
 		owner := entry.owner
-		cleanup.run(func() { clearGC(entry) })
+		cleanup.run(func() {
+			if owner == nil {
+				return
+			}
+			unlockNative := owner.lockInstanceNativeStateForHostAccess()
+			defer unlockNative()
+			lockedDomain := owner.lockGCCollector()
+			defer unlockGCCollector(lockedDomain)
+			clearGC(entry)
+		})
 		cleanup.run(owner.releaseResourceRoot)
 	}
 }
@@ -43,7 +52,10 @@ func releaseGCResultRootMetadata(entry gcResultRoot) {
 
 func clearGCResultRootSlot(owner *Instance, slot uint32) error {
 	if owner.gc != nil {
-		return owner.gc.SetGlobalSlot(slot, gc.Null())
+		v6Held := owner.gc.V6EnterRunning()
+		err := owner.gc.SetGlobalSlot(slot, gc.Null())
+		owner.gc.V6LeaveRunning(v6Held)
+		return err
 	}
 	return nil
 }

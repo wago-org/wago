@@ -10,6 +10,8 @@
 package wago
 
 import (
+	"sync/atomic"
+
 	railshot "github.com/wago-org/wago/src/core/compiler/backend/railshot/riscv64"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
@@ -17,7 +19,7 @@ import (
 const lazyCompilationSupported = true
 
 type compiledLazyState struct {
-	compiler *railshot.LazyCompiler
+	compilerPtr atomic.Pointer[railshot.LazyCompiler]
 }
 
 func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
@@ -28,7 +30,9 @@ func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis 
 	if err != nil || lc == nil {
 		return nil, err
 	}
-	return &compiledLazyState{compiler: lc}, nil
+	s := &compiledLazyState{}
+	s.compilerPtr.Store(lc)
+	return s, nil
 }
 
 func initDeferredCompiledLazyState(_ *compiledLazyState, m *wasm.Module, opts railshotCompileOptions, analysis *wasm.ValidatedModuleAnalysis, _ []int) (*compiledLazyState, error) {
@@ -36,14 +40,20 @@ func initDeferredCompiledLazyState(_ *compiledLazyState, m *wasm.Module, opts ra
 }
 
 func (s *compiledLazyState) preparedIsolatedTables() bool {
-	return s != nil && s.compiler != nil && s.compiler.PreparedIsolatedTables()
+	if s == nil {
+		return false
+	}
+	lc := s.compilerPtr.Load()
+	return lc != nil && lc.PreparedIsolatedTables()
 }
 
 func (s *compiledLazyState) compactCode(wasmBytes []byte) {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return
 	}
-	s.compiler.CompactCode(wasmBytes)
+	if lc := s.compilerPtr.Load(); lc != nil {
+		lc.CompactCode(wasmBytes)
+	}
 }
 
 func (s *compiledLazyState) trimAfterMetadata(m *wasm.Module) {
@@ -57,46 +67,66 @@ func (s *compiledLazyState) trimAfterMetadata(m *wasm.Module) {
 }
 
 func (s *compiledLazyState) entrySlices() (entry, internal []int) {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return nil, nil
 	}
-	return s.compiler.EntrySlices()
+	if lc := s.compilerPtr.Load(); lc != nil {
+		return lc.EntrySlices()
+	}
+	return nil, nil
 }
 
 func (s *compiledLazyState) reserveBase() (uintptr, error) {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return 0, nil
 	}
-	return s.compiler.ReserveBase()
+	if lc := s.compilerPtr.Load(); lc != nil {
+		return lc.ReserveBase()
+	}
+	return 0, nil
 }
 
 func (s *compiledLazyState) publishedSpan() ([]byte, uintptr) {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return nil, 0
 	}
-	return s.compiler.PublishedSpan()
+	if lc := s.compilerPtr.Load(); lc != nil {
+		return lc.PublishedSpan()
+	}
+	return nil, 0
 }
 
 func (s *compiledLazyState) usedBytes() int {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return 0
 	}
-	return s.compiler.UsedBytes()
+	if lc := s.compilerPtr.Load(); lc != nil {
+		return lc.UsedBytes()
+	}
+	return 0
 }
 
 func (s *compiledLazyState) ensureCompiled(roots ...int) error {
-	if s == nil || s.compiler == nil || len(roots) == 0 {
+	if s == nil || len(roots) == 0 {
 		return nil
 	}
-	_, err := s.compiler.EnsureReachable(roots...)
+	lc := s.compilerPtr.Load()
+	if lc == nil {
+		return nil
+	}
+	_, err := lc.EnsureReachable(roots...)
 	return err
 }
 
 func (s *compiledLazyState) ensureCompiled1(localIdx int) error {
-	if s == nil || s.compiler == nil || s.compiler.IsCompiled(localIdx) {
+	if s == nil {
 		return nil
 	}
-	_, err := s.compiler.EnsureReachable(localIdx)
+	lc := s.compilerPtr.Load()
+	if lc == nil || lc.IsCompiled(localIdx) {
+		return nil
+	}
+	_, err := lc.EnsureReachable(localIdx)
 	return err
 }
 
@@ -105,24 +135,30 @@ func (s *compiledLazyState) ensureCompiledStart(localIdx int) error {
 }
 
 func (s *compiledLazyState) isCompiled(localIdx int) bool {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return false
 	}
-	return s.compiler.IsCompiled(localIdx)
+	lc := s.compilerPtr.Load()
+	return lc != nil && lc.IsCompiled(localIdx)
 }
 
 func (s *compiledLazyState) compiledCount() int {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return 0
 	}
-	return s.compiler.CompiledCount()
+	if lc := s.compilerPtr.Load(); lc != nil {
+		return lc.CompiledCount()
+	}
+	return 0
 }
 
 func (s *compiledLazyState) close() error {
-	if s == nil || s.compiler == nil {
+	if s == nil {
 		return nil
 	}
-	err := s.compiler.Close()
-	s.compiler = nil
-	return err
+	lc := s.compilerPtr.Swap(nil)
+	if lc == nil {
+		return nil
+	}
+	return lc.Close()
 }

@@ -28,11 +28,12 @@ const (
 	gcRefTableExtern
 )
 
-// gcRefTestTableSpec describes one local table handed to the state.
+// gcRefTestTableSpec describes one table handed to the state.
 type gcRefTestTableSpec struct {
 	Descriptor []byte
 	EntryBytes int
 	Kind       gcRefTableKind
+	Imported   bool
 }
 
 // gcRefTestTableState couples exact local reference tables to their distinct
@@ -53,6 +54,7 @@ type gcRefTestTableState struct {
 	RootTable     uint8
 	kinds         []gcRefTableKind
 	entryBytes    []int
+	imported      []bool
 	slots         [][]uint32
 }
 
@@ -89,6 +91,7 @@ func newGCRefTestTableStateFor(collector *gc.Collector, specs []gcRefTestTableSp
 		Descriptors: make([][]byte, len(specs)),
 		kinds:       make([]gcRefTableKind, len(specs)),
 		entryBytes:  make([]int, len(specs)),
+		imported:    make([]bool, len(specs)),
 		slots:       make([][]uint32, len(specs)),
 	}
 	for i, spec := range specs {
@@ -104,6 +107,7 @@ func newGCRefTestTableStateFor(collector *gc.Collector, specs []gcRefTestTableSp
 		state.Descriptors[i] = descriptor
 		state.kinds[i] = spec.Kind
 		state.entryBytes[i] = spec.EntryBytes
+		state.imported[i] = spec.Imported
 		if spec.Kind == gcRefTableRoot && int(state.RootTable) == len(specs) {
 			state.RootTable = uint8(i)
 		}
@@ -155,7 +159,8 @@ func gcRefTestTableSpecs(c *Compiled, descriptors [][]byte) ([]gcRefTestTableSpe
 		if descriptor == nil {
 			return nil, fmt.Errorf("GC ref.test product table %d is imported or unavailable", i)
 		}
-		specs[i] = gcRefTestTableSpec{Descriptor: descriptor, EntryBytes: c.tableEntryBytes(i)}
+		_, imported := c.tableImportAt(i)
+		specs[i] = gcRefTestTableSpec{Descriptor: descriptor, EntryBytes: c.tableEntryBytes(i), Imported: imported}
 		switch typ := c.tableElementType(i); {
 		case isGCRefValType(typ):
 			specs[i].Kind = gcRefTableRoot
@@ -208,8 +213,25 @@ func (s *gcRefTestTableState) setTable(collector *gc.Collector, table, index, wo
 			root = gc.Ref(uint32(word))
 		}
 		slots := s.slots[table]
-		if index >= uint64(len(slots)) {
-			return fmt.Errorf("GC ref.test table %d index %d has no collector root", table, index)
+		for uint64(len(slots)) < size {
+			off := 8 + len(slots)*8
+			initRef := gc.Null()
+			if off+8 <= len(descriptor) {
+				existing := binary.LittleEndian.Uint64(descriptor[off : off+8])
+				if existing>>32 == 0 {
+					initRef = gc.Ref(uint32(existing))
+				}
+			}
+			slot, err := collector.NewCheckedTableSlot(initRef)
+			if err != nil {
+				return err
+			}
+			slots = append(slots, slot)
+		}
+		s.slots[table] = slots
+		if table == uint64(s.RootTable) {
+			s.Slots = slots
+			s.Count = uint32(len(slots))
 		}
 		if err := collector.SetTableSlot(slots[index], root); err != nil {
 			return err
@@ -282,11 +304,14 @@ func (s *gcRefTestTableState) drop(collector *gc.Collector) {
 	}
 	for table, slots := range s.slots {
 		descriptor := s.Descriptors[table]
+		imported := table < len(s.imported) && s.imported[table]
 		for i, slot := range slots {
 			_ = collector.SetTableSlot(slot, gc.Null())
-			off := 8 + i*8
-			if off+8 <= len(descriptor) {
-				binary.LittleEndian.PutUint64(descriptor[off:off+8], 0)
+			if !imported {
+				off := 8 + i*8
+				if off+8 <= len(descriptor) {
+					binary.LittleEndian.PutUint64(descriptor[off:off+8], 0)
+				}
 			}
 		}
 	}
@@ -294,10 +319,17 @@ func (s *gcRefTestTableState) drop(collector *gc.Collector) {
 		_ = s.Conversion.close()
 	}
 	for table, descriptor := range s.Descriptors {
+		if table < len(s.imported) && s.imported[table] {
+			continue
+		}
 		if len(descriptor) < 8 {
 			continue
 		}
 		size := int(binary.LittleEndian.Uint32(descriptor))
-		clear(descriptor[8 : 8+size*s.entryBytes[table]])
+		end := 8 + size*s.entryBytes[table]
+		if end > len(descriptor) {
+			end = len(descriptor)
+		}
+		clear(descriptor[8:end])
 	}
 }
