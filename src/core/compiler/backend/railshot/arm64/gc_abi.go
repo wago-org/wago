@@ -2269,16 +2269,8 @@ func (f *fn) v6TryEmitArrayGetDirect(typeIndex, sub uint32, resultType wasm.ValT
 		return false
 	}
 	size := v6types.StorageSize(sk)
-	var shift uint8
 	switch size {
-	case 1:
-		shift = 0
-	case 2:
-		shift = 1
-	case 4:
-		shift = 2
-	case 8:
-		shift = 3
+	case 1, 2, 4, 8:
 	default:
 		return false
 	}
@@ -2289,7 +2281,7 @@ func (f *fn) v6TryEmitArrayGetDirect(typeIndex, sub uint32, resultType wasm.ValT
 			(idxNode.st.kind == stLocalRef || idxNode.st.kind == stLocalReg) {
 			idxLocal = int(idxNode.st.aux)
 		}
-		idx := f.materialize(f.popValue())
+		idx, idxOwned := f.materializeRead(f.popValue())
 		if f.v6ArrLoopDepth != 0 {
 			refNode := f.s.back()
 			if refNode != nil && refNode.elemKind() == ekValue &&
@@ -2304,33 +2296,57 @@ func (f *fn) v6TryEmitArrayGetDirect(typeIndex, sub uint32, resultType wasm.ValT
 				}
 				if baseReg != regNone {
 					f.popValue()
-					if !(bce && idxLocal >= 0 && idxLocal == f.v6ArrBCEIdxLocal) {
+					var checkedMask *uint64
+					if lidx == f.v6ArrLocal {
+						checkedMask = &f.v6ArrCheckedIdx1
+					} else {
+						checkedMask = &f.v6ArrCheckedIdx2
+					}
+					alreadyChecked := idxLocal >= 0 && idxLocal < 64 && (*checkedMask&(1<<uint(idxLocal))) != 0
+					if !(bce && idxLocal >= 0 && idxLocal == f.v6ArrBCEIdxLocal) && !alreadyChecked {
 						f.cmpRR(idx, lenReg, false)
 						f.trapIf(condAE, trapCastFailure)
+						if idxLocal >= 0 && idxLocal < 64 {
+							*checkedMask |= 1 << uint(idxLocal)
+						}
 					}
-					f.a.AddExtUXTWShift(X16, baseReg, idx, shift)
-					f.release(idx)
 					fdst := f.allocFReg(0)
-					f.a.FLoadDisp(fdst, X16, 0, mt == mtF64)
+					f.a.FLdrIdxUXTWScaled(fdst, baseReg, idx, mt == mtF64)
+					if idxOwned {
+						f.release(idx)
+					}
 					f.pushFReg(fdst, mt)
 					f.stats.peep("gc-v6-array-get-fp-hoisted")
 					return true
 				}
 			}
 		}
+		if idxOwned {
+			f.pinned = f.pinned.add(idx)
+		}
+		top := f.s.back()
+		stackNonNull := top != nil && f.v6NonNullStackID != nilNodeID && f.s.id(top) == f.v6NonNullStackID
 		refLocal := f.v6TopLocalIdx()
-		ref := f.materialize(f.popValue())
-		f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
+		ref, refOwned := f.materializeRead(f.popValue())
+		if idxOwned {
+			f.pinned = f.pinned.remove(idx)
+		}
+		if !stackNonNull {
+			f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
+		}
 		f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 		f.ld32(X17, X16, v6types.ArrayLengthOffset)
 		f.cmpRR(idx, X17, false)
 		f.trapIf(condAE, trapCastFailure)
 		f.a.AddImm64(X16, X16, v6types.ArrayPayloadOffset)
-		f.a.AddExtUXTWShift(X16, X16, idx, shift)
-		f.release(idx)
-		f.release(ref)
 		fdst := f.allocFReg(0)
-		f.a.FLoadDisp(fdst, X16, 0, mt == mtF64)
+		f.a.FLdrIdxUXTWScaled(fdst, X16, idx, mt == mtF64)
+		if idxOwned {
+			f.release(idx)
+		}
+		if refOwned {
+			f.release(ref)
+		}
 		f.pushFReg(fdst, mt)
 		f.stats.peep("gc-v6-array-get-fp-direct")
 		return true
@@ -2576,16 +2592,8 @@ func (f *fn) v6TryEmitArraySetDirect(typeIndex uint32) bool {
 		}
 	}
 	size := v6types.StorageSize(sk)
-	var shift uint8
 	switch size {
-	case 1:
-		shift = 0
-	case 2:
-		shift = 1
-	case 4:
-		shift = 2
-	case 8:
-		shift = 3
+	case 1, 2, 4, 8:
 	default:
 		return false
 	}
@@ -2597,7 +2605,7 @@ func (f *fn) v6TryEmitArraySetDirect(typeIndex uint32) bool {
 			(idxNode.st.kind == stLocalRef || idxNode.st.kind == stLocalReg) {
 			idxLocal = int(idxNode.st.aux)
 		}
-		idx := f.materialize(f.popValue())
+		idx, idxOwned := f.materializeRead(f.popValue())
 		if f.v6ArrLoopDepth != 0 {
 			refNode := f.s.back()
 			if refNode != nil && refNode.elemKind() == ekValue &&
@@ -2612,32 +2620,52 @@ func (f *fn) v6TryEmitArraySetDirect(typeIndex uint32) bool {
 				}
 				if baseReg != regNone {
 					f.popValue()
-					if !(bce && idxLocal >= 0 && idxLocal == f.v6ArrBCEIdxLocal) {
+					var checkedMask *uint64
+					if lidx == f.v6ArrLocal {
+						checkedMask = &f.v6ArrCheckedIdx1
+					} else {
+						checkedMask = &f.v6ArrCheckedIdx2
+					}
+					alreadyChecked := idxLocal >= 0 && idxLocal < 64 && (*checkedMask&(1<<uint(idxLocal))) != 0
+					if !(bce && idxLocal >= 0 && idxLocal == f.v6ArrBCEIdxLocal) && !alreadyChecked {
 						f.cmpRR(idx, lenReg, false)
 						f.trapIf(condAE, trapCastFailure)
+						if idxLocal >= 0 && idxLocal < 64 {
+							*checkedMask |= 1 << uint(idxLocal)
+						}
 					}
-					f.a.AddExtUXTWShift(X16, baseReg, idx, shift)
-					f.a.FStoreDisp(X16, 0, fval, sk == v6types.StorageF64)
+					f.a.FStrIdxUXTWScaled(fval, baseReg, idx, sk == v6types.StorageF64)
 					f.releaseF(fval)
-					f.release(idx)
+					if idxOwned {
+						f.release(idx)
+					}
 					f.stats.peep("gc-v6-array-set-fp-hoisted")
 					return true
 				}
 			}
 		}
+		if idxOwned {
+			f.pinned = f.pinned.add(idx)
+		}
 		refLocal := f.v6TopLocalIdx()
-		ref := f.materialize(f.popValue())
+		ref, refOwned := f.materializeRead(f.popValue())
+		if idxOwned {
+			f.pinned = f.pinned.remove(idx)
+		}
 		f.v6EmitNullCheck(ref, refLocal, v6types.ArrayLengthOffset)
 		f.a.AddShifted(X16, gcCageBaseReg, ref, 2, false)
 		f.ld32(X17, X16, v6types.ArrayLengthOffset)
 		f.cmpRR(idx, X17, false)
 		f.trapIf(condAE, trapCastFailure)
-		f.a.MovReg32(X17, idx)
-		f.a.AddShifted(X16, X16, X17, shift, false)
-		f.a.FStoreDisp(X16, v6types.ArrayPayloadOffset, fval, sk == v6types.StorageF64)
+		f.a.AddImm64(X16, X16, v6types.ArrayPayloadOffset)
+		f.a.FStrIdxUXTWScaled(fval, X16, idx, sk == v6types.StorageF64)
 		f.releaseF(fval)
-		f.release(idx)
-		f.release(ref)
+		if idxOwned {
+			f.release(idx)
+		}
+		if refOwned {
+			f.release(ref)
+		}
 		f.stats.peep("gc-v6-array-set-fp-direct")
 		return true
 	}
