@@ -14,6 +14,7 @@ root=$(git rev-parse --show-toplevel) || {
 	exit 1
 }
 cd "$root"
+mkdir -p "$(dirname "$report")"
 
 placeholder() {
 	printf 'WebAssembly spec — _%s_\n\n_No data._\n' "$1" >"$report"
@@ -30,6 +31,8 @@ if [ -z "${SPEC_LOG_DIR:-}" ]; then
 	[ -f tests/conformance/spec-v1/i32.wast ] || placeholder "tests/conformance/spec-v1 submodule not present"
 	[ -f tests/conformance/spec-v2/test/core/i32.wast ] || git submodule update --init tests/conformance/spec-v2 >/dev/null 2>&1 || true
 	[ -f tests/conformance/spec-v2/test/core/i32.wast ] || placeholder "tests/conformance/spec-v2 submodule not present"
+	[ -f tests/conformance/spec-v3/test/core/i32.wast ] || git submodule update --init tests/conformance/spec-v3 >/dev/null 2>&1 || true
+	[ -f tests/conformance/spec-v3/test/core/i32.wast ] || placeholder "tests/conformance/spec-v3 submodule not present"
 fi
 
 rows=""
@@ -37,6 +40,7 @@ summary=""
 for v in 1.0 2.0 3.0; do
 	case "$v" in
 		2.0) suite="$root/tests/conformance/spec-v2" ;;
+		3.0) suite="$root/tests/conformance/spec-v3" ;;
 		*)   suite="$root/tests/conformance/spec-v1" ;;
 	esac
 	if [ -n "${SPEC_LOG_DIR:-}" ]; then

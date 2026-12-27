@@ -165,6 +165,21 @@ func TestBindLocalRefTailSeparatesCodeAndScratch(t *testing.T) {
 	}
 }
 
+func TestBindLocalRefTailAlignsUnalignedBaseSlice(t *testing.T) {
+	backing := make([]byte, 128)
+	for offset := 0; offset < 8; offset++ {
+		var refs LocalRefRecorder
+		a := Asm{B: backing[offset : offset : offset+64]}
+		if !a.BindLocalRefTail(&refs, 2) || !refs.Reset(1, 2) {
+			t.Fatalf("offset %d: bind local-reference tail failed", offset)
+		}
+		ptr := uintptr(unsafe.Pointer(unsafe.SliceData(refs.Sites)))
+		if ptr&7 != 0 {
+			t.Fatalf("offset %d: local-ref tail pointer %#x not 8-byte aligned", offset, ptr)
+		}
+	}
+}
+
 func TestEncodingStatsRexPrefixes(t *testing.T) {
 	var stats EncodingStats
 	a := Asm{EncodingStats: &stats}
@@ -439,6 +454,20 @@ func TestBindRel32TailSeparatesCodeAndScratch(t *testing.T) {
 	a.B = append(a.B, make([]byte, cap(a.B)-len(a.B))...)
 	if got := a.Rel32Sites; len(got) != 2 || got[0].Kind() != Rel32Jmp || got[1].Kind() != Rel32Jcc {
 		t.Fatalf("tail-backed sites corrupted by code writes: %+v", got)
+	}
+}
+
+func TestBindRel32TailAlignsUnalignedBaseSlice(t *testing.T) {
+	backing := make([]byte, 128)
+	for offset := 0; offset < 8; offset++ {
+		a := Asm{B: backing[offset : offset : offset+64], Rel32SiteLimit: 2}
+		if !a.BindRel32Tail(2) {
+			t.Fatalf("offset %d: bind rel32 tail failed", offset)
+		}
+		ptr := uintptr(unsafe.Pointer(unsafe.SliceData(a.Rel32Sites)))
+		if ptr&7 != 0 {
+			t.Fatalf("offset %d: rel32 tail pointer %#x not 8-byte aligned", offset, ptr)
+		}
 	}
 }
 

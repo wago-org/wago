@@ -379,6 +379,9 @@ func (a *Asm) floatStore(f3 uint32, src FReg, base Reg, offset int32) {
 		a.fail("float store offset outside signed 12-bit range")
 		return
 	}
+	if regallocCheckEnabled && a.err == nil && len(a.B)&3 == 0 {
+		a.regallocFloatStore(base, offset, f3)
+	}
 	u := uint32(offset) & 0xfff
 	a.word(0x27 | (u&31)<<7 | f3<<12 | uint32(base)<<15 | uint32(src)<<20 | (u>>5)<<25)
 }

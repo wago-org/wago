@@ -39,7 +39,14 @@ func (a *Asm) admitIndexedReuse(start int) bool {
 	if start < a.indexedReuseFence {
 		return false
 	}
-	a.indexedReuseWindows = append(a.indexedReuseWindows, indexedReuseWindow{start: start, at: len(a.B)})
+	w := indexedReuseWindow{start: start, at: len(a.B)}
+	i := len(a.indexedReuseWindows)
+	a.indexedReuseWindows = append(a.indexedReuseWindows, w)
+	for i > 0 && a.indexedReuseWindows[i-1].start > start {
+		a.indexedReuseWindows[i] = a.indexedReuseWindows[i-1]
+		i--
+	}
+	a.indexedReuseWindows[i] = w
 	return true
 }
 
@@ -51,7 +58,7 @@ func (a *Asm) IndexedReuseCount() int { return len(a.indexedReuseWindows) }
 // decoded, without staging a temporary list of target offsets.
 func (a *Asm) IndexedReuseAcceptsTarget(t int) bool {
 	w := a.indexedReuseWindows
-	// Windows are recorded in emission order, so starts are non-decreasing.
+	// admitIndexedReuse maintains windows in non-decreasing start order.
 	lo, hi := 0, len(w)
 	for lo < hi {
 		mid := (lo + hi) / 2

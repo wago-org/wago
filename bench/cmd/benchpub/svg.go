@@ -311,7 +311,10 @@ func logY(v, lo, hi float64, top, bottom float64) float64 {
 func bounds(vals []float64) (lo, hi float64) {
 	lo, hi = math.MaxFloat64, 0
 	for _, v := range vals {
-		if v > 0 && v < lo {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			continue
+		}
+		if v < lo {
 			lo = v
 		}
 		if v > hi {
@@ -321,12 +324,20 @@ func bounds(vals []float64) (lo, hi float64) {
 	if lo == math.MaxFloat64 || lo <= 0 {
 		lo = 1
 	}
-	// pad to surrounding powers of 10 for clean gridlines
-	lo = math.Pow(10, math.Floor(math.Log10(lo)))
-	hi = math.Pow(10, math.Ceil(math.Log10(hi*1.0001)))
-	if hi <= lo {
-		hi = lo * 10
+	if hi <= 0 {
+		hi = 10
 	}
+	// pad to surrounding powers of 10 for clean gridlines without overflowing +Inf
+	loExp := math.Floor(math.Log10(lo))
+	hiExp := math.Ceil(math.Log10(hi) + 1e-6)
+	if hiExp > 308 {
+		hiExp = 308
+	}
+	if loExp >= hiExp {
+		loExp = hiExp - 1
+	}
+	lo = math.Pow(10, loExp)
+	hi = math.Pow(10, hiExp)
 	return lo, hi
 }
 
@@ -462,10 +473,18 @@ func header(b *strings.Builder, w, h int, title string) {
 }
 
 func gridLog(b *strings.Builder, lo, hi, top, bottom float64) {
-	for v := lo; v <= hi+1e-9; v *= 10 {
+	if !(lo > 0) || math.IsInf(lo, 0) || math.IsNaN(lo) || !(hi >= lo) || math.IsInf(hi, 0) || math.IsNaN(hi) {
+		return
+	}
+	for v := lo; v <= hi+1e-9 && !math.IsInf(v, 0); {
 		y := logY(v, lo, hi, top, bottom)
 		fmt.Fprintf(b, `<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" class="grid"/>`+"\n", padL, y, svgW-padR, y)
 		fmt.Fprintf(b, `<text x="%d" y="%.1f" class="ax" text-anchor="end">%s</text>`+"\n", padL-6, y+3, nsLabel(v))
+		next := v * 10
+		if next <= v || math.IsInf(next, 0) {
+			break
+		}
+		v = next
 	}
 }
 

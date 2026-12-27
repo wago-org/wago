@@ -199,6 +199,9 @@ func (a *Asm) LslImm(rd, rn Reg, sh uint8, w bool) {
 		width = 32
 	}
 	s := uint32(sh)
+	if s >= width {
+		panic("arm64: shift amount out of range")
+	}
 	a.bfm(0x53000000, 0xD3400000, rd, rn, (width-s)&(width-1), width-1-s, w)
 }
 func (a *Asm) LsrImm(rd, rn Reg, sh uint8, w bool) {
@@ -206,12 +209,18 @@ func (a *Asm) LsrImm(rd, rn Reg, sh uint8, w bool) {
 	if w {
 		width = 32
 	}
+	if uint32(sh) >= width {
+		panic("arm64: shift amount out of range")
+	}
 	a.bfm(0x53000000, 0xD3400000, rd, rn, uint32(sh), width-1, w)
 }
 func (a *Asm) AsrImm(rd, rn Reg, sh uint8, w bool) {
 	width := uint32(64)
 	if w {
 		width = 32
+	}
+	if uint32(sh) >= width {
+		panic("arm64: shift amount out of range")
 	}
 	a.bfm(0x13000000, 0x93400000, rd, rn, uint32(sh), width-1, w)
 }
@@ -261,6 +270,13 @@ func (a *Asm) LdrswImm(rt, rn Reg, off uint32) {
 
 // RorImm is ROR rd, rn, #sh, encoded as EXTR rd, rn, rn, #sh.
 func (a *Asm) RorImm(rd, rn Reg, sh uint8, w bool) {
+	width := uint8(64)
+	if w {
+		width = 32
+	}
+	if sh >= width {
+		panic("arm64: rotate amount out of range")
+	}
 	a.word(wbase(w, 0x13800000, 0x93C00000) | r(rn)<<16 | (uint32(sh)&0x3F)<<10 | r(rn)<<5 | r(rd))
 	if regallocCheckEnabled {
 		a.regallocGPWrites(regallocGPMask(rd, false))
@@ -269,6 +285,13 @@ func (a *Asm) RorImm(rd, rn Reg, sh uint8, w bool) {
 
 // Extr is EXTR rd, rn, rm, #sh = ((rn << (W - sh)) | (rm >> sh)).
 func (a *Asm) Extr(rd, rn, rm Reg, sh uint8, w bool) {
+	width := uint8(64)
+	if w {
+		width = 32
+	}
+	if sh >= width {
+		panic("arm64: extract amount out of range")
+	}
 	a.word(wbase(w, 0x13800000, 0x93C00000) | r(rm)<<16 | (uint32(sh)&0x3F)<<10 | r(rn)<<5 | r(rd))
 	if regallocCheckEnabled {
 		a.regallocGPWrites(regallocGPMask(rd, false))
@@ -1553,6 +1576,8 @@ func (a *Asm) StoreImmIdx(base, index Reg, disp, val int32, size int) {
 		}
 		if a.AllowSingleNegativeMove32 && size <= 4 && val < 0 && val >= -65536 {
 			a.MovImm32(X17, val)
+		} else if size == 8 {
+			a.MovImm64(X17, uint64(int64(val)))
 		} else {
 			a.MovImm64(X17, uint64(uint32(val)))
 		}
@@ -2066,15 +2091,22 @@ func (a *Asm) TbnzTo(rt Reg, bit uint8, deltaWords int32) {
 	a.word((b5 << 31) | 0x37000000 | (b40 << 19) | ((uint32(deltaWords) & 0x3FFF) << 5) | r(rt))
 }
 
-// PatchBranch14 patches a TBZ/TBNZ instruction at byte offset site to jump to target.
-func (a *Asm) PatchBranch14(site, target int) {
-	delta := (target - site) >> 2
-	w := uint32(a.B[site]) | uint32(a.B[site+1])<<8 | uint32(a.B[site+2])<<16 | uint32(a.B[site+3])<<24
-	w = (w &^ (0x3FFF << 5)) | ((uint32(delta) & 0x3FFF) << 5)
-	a.B[site] = byte(w)
-	a.B[site+1] = byte(w >> 8)
-	a.B[site+2] = byte(w >> 16)
-	a.B[site+3] = byte(w >> 24)
+// PatchBranch14 patches a TBZ/TBNZ instruction at byte offset site to jump to
+// target. Returns false without modifying bytes if target is unaligned or the
+// word displacement is outside [-8192, 8191].
+func (a *Asm) PatchBranch14(site, target int) bool {
+	diff := target - site
+	if diff&3 != 0 {
+		return false
+	}
+	delta := diff / 4
+	if delta < -(1<<13) || delta >= (1<<13) {
+		return false
+	}
+	w := (a.wordAt(site) &^ (0x3FFF << 5)) | ((uint32(delta) & 0x3FFF) << 5)
+	a.putWord(site, w)
+	a.NoteBranchTarget(target)
+	return true
 }
 
 // NeonMov16b copies a full 128-bit vector: MOV Vd.16b, Vn.16b (ORR Vd,Vn,Vn).
@@ -2290,8 +2322,8 @@ func (a *Asm) NeonMulS(dst, n, m Reg)      { a.neon3(0x4E209C00, 4, dst, n, m) }
 func (a *Asm) NeonMlaS(dst, n, m Reg)      { a.neon3(0x4E209400, 4, dst, n, m) }
 func (a *Asm) NeonSqdmulhS(dst, n, m Reg)  { a.neon3(0x4E20B400, 4, dst, n, m) }
 func (a *Asm) NeonSqrdmulhH(dst, n, m Reg) { a.neon3(0x6E20B400, 2, dst, n, m) }
-func (a *Asm) NeonHaddH(dst, n, m Reg)     { a.neon3(0x4E202800, 2, dst, n, m) }
-func (a *Asm) NeonHaddS(dst, n, m Reg)     { a.neon3(0x4E202800, 4, dst, n, m) }
+func (a *Asm) NeonHaddH(dst, n, m Reg)     { a.neon3(0x4E20BC00, 2, dst, n, m) }
+func (a *Asm) NeonHaddS(dst, n, m Reg)     { a.neon3(0x4E20BC00, 4, dst, n, m) }
 func (a *Asm) NeonSaddlpHfromB(dst, n Reg) {
 	a.word(0x4E202800 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {
@@ -2388,6 +2420,9 @@ func (a *Asm) NeonUxtl2DfromS(dst, n Reg) {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}
 }
+// NeonMaddwd is a deprecated legacy stub that encodes MUL Vd.8H, Vn.8H, Vm.8H
+// (not widening PMADDWD). For i32x4.dot_i16x8_s, use NeonSmullSfromH/
+// NeonSmull2SfromH followed by NeonAddpS.
 func (a *Asm) NeonMaddwd(dst, n, m Reg) { a.neon3(0x4E209C00, 2, dst, n, m) }
 func (a *Asm) NeonSmullHfromB(dst, n, m Reg) {
 	a.word(0x0E20C000 | r(m)<<16 | r(n)<<5 | r(dst))
@@ -2671,7 +2706,12 @@ func (a *Asm) NeonSadalpDfromS(dst, n Reg) {
 	}
 }
 func (a *Asm) neonLeftShift(bytes int, dst, n Reg, shift uint8) {
-	imm := uint32(bytes*8) + uint32(shift)
+	_ = neonSize(bytes)
+	esize := uint32(bytes * 8)
+	if uint32(shift) >= esize {
+		panic("arm64: NEON left shift amount out of range")
+	}
+	imm := esize + uint32(shift)
 	a.word(0x4F005400 | (imm&0x7F)<<16 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {
 		a.regallocFPWrites(uint32(1) << r(dst))
@@ -2683,6 +2723,9 @@ func (a *Asm) NeonShlH(dst, n Reg, shift uint8) { a.neonLeftShift(2, dst, n, shi
 func (a *Asm) NeonShlS(dst, n Reg, shift uint8) { a.neonLeftShift(4, dst, n, shift) }
 func (a *Asm) NeonShlD(dst, n Reg, shift uint8) { a.neonLeftShift(8, dst, n, shift) }
 func (a *Asm) NeonSliS(dst, n Reg, shift uint8) {
+	if shift >= 32 {
+		panic("arm64: NEON shift-left-and-insert amount out of range")
+	}
 	imm := 32 + uint32(shift)
 	a.word(0x6F005400 | (imm&0x7F)<<16 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {
@@ -2706,7 +2749,11 @@ func (a *Asm) NeonUmlal2DfromS(dst, n, m Reg) { // UMLAL2 Vd.2D,Vn.4S,Vm.4S (Vd 
 }
 
 func (a *Asm) neonRightShift(base uint32, bytes int, dst, n Reg, shift uint8) {
+	_ = neonSize(bytes)
 	esize := uint32(bytes * 8)
+	if shift == 0 || uint32(shift) > esize {
+		panic("arm64: NEON right shift amount out of range")
+	}
 	imm := 2*esize - uint32(shift)
 	a.word(base | (imm&0x7F)<<16 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {
@@ -2741,7 +2788,11 @@ func (a *Asm) NeonZip2S(dst, n, m Reg) { a.neon3(0x4E007800, 4, dst, n, m) }
 func (a *Asm) NeonZip2D(dst, n, m Reg) { a.neon3(0x4E007800, 8, dst, n, m) }
 
 func neonImm5(bytes int, lane byte) uint32 {
-	return (uint32(lane) << uint(neonSize(bytes)+1)) | (1 << neonSize(bytes))
+	sz := neonSize(bytes)
+	if int(lane) >= 16/bytes {
+		panic("arm64: NEON lane index out of range")
+	}
+	return (uint32(lane) << uint(sz+1)) | (1 << sz)
 }
 func (a *Asm) NeonInsB(dst, rn Reg, lane byte) {
 	a.word(0x4E001C00 | neonImm5(1, lane)<<16 | r(rn)<<5 | r(dst))
@@ -3003,9 +3054,9 @@ func (a *Asm) NeonFmul(dst, n, m Reg, f64 bool) {
 
 }
 
-// NeonFmulElemS encodes FMUL Vd.4S, Vn.4S, Vm.S[0] (Vm must be V0..V15).
+// NeonFmulElemS encodes FMUL Vd.4S, Vn.4S, Vm.S[0].
 func (a *Asm) NeonFmulElemS(dst, n, m Reg) {
-	a.word(0x4F809000 | (r(m)&15)<<16 | r(n)<<5 | r(dst))
+	a.word(0x4F809000 | r(m)<<16 | r(n)<<5 | r(dst))
 	if regallocCheckEnabled {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}

@@ -86,4 +86,4 @@ const NativeCollector = GC != 0 || NativeRISCV64Collector
 // NativeCollectorFrameRoots enables the native heap and exact frame root maps.
 const NativeCollectorFrameRoots = GC != 0 || nativeRISCV64Target && RISCV64CollectorFrameRoots
 
-const Custom = Enabled != (RelaxedSIMDBit<<1)-1
+const Custom = Enabled != (StackSwitchingBit<<1)-1

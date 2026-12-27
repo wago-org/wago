@@ -19,6 +19,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -113,16 +114,24 @@ func main() {
 		gitInfo(&run)
 	}
 
-	// Best-effort: never abort on stale/empty results — regenerate what we can
-	// and warn. The stamp records what the current numbers reflect so staleness
-	// against HEAD is detectable later (by benchpub and by `just`).
+	// Best-effort: never abort on stale/empty results — skip overwriting
+	// outputs when nothing was parsed so existing artifacts are preserved.
+	fresh := *in == "" && *base == "" // a real suite run happened this invocation
+	updated, err := publishRun(run, *out, *historyPath, stampPath, fresh)
+	must(err)
+	if !updated {
+		return
+	}
+}
+
+func publishRun(run Run, outDir, historyPath, stampFile string, fresh bool) (bool, error) {
 	if len(run.Metrics) == 0 {
 		fmt.Println("benchpub: WARNING no benchmark results parsed; benches were not updated")
+		return false, nil
 	}
 	head, dirty := headState()
-	fresh := *in == "" && *base == "" // a real suite run happened this invocation
 	warnIfStale(run.Commit, head, dirty && fresh)
-	writeStamp(run.Commit, dirty && fresh)
+	writeStampTo(stampFile, run.Commit, dirty && fresh)
 
 	cor := readCorpus()
 	run.Modules = map[string]ModuleInfo{}
@@ -130,21 +139,38 @@ func main() {
 		run.Modules[c.Name] = ModuleInfo{Category: c.Category, Suite: c.Suite, Desc: c.Desc, Bytes: c.Bytes}
 	}
 
-	hp := *historyPath
+	hp := historyPath
 	if hp == "" {
-		hp = filepath.Join(*out, "history.json")
+		hp = filepath.Join(outDir, "history.json")
 	}
-	hist := loadHistory(hp)
+	hist, err := loadHistory(hp)
+	if err != nil {
+		return false, err
+	}
 	hist.upsert(run)
 
-	must(os.MkdirAll(filepath.Join(*out, "charts"), 0o755))
-	writeJSON(filepath.Join(*out, "bench.json"), run)
-	writeJSON(filepath.Join(*out, "history.json"), hist)
-	renderCharts(*out, run, hist)
+	if err := os.MkdirAll(filepath.Join(outDir, "charts"), 0o755); err != nil {
+		return false, err
+	}
+	if err := writeJSONErr(filepath.Join(outDir, "bench.json"), run); err != nil {
+		return false, err
+	}
+	if err := writeJSONErr(filepath.Join(outDir, "history.json"), hist); err != nil {
+		return false, err
+	}
+	renderCharts(outDir, run, hist)
 
 	fmt.Printf("benchpub: %s @ %s — %d benchmarks, %d runs in history\n",
-		run.Version, run.Date[:10], len(run.Metrics), len(hist.Runs))
-	fmt.Printf("benchpub: wrote %s/{bench.json,history.json,charts/*.svg}\n", *out)
+		run.Version, shortDate(run.Date), len(run.Metrics), len(hist.Runs))
+	fmt.Printf("benchpub: wrote %s/{bench.json,history.json,charts/*.svg}\n", outDir)
+	return true, nil
+}
+
+func shortDate(d string) string {
+	if len(d) > 10 {
+		return d[:10]
+	}
+	return d
 }
 
 func runSuite(benchtime string, count int, corpus string) string {
@@ -387,15 +413,15 @@ func headState() (commit string, dirty bool) {
 	return
 }
 
-// writeStamp records the commit the run's numbers reflect and the wall-clock
+// writeStampTo records the commit the run's numbers reflect and the wall-clock
 // time benchpub produced them. Best-effort — a write failure is not fatal.
-func writeStamp(numbersCommit string, dirty bool) {
+func writeStampTo(path, numbersCommit string, dirty bool) {
 	s := stamp{Commit: short(numbersCommit), Dirty: dirty, RanAt: time.Now().Format(time.RFC3339)}
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(stampPath, append(b, '\n'), 0o644)
+	_ = os.WriteFile(path, append(b, '\n'), 0o644)
 }
 
 // warnIfStale prints a best-effort warning when the numbers being published
@@ -423,7 +449,7 @@ func short(h string) string {
 
 func gitInfo(run *Run) {
 	run.Version = strings.TrimSpace(git("describe", "--tags", "--always", "--dirty"))
-	run.Commit = strings.TrimSpace(git("rev-parse", "--short", "HEAD"))
+	run.Commit = short(git("rev-parse", "HEAD"))
 	date := strings.TrimSpace(git("show", "-s", "--format=%cI", "HEAD"))
 	if date == "" {
 		date = time.Now().Format(time.RFC3339)
@@ -455,14 +481,19 @@ func loadRun(path string) Run {
 	return r
 }
 
-func loadHistory(path string) History {
+func loadHistory(path string) (History, error) {
 	var h History
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return h
+		if errors.Is(err, os.ErrNotExist) {
+			return h, nil
+		}
+		return h, fmt.Errorf("read history %s: %w", path, err)
 	}
-	_ = json.Unmarshal(b, &h)
-	return h
+	if err := json.Unmarshal(b, &h); err != nil {
+		return h, fmt.Errorf("parse history %s: %w", path, err)
+	}
+	return h, nil
 }
 
 // upsert replaces any run with the same commit (a re-run) and keeps the series
@@ -479,10 +510,12 @@ func (h *History) upsert(run Run) {
 	h.Runs = out
 }
 
-func writeJSON(path string, v any) {
+func writeJSONErr(path string, v any) error {
 	b, err := json.MarshalIndent(v, "", "  ")
-	must(err)
-	must(os.WriteFile(path, append(b, '\n'), 0o644))
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(b, '\n'), 0o644)
 }
 
 // stageOf splits a metric key "Stage/key" into (stage, key).

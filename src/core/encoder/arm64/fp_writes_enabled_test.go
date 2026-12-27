@@ -35,6 +35,8 @@ func TestFPWriteDestinations(t *testing.T) {
 		{"dense-scalar", 1 << 3, func(a *Asm) { a.DenseIdxDisp = true; a.LdrFIdx(3, X0, X1, 16, true) }},
 		{"dense-vector", 1 << 3, func(a *Asm) { a.DenseIdxDisp = true; a.LdrQIdx(3, X0, X1, 16) }},
 		{"pair-v31", 1<<3 | 1<<31, func(a *Asm) { a.LdpQ(3, 31, SP, 0) }},
+		{"pair-fp64", 1<<3 | 1<<4, func(a *Asm) { a.FLdpOffset64(3, 4, SP, 16) }},
+		{"pair-fp64-v31", 1<<3 | 1<<31, func(a *Asm) { a.FLdpOffset64(3, 31, SP, -16) }},
 		{"call-relative", 0xffffffff, func(a *Asm) { a.Bl() }},
 		{"index", 1 << 3, func(a *Asm) { a.LdrQIdx(3, X0, X1, 0) }},
 		{"index-displaced", 1 << 3, func(a *Asm) { a.LdrQIdx(3, X0, X1, 65536) }},
@@ -74,6 +76,8 @@ func TestFPInvalidOperandsDoNotReportWrites(t *testing.T) {
 	for _, emit := range []func(*Asm){
 		func(a *Asm) { a.LdpQ(3, 4, SP, 1) },
 		func(a *Asm) { a.LdpQ(3, 4, SP, 1024) },
+		func(a *Asm) { a.FLdpOffset64(3, 4, SP, 4) },
+		func(a *Asm) { a.FLdpOffset64(3, 4, SP, 512) },
 		func(a *Asm) { a.NeonFrint(3, 4, true, 0) },
 	} {
 		a := &Asm{}

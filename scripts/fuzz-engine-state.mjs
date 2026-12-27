@@ -323,6 +323,15 @@ function expectedOutcomeError(generated, observation) {
   return "";
 }
 
+export async function collectDiagnostic(worker, initial, request) {
+  if (initial?.status !== "complete") return initial;
+  try {
+    return await worker.request({ ...request, include_events: true });
+  } catch (error) {
+    return { ...initial, diagnostic_error: error.message };
+  }
+}
+
 async function writeFailure(modulePath, details) {
   const failurePath = `${modulePath}.failure.json`;
   await fs.writeFile(failurePath, `${JSON.stringify(details, null, 2)}\n`);
@@ -432,22 +441,17 @@ async function run(options) {
       }
       if (contractError || railshot.status !== "complete" || railshot.hash !== node.hash) {
         failed = true;
-        let diagnosticRailshot = railshot;
-        if (railshot.status === "complete") {
-          diagnosticRailshot = await worker.request({
-            id: caseIndex,
-            path: modulePath,
-            support_paths: supportModulePaths,
-            case_seed: seedHex(generated.caseSeed),
-            profile: generated.profile,
-            outcome_kind: generated.outcomeKind,
-            failure_family: generated.trapFamily,
-            include_events: true,
-          });
-        }
-        let diagnosticComparisonRailshot = comparisonRailshot;
-        if (comparisonModulePath && comparisonRailshot?.status === "complete") {
-          diagnosticComparisonRailshot = await worker.request({
+        const diagnosticRailshot = await collectDiagnostic(worker, railshot, {
+          id: caseIndex,
+          path: modulePath,
+          support_paths: supportModulePaths,
+          case_seed: seedHex(generated.caseSeed),
+          profile: generated.profile,
+          outcome_kind: generated.outcomeKind,
+          failure_family: generated.trapFamily,
+        });
+        const diagnosticComparisonRailshot = comparisonModulePath
+          ? await collectDiagnostic(worker, comparisonRailshot, {
             id: caseIndex,
             path: comparisonModulePath,
             support_paths: supportModulePaths,
@@ -455,9 +459,8 @@ async function run(options) {
             profile: generated.profile,
             outcome_kind: "complete",
             failure_family: "",
-            include_events: true,
-          });
-        }
+          })
+          : comparisonRailshot;
         const failurePath = await writeFailure(modulePath, {
           schema: "starshine.engine-state-differential-failure.v1",
           root_seed: seedHex(options.rootSeed),

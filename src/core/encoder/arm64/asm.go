@@ -497,7 +497,19 @@ func (a *Asm) Strh(rt, rn Reg, off uint32) bool    { return a.ldrStr(0x79000000,
 // --- Frame pair ops (pre/post-indexed STP/LDP of two X registers) ---
 // imm is a BYTE offset, a signed multiple of 8 in [-512, 504].
 
-func (a *Asm) pairImm7(imm int32) uint32 { return uint32((imm/8)&0x7F) << 15 }
+func (a *Asm) pairImm7(imm int32) uint32 {
+	if imm < -512 || imm > 504 || imm&7 != 0 {
+		panic("arm64: 64-bit pair offset out of range or unaligned")
+	}
+	return uint32((imm/8)&0x7F) << 15
+}
+
+func (a *Asm) pairImm7_32(imm int32) uint32 {
+	if imm < -256 || imm > 252 || imm&3 != 0 {
+		panic("arm64: 32-bit pair offset out of range or unaligned")
+	}
+	return uint32((imm/4)&0x7F) << 15
+}
 
 // StpPre stores rt,rt2 at [rn, #imm]! (pre-index, writes rn back).
 func (a *Asm) StpPre(rt, rt2, rn Reg, imm int32) {
@@ -528,18 +540,21 @@ func (a *Asm) FStpOffset64(rt, rt2, rn Reg, imm int32) {
 // FLdpOffset64 loads two low 64-bit FP lanes from [rn, #imm].
 func (a *Asm) FLdpOffset64(rt, rt2, rn Reg, imm int32) {
 	a.word(0x6D400000 | a.pairImm7(imm) | r(rt2)<<10 | r(rn)<<5 | r(rt))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1)<<r(rt) | uint32(1)<<r(rt2))
+	}
 }
 
 // StpOffset32 stores wt,wt2 at [rn, #imm] without modifying rn.
 // imm is a BYTE offset, a signed multiple of 4 in [-256, 252].
 func (a *Asm) StpOffset32(rt, rt2, rn Reg, imm int32) {
-	a.word(0x29000000 | uint32((imm/4)&0x7F)<<15 | r(rt2)<<10 | r(rn)<<5 | r(rt))
+	a.word(0x29000000 | a.pairImm7_32(imm) | r(rt2)<<10 | r(rn)<<5 | r(rt))
 }
 
 // LdpOffset32 loads wt,wt2 from [rn, #imm] without modifying rn.
 // imm is a BYTE offset, a signed multiple of 4 in [-256, 252].
 func (a *Asm) LdpOffset32(rt, rt2, rn Reg, imm int32) {
-	a.word(0x29400000 | uint32((imm/4)&0x7F)<<15 | r(rt2)<<10 | r(rn)<<5 | r(rt))
+	a.word(0x29400000 | a.pairImm7_32(imm) | r(rt2)<<10 | r(rn)<<5 | r(rt))
 	if regallocCheckEnabled {
 		a.regallocGPWrites(regallocGPMask(rt, false) | regallocGPMask(rt2, false))
 	}
@@ -837,14 +852,18 @@ func (a *Asm) branch19(word uint32) int {
 }
 
 // PatchBranch26 fills the imm26 field of the B at byte offset `at` to jump to
-// byte offset `target`. Returns false if the (word) displacement is out of the
-// ±128 MiB range.
+// byte offset `target`. Returns false if target is unaligned or the (word)
+// displacement is out of the ±128 MiB range.
 func (a *Asm) PatchBranch26(at, target int) bool {
-	d := (target - at) / 4
+	diff := target - at
+	if diff&3 != 0 {
+		return false
+	}
+	d := diff / 4
 	if d < -(1<<25) || d >= (1<<25) {
 		return false
 	}
-	a.patchWord(at, uint32(d)&0x03FFFFFF)
+	a.putWord(at, (a.wordAt(at)&^0x03FFFFFF)|(uint32(d)&0x03FFFFFF))
 	a.NoteBranchTarget(target)
 	return true
 }
@@ -854,9 +873,13 @@ func (a *Asm) PatchBranch26(at, target int) bool {
 // out-of-range branch expands in place using its reserved NOP and an imm26 B.
 // Returns false without modifying bytes when neither encoding reaches the target.
 func (a *Asm) PatchBranch19(at, target int) bool {
-	d := (target - at) / 4
+	diff := target - at
+	if diff&3 != 0 {
+		return false
+	}
+	d := diff / 4
 	if d < -(1<<18) || d >= (1<<18) {
-		if !a.ReserveBranch19 || at+8 > len(a.B) || a.wordAt(at+4) != 0xD503201F || (target-at)&3 != 0 {
+		if !a.ReserveBranch19 || at+8 > len(a.B) || a.wordAt(at+4) != 0xD503201F {
 			return false
 		}
 		word := a.wordAt(at)
@@ -865,7 +888,7 @@ func (a *Asm) PatchBranch19(at, target int) bool {
 		case word&0xFF000010 == 0x54000000:
 			// AL and NV both mean always for B.cond.
 			if word&15 >= 14 {
-				delta := (target - at) / 4
+				delta := diff / 4
 				if delta < -(1<<25) || delta >= (1<<25) {
 					return false
 				}
@@ -879,7 +902,7 @@ func (a *Asm) PatchBranch19(at, target int) bool {
 		default:
 			return false
 		}
-		delta := (target - at - 4) / 4
+		delta := (diff - 4) / 4
 		if delta < -(1<<25) || delta >= (1<<25) {
 			return false
 		}
@@ -888,7 +911,7 @@ func (a *Asm) PatchBranch19(at, target int) bool {
 		a.NoteBranchTarget(target)
 		return true
 	}
-	a.patchWord(at, (uint32(d)&0x7FFFF)<<5)
+	a.putWord(at, (a.wordAt(at)&^(0x7FFFF<<5))|((uint32(d)&0x7FFFF)<<5))
 	a.NoteBranchTarget(target)
 	return true
 }

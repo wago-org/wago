@@ -44,15 +44,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "read module:", err)
 		os.Exit(1)
 	}
-	m, err := wasm.DecodeModule(b)
+	stats, err := explainBytes(b, *guard, *compact)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "decode:", err)
-		os.Exit(1)
-	}
-
-	stats, err := compileExplain(m, *guard, *compact)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "compile:", err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 
@@ -62,4 +56,19 @@ func main() {
 	}
 	fmt.Printf("# %s  (%s, compact=%t)\n", path, mode, *compact)
 	fmt.Print(stats)
+}
+
+func explainBytes(b []byte, guard, compact bool) (string, error) {
+	m, err := wasm.DecodeModule(b)
+	if err != nil {
+		return "", fmt.Errorf("decode: %w", err)
+	}
+	if err := wasm.ValidateModule(m); err != nil {
+		return "", fmt.Errorf("validate: %w", err)
+	}
+	stats, err := compileExplain(m, guard, compact)
+	if err != nil {
+		return "", fmt.Errorf("compile: %w", err)
+	}
+	return stats, nil
 }

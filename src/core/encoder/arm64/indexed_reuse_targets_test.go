@@ -68,3 +68,43 @@ func TestIndexedReuseTargetOpcode(t *testing.T) {
 		}
 	}
 }
+
+// reuseIndexedBaseStablePhase can back start up by 4 bytes (to include a
+// preceding canonicalization word) after earlier reuses recorded a later start.
+// admitIndexedReuse must keep windows sorted by start so binary search in
+// IndexedReuseAcceptsTarget never misses the earlier-start window.
+func TestIndexedReuseStablePhaseBacktrackKeepsWindowsSorted(t *testing.T) {
+	a := Asm{DenseIdxDisp: true, ReuseIndexedBase: true}
+	// Offset 0: canonicalize W22 (ORR W22, WZR, W22).
+	a.Orr32(X22, XZR, X22)
+	addOff := a.Len() // Offset 4: ADD X16, X26, X22
+	a.LoadIdx(X1, X26, X22, 8, 4, false, false)
+	// Two reuses starting at addOff (offset 4).
+	a.LoadIdx(X2, X26, X22, 12, 4, false, false)
+	a.LoadIdx(X3, X26, X22, 16, 4, false, false)
+	// Canonicalize W22 again, then reuse via reuseIndexedBaseStablePhase,
+	// which backs start up to offset 0.
+	a.Orr32(X22, XZR, X22)
+	a.LoadIdx(X4, X26, X22, 20, 4, false, false)
+
+	if a.IndexedReuseCount() != 3 {
+		t.Fatalf("recorded reuse count = %d, want 3", a.IndexedReuseCount())
+	}
+	for i := 1; i < len(a.indexedReuseWindows); i++ {
+		if a.indexedReuseWindows[i-1].start > a.indexedReuseWindows[i].start {
+			t.Fatalf("windows unsorted by start: %+v", a.indexedReuseWindows)
+		}
+	}
+	// Targeting addOff (4) jumps past the canonicalization at offset 0 and lands
+	// inside the [0, at] window, so it must be rejected.
+	if a.IndexedReuseAcceptsTarget(addOff) {
+		t.Fatalf("target %d inside backtracked window was accepted (windows=%+v)", addOff, a.indexedReuseWindows)
+	}
+	if a.ValidateIndexedReuse([]int{addOff}, nil) {
+		t.Fatalf("ValidateIndexedReuse accepted target %d inside backtracked window", addOff)
+	}
+	// Targeting offset 0 (start of the earliest window) is safe.
+	if !a.IndexedReuseAcceptsTarget(0) {
+		t.Fatal("target 0 at earliest window start was rejected")
+	}
+}
