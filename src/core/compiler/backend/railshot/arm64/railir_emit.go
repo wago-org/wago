@@ -9681,26 +9681,18 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 			}
 		}
 	}
-	sw := e.planFastPathShrinkWrap(hasRefBarrier)
-	if sw != nil {
-		e.emitFastPathShrinkWrap(sw, emitStandardPrologue)
-	} else {
-		emitStandardEntry()
-	}
+	emitStandardEntry()
 	e.scalarLoopHdr = railIRNoBlock
 	e.scalarLoopBody = railIRNoBlock
 	e.scalarLoopOff = -1
 	for ri, bid := range ir.rpo {
-		if sw != nil && sw.fastBlk[bid] {
-			continue
-		}
 		b := &ir.blocks[bid]
 		if b.isLoopHdr {
 			f.alignCode(4)
 		}
 		b.codeOff = a.Len()
 		fallthroughOnly := false
-		if ri > 0 && (sw == nil || !sw.fastBlk[ir.rpo[ri-1]]) && len(b.preds) == 1 && b.preds[0] == ir.rpo[ri-1] {
+		if ri > 0 && len(b.preds) == 1 && b.preds[0] == ir.rpo[ri-1] {
 			pb := &ir.blocks[ir.rpo[ri-1]]
 			if (pb.term == irTermJump && pb.succ0 == bid) ||
 				(pb.term == irTermBranch && pb.succ0 != pb.succ1 && (pb.succ0 == bid || pb.succ1 == bid)) {
@@ -10339,13 +10331,6 @@ func tryCompileRailIR(
 		ir.runDCE()
 		dceDirty = false
 	}
-	if ir.opFlags&irFlagBrTable != 0 && ir.foldConstBrTableToLUT() {
-		switched = true
-		idomValid = false
-		ir.computeRPO()
-		ir.runDCE()
-		dceDirty = false
-	}
 	if sc != nil && len(sc.privateGlobalOwner) > 0 && ir.opFlags&irFlagGlobal != 0 {
 		ir.promotePrivateGlobals(funcIdx, sc.privateGlobalOwner, modGlobals)
 	}
@@ -10372,15 +10357,6 @@ func tryCompileRailIR(
 			}
 		}
 	}
-	if !fastTier && ir.peepholeKnownNonNeg() {
-		dceDirty = true
-		if ir.threadConstBranchEdges(false) {
-			idomValid = false
-			if ir.mergeSinglePredBlocks() {
-				idomValid = false
-			}
-		}
-	}
 	if ir.opFlags&irFlagBrTable != 0 && ir.lowerTwoTargetBrTables() {
 		idomValid = false
 		if ir.mergeSinglePredBlocks() {
@@ -10391,7 +10367,6 @@ func tryCompileRailIR(
 	ifConverted := (!fastTier || len(ir.rpo) <= 256) && ir.ifConvertDiamonds(allowCondStore)
 	if ifConverted {
 		ir.opFlags |= irFlagSelect
-		ir.foldPostIfConvertSelectShr31()
 		idomValid = false
 		dceDirty = true
 	}
@@ -10406,32 +10381,6 @@ func tryCompileRailIR(
 		fastTier = false
 	}
 	if !fastTier {
-		if ir.opFlags&irFlagSelect != 0 && ir.foldConstSelectChainToLUT() {
-			ir.runDCE()
-			dceDirty = false
-		}
-		if ir.opFlags&irFlagSelect != 0 && ir.foldSelectBranches() {
-			if ifConverted && ir.opFlags&irFlagMem != 0 {
-				hasSelLoad := false
-				for _, bid := range ir.rpo {
-					for _, nid := range ir.blocks[bid].nodes {
-						nd := &ir.nodes[nid]
-						if !nd.dead && nd.op == irLoad && nd.arg0 != railIRNoVal && ir.nodes[nd.arg0].op == irSelect {
-							hasSelLoad = true
-							break
-						}
-					}
-					if hasSelLoad {
-						break
-					}
-				}
-				if hasSelLoad {
-					ir.forwardDominatedLoads()
-				}
-			}
-			ir.runDCE()
-			dceDirty = ir.runLocalCSE()
-		}
 		if ir.threadConstBranchEdges(true) {
 			idomValid = false
 			ir.threadConstBranchEdges(true)
@@ -10455,10 +10404,6 @@ func tryCompileRailIR(
 			idomValid = false
 			dceDirty = true
 		}
-	}
-	if ir.opFlags&irFlagDivRem != 0 {
-		ir.foldDivRemPairs()
-		dceDirty = true
 	}
 	if ir.hasAnyLoop && fastTier {
 		memBelow4GiB := false
@@ -10498,13 +10443,6 @@ func tryCompileRailIR(
 		if mt, ok := m.MemoryType(0); ok && guardMode && mt.MaxByteLimitBelow4GiB() {
 			memBelow4GiB = true
 		}
-		if ifConverted && ir.peepholeKnownNonNeg() {
-			ir.runDCE()
-			dceDirty = false
-		}
-		if ir.opFlags&irFlagSelect != 0 && ir.foldBranchCondSelectPhis() {
-			dceDirty = true
-		}
 		if ir.opFlags&irFlagDivRem != 0 {
 			ir.lowerLoopConstDivRem()
 			dceDirty = true
@@ -10519,20 +10457,6 @@ func tryCompileRailIR(
 		}
 		ir.markConstRemat()
 		promotedDiamond, _ := ir.runLICM(guardMode, memBelow4GiB, memMinBytes, calleeClobbers, idomValid, v6ReadOnly, false)
-		if ir.opFlags&irFlagMem != 0 && ir.hoistAliasedLoopInvariantDAG(memMinBytes) {
-			idomValid = false
-		}
-		if ir.unswitchInvariantLoops() {
-			idomValid = false
-			promotedDiamond = true
-		}
-		if ir.fullUnrollSmallConstantLoops() {
-			idomValid = false
-			promotedDiamond = true
-		}
-		if ir.opFlags&irFlagMem != 0 && ir.promotePartialRedundantLoads(false) {
-			ir.runDCE()
-		}
 		if promotedDiamond {
 			if ir.ifConvertDiamonds(allowCondStore) {
 				ir.opFlags |= irFlagSelect
@@ -10540,39 +10464,17 @@ func tryCompileRailIR(
 				if ir.mergeSinglePredBlocks() {
 					idomValid = false
 				}
-				if ir.foldSelectBranches() {
-					ir.runDCE()
-					ir.runLocalCSE()
-				}
-			}
-			if ir.peepholeKnownNonNeg() {
-				ir.runDCE()
 			}
 		}
-		if ir.foldConstantBoolLoopPhis() || (promotedDiamond && ir.foldUnrolledConstants()) {
-			ir.foldUnrolledConstants()
-			if ir.opFlags&irFlagSelect != 0 {
-				ir.foldSelectBranches()
-			}
+		if promotedDiamond && ir.foldUnrolledConstants() {
 			ir.computeRPO()
 			ir.rebuildPredsAndPrunePhis()
 			ir.mergeSinglePredBlocks()
-			if ir.foldConstantBoolLoopPhis() || ir.foldUnrolledConstants() {
-				ir.computeRPO()
-				ir.rebuildPredsAndPrunePhis()
-				ir.mergeSinglePredBlocks()
-			}
 			if ir.threadConstBranchEdges(true) {
 				ir.mergeSinglePredBlocks()
 			}
 			ir.runDCE()
 			ir.runLocalCSE()
-		}
-		if promotedDiamond && ir.peepholeKnownNonNeg() {
-			ir.runDCE()
-		}
-		if ir.opFlags&irFlagMem != 0 && ir.opFlags&irFlagShift != 0 && ir.distributeLoopAddrShifts() {
-			ir.runDCE()
 		}
 		if ir.reassociateLoopAdds() {
 			ir.runDCE()
@@ -10611,9 +10513,6 @@ func tryCompileRailIR(
 			ir.unrollSmallInnerLoops(4)
 		}
 		postDirty := false
-		if ir.opFlags&irFlagSelect != 0 && ir.foldBranchCondSelectPhis() {
-			postDirty = true
-		}
 		if ir.opFlags&irFlagMem != 0 {
 			ir.foldKnownBoundOffsets()
 			postDirty = true
@@ -10660,9 +10559,6 @@ func tryCompileRailIR(
 	}
 	if ir.opFlags&irFlagDivRem != 0 {
 		ir.markNonTrappingDivs()
-	}
-	if !fastTier && ir.foldSignedOverflowChecks() {
-		ir.runDCE()
 	}
 
 	var excludeGP regMask
