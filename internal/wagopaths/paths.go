@@ -201,7 +201,11 @@ func homeDir() string {
 // FishCompletionPath is the shared installation and removal path for Fish.
 func FishCompletionPath() (string, error) {
 	root := os.Getenv("XDG_CONFIG_HOME")
-	if root == "" {
+	if root != "" {
+		if !filepath.IsAbs(root) {
+			return "", fmt.Errorf("XDG_CONFIG_HOME %q is not absolute", root)
+		}
+	} else {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("resolve fish completion home: %w", err)

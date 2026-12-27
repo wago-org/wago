@@ -11,6 +11,7 @@ package atomicfile
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -46,6 +47,7 @@ func replaceExisting(source, destination string) error {
 	}
 	class := uint32(windows.FileRenameInfoEx)
 	deadline := time.Now().Add(windowsReplaceRetryTimeout)
+	clearedReadOnly := false
 	for {
 		handle, err := windows.CreateFile(sourcePointer, windows.DELETE,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
@@ -58,6 +60,12 @@ func replaceExisting(source, destination string) error {
 			if class == windows.FileRenameInfoEx && unsupportedWindowsRenameInfo(err) {
 				class = windows.FileRenameInfo
 				info.flags = windows.FILE_RENAME_REPLACE_IF_EXISTS
+				continue
+			}
+		}
+		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) && !clearedReadOnly {
+			clearedReadOnly = true
+			if clearWindowsReadOnly(destination) == nil {
 				continue
 			}
 		}
@@ -75,6 +83,7 @@ func replaceExistingHandle(handle windows.Handle, destination string) error {
 	}
 	class := uint32(windows.FileRenameInfoEx)
 	deadline := time.Now().Add(windowsReplaceRetryTimeout)
+	clearedReadOnly := false
 	for {
 		err := setWindowsRenameInformation(handle, class, info, buffer)
 		if class == windows.FileRenameInfoEx && unsupportedWindowsRenameInfo(err) {
@@ -82,11 +91,52 @@ func replaceExistingHandle(handle windows.Handle, destination string) error {
 			info.flags = windows.FILE_RENAME_REPLACE_IF_EXISTS
 			continue
 		}
+		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) && !clearedReadOnly {
+			clearedReadOnly = true
+			if clearWindowsReadOnly(destination) == nil {
+				continue
+			}
+		}
 		if err == nil || !retryableWindowsReplaceError(err) || !time.Now().Before(deadline) {
 			return err
 		}
 		time.Sleep(windowsReplaceRetryDelay)
 	}
+}
+
+func clearWindowsReadOnly(path string) error {
+	pointer, err := windowsfilepath.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	attrs, err := windows.GetFileAttributes(pointer)
+	if err != nil {
+		return err
+	}
+	if attrs&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+		return syscall.ERROR_ACCESS_DENIED
+	}
+	if attrs&windows.FILE_ATTRIBUTE_READONLY == 0 {
+		return syscall.ERROR_ACCESS_DENIED
+	}
+	updated := attrs &^ windows.FILE_ATTRIBUTE_READONLY
+	if updated == 0 {
+		updated = windows.FILE_ATTRIBUTE_NORMAL
+	}
+	return windows.SetFileAttributes(pointer, updated)
+}
+
+func removeTempFile(path string) error {
+	err := os.Remove(path)
+	if err == nil || os.IsNotExist(err) {
+		return nil
+	}
+	if clearWindowsReadOnly(path) == nil {
+		if retryErr := os.Remove(path); retryErr == nil || os.IsNotExist(retryErr) {
+			return nil
+		}
+	}
+	return err
 }
 
 func windowsRenameInformation(destination string) ([]uint16, *fileRenameInfo, error) {

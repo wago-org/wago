@@ -104,10 +104,11 @@ func buildDescriptor(t reflect.Type) *jsonDescriptor {
 			if !f.IsExported() && (!f.Anonymous || embedded.Kind() != reflect.Struct) {
 				continue
 			}
-			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-			if name == "-" {
+			tag := f.Tag.Get("json")
+			if tag == "-" {
 				continue
 			}
+			name, _, _ := strings.Cut(tag, ",")
 			if !validJSONTag(name) {
 				name = ""
 			}

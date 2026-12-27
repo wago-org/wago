@@ -8,7 +8,9 @@
 package version
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -92,9 +94,11 @@ func offerUseUpdated(d wagopaths.Dirs, ver string, profile wagopaths.Profile, bu
 
 func promptYesNo(in io.Reader, out io.Writer, prompt string) bool {
 	fmt.Fprintf(out, "%s [Y/n] ", prompt)
-	var answer string
-	_, _ = fmt.Fscanln(in, &answer)
-	switch strings.ToLower(strings.TrimSpace(answer)) {
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && (!errors.Is(err, io.EOF) || line == "") {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "n", "no":
 		return false
 	case "", "y", "yes":
@@ -366,12 +370,24 @@ func vmUninstall(d wagopaths.Dirs, ver string) {
 }
 
 func removeInstalledVersion(d wagopaths.Dirs, ver string) error {
-	lock, err := versionMutationLock(context.Background(), d, ver)
+	target := ver
+	if dir, err := versionDirectory(d, target); err == nil {
+		if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
+			if canonical := releaseAssetVersion(ver); canonical != ver {
+				if canonicalDir, canonicalErr := versionDirectory(d, canonical); canonicalErr == nil {
+					if _, cStatErr := os.Stat(canonicalDir); cStatErr == nil {
+						target = canonical
+					}
+				}
+			}
+		}
+	}
+	lock, err := versionMutationLock(context.Background(), d, target)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	dir, err := versionDirectory(d, ver)
+	dir, err := versionDirectory(d, target)
 	if err != nil {
 		return err
 	}
@@ -381,7 +397,7 @@ func removeInstalledVersion(d wagopaths.Dirs, ver string) error {
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
-	return clearActiveInstallation(d, ver)
+	return clearActiveInstallation(d, target)
 }
 
 func uninstallVersionPicker(d wagopaths.Dirs, versions []string) *tui.MultiSelect {

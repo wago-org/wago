@@ -64,9 +64,8 @@ func RecordLocal(o Options, args []string) error {
 	ctx, cancel := timedContext(o.collectionTimeout())
 	defer cancel()
 	flags := append([]string(nil), o.CommandPrefix...)
-	flags = append(flags, "capture")
+	flags = append(flags, "capture", "--supervised")
 	flags = append(flags, args...)
-	flags = append(flags, "--supervised")
 	cmd := exec.CommandContext(ctx, exe, flags...)
 	boundProcess(cmd)
 	cmd.Stdout = os.Stdout

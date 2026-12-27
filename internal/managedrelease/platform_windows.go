@@ -36,7 +36,13 @@ func dispatch(path string, args, env []string) error {
 	return c.Run()
 }
 
-func openForSync(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDWR, 0) }
+func openForSync(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return os.Open(path)
+	}
+	return file, nil
+}
 
 // The Windows dispatcher waits for the child and holds its lease until return.
 func inheritLease(*filelock.Lock) error { return nil }

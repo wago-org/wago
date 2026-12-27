@@ -271,7 +271,8 @@ func pkgUpdate(target string, options pkgOpts) {
 		if err != nil {
 			return err
 		}
-		plan, err := ResolveCatalogGraph(pluginContext(options.ctx), defaultCatalog(), roots, previous)
+		solveRoots := updateTargetRoots(roots, previous, target)
+		plan, err := ResolveCatalogGraph(pluginContext(options.ctx), defaultCatalog(), solveRoots, previous)
 		if err != nil {
 			return err
 		}
@@ -286,6 +287,32 @@ func pkgUpdate(target string, options pkgOpts) {
 		fatal("plugin update: %v", err)
 	}
 	fmt.Printf("%s updated the complete plugin graph\n", cyan("✓"))
+}
+
+func updateTargetRoots(roots []project.PluginRequirement, previous project.LockDocument, target string) []project.PluginRequirement {
+	if target == "" {
+		return roots
+	}
+	targetModule := previous.Plugins[target].Source.Module
+	pinned := make([]project.PluginRequirement, len(roots))
+	for index, root := range roots {
+		pinned[index] = root
+		if root.ID == target {
+			continue
+		}
+		locked, ok := previous.Plugins[root.ID]
+		if !ok || locked.Source.Version == "" {
+			continue
+		}
+		if targetModule != "" && locked.Source.Module == targetModule {
+			continue
+		}
+		exact := strings.TrimPrefix(locked.Source.Version, "v")
+		if project.ValidateConstraint(exact) == nil {
+			pinned[index].Constraint = exact
+		}
+	}
+	return pinned
 }
 
 // stageAndPublishLockedState retains one cancellation context across every Go
@@ -424,12 +451,18 @@ func verifySourceChecksumsContext(ctx context.Context, buildDir string, sources 
 	command.Dir = buildDir
 	command.Env = appendEnvironmentValue(os.Environ(), "GOWORK", "off")
 	automation.ConfigureCommand(command.Cmd)
-	output, err := command.CombinedOutput()
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	output, err := command.Output()
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("read selected module checksums: %w: %s", err, strings.TrimSpace(string(output)))
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(string(output))
+		}
+		return fmt.Errorf("read selected module checksums: %w: %s", err, detail)
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(output)))
 	selected := map[string]project.PluginSource{}

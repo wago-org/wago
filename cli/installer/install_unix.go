@@ -107,6 +107,9 @@ func pathSetupSelectionQuestion(target pathTarget, home string) string {
 }
 
 func addPath(binDir, configFile, shellName string) (bool, error) {
+	if strings.ContainsAny(binDir, "\r\n") {
+		return false, fmt.Errorf("install directory %q cannot contain newlines", binDir)
+	}
 	marker := "# Wago PATH: " + binDir
 	if data, err := os.ReadFile(configFile); err == nil && strings.Contains(string(data), marker) {
 		return true, nil
@@ -127,15 +130,28 @@ func addPath(binDir, configFile, shellName string) (bool, error) {
 	if info.Size() > 0 {
 		prefix = "\n"
 	}
-	quoted := strings.ReplaceAll(binDir, "'", "'\\''")
-	line := "export PATH='" + quoted + "':\"$PATH\""
-	if shellName == "fish" {
-		line = "fish_add_path --path '" + quoted + "'"
-	} else if shellName == "nu" {
-		line = "$env.PATH = ($env.PATH | prepend '" + quoted + "')"
-	}
+	line := pathCommandLine(shellName, binDir)
 	_, err = fmt.Fprintf(file, "%s%s\n%s\n", prefix, marker, line)
 	return false, err
+}
+
+func pathCommandLine(shellName, binDir string) string {
+	switch shellName {
+	case "fish":
+		escaped := strings.ReplaceAll(binDir, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, "'", `\'`)
+		return "fish_add_path --path '" + escaped + "'"
+	case "nu":
+		if strings.Contains(binDir, "'") {
+			escaped := strings.ReplaceAll(binDir, `\`, `\\`)
+			escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+			return `$env.PATH = ($env.PATH | prepend "` + escaped + `")`
+		}
+		return "$env.PATH = ($env.PATH | prepend '" + binDir + "')"
+	default:
+		quoted := strings.ReplaceAll(binDir, "'", "'\\''")
+		return "export PATH='" + quoted + "':\"$PATH\""
+	}
 }
 
 func cleanPlatformInstall(mode, home, binDir, srcDir, dataDir, configDir, cacheDir string) error {
@@ -204,8 +220,12 @@ func removePathBlock(path, binDir string) error {
 }
 
 func safeRemove(path, home string) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("refusing to remove unsafe path %q", path)
+	}
 	path = filepath.Clean(path)
-	if path == "." || path == string(os.PathSeparator) || path == filepath.Clean(home) {
+	if path == "." || path == ".." || strings.HasPrefix(path, ".."+string(os.PathSeparator)) ||
+		path == string(os.PathSeparator) || (home != "" && path == filepath.Clean(home)) {
 		return fmt.Errorf("refusing to remove unsafe path %q", path)
 	}
 	return os.RemoveAll(path)

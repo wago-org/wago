@@ -67,28 +67,16 @@ func (e commandEnvironment) context() context.Context {
 }
 
 func (commandEnvironment) Compile(options compilecmd.Options) {
+	var preinited []byte
 	if options.Preinit && !automation.DryRun() {
 		raw, err := os.ReadFile(options.Input)
 		if err != nil {
 			fatal("compile: --preinit read %q: %v", options.Input, err)
 		}
-		preinited, err := wago.Preinit(raw, options.PreinitFunc)
+		preinited, err = wago.Preinit(raw, options.PreinitFunc)
 		if err != nil {
 			fatal("compile: --preinit: %v", err)
 		}
-		tmp, err := os.CreateTemp("", "wago-preinit-*.wasm")
-		if err != nil {
-			fatal("compile: --preinit temp file: %v", err)
-		}
-		tmpPath := tmp.Name()
-		if _, err := tmp.Write(preinited); err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-			fatal("compile: --preinit write temp: %v", err)
-		}
-		_ = tmp.Close()
-		defer os.Remove(tmpPath)
-		options.Input = tmpPath
 	}
 	if err := managerplugin.Select(options.Global, options.Local, options.Bare); err != nil {
 		fatal("compile: %v", err)
@@ -101,12 +89,12 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 		fatal("compile: --compress requires --ape (or --target ape)")
 	}
 	if targetSel.APE {
-		compileAPE(options, targetSel)
+		compileAPE(options, targetSel, preinited)
 		return
 	}
 	host := managerstandalone.Target{OS: runtime.GOOS, Arch: runtime.GOARCH}
 	if len(targetSel.Targets) > 1 || targetSel.Targets[0] != host {
-		compileMultiOrCross(options, targetSel)
+		compileMultiOrCross(options, targetSel, preinited)
 		return
 	}
 	target := targetSel.Targets[0]
@@ -172,7 +160,7 @@ func (commandEnvironment) Compile(options compilecmd.Options) {
 	progress.Title("Compiling " + filepath.Base(options.Input))
 	progress.Begin("Building " + target.String())
 	result, err := managerstandalone.Build(managerstandalone.Request{
-		Input: options.Input, Output: output, Target: target, Invoke: options.Invoke, Core: selection.Core, Verbose: options.Verbose,
+		Input: options.Input, Source: preinited, Output: output, Target: target, Invoke: options.Invoke, Core: selection.Core, Verbose: options.Verbose,
 		DeferredBoundsChecking: selection.DeferredBoundsChecking, FunctionWorkers: selection.FunctionWorkers, Optimizations: selection.Optimizations,
 		CPUBaseline: selection.CPUBaseline, CPUFeatures: selection.CPUFeatures,
 		Features: features & builtFeatures, FeaturesSet: true, BuildTags: tags, TinyGo: options.TinyGo,
@@ -280,7 +268,7 @@ func resolveMultiArchCompilation(options compilecmd.Options, targets []managerst
 	return firstSelection, baseTags, targetBuildTags, targetOpts, targetCPUs
 }
 
-func compileMultiOrCross(options compilecmd.Options, targetSel managerstandalone.TargetSelection) {
+func compileMultiOrCross(options compilecmd.Options, targetSel managerstandalone.TargetSelection, source []byte) {
 	targets := targetSel.Targets
 	firstSelection, baseTags, targetBuildTags, targetOpts, targetCPUs := resolveMultiArchCompilation(options, targets)
 	features := firstSelection.CoreFeatures()
@@ -369,7 +357,7 @@ func compileMultiOrCross(options compilecmd.Options, targetSel managerstandalone
 		progress.Begin("Building " + targets[0].String())
 	}
 	req := managerstandalone.Request{
-		Input: options.Input, Output: output, Targets: targets, Invoke: options.Invoke, Core: firstSelection.Core, Verbose: options.Verbose,
+		Input: options.Input, Source: source, Output: output, Targets: targets, Invoke: options.Invoke, Core: firstSelection.Core, Verbose: options.Verbose,
 		DeferredBoundsChecking: firstSelection.DeferredBoundsChecking, FunctionWorkers: firstSelection.FunctionWorkers,
 		CPUBaseline: firstSelection.CPUBaseline,
 		Features:    features & builtFeatures, FeaturesSet: true,
@@ -397,7 +385,7 @@ func compileMultiOrCross(options compilecmd.Options, targetSel managerstandalone
 	fmt.Printf("\n%s\n", displayPath(result.Output))
 }
 
-func compileAPE(options compilecmd.Options, targetSel managerstandalone.TargetSelection) {
+func compileAPE(options compilecmd.Options, targetSel managerstandalone.TargetSelection, source []byte) {
 	apeTargets := targetSel.Targets
 	apeBIOS := targetSel.BIOS
 	output := options.Output
@@ -460,7 +448,7 @@ func compileAPE(options compilecmd.Options, targetSel managerstandalone.TargetSe
 	progress.Title("Compiling " + filepath.Base(options.Input))
 	progress.Begin(fmt.Sprintf("Building APE (%d targets)", len(apeTargets)))
 	result, err := managerstandalone.Build(managerstandalone.Request{
-		Input: options.Input, Output: output, Invoke: options.Invoke, Core: firstSelection.Core, Verbose: options.Verbose,
+		Input: options.Input, Source: source, Output: output, Invoke: options.Invoke, Core: firstSelection.Core, Verbose: options.Verbose,
 		DeferredBoundsChecking: firstSelection.DeferredBoundsChecking, FunctionWorkers: firstSelection.FunctionWorkers,
 		CPUBaseline: firstSelection.CPUBaseline,
 		Features:    features & builtFeatures, FeaturesSet: true,
@@ -777,7 +765,7 @@ func (e commandEnvironment) Add(options pluginadd.Options) {
 	})
 }
 
-func (commandEnvironment) Remove(options pluginremove.Options) {
+func (e commandEnvironment) Remove(options pluginremove.Options) {
 	requireUnlocked("remove a plugin")
 	if automation.DryRun() {
 		automation.PrintPlan("remove plugin", map[string]any{
@@ -787,19 +775,19 @@ func (commandEnvironment) Remove(options pluginremove.Options) {
 		return
 	}
 	managerplugin.Remove(managerplugin.MutationRequest{
-		Name: options.Name, Global: options.Global, Local: options.Local,
+		Context: e.context(), Name: options.Name, Global: options.Global, Local: options.Local,
 		AcceptContracts: options.AcceptContracts,
 	})
 }
 
-func (commandEnvironment) Grant(options grant.Options) {
+func (e commandEnvironment) Grant(options grant.Options) {
 	requireUnlocked("change plugin grants")
 	if automation.DryRun() {
 		automation.PrintPlan("change plugin grants", map[string]any{"plugin": options.Name, "scope": scopeName(options.Global, options.Local), "authorities": options.Authorities, "all": options.All, "denyAll": options.DenyAll, "grantScopes": options.Scopes})
 		return
 	}
 	managerplugin.Grant(managerplugin.MutationRequest{
-		Name: options.Name, Global: options.Global, Local: options.Local,
+		Context: e.context(), Name: options.Name, Global: options.Global, Local: options.Local,
 		Authorities: options.Authorities, GrantAll: options.All, DenyAll: options.DenyAll,
 		Scopes: options.Scopes,
 	})
@@ -996,15 +984,9 @@ func (e commandEnvironment) UpdateEverything(options updatecmd.Options) {
 		}
 	}
 	if options.Plugins {
-		global, local := options.Global, options.Local
-		if !global && !local {
-			if _, err := os.Stat(project.Path(".")); os.IsNotExist(err) {
-				global = true
-			}
-		}
-		source := "."
-		if global {
-			source = e.dirs().Data
+		global, local, source, err := resolvePluginUpdateScope(options.Global, options.Local, ".", e.dirs().Data)
+		if err != nil {
+			fatal("update: %v", err)
 		}
 		dependencies, err := project.Dependencies(source)
 		if err != nil {
@@ -1040,6 +1022,29 @@ func (commandEnvironment) UninstallSelf(mode string, yes bool) {
 		os.Stdin,
 		os.Stdout,
 	)
+}
+
+func resolvePluginUpdateScope(global, local bool, localDir, globalDir string) (useGlobal, useLocal bool, source string, err error) {
+	if global && local {
+		return false, false, "", fmt.Errorf("choose either --global or --local, not both")
+	}
+	if global {
+		return true, false, globalDir, nil
+	}
+	_, statErr := os.Stat(project.Path(localDir))
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return false, false, "", statErr
+	}
+	if local {
+		if os.IsNotExist(statErr) {
+			return false, false, "", fmt.Errorf("no local manifest at %s; run 'wago init' or omit --local to use global plugins", project.DisplayPath(localDir))
+		}
+		return false, true, localDir, nil
+	}
+	if os.IsNotExist(statErr) {
+		return true, false, globalDir, nil
+	}
+	return false, false, localDir, nil
 }
 
 func scopeName(global, local bool) string {

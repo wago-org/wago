@@ -169,16 +169,15 @@ func main() {
 	}
 }
 `, strconv.Quote(metadata.Module+"/register"), strconv.Quote(metadata.Module+"/register"))
-	runnerDir, err := os.MkdirTemp(root, ".wago-provider-catalog-*")
-	if err != nil {
-		return nil, nil, err
-	}
-	defer os.RemoveAll(runnerDir)
-	runnerPath := filepath.Join(runnerDir, "main.go")
+	runnerPath := filepath.Join(workspace, "main.go")
 	if err := os.WriteFile(runnerPath, []byte(source), 0o600); err != nil {
 		return nil, nil, err
 	}
-	command := exec.CommandContext(ctx, "go", "run", "-mod=mod", runnerPath, outputPath)
+	tempGoMod := filepath.Join(workspace, "go.mod")
+	if err := copyModuleFilesForModfile(root, tempGoMod); err != nil {
+		return nil, nil, err
+	}
+	command := exec.CommandContext(ctx, "go", "run", "-mod=mod", "-modfile="+tempGoMod, runnerPath, outputPath)
 	command.Dir = root
 	command.Env = appendEnvironment(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
 	automation.ConfigureCommand(command)
@@ -222,6 +221,103 @@ func appendEnvironment(environment []string, values ...string) []string {
 	return append(result, values...)
 }
 
+func copyModuleFilesForModfile(root, dstGoMod string) error {
+	rawMod, err := readRegularFile(filepath.Join(root, "go.mod"), 1<<20)
+	if err != nil {
+		return fmt.Errorf("read go.mod: %w", err)
+	}
+	rewritten := rewriteRelativeReplaceTargets(string(rawMod), root)
+	if err := os.WriteFile(dstGoMod, []byte(rewritten), 0o600); err != nil {
+		return err
+	}
+	srcSum := filepath.Join(root, "go.sum")
+	if rawSum, err := readRegularFile(srcSum, 16<<20); err == nil {
+		dstSum := strings.TrimSuffix(dstGoMod, ".mod") + ".sum"
+		if err := os.WriteFile(dstSum, rawSum, 0o600); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read go.sum: %w", err)
+	}
+	return nil
+}
+
+func rewriteRelativeReplaceTargets(contents, root string) string {
+	lines := strings.Split(contents, "\n")
+	for index, line := range lines {
+		before, after, ok := strings.Cut(line, "=>")
+		if !ok {
+			continue
+		}
+		comment := ""
+		rest := strings.TrimSpace(after)
+		target, trailing := splitGoModToken(rest)
+		if strings.HasPrefix(trailing, "//") {
+			comment = " " + trailing
+		}
+		if target == "" {
+			continue
+		}
+		quoted := strings.HasPrefix(target, "\"") || strings.HasPrefix(target, "`")
+		unquoted := target
+		if quoted {
+			var err error
+			unquoted, err = strconv.Unquote(target)
+			if err != nil {
+				continue
+			}
+		}
+		if unquoted == "." || unquoted == ".." || strings.HasPrefix(unquoted, "./") || strings.HasPrefix(unquoted, "../") || strings.HasPrefix(unquoted, `.\`) || strings.HasPrefix(unquoted, `..\`) {
+			abs := filepath.Clean(filepath.Join(root, filepath.FromSlash(unquoted)))
+			if quoted || strings.ContainsAny(abs, " \t") {
+				abs = strconv.Quote(abs)
+			}
+			lines[index] = before + "=> " + abs + comment
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func splitGoModToken(value string) (token, rest string) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", ""
+	}
+	switch value[0] {
+	case '"':
+		escaped := false
+		for i := 1; i < len(value); i++ {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if value[i] == '\\' {
+				escaped = true
+				continue
+			}
+			if value[i] == '"' {
+				return value[:i+1], strings.TrimSpace(value[i+1:])
+			}
+		}
+		return value, ""
+	case '`':
+		if end := strings.IndexByte(value[1:], '`'); end >= 0 {
+			return value[:end+2], strings.TrimSpace(value[end+2:])
+		}
+		return value, ""
+	default:
+		if comment := strings.Index(value, "//"); comment >= 0 {
+			return strings.TrimSpace(value[:comment]), strings.TrimSpace(value[comment:])
+		}
+		fields := strings.Fields(value)
+		if len(fields) == 0 {
+			return "", ""
+		}
+		token = fields[0]
+		return token, strings.TrimSpace(strings.TrimPrefix(value, token))
+	}
+}
+
 func modulePathFromGoMod(path string) (string, error) {
 	raw, err := readRegularFile(path, 1<<20)
 	if err != nil {
@@ -230,7 +326,11 @@ func modulePathFromGoMod(path string) (string, error) {
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "module ") || strings.HasPrefix(line, "module\t") {
-			module := strings.TrimSpace(strings.TrimPrefix(line, "module"))
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "module"))
+			module, trailing := splitGoModToken(rest)
+			if trailing != "" && !strings.HasPrefix(trailing, "//") {
+				return "", fmt.Errorf("%s has invalid module directive", path)
+			}
 			if strings.HasPrefix(module, "\"") || strings.HasPrefix(module, "`") {
 				unquoted, err := strconv.Unquote(module)
 				if err != nil {

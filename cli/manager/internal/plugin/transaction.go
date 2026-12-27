@@ -76,10 +76,7 @@ func publishPluginTransaction(mutation *project.Mutation, buildDir, stagedBuildD
 		return errors.Join(append([]error{cause}, rollbackErrs...)...)
 	}
 	if err := os.Rename(stagedBuildDir, buildDir); err != nil {
-		if hadBuild {
-			_ = os.Rename(backup, buildDir)
-		}
-		return fmt.Errorf("publish staged plugin build: %w", err)
+		return rollbackBuild(fmt.Errorf("publish staged plugin build: %w", err))
 	}
 	buildPublished = true
 	if err := publishProjectMetadata(mutation, manifestData, lockData); err != nil {

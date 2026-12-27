@@ -27,9 +27,10 @@ func InvocationWantsHelp(cmd *Cmd, args []string) bool {
 				return false
 			}
 		}
-		return WantsHelp(normalized, cmd.PassThrough, cmd.Flags) ||
+		return WantsHelp(normalized, cmd.PassThrough, cmd.AllFlags()) ||
 			(len(cmd.Knobs) != 0 && WantsOptimizationHelp(normalized, cmd.PassThrough, cmd.AllFlags()))
 	}
+	args = skipLeadingAutomationFlags(args)
 	if wantsLeadingHelp(args, cmd.AllFlags()) {
 		return true
 	}
@@ -38,6 +39,19 @@ func InvocationWantsHelp(cmd *Cmd, args []string) bool {
 	}
 	child := cmd.Child(args[0])
 	return child != nil && InvocationWantsHelp(child, args[1:])
+}
+
+func skipLeadingAutomationFlags(args []string) []string {
+	index := 0
+	for index < len(args) {
+		switch args[index] {
+		case "--json", "-j", "--no-input", "--dry-run", "--locked", "--offline":
+			index++
+		default:
+			return args[index:]
+		}
+	}
+	return args[index:]
 }
 
 func wantsLeadingHelp(args []string, flags []Flag) bool {

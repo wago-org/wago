@@ -240,6 +240,8 @@ func Run(o Options, w Workload, wasm []byte) (result error) {
 	var jit *profile.JITFile
 	var perfMap *profile.PerfMap
 	var mapFile *os.File
+	var mapPath string
+	var mapPathDelegated bool
 	var cpu *os.File
 	var cursor uint64
 	recording := false
@@ -320,6 +322,11 @@ func Run(o Options, w Workload, wasm []byte) (result error) {
 		}
 		if mapFile != nil {
 			result = errors.Join(result, mapFile.Close())
+		}
+		if mapPath != "" && !mapPathDelegated {
+			if err := os.Remove(mapPath); err != nil && !os.IsNotExist(err) {
+				result = errors.Join(result, err)
+			}
 		}
 		if cpu != nil {
 			result = errors.Join(result, cpu.Close())
@@ -415,6 +422,12 @@ func Run(o Options, w Workload, wasm []byte) (result error) {
 		mapFile, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return err
+		}
+		mapPath = path
+		if recordPath := os.Getenv("WAGO_PROF_MAP_PATH_FILE"); recordPath != "" {
+			if writeErr := os.WriteFile(recordPath, []byte(path), 0600); writeErr == nil {
+				mapPathDelegated = true
+			}
 		}
 		perfMap = profile.NewPerfMap(mapFile)
 	case "pprof":

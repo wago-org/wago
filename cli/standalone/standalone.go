@@ -240,6 +240,9 @@ func invocationArguments(compiled *wago.Compiled, export string, args []string) 
 		if err != nil {
 			return "", nil, nil, nil, err
 		}
+		if invoke == "_start" && (len(params) != 0 || len(results) != 0) {
+			return "", nil, nil, nil, fmt.Errorf("_start must have signature () -> ()")
+		}
 		if err := wasmcall.ValidateSignature(params, results); err != nil {
 			return "", nil, nil, nil, err
 		}

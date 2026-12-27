@@ -12,5 +12,9 @@ package run
 import "os"
 
 func watchedChildLaunch() (string, []string, error) {
-	return os.Args[0], nil, nil
+	executable, err := os.Executable()
+	if err != nil {
+		return "", nil, err
+	}
+	return executable, nil, nil
 }

@@ -49,7 +49,10 @@ func authorityReviewSelector(reviews []AuthorityReview, choices map[string]bool)
 			requesters = append(requesters, shortPluginID(review.PluginID))
 			required := review.Request.Mode == project.AuthorityRequired
 			pluginRequires = pluginRequires && required
-			selected := required || choices[key]
+			selected, hasChoice := choices[key]
+			if !hasChoice {
+				selected = required
+			}
 			allSelected = allSelected && selected
 			anySelected = anySelected || selected
 			children = append(children, tui.SelectItem{

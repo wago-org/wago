@@ -102,6 +102,11 @@ func (c *Cmd) Parse(path string, args []string) (*Ctx, error) {
 // For pass-through commands, recognized command flags remain active after the
 // first positional. Unknown flags there belong to the guest.
 func ConfigureAutomation(c *Cmd, args []string) {
+	if c.Normalize != nil {
+		if normalized, err := c.Normalize(args); err == nil {
+			args = normalized
+		}
+	}
 	options := automation.Merge(automation.FromEnv())
 	lookup := flagLookup(c.AllFlags())
 	raw, positional := false, false

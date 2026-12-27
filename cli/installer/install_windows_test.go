@@ -4,10 +4,13 @@ package installer
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 func TestWindowsConsoleInputUsesConsoleDeviceWhenStdinIsRedirected(t *testing.T) {
@@ -149,5 +152,57 @@ func TestWindowsWarmFinishAfterPathSetup(t *testing.T) {
 		"wago version install\n"
 	if got := output.String(); got != want {
 		t.Fatalf("Windows finish without activation:\n--- got ---\n%s--- want ---\n%s", got, want)
+	}
+}
+
+func TestWindowsAddPathPreservesSpacesAndDoesNotWipeOnReadError(t *testing.T) {
+	t.Setenv("WAGO_TEST_USER_PATH", "")
+	oldRead, oldWrite := readUserPath, writeUserPath
+	t.Cleanup(func() {
+		readUserPath, writeUserPath = oldRead, oldWrite
+	})
+
+	// Read error must fail without writing (never wipe user PATH).
+	wrote := false
+	readUserPath = func() (string, uint32, error) {
+		return "", 0, errors.New("registry denied")
+	}
+	writeUserPath = func(string, uint32) error {
+		wrote = true
+		return nil
+	}
+	if _, err := addPath(`C:\Users\alice\.wago\bin`, "", "cmd"); err == nil {
+		t.Fatal("addPath succeeded despite registry read error")
+	}
+	if wrote {
+		t.Fatal("addPath wrote PATH after registry read failure")
+	}
+
+	// Consecutive spaces in existing user PATH entries must be preserved verbatim.
+	const existing = `C:\My  Spaced  Dir;C:\Windows\System32`
+	var writtenPath string
+	var writtenType uint32
+	readUserPath = func() (string, uint32, error) {
+		return existing, registry.SZ, nil
+	}
+	writeUserPath = func(value string, valueType uint32) error {
+		writtenPath, writtenType = value, valueType
+		return nil
+	}
+	binDir := `C:\Users\alice\.wago\bin`
+	if already, err := addPath(binDir, "", "cmd"); err != nil || already {
+		t.Fatalf("addPath = (%v, %v)", already, err)
+	}
+	if writtenPath != binDir+";"+existing || writtenType != registry.SZ {
+		t.Fatalf("written PATH = (%q, %d), want (%q, %d)", writtenPath, writtenType, binDir+";"+existing, registry.SZ)
+	}
+}
+
+func TestWindowsSafeRemoveRejectsDriveAndUNCPaths(t *testing.T) {
+	home := `C:\Users\alice`
+	for _, bad := range []string{"", ".", "..", `..\other`, `\`, `C:`, `C:\`, `\\server\share`, `\\server\share\dir`, home} {
+		if err := safeRemove(bad, home); err == nil {
+			t.Errorf("safeRemove(%q) unexpectedly succeeded", bad)
+		}
 	}
 }

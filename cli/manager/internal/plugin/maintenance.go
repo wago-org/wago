@@ -10,6 +10,7 @@ package plugin
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/wago-org/wago/cli/internal/automation"
@@ -86,8 +87,13 @@ func Tree(request MaintenanceRequest) {
 			kind = "direct"
 		}
 		fmt.Printf("  %s@%s  %s\n", entry.Plugin, strings.TrimPrefix(entry.Version, "v"), dim(kind))
-		for dependency, constraint := range entry.Dependencies {
-			fmt.Printf("    -> %s %s\n", dependency, dim(constraint))
+		dependencies := make([]string, 0, len(entry.Dependencies))
+		for dependency := range entry.Dependencies {
+			dependencies = append(dependencies, dependency)
+		}
+		sort.Strings(dependencies)
+		for _, dependency := range dependencies {
+			fmt.Printf("    -> %s %s\n", dependency, dim(entry.Dependencies[dependency]))
 		}
 	}
 }

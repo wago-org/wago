@@ -53,8 +53,12 @@ func pluginManifest(values answers, existing map[string]any) (map[string]any, in
 		return nil, 0, fmt.Errorf("plugin packages need an SPDX license")
 	}
 	values.repository = strings.TrimSpace(defaultValue(values.repository, defaultValue(manifestString(existingPackage, "repository", ""), repositoryForModule(values.module))))
-	if !validHTTPSURL(values.repository) {
+	if !validHTTPSURL(values.repository, false) {
 		return nil, 0, fmt.Errorf("plugin packages need a public HTTPS repository")
+	}
+	values.homepage = strings.TrimSpace(values.homepage)
+	if values.homepage != "" && !validHTTPSURL(values.homepage, true) {
+		return nil, 0, fmt.Errorf("plugin homepage must be a public HTTPS URL")
 	}
 	stability := strings.ToLower(strings.TrimSpace(defaultValue(values.stability, defaultValue(defaults.stability, "experimental"))))
 	if stability != "experimental" && stability != "stable" && stability != "deprecated" {
@@ -151,9 +155,28 @@ func validModule(module string) bool {
 	return project.ValidatePluginID(module) == nil
 }
 
-func validHTTPSURL(value string) bool {
+func validHTTPSURL(value string, allowFragment bool) bool {
+	if value == "" || value != strings.TrimSpace(value) || !strings.HasPrefix(value, "https://") {
+		return false
+	}
+	if strings.Contains(value, "\\") || (!allowFragment && strings.Contains(value, "#")) {
+		return false
+	}
+	for _, char := range value {
+		if char <= ' ' || char == 0x7f {
+			return false
+		}
+	}
+	rest := strings.TrimPrefix(value, "https://")
+	authority := rest
+	if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+		authority = authority[:end]
+	}
+	if authority == "" || strings.Contains(authority, "@") {
+		return false
+	}
 	parsed, err := url.Parse(value)
-	return err == nil && parsed.Scheme == "https" && parsed.Host != ""
+	return err == nil && parsed.Scheme == "https" && parsed.Host != "" && parsed.User == nil
 }
 
 func repositoryForModule(module string) string {

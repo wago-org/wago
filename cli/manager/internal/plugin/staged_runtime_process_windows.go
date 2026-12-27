@@ -48,18 +48,18 @@ func runBoundStagedRuntime(command *exec.Cmd) error {
 		_ = windows.CloseHandle(job)
 		return err
 	}
-	var closeOnce sync.Once
+	var (
+		jobMu     sync.Mutex
+		jobClosed bool
+	)
 	closeJob := func() error {
-		closed := false
-		var closeErr error
-		closeOnce.Do(func() {
-			closed = true
-			closeErr = windows.CloseHandle(job)
-		})
-		if !closed {
+		jobMu.Lock()
+		defer jobMu.Unlock()
+		if jobClosed {
 			return os.ErrProcessDone
 		}
-		return closeErr
+		jobClosed = true
+		return windows.CloseHandle(job)
 	}
 	restrictedToken, err := newStagedRuntimeRestrictedToken()
 	if err != nil {
@@ -82,7 +82,13 @@ func runBoundStagedRuntime(command *exec.Cmd) error {
 	}
 	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(command.Process.Pid))
 	if err == nil {
-		err = windows.AssignProcessToJobObject(job, process)
+		jobMu.Lock()
+		if jobClosed {
+			err = os.ErrProcessDone
+		} else {
+			err = windows.AssignProcessToJobObject(job, process)
+		}
+		jobMu.Unlock()
 		_ = windows.CloseHandle(process)
 	}
 	if err != nil {

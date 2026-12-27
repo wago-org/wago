@@ -73,7 +73,7 @@ func run(c *command.Ctx) {
 // BuildReport converts structural module metadata into a stable name-sorted
 // export list shared by human and JSON output.
 func BuildReport(metadata wago.ModuleMetadata) []Report {
-	var reports []Report
+	reports := []Report{}
 	for _, function := range metadata.Functions {
 		for _, name := range function.Exports {
 			reports = append(reports, Report{

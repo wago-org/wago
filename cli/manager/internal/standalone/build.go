@@ -61,6 +61,7 @@ func ParseTarget(value string) (Target, error) {
 
 type Request struct {
 	Input, Output          string
+	Source                 []byte
 	Invoke                 string
 	Core                   int
 	Features               wago.CoreFeatures
@@ -115,9 +116,13 @@ func DefaultOutput(input string, target Target) string {
 }
 
 func Build(request Request) (Result, error) {
-	source, err := os.ReadFile(request.Input)
-	if err != nil {
-		return Result{}, err
+	source := request.Source
+	if source == nil {
+		var err error
+		source, err = os.ReadFile(request.Input)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 	if _, err := wasm.DecodeModule(source); err != nil {
 		return Result{}, fmt.Errorf("decode: %w", err)
@@ -130,6 +135,7 @@ func Build(request Request) (Result, error) {
 	targets := request.Targets
 	if len(targets) == 0 {
 		if request.Target.OS == "" {
+			var err error
 			request.Target, err = ParseTarget("")
 			if err != nil {
 				return Result{}, err

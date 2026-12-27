@@ -189,6 +189,10 @@ var manifestOptimizationNames = stringSet(
 	"wide-reuse-pins", "x8-pin", "zero-branch",
 )
 
+var manifestCPUFeatureNames = stringSet(
+	"avx", "avx2", "avx512", "bitcount", "bmi", "fma", "lse", "pmull", "sse",
+)
+
 var retiredManifestOptimizationNames = stringSet(
 	"affine-lea", "call-next-use", "deep-fp-pins", "fcmp-fuse", "gc-ref-facts",
 	"immutable-poly-fastpath", "inline-loop-callees", "legacy-fp-pins", "legacy-gp-pins",
@@ -252,13 +256,17 @@ func validateManifestSettings(raw any) error {
 	if err != nil {
 		return err
 	}
-	if err := rejectUnknown(settings, "settings", "features", "optimizations", "runtime", "build"); err != nil {
+	if err := rejectUnknown(settings, "settings", "features", "optimizations", "cpu", "runtime", "build"); err != nil {
 		return err
 	}
 	for _, field := range []struct {
 		name    string
 		allowed map[string]struct{}
-	}{{"features", manifestFeatureNames}, {"optimizations", manifestOptimizationNames}} {
+	}{
+		{"features", manifestFeatureNames},
+		{"optimizations", manifestOptimizationNames},
+		{"cpu", manifestCPUFeatureNames},
+	} {
 		rawValues, ok := settings[field.name]
 		if !ok {
 			continue

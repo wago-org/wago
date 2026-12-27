@@ -49,8 +49,13 @@ func Command(environment Environment) *command.Cmd {
 			{Name: "scopes", Arg: "<json>", Help: "set narrower scopes by Plugin ID and exact Authority"},
 		},
 		Run: func(c *command.Ctx) {
+			allowRaw := c.Str("allow")
+			authorities := plugin.SplitCommaList(allowRaw)
+			if allowRaw != "" && len(authorities) == 0 {
+				ui.Usage("add: --allow requires at least one authority (use --deny-all to deny all)")
+			}
 			explicitChoices := 0
-			for _, selected := range []bool{c.Str("allow") != "", c.Bool("allow-all"), c.Bool("deny-all")} {
+			for _, selected := range []bool{len(authorities) != 0, c.Bool("allow-all"), c.Bool("deny-all")} {
 				if selected {
 					explicitChoices++
 				}
@@ -69,7 +74,7 @@ func Command(environment Environment) *command.Cmd {
 			options := Options{
 				Modules: modules, Global: c.Bool("global"), Local: c.Bool("local"),
 				Force: c.Bool("force"), Verbose: c.Bool("verbose"),
-				Authorities:     plugin.SplitCommaList(c.Str("allow")),
+				Authorities:     authorities,
 				GrantAll:        c.Bool("allow-all"),
 				DenyAll:         c.Bool("deny-all"),
 				AcceptContracts: c.Bool("accept-contracts") || c.Bool("allow-all"),

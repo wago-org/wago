@@ -49,14 +49,20 @@ func (setting BoolSetting) Name() string { return setting.name }
 func (setting BoolSetting) Value(config Config) bool {
 	switch setting.kind {
 	case featureSettingKind:
-		return config.Features[setting.name]
+		if value, ok := config.Features[setting.name]; ok {
+			return value
+		}
+		return setting.Default
 	case cpuSettingKind:
 		if value, ok := config.CPU[setting.name]; ok {
 			return value
 		}
 		return setting.Default
 	default:
-		return config.Optimizations[setting.name]
+		if value, ok := config.Optimizations[setting.name]; ok {
+			return value
+		}
+		return setting.Default
 	}
 }
 

@@ -63,6 +63,15 @@ func loadCapture(dir string) (capture, error) {
 			if err := jitprofile.ValidateRegions(im.Regions, im.Size); err != nil {
 				return c, err
 			}
+			if err := jitprofile.ValidateSources(im.Sources, im.Size); err != nil {
+				return c, err
+			}
+			if err := jitprofile.ValidateInlineSources(im.Sources, im.InlineFrames); err != nil {
+				return c, err
+			}
+			if err := jitprofile.ValidateUnwind(im.Unwind, im.Size); err != nil {
+				return c, err
+			}
 			if err := jitprofile.ValidateCodeSites(im.CodeSites, im.Size); err != nil {
 				return c, err
 			}

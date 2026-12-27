@@ -75,7 +75,9 @@ func (t Toolchain) Switch(name, profileValue, buildValue string) {
 		}
 	}
 	installName := releaseAssetVersion(name)
-	if _, _, _, installed := installedRuntime(t.Dirs, installName, profile, build); !installed {
+	if _, _, _, installed := installedRuntime(t.Dirs, name, profile, build); installed {
+		installName = name
+	} else if _, _, _, installed := installedRuntime(t.Dirs, installName, profile, build); !installed {
 		vmInstallForSwitchContext(t.context(), t.Dirs, name, profile, build)
 	}
 	vmSwitchTo(t.Dirs, installName, profile, build)

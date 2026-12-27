@@ -705,7 +705,8 @@ func extractFile(ctx context.Context, entry *zip.File, destination string, buffe
 	if err != nil {
 		return 0, err
 	}
-	destinationFile, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, entry.Mode().Perm())
+	mode := entry.Mode().Perm() | 0o600
+	destinationFile, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		_ = source.Close()
 		return 0, err

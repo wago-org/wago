@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -405,8 +406,10 @@ func TestComparePublishedPackageManifestIgnoresProjectStateOnly(t *testing.T) {
 
 func TestModulePathFromGoMod(t *testing.T) {
 	for name, contents := range map[string]string{
-		"plain":  "module github.com/acme/root\n\ngo 1.22\n",
-		"quoted": "module \"github.com/acme/root\"\n",
+		"plain":          "module github.com/acme/root\n\ngo 1.22\n",
+		"quoted":         "module \"github.com/acme/root\"\n",
+		"plain-comment":  "module github.com/acme/root // comment\n",
+		"quoted-comment": "module \"github.com/acme/root\" // comment\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "go.mod")
@@ -449,8 +452,22 @@ func (plugin) Register(*wago.Registrar) error { return nil }
 func Providers() []wago.PluginProvider { return []wago.PluginProvider{{Definition:wago.PluginDefinition{ID:"github.com/acme/catalogtest",Version:"1.2.3",Name:"Catalog test",Description:"Tests catalog generation.",Stability:wago.Stable,Provenance:wago.PluginProvenance{Repository:"https://github.com/acme/catalogtest",License:"MIT",Authors:[]string{"A"}}},New:func() wago.Plugin{return plugin{}}}} }
 `)
 	manifest := filepath.Join(root, "wago.json")
+	goModBefore, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := generateProviderCatalog(context.Background(), CatalogRequest{Manifest: manifest}); err != nil {
 		t.Fatal(err)
+	}
+	goModAfter, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(goModBefore, goModAfter) {
+		t.Fatalf("generateProviderCatalog mutated go.mod:\nbefore:\n%s\nafter:\n%s", goModBefore, goModAfter)
+	}
+	if _, err := os.Stat(filepath.Join(root, "go.sum")); !os.IsNotExist(err) {
+		t.Fatalf("generateProviderCatalog unexpectedly created go.sum in user module root: %v", err)
 	}
 	if err := generateProviderCatalog(context.Background(), CatalogRequest{Manifest: manifest, Check: true}); err != nil {
 		t.Fatal(err)

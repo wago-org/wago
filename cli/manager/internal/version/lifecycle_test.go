@@ -242,9 +242,11 @@ func TestPromptYesNoDefaultsYesAndAcceptsNo(t *testing.T) {
 		want  bool
 	}{
 		{"y\n", true},
+		{"y", true},
 		{"YES\n", true},
 		{"n\n", false},
 		{"\n", true},
+		{"", false},
 		{"unexpected\n", false},
 	} {
 		var out bytes.Buffer
@@ -254,6 +256,30 @@ func TestPromptYesNoDefaultsYesAndAcceptsNo(t *testing.T) {
 		if got := out.String(); got != "Use it? [Y/n] " {
 			t.Fatalf("prompt output = %q", got)
 		}
+	}
+}
+
+func TestReleaseAssetVersionCanonicalizesNumericShorthand(t *testing.T) {
+	if got := releaseAssetVersion("1.2.3"); got != "v1.2.3" {
+		t.Fatalf("releaseAssetVersion(1.2.3) = %q, want v1.2.3", got)
+	}
+	root := t.TempDir()
+	d := wagopaths.Dirs{
+		Config: filepath.Join(root, "config"), Data: filepath.Join(root, "data"),
+		Versions: filepath.Join(root, "data", "versions"), Cache: filepath.Join(root, "cache"),
+	}
+	bin := d.RuntimeBinary("v1.2.3", string(wagopaths.ProfileStandard), string(wagopaths.BuildNormal))
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("runner"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeInstalledVersion(d, "1.2.3"); err != nil {
+		t.Fatalf("removeInstalledVersion(1.2.3) failed for installed v1.2.3: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(d.Versions, "v1.2.3")); !os.IsNotExist(err) {
+		t.Fatalf("v1.2.3 directory survived uninstall: %v", err)
 	}
 }
 

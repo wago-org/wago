@@ -266,7 +266,7 @@ func releaseAssetVersion(target string) string {
 		}
 		return target
 	}
-	return target
+	return canonicalReleaseRef(target)
 }
 
 func rollingVersionStamp(target string) string {

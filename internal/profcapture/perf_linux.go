@@ -119,12 +119,11 @@ func RecordPerf(o Options, args []string) error {
 	}
 	flags = append(flags, "--", exe)
 	flags = append(flags, o.CommandPrefix...)
-	flags = append(flags, "capture")
-	flags = append(flags, args...)
-	flags = append(flags, "--control", ctl, "--ack", ack)
+	flags = append(flags, "capture", "--control", ctl, "--ack", ack)
 	if jitDir != "" {
 		flags = append(flags, "--jit-dir", jitDir)
 	}
+	flags = append(flags, args...)
 	ctx, cancel := timedContext(o.collectionTimeout())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "perf", flags...)

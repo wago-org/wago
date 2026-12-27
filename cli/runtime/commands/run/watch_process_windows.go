@@ -54,6 +54,9 @@ func createWatchedJob() (windows.Handle, error) {
 }
 
 func createWatchedProcess(command *exec.Cmd, job windows.Handle) error {
+	if command.Err != nil {
+		return command.Err
+	}
 	stdin, closeStdin, err := watchedWindowsStream(command.Stdin, false)
 	if err != nil {
 		return err

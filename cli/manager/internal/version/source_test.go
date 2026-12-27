@@ -359,6 +359,8 @@ func TestCanaryCommitMissingReleaseBuildsExactSource(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	defer server.Close()
 	t.Setenv("WAGO_RELEASE_BASE", server.URL)
+	t.Setenv("WAGO_RELEASE_API", server.URL)
+	t.Setenv("WAGO_ACTIONS_ARTIFACT_API", server.URL+"/repos/wago-org/wago/actions/artifacts")
 
 	old := buildRunnerSource
 	t.Cleanup(func() { buildRunnerSource = old })
@@ -382,6 +384,8 @@ func TestRollingReleaseMissingAssetsPreserveExactSourceIdentity(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	defer server.Close()
 	t.Setenv("WAGO_RELEASE_BASE", server.URL)
+	t.Setenv("WAGO_RELEASE_API", server.URL)
+	t.Setenv("WAGO_ACTIONS_ARTIFACT_API", server.URL+"/repos/wago-org/wago/actions/artifacts")
 
 	const sha = "deadbee123456789012345678901234567890123"
 	targets := []string{

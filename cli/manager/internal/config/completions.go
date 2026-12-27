@@ -24,9 +24,11 @@ func Completion(shell string) (string, error) {
 			"autoload -Uz compinit\n" +
 			"(( $+functions[compdef] )) || compinit\n" +
 			"_wago() {\n" +
+			"  local output\n" +
 			"  local -a candidates\n" +
-			"  candidates=(\"${(@f)$(command wago __complete \"${(@)words[2,-1]}\")}\")\n" +
-			"  if (( ${#candidates} )); then\n" +
+			"  output=\"$(command wago __complete \"${(@)words[2,-1]}\")\"\n" +
+			"  if [[ -n $output ]]; then\n" +
+			"    candidates=(\"${(@f)output}\")\n" +
 			"    compadd -- \"${candidates[@]}\"\n" +
 			"  else\n" +
 			"    _files\n" +
@@ -123,6 +125,9 @@ func shellRC(shell string) (string, error) {
 	}
 	switch shell {
 	case "zsh":
+		if zdotdir := strings.TrimSpace(os.Getenv("ZDOTDIR")); zdotdir != "" {
+			return filepath.Join(zdotdir, ".zshrc"), nil
+		}
 		return filepath.Join(home, ".zshrc"), nil
 	case "bash":
 		return filepath.Join(home, ".bashrc"), nil

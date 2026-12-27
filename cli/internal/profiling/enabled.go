@@ -64,7 +64,7 @@ func Append(root *command.Cmd) *command.Cmd {
 					}
 				}
 			}
-			if automation.JSON() {
+			if automation.JSON() && cmd.Supports(command.JSONOutput) {
 				args = append(args, "--json")
 			}
 			args = append(args, ctx.Args...)

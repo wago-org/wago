@@ -279,7 +279,8 @@ func hasInstallerShellBlock(data []byte) bool {
 
 func isCompletionCommand(line string) bool {
 	line = strings.TrimSpace(line)
-	return strings.HasPrefix(line, ". '") && strings.HasSuffix(line, "'") && strings.Contains(line, "/.wago/completions/wago.")
+	normalized := strings.ReplaceAll(line, "\\", "/")
+	return strings.HasPrefix(line, ". '") && strings.HasSuffix(line, "'") && strings.Contains(normalized, "/.wago/completions/wago.")
 }
 
 func fishCompletionPath() string {
