@@ -600,7 +600,7 @@ func (f *fn) tableSet(r *wasm.Reader) error {
 		return err
 	}
 	f.materializePendingTraps()
-	if f.gcStructHelpers && (f.tableIsGCObjectRef(tableIdx) || (f.m.TableCount() == 3 && tableIdx == 2 && f.tableIsExternref(tableIdx) && !f.tableIsCompactNonGCRef(tableIdx))) {
+	if f.gcStructHelpers && f.tableIsGCObjectRef(tableIdx) {
 		tt, ok := f.m.TableType(tableIdx)
 		if !ok {
 			return fmt.Errorf("amd64: GC table.set table %d type is unavailable", tableIdx)

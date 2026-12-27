@@ -157,8 +157,11 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 	}
 	// Spill a victim: the deepest (bottom-most) stack value in a register — it is
 	// used furthest in the future, WARP's spill heuristic approximated by depth.
+	// Exclude f.pinnedLocalMask here: a stack value sitting in a relinquished
+	// pinned-local register has f.regUser[r] == e and is spillable.
+	spillBlock := avoid.union(f.pinned).union(f.reserved)
 	for e := f.s.firstUnspilled(); e != f.s.head; e = f.s.next(e) {
-		if e.isValue() && e.st.kind == stReg && !e.st.typ.isXMM() && !block.has(e.st.reg) && f.regUser[e.st.reg] == e {
+		if e.isValue() && e.st.kind == stReg && !e.st.typ.isXMM() && !spillBlock.has(e.st.reg) && f.regUser[e.st.reg] == e {
 			r := e.st.reg
 			f.spill(e)
 			return r
@@ -167,7 +170,7 @@ func (f *fn) allocRegOrNone(avoid regMask) Reg {
 	// Under high pressure, a pending deferred load holds an address register: emit
 	// its load and spill the result to free the register.
 	for e := f.s.firstUnspilled(); e != f.s.head; e = f.s.next(e) {
-		if e.isValue() && e.st.kind == stMemRef && !block.has(e.st.reg) {
+		if e.isValue() && e.st.kind == stMemRef && e.st.memBorrow() < 0 && !spillBlock.has(e.st.reg) {
 			r := e.st.reg
 			if e.st.typ.isFloat() {
 				x := f.allocFReg(0)
@@ -389,9 +392,15 @@ func (f *fn) materialize(e *elem) Reg {
 		return r
 	case stLocalReg:
 		// Borrowed pinned-local register: copy its value into an owned register so
-		// the caller may clobber it without corrupting the local.
+		// the caller may clobber it without corrupting the local. If the pin was
+		// relinquished under pressure, reload from its home frame slot.
+		idx := e.st.index()
 		r := f.allocReg(0)
-		f.moveInt(r, e.st.reg, e.st.typ)
+		if f.locals[idx].state == lsMem {
+			f.loadFrameInt(r, f.localAddr(idx), e.st.typ)
+		} else {
+			f.moveInt(r, e.st.reg, e.st.typ)
+		}
 		f.occupy(e, r)
 		return r
 	case stGlobReg:
@@ -425,20 +434,28 @@ func (f *fn) materializeRead(e *elem) (Reg, bool) {
 		f.checkUse(e)
 	}
 
-	if e.isValue() && (e.st.kind == stLocalReg || e.st.kind == stGlobReg) {
+	if e.isValue() && ((e.st.kind == stLocalReg && f.locals[e.st.index()].state != lsMem) || e.st.kind == stGlobReg) {
 		return e.st.reg, false
 	}
 	return f.materialize(e), true
 }
 
+// memRefBorrowInMem reports whether a deferred load borrows a pinned local
+// whose register has been relinquished to memory.
+func (f *fn) memRefBorrowInMem(st storage) bool {
+	borrow := st.memBorrow()
+	return borrow >= 0 && f.locals[borrow].state == lsMem
+}
+
 // memRefValue emits a deferred load and returns an OWNED register holding the
 // value (the address register is reused when owned; a borrowed pinned-local
-// address loads into a fresh register). The caller releases the result.
-func (f *fn) memRefValue(e *elem) Reg {
+// address loads into a fresh register avoiding avoid). The caller releases the
+// result.
+func (f *fn) memRefValue(e *elem, avoid regMask) Reg {
 	st := e.st
 	dst := st.reg
 	if st.memBorrow() >= 0 {
-		dst = f.allocReg(maskOf(st.reg))
+		dst = f.allocReg(avoid.add(st.reg))
 	}
 	f.loadMemRef(dst, e)
 	return dst
@@ -462,7 +479,12 @@ func (f *fn) loadMemRef(dst Reg, e *elem) {
 		defer f.switchProfileOrigin(previous)
 	}
 	st := e.st
-	f.a.LoadIdx(dst, RBX, st.reg, st.memDisp(), st.memSize(), st.memSigned(), st.typ.is64())
+	addr := st.reg
+	if borrow := st.memBorrow(); borrow >= 0 && f.locals[borrow].state == lsMem {
+		addr = dst
+		f.loadFrameInt(addr, f.localAddr(borrow), f.localType[borrow])
+	}
+	f.a.LoadIdx(dst, RBX, addr, st.memDisp(), st.memSize(), st.memSigned(), st.typ.is64())
 }
 
 // materializeByType realizes e with the register class required by its machine

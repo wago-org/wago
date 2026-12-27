@@ -129,7 +129,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 				if depth == 0 {
 					return p, false
 				}
-				if inBlock && entryRead[x] {
+				if inBlock && (sawBrIf || entryRead[x]) {
 					return p, false
 				}
 				values[x] = stack[depth-1]
@@ -319,6 +319,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 				if hasP, inv, _, ok0 := flatten(updates[0].stAddr, dstPtr); !ok0 || !hasP || inv >= 0 {
 					dstPtr, srcPtr = pLocs[1], pLocs[0]
 				}
+				var usedLoad [96]bool
 				pivotLoc := -1
 				pivotIsLoad := false
 				var dstBias, srcBias uint32
@@ -327,6 +328,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 					if u.stVal != u.cand || nodes[u.dstLd].op != 0x28 {
 						return p, false
 					}
+					usedLoad[u.dstLd] = true
 					hp1, iv1, b1, ok1 := flatten(u.stAddr, dstPtr)
 					hp2, iv2, b2, ok2 := flatten(int(nodes[u.dstLd].a), dstPtr)
 					if !ok1 || !ok2 || !hp1 || !hp2 || iv1 >= 0 || iv2 >= 0 || b1 != b2 {
@@ -357,6 +359,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 					if !okS {
 						return p, false
 					}
+					usedLoad[sNode] = true
 					if k == 0 {
 						srcBias = sb
 					} else if sb != srcBias+4 {
@@ -367,6 +370,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 					var isLd bool
 					if pn.op == 0x28 && nodes[pn.a].op == 0x20 && isInv(int(nodes[pn.a].a)) {
 						pl, isLd = int(nodes[pn.a].a), true
+						usedLoad[pvNode] = true
 					} else if pn.op == 0x20 && isInv(int(pn.a)) {
 						pl, isLd = int(pn.a), false
 					} else {
@@ -375,6 +379,11 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 					if k == 0 {
 						pivotLoc, pivotIsLoad = pl, isLd
 					} else if pl != pivotLoc || isLd != pivotIsLoad {
+						return p, false
+					}
+				}
+				for i := f.nLocals; i < n; i++ {
+					if nodes[i].op == 0x28 && !usedLoad[i] {
 						return p, false
 					}
 				}
@@ -407,6 +416,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 			if nodes[limID].op != 0x20 || !isInv(int(nodes[limID].a)) {
 				return p, false
 			}
+			var usedLoad [96]bool
 			valLoc, srcInv := -1, -1
 			var dstBias, srcBias uint32
 			for k := 0; k < 2; k++ {
@@ -414,6 +424,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 				if u.stVal != u.cand || nodes[u.dstLd].op != 0x28 {
 					return p, false
 				}
+				usedLoad[u.dstLd] = true
 				hp1, iv1, b1, ok1 := flatten(u.stAddr, idxLoc)
 				hp2, iv2, b2, ok2 := flatten(int(nodes[u.dstLd].a), idxLoc)
 				if !ok1 || !ok2 || !hp1 || !hp2 || iv1 >= 0 || iv2 >= 0 || b1 != b2 {
@@ -435,6 +446,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 				if nodes[sNode].op != 0x28 || nodes[vNode].op != 0x20 || !isInv(int(nodes[vNode].a)) {
 					return p, false
 				}
+				usedLoad[sNode] = true
 				hpS, ivS, bS, okS := flatten(int(nodes[sNode].a), idxLoc)
 				if !okS || !hpS {
 					return p, false
@@ -442,6 +454,11 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 				if k == 0 {
 					valLoc, srcInv, srcBias = int(nodes[vNode].a), ivS, bS
 				} else if int(nodes[vNode].a) != valLoc || ivS != srcInv || bS != srcBias-4 {
+					return p, false
+				}
+			}
+			for i := f.nLocals; i < n; i++ {
+				if nodes[i].op == 0x28 && !usedLoad[i] {
 					return p, false
 				}
 			}
@@ -562,7 +579,7 @@ func (f *fn) emitMinPlusBranchLoop(source *wasm.Reader) {
 		}
 	}
 
-	var guards [10]int
+	var guards [16]int
 	ngd := 0
 	guard := func(cc Cond) {
 		guards[ngd] = f.a.JccPlaceholder(cc)
@@ -639,6 +656,20 @@ func (f *fn) emitMinPlusBranchLoop(source *wasm.Reader) {
 		f.a.Cmp64(RDX, pd)
 		guard(condA)
 		f.a.PatchRel32(okDisjoint1, f.a.Len())
+
+		if p.pivotIsLoad {
+			// Non-overlap between [pd, pd+doneBytes) and [pivot, pivot+4):
+			// pd + doneBytes <= pivot || pivot + 4 <= pd (RAX still holds doneBytes).
+			read32(p.pivotLocal, remElem)
+			f.a.MovReg64(RDX, pd)
+			f.a.Add64(RDX, RAX)
+			f.a.Cmp64(RDX, remElem)
+			okPivDisjoint := f.a.JccPlaceholder(condBE)
+			f.a.AluRI(0, remElem, 4, true)
+			f.a.Cmp64(remElem, pd)
+			guard(condA)
+			f.a.PatchRel32(okPivDisjoint, f.a.Len())
+		}
 
 		// Broadcast pivot value into vPiv.
 		if p.pivotIsLoad {

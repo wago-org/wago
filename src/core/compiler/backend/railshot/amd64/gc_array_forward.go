@@ -37,6 +37,9 @@ func (f *fn) gcFreshArray16Candidate(typeIndex uint32, field wasm.FieldType) (st
 	forward := value.st
 	switch forward.kind {
 	case stLocalRef, stLocalReg:
+		if len(f.intervalLast) == f.nLocals {
+			return storage{}, false
+		}
 		forward.kind = stLocalRef
 		forward.reg = regNone
 	default:
@@ -65,7 +68,7 @@ func (f *fn) tryForwardGCFreshArray16Get(typeIndex uint32) bool {
 	}
 	f.dropValue() // bounded, nontrapping index mask
 	f.dropValue() // unchanged fresh object local
-	f.pushValue(fact.value)
+	f.pushGCForwardedValue(fact.value)
 	f.invalidateGCFreshStructFact()
 	f.stats.peep("gc-fresh-array-get-forward")
 	return true

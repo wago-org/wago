@@ -412,7 +412,7 @@ func (e *regionLoopEmitter) prepareRegisterStreams(entry *[256]regionEntryLocal)
 			allowed := !f.pinnedLocalMask.has(r)
 			if pass == 1 {
 				for _, l := range p.locals[:p.localN] {
-					if l.Written && l.Type == mtI32 && entry[l.Index].reg == r {
+					if l.Written && l.Type == mtI32 && entry[l.Index].reg == r && f.locals[l.Index].reg == r {
 						allowed = true
 					}
 				}

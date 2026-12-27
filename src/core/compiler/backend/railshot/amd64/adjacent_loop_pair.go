@@ -103,6 +103,35 @@ func (p *regionLoopPlan) packAdjacentOutputs() bool {
 			return false
 		}
 	}
+	// Do not reorder paired stores/loads across intervening loads/stores:
+	// - A left-lane load (representative[ev] == ev) must not lie between store 2k
+	//   and store 2k+1 (odd storeEpoch), or moving store 2k+1 up would overtake it.
+	// - A right-lane load (representative[ev] != ev) may cross at most the single
+	//   even store 2k of its pair (storeEpoch == loadEpoch[rep] || +1); crossing a
+	//   completed store pair would hoist the load past an aliasing write.
+	var loadEpoch [regionLoopMaxOps + 1]uint8
+	var storeEpoch uint8
+	for _, event := range p.events[:p.eventN] {
+		if event&0x80 != 0 {
+			storeEpoch++
+			continue
+		}
+		if p.nodes[event].op != 0x2b {
+			continue
+		}
+		rep := representative[event]
+		if rep == event {
+			if storeEpoch&1 != 0 {
+				return false
+			}
+			loadEpoch[event] = storeEpoch
+		} else {
+			baseEpoch := loadEpoch[rep]
+			if storeEpoch != baseEpoch && storeEpoch != baseEpoch+1 {
+				return false
+			}
+		}
+	}
 	for i, l := range p.locals[:p.localN] {
 		if l.Type == mtF64 && l.Written {
 			if representative[l.Value] == 0 {

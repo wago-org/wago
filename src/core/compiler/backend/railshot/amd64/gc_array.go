@@ -99,8 +99,9 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		}
 		if fuseFill {
 			fill.finish(f, r)
+		} else {
+			f.skipProvedGCAllocationCast(r, typeIndex)
 		}
-		f.skipProvedGCAllocationCast(r, typeIndex)
 		return nil
 	case 10: // array.new_elem typeidx elemidx
 		typeIndex, err := r.U32()
@@ -276,7 +277,7 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if !f.gcV6ABI && f.emitDirectGCArrayGet(typeIndex, helper, 0, 0, false) {
 			return nil
 		}
-		if !f.gcV6ABI && sub == 11 && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
+		if !f.gcV6ABI && sub == 11 && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefTypeInType(f.m, typeIndex, field.Storage().Val()) {
 			if target, ok := f.stagedGCType(typeIndex); ok && target.Final {
 				return f.emitNativeFinalArrayRefGet(typeIndex)
 			}
@@ -308,7 +309,7 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 			return nil
 		}
 		if !f.gcV6ABI {
-			if target, found := f.stagedGCType(typeIndex); found && target.Final && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
+			if target, found := f.stagedGCType(typeIndex); found && target.Final && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefTypeInType(f.m, typeIndex, field.Storage().Val()) {
 				f.gcOpcodeBarrier = true
 				f.stats.peep("gc-barrier-slow")
 				return f.emitNativeCardSafeArrayRefSet(typeIndex, valueType)
@@ -355,7 +356,7 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if !f.gcV6ABI && (f.emitDirectGCArrayFill(typeIndex) || f.emitDynamicGCArrayFill(typeIndex)) {
 			return nil
 		}
-		if field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
+		if field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefTypeInType(f.m, typeIndex, field.Storage().Val()) {
 			f.stats.peep("gc-barrier-slow")
 			f.gcOpcodeBarrier = true
 		} else {
@@ -394,7 +395,7 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if !ok || field.Mut() != wasm.Var || field.Storage().Val().Kind() != wasm.ValRef {
 			return fmt.Errorf("amd64: array.init_elem type %d is unavailable", typeIndex)
 		}
-		if gcFrameRefType(f.m, field.Storage().Val()) {
+		if gcFrameRefTypeInType(f.m, typeIndex, field.Storage().Val()) {
 			f.gcOpcodeBarrier = true
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
@@ -423,7 +424,7 @@ func (f *fn) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if !f.gcV6ABI && (f.emitDirectGCArrayCopy(dstType, srcType) || f.emitDynamicGCArrayCopy(dstType, srcType)) {
 			return nil
 		}
-		if dstField.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, dstField.Storage().Val()) {
+		if dstField.Storage().Val().Kind() == wasm.ValRef && gcFrameRefTypeInType(f.m, dstType, dstField.Storage().Val()) {
 			f.gcOpcodeBarrier = true
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(dstType)})

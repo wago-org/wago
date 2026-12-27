@@ -118,6 +118,7 @@ type LazyCompiler struct {
 	moduleHasSIMD    bool
 	taskDirectCalls  bool
 	guardVecEligible bool
+	guardVectorCache bool
 	calleeSavedGP    regMask
 	calleeSavedFP    regMask
 
@@ -302,6 +303,23 @@ func NewLazyCompilerWithEntries(m *wasm.Module, opts CompileOptions, analysis *w
 		hasMem0 && !mem0.Shared && !mem0.Limits.Addr64 && len(m.Memories) > 0 &&
 		m.ImportedFuncCount() == 0 && m.ImportedMemCount() == 0 && m.TableCount() == 0 && m.TagCount() == 0 &&
 		hasAnalysis && analysis.Flags()&(wasm.ValidatedFuncHasIndirectCall|wasm.ValidatedFuncHasCallRef) == 0
+	guardVectorCache := false
+	if guardVecEligible {
+		tryInt := integerMapLoopEnabled && opts.AMD64Features.Has(shared.AMD64SSE41)
+		tryAbs := absReduceLoopEnabled && opts.AMD64Features.Has(shared.AMD64SSSE3)
+		if tryInt || tryAbs {
+			for fIdx := range m.Code {
+				data := m.Code[fIdx].BodyBytes
+				if len(data) <= 32768 && bytes.IndexByte(data, 0x03) >= 0 && bytes.IndexByte(data, 0x28) >= 0 {
+					if (tryInt && (bytes.IndexByte(data, 0x36) >= 0 || bytes.IndexByte(data, 0x3a) >= 0 || bytes.IndexByte(data, 0x3b) >= 0 || bytes.IndexByte(data, 0x38) >= 0 || bytes.IndexByte(data, 0x39) >= 0)) ||
+						(tryAbs && bytes.IndexByte(data, 0x75) >= 0) {
+						guardVectorCache = true
+						break
+					}
+				}
+			}
+		}
+	}
 	var csGP, csFP regMask
 	const lazyAnyCallMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasTailCall
 	lazyHasAnyCall := !hasAnalysis || analysis.Flags()&lazyAnyCallMask != 0
@@ -309,7 +327,7 @@ func NewLazyCompilerWithEntries(m *wasm.Module, opts CompileOptions, analysis *w
 	if calleeSavedABIEnabled && lazyHasAnyCall && !lazyHasUnsupportedDyn && !profileEnabled && len(opts.CustomInstructions) == 0 && !opts.Interruptible && !policy.CompactNative &&
 		opts.GCFrameRoots == nil && !opts.GCStructHelpers && !opts.GCArrayHelpers && !opts.GCV6ABI {
 		csGP = calleeSavedGPBaseMask
-		if opts.ElideBoundsChecks && !guardVecEligible && (!hasMem0 || !mem0.Shared) {
+		if opts.ElideBoundsChecks && !guardVectorCache && (!hasMem0 || !mem0.Shared) {
 			csGP = calleeSavedGPGuardMask
 		}
 		if hasEH {
@@ -337,6 +355,7 @@ func NewLazyCompilerWithEntries(m *wasm.Module, opts CompileOptions, analysis *w
 		moduleHasSIMD:    hasSIMD,
 		taskDirectCalls:  taskDirectCalls,
 		guardVecEligible: guardVecEligible,
+		guardVectorCache: guardVectorCache,
 		calleeSavedGP:    csGP,
 		calleeSavedFP:    csFP,
 		jitArena:         arena,
@@ -484,11 +503,13 @@ func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) 
 		}
 	}
 
+	prevTableTargetsQueued := lc.tableTargetsQueued
 	batch := lc.collectReachableUncompiledLocked(roots)
 	if len(batch) == 0 {
 		return 0, nil
 	}
 	if err := lc.compact.materializeBatch(lc.m, lc.numFuncs, batch); err != nil {
+		lc.tableTargetsQueued = prevTableTargetsQueued
 		return 0, err
 	}
 	var skipRailIR []bool
@@ -497,6 +518,7 @@ func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) 
 		skipRailIR, exportLoopCalled = lc.startOnlySkipAndLoopSetsLocked(roots[0], batch)
 	}
 	if err := lc.compileAndPublishBatchLocked(batch, skipRailIR, exportLoopCalled); err != nil {
+		lc.tableTargetsQueued = prevTableTargetsQueued
 		return 0, err
 	}
 	return len(batch), nil
@@ -784,6 +806,11 @@ func (lc *LazyCompiler) enqueueTableTargetsLocked(enqueue func(int)) {
 	for i := range lc.m.Globals {
 		scanExpr(lc.m.Globals[i].Init)
 	}
+	for i := range lc.m.Tables {
+		if lc.m.Tables[i].Init != nil {
+			scanExpr(*lc.m.Tables[i].Init)
+		}
+	}
 }
 
 type lazyCompiledFunc struct {
@@ -846,22 +873,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 		sc.lastRailIRClobber = irCalleeClobber{}
 	}()
 
-	if lc.guardVecEligible {
-		tryInt := integerMapLoopEnabled && lc.opts.AMD64Features.Has(shared.AMD64SSE41)
-		tryAbs := absReduceLoopEnabled && lc.opts.AMD64Features.Has(shared.AMD64SSSE3)
-		if tryInt || tryAbs {
-			for _, fIdx := range batch {
-				data := lc.m.Code[fIdx].BodyBytes
-				if len(data) <= 32768 && bytes.IndexByte(data, 0x03) >= 0 && bytes.IndexByte(data, 0x28) >= 0 {
-					if (tryInt && (bytes.IndexByte(data, 0x36) >= 0 || bytes.IndexByte(data, 0x3a) >= 0 || bytes.IndexByte(data, 0x3b) >= 0 || bytes.IndexByte(data, 0x38) >= 0 || bytes.IndexByte(data, 0x39) >= 0)) ||
-						(tryAbs && bytes.IndexByte(data, 0x75) >= 0) {
-						sc.guardVectorCache = true
-						break
-					}
-				}
-			}
-		}
-	}
+	sc.guardVectorCache = lc.guardVectorCache
 
 	memory64 := false
 	if mt, ok := lc.m.MemoryType(0); ok {
@@ -1312,6 +1324,14 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 		return nil
 	}
 
+	prevEntry := make([]int, len(results))
+	prevInternalEntry := make([]int, len(results))
+	for i := range results {
+		fIdx := results[i].localIdx
+		prevEntry[i] = lc.entry[fIdx]
+		prevInternalEntry[i] = lc.internalEntry[fIdx]
+	}
+
 	_, _, err := lc.jitArena.PublishBatchAtOffset(totalEmitBytes, 64, func(slab []byte, startOff int) (int, error) {
 		cur := startOff
 		const internalOffsetMask = (uint(1) << 54) - 1
@@ -1393,6 +1413,11 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 		return cur - startOff, nil
 	})
 	if err != nil {
+		for i := range results {
+			fIdx := results[i].localIdx
+			atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.entry[fIdx])), uintptr(prevEntry[i]))
+			atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.internalEntry[fIdx])), uintptr(prevInternalEntry[i]))
+		}
 		return err
 	}
 

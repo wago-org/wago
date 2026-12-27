@@ -391,6 +391,9 @@ func (f *fn) gcFreshStructCandidate(st wasm.SubType) (storage, bool) {
 	forward := value.st
 	switch forward.kind {
 	case stLocalRef, stLocalReg:
+		if len(f.intervalLast) == f.nLocals {
+			return storage{}, false
+		}
 		forward.kind = stLocalRef
 		forward.reg = regNone
 	default:
@@ -524,6 +527,9 @@ func (f *fn) tryForwardGCConstructorGet(r *wasm.Reader, sourceType uint32, sourc
 	switch forward.kind {
 	case stConst:
 	case stLocalRef, stLocalReg:
+		if len(f.intervalLast) == f.nLocals {
+			return storage{}, wasm.Reader{}, false
+		}
 		forward.kind = stLocalRef
 		forward.reg = regNone
 	default:
@@ -587,16 +593,18 @@ func (f *fn) emitGCI31Test(sub uint32, r *wasm.Reader) error {
 			f.pushValue(storage{kind: stConst, typ: mtI32, cval: matched})
 			return nil
 		}
-		if _, targetIsFunc := f.m.TypeFunc(uint32(heap)); targetIsFunc && top != nil && top.isValue() && top.st.kind == stFuncRef && top.st.aux >= uint32(f.m.ImportedFuncCount()) && top.st.aux < uint32(len(f.m.FuncTypes)) {
-			f.popValue()
-			actual := wasm.Ref(false, wasm.IndexedHeap(f.m.FuncTypes[top.st.index()]), false)
-			required := wasm.Ref(nullable, wasm.IndexedHeap(wasm.TypeIdx{Index: uint32(heap)}), false)
-			matched := int64(0)
-			if f.m.ReferenceTypeSubtype(actual, required) {
-				matched = 1
+		if _, targetIsFunc := f.m.TypeFunc(uint32(heap)); targetIsFunc && top != nil && top.isValue() && top.st.kind == stFuncRef && top.st.aux >= uint32(f.m.ImportedFuncCount()) {
+			if sourceType, ok := f.m.FuncTypeIndex(top.st.aux); ok {
+				f.popValue()
+				actual := wasm.Ref(false, wasm.IndexedHeap(sourceType), false)
+				required := wasm.Ref(nullable, wasm.IndexedHeap(wasm.TypeIdx{Index: uint32(heap)}), false)
+				matched := int64(0)
+				if f.m.ReferenceTypeSubtype(actual, required) {
+					matched = 1
+				}
+				f.pushValue(storage{kind: stConst, typ: mtI32, cval: matched})
+				return nil
 			}
-			f.pushValue(storage{kind: stConst, typ: mtI32, cval: matched})
-			return nil
 		}
 	}
 	_, targetIsFunc := f.m.TypeFunc(uint32(heap))
@@ -850,6 +858,7 @@ func (f *fn) emitGCI31Cast(sub uint32, r *wasm.Reader) error {
 		return fmt.Errorf("amd64: staged ref.cast heap %d is not i31", heap)
 	}
 	value := f.materialize(f.popValue())
+	tag := f.allocReg(maskOf(value))
 	var nullableDone int
 	if sub == 23 {
 		f.a.TestSelf(value, true)
@@ -858,15 +867,14 @@ func (f *fn) emitGCI31Cast(sub uint32, r *wasm.Reader) error {
 		f.a.TestSelf(value, true)
 		f.trapIf(condE, trapCastFailure)
 	}
-	tag := f.allocReg(maskOf(value))
 	f.a.MovRegReg32(tag, value)
 	f.a.AluRI(4, tag, 1, false)
 	f.a.TestSelf(tag, false)
 	f.trapIf(condE, trapCastFailure)
-	f.release(tag)
 	if sub == 23 {
 		f.a.PatchRel32(nullableDone, f.a.Len())
 	}
+	f.release(tag)
 	f.pushReg(value, mtI64)
 	return nil
 }
@@ -1104,13 +1112,13 @@ func (f *fn) emitDynamicFunctionSubtypeTest(targetType uint32, nullable bool) er
 
 func (f *fn) emitLocalFunctionSubtypeIdentityCheck(value Reg, targetType uint32, nullable, exactTarget bool, trapCode uint32) {
 	success := make([]int, 0, f.m.ImportedFuncCount()+len(f.m.FuncTypes)+1)
+	base := f.allocReg(maskOf(value))
+	candidate := f.allocReg(maskOf(value, base))
 	if nullable {
 		f.a.TestSelf(value, true)
 		success = append(success, f.a.JccPlaceholder(condE))
 	}
-	base := f.allocReg(maskOf(value))
 	f.a.Load64(base, RBX, -int32(offFuncRefDescPtr))
-	candidate := f.allocReg(maskOf(value, base))
 	required := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: targetType}), exactTarget)
 	total := f.m.ImportedFuncCount() + len(f.m.FuncTypes)
 	for functionIndex := 0; functionIndex < total; functionIndex++ {
@@ -1128,12 +1136,25 @@ func (f *fn) emitLocalFunctionSubtypeIdentityCheck(value Reg, targetType uint32,
 			success = append(success, f.a.JccPlaceholder(condE))
 		}
 	}
-	f.release(candidate)
-	f.release(base)
 	f.trapAlways(trapCode)
 	done := f.a.Len()
 	for _, site := range success {
 		f.a.PatchRel32(site, done)
+	}
+	f.release(candidate)
+	f.release(base)
+}
+
+func gcAnyHierarchyHeap(m *wasm.Module, heap int64) bool {
+	if heap >= 0 {
+		sub, ok := nativeGCFlatType(m, uint32(heap))
+		return ok && (sub.Comp.Kind == wasm.CompStruct || sub.Comp.Kind == wasm.CompArray)
+	}
+	switch heap {
+	case -18, -19, -20, -21, -22, -15: // any, eq, i31, struct, array, none
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1159,14 +1180,43 @@ func (f *fn) emitGCBranchCast(sub uint32, r *wasm.Reader) error {
 	if err != nil {
 		return err
 	}
+	isGCAny := gcAnyHierarchyHeap(f.m, target)
 	f.materializePendingTraps()
 	value := f.materialize(f.popValue())
 	copyReg := f.allocReg(maskOf(value))
 	f.a.MovReg64(copyReg, value)
 	original := f.pushReg(value, mtI64) // original identity for either selected edge
-	f.markGCReference(original)
 	copyValue := f.pushReg(copyReg, mtI64) // copied helper operand
-	f.markGCReference(copyValue)
+	if isGCAny {
+		f.markGCReference(original)
+		f.markGCReference(copyValue)
+	}
+	if target >= 0 {
+		if _, targetIsFunc := f.m.TypeFunc(uint32(target)); targetIsFunc {
+			if err := f.emitDynamicFunctionSubtypeTest(uint32(target), flags&2 != 0); err != nil {
+				return err
+			}
+			return f.brOnCastResult(depth, sub == 24)
+		}
+	}
+	if target == -16 || target == -17 || target == -23 || target == -13 || target == -14 || target == -12 {
+		ref := f.materialize(f.popValue())
+		if target == -16 || target == -17 || target == -23 {
+			if flags&2 != 0 {
+				f.a.MovImm32(ref, 1)
+			} else {
+				f.a.TestSelf(ref, true)
+				f.a.SetccReg(condNE, ref)
+			}
+		} else if flags&2 != 0 {
+			f.a.TestSelf(ref, true)
+			f.a.SetccReg(condE, ref)
+		} else {
+			f.a.AluRR(aluTable[opXor].rr, ref, ref, false)
+		}
+		f.pushReg(ref, mtI32)
+		return f.brOnCastResult(depth, sub == 24)
+	}
 	if f.gcV6ABI && !exactTarget && f.gcStructHelpers && f.emitV6DirectRefTest(target, flags&2 != 0) {
 		return f.brOnCastResult(depth, sub == 24)
 	}
@@ -1395,6 +1445,9 @@ func gcFrameRefType(m *wasm.Module, t wasm.ValType) bool {
 		}
 		return kind == wasm.CompStruct || kind == wasm.CompArray
 	case wasm.HeapTypeIndex:
+		if heap.Type().Rec {
+			return true
+		}
 		index := heap.Type().Index
 		for _, group := range m.Types {
 			if index < uint32(len(group.SubTypes)) {
@@ -1407,6 +1460,25 @@ func gcFrameRefType(m *wasm.Module, t wasm.ValType) bool {
 	default:
 		return true
 	}
+}
+
+func gcFrameRefTypeInType(m *wasm.Module, ownerTypeIndex uint32, t wasm.ValType) bool {
+	if t.Kind() != wasm.ValRef {
+		return false
+	}
+	heap := t.Ref().Heap()
+	if heap.Kind() == wasm.HeapTypeIndex && heap.Type().Rec {
+		base, _, found := nativeGCRecGroup(m, ownerTypeIndex)
+		if !found {
+			return true
+		}
+		sub, ok := nativeGCFlatType(m, base+heap.Type().Index)
+		if !ok {
+			return true
+		}
+		return sub.Comp.Kind == wasm.CompStruct || sub.Comp.Kind == wasm.CompArray
+	}
+	return gcFrameRefType(m, t)
 }
 
 func (f *fn) gcFrameLocal(index int) bool {

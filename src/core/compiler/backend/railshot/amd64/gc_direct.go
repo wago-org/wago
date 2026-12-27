@@ -104,7 +104,7 @@ func nativeGCArrayLayoutForMode(enabled bool, m *wasm.Module, typeIndex uint32, 
 	if field.Storage().Val().Kind() == wasm.ValRef {
 		heap := field.Storage().Val().Ref().Heap()
 		abstract := heap.Kind() == wasm.HeapAbs && (heap.Abs() == wasm.HeapAny || heap.Abs() == wasm.HeapEq)
-		if field.Storage().Packed() || size != 4 || (!abstract && (!typedDefault || !gcFrameRefType(m, field.Storage().Val()))) {
+		if field.Storage().Packed() || size != 4 || (!abstract && (!typedDefault || !gcFrameRefTypeInType(m, typeIndex, field.Storage().Val()))) {
 			return nativeGCArrayAllocLayout{}, false
 		}
 		layout.ref = true
@@ -476,18 +476,16 @@ func emitModuleGCResolveObjectStub(a *x64.Asm, subtype, bounded, arrayOperand bo
 	a.Push(R11)
 	a.MovRegReg32(RDI, RCX) // required object extent
 
-	a.TestSelf(RAX, false)
+	a.TestSelf(RAX, true)
 	nullFailure := a.JccPlaceholder(condE)
+	a.MovReg64(R10, RAX)
+	a.ShiftImm(5, R10, 32, true)
+	a.TestSelf(R10, true)
+	castFailures := []int{a.JccPlaceholder(condNE)}
 	a.MovRegReg32(R10, RAX)
 	a.AluRI(4, R10, 1, false)
 	a.TestSelf(R10, false)
-	castFailures := []int{a.JccPlaceholder(condNE)}
-	if arrayOperand {
-		a.MovReg64(R10, RAX)
-		a.ShiftImm(5, R10, 32, true)
-		a.TestSelf(R10, true)
-		castFailures = append(castFailures, a.JccPlaceholder(condNE))
-	}
+	castFailures = append(castFailures, a.JccPlaceholder(condNE))
 
 	// Immutable view/type-map shape was proved at artifact load + instantiation.
 	a.Load64(R8, RBX, -int32(abi.GCNativeViewPtrOffset))
@@ -1013,7 +1011,7 @@ func (f *fn) emitSharedCheckedGCObjectPinnedTrap(object *elem, localType, requir
 func (f *fn) emitCheckedGCObject(object *elem, localType, requiredBytes uint32) (obj Reg, done func()) {
 	ref := f.materialize(object)
 	f.pinned = f.pinned.add(ref)
-	f.a.TestSelf(ref, false)
+	f.a.TestSelf(ref, true)
 	f.trapIf(condE, trapNullReference)
 
 	view := f.allocReg(maskOf(ref))
@@ -1021,7 +1019,11 @@ func (f *fn) emitCheckedGCObject(object *elem, localType, requiredBytes uint32) 
 	tmp := f.allocReg(maskOf(ref, view))
 	f.pinned = f.pinned.add(tmp)
 
-	// Reject i31 immediates and malformed handles before indexing metadata.
+	// Reject foreign 64-bit anyref words, i31 immediates, and malformed handles.
+	f.a.MovReg64(tmp, ref)
+	f.a.ShiftImm(5, tmp, 32, true)
+	f.a.TestSelf(tmp, true)
+	f.trapIf(condNE, trapCastFailure)
 	f.a.MovRegReg32(tmp, ref)
 	f.a.AluRI(4, tmp, 1, false)
 	f.a.TestSelf(tmp, false)
@@ -1095,8 +1097,8 @@ func (f *fn) emitCheckedGCObject(object *elem, localType, requiredBytes uint32) 
 }
 
 func (f *fn) emitNativeFinalCastArrayLen(typeIndex uint32, nullable bool) error {
+	f.flush()
 	object := f.popValue()
-	f.flush() // preserve only values below the consumed reference across the stub
 	ref := f.materialize(object)
 	if ref != RAX {
 		f.a.MovReg64(RAX, ref)
@@ -1119,9 +1121,10 @@ func (f *fn) emitNativeFinalCastArrayLen(typeIndex uint32, nullable bool) error 
 }
 
 func (f *fn) emitNativeDefinedCast(typeIndex uint32, nullable, exact, trustStored bool) error {
-	object := f.popValue()
-	trusted := gcSharedStubsEnabled && trustStored && f.opt(optValueFacts) && object.isValue() && object.st.valueFacts().has(factGCStoredRef)
+	top := f.s.back()
+	trusted := gcSharedStubsEnabled && trustStored && f.opt(optValueFacts) && top != nil && top.isValue() && top.st.valueFacts().has(factGCStoredRef)
 	f.flush()
+	object := f.popValue()
 	ref := f.materialize(object)
 	if ref != RAX {
 		f.a.MovReg64(RAX, ref)
@@ -1200,8 +1203,8 @@ func (f *fn) emitNativeDefinedCast(typeIndex uint32, nullable, exact, trustStore
 }
 
 func (f *fn) emitNativeDefinedTest(typeIndex uint32, nullable bool) error {
-	object := f.popValue()
 	f.flush()
+	object := f.popValue()
 	ref := f.materialize(object)
 	if ref != RAX {
 		f.a.MovReg64(RAX, ref)
@@ -1242,8 +1245,8 @@ func (f *fn) emitNativeDefinedTest(typeIndex uint32, nullable bool) error {
 }
 
 func (f *fn) emitNativeFinalCastStructFieldAddress(typeIndex, required uint32, nullable bool) error {
-	object := f.popValue()
 	f.flush()
+	object := f.popValue()
 	ref := f.materialize(object)
 	if ref != RAX {
 		f.a.MovReg64(RAX, ref)
@@ -1974,7 +1977,11 @@ func (f *fn) emitNativeArrayAllocStub(site gcArrayAllocStubSite) {
 	addFallback(a.JccPlaceholder(condE))
 
 	emitValidateRef := func(slot uint32) {
-		a.Load32(RAX, controlReg, hcArgs+int32(slot*8))
+		a.Load64(RAX, controlReg, hcArgs+int32(slot*8))
+		a.MovReg64(RDX, RAX)
+		a.ShiftImm(5, RDX, 32, true)
+		a.TestSelf(RDX, true)
+		addFallback(a.JccPlaceholder(condNE))
 		a.TestSelf(RAX, false)
 		nullOK := -1
 		if layout.nullable {
@@ -2373,7 +2380,11 @@ func (f *fn) emitNativeStructAlloc(typeIndex uint32, dead, inline bool, argSlot,
 			continue
 		}
 		typed := typedTargets != nil && st.Comp.Fields[i].Storage().Val().Ref().Heap().Kind() == wasm.HeapTypeIndex
-		loadArg32(RAX, field.Slot)
+		loadArg64(RAX, field.Slot)
+		a.MovReg64(RDX, RAX)
+		a.ShiftImm(5, RDX, 32, true)
+		a.TestSelf(RDX, true)
+		addFallback(a.JccPlaceholder(condNE))
 		a.TestSelf(RAX, false)
 		nullOK := -1
 		if field.Nullable {
@@ -3236,11 +3247,21 @@ func (f *fn) emitNativeBarrierSafeStructRefSetStub() {
 			a.Push(R9 + Reg(i))
 		}
 	}
-	a.MovRegReg32(RDI, RSI) // compact child
-	a.MovRegReg32(RSI, RCX) // required parent extent
-	var fallback [24]int
+	var fallback [32]int
 	nfallback := 0
 	addFallback := func(site int) { fallback[nfallback], nfallback = site, nfallback+1 }
+
+	a.MovReg64(R10, RAX)
+	a.ShiftImm(5, R10, 32, true)
+	a.TestSelf(R10, true)
+	addFallback(a.JccPlaceholder(condNE))
+	a.MovReg64(R10, RSI)
+	a.ShiftImm(5, R10, 32, true)
+	a.TestSelf(R10, true)
+	addFallback(a.JccPlaceholder(condNE))
+
+	a.MovRegReg32(RDI, RSI) // compact child
+	a.MovRegReg32(RSI, RCX) // required parent extent
 
 	a.TestSelf(RAX, false)
 	addFallback(a.JccPlaceholder(condE))
@@ -3412,12 +3433,22 @@ func (f *fn) emitNativeCardSafeArrayRefSetStub() {
 			a.Push(R9 + Reg(i))
 		}
 	}
-	a.Push(RAX)             // compact parent for object-card identity validation
-	a.MovRegReg32(RDI, RSI) // compact child
-	a.MovRegReg32(RSI, RCX) // array index
-	var fallback [24]int
+	a.Push(RAX) // compact parent for object-card identity validation
+	var fallback [32]int
 	nfallback := 0
 	addFallback := func(site int) { fallback[nfallback], nfallback = site, nfallback+1 }
+
+	a.MovReg64(R10, RAX)
+	a.ShiftImm(5, R10, 32, true)
+	a.TestSelf(R10, true)
+	addFallback(a.JccPlaceholder(condNE))
+	a.MovReg64(R10, RSI)
+	a.ShiftImm(5, R10, 32, true)
+	a.TestSelf(R10, true)
+	addFallback(a.JccPlaceholder(condNE))
+
+	a.MovRegReg32(RDI, RSI) // compact child
+	a.MovRegReg32(RSI, RCX) // array index
 
 	a.TestSelf(RAX, false)
 	addFallback(a.JccPlaceholder(condE))
@@ -3593,7 +3624,6 @@ func (f *fn) emitDirectGCStructGet(reader *wasm.Reader, typeIndex, fieldIndex ui
 	if f.gcResolved.valid {
 		f.gcResolved.inputTop = false
 	}
-	oldFloor := f.spillFloor
 	spillCache := hasLocal && f.cacheGCCastStructAddress(reader, local, typeIndex)
 	required := gc.PayloadOffset + off + uint32(scalar.size)
 	if spillCache {
@@ -3619,6 +3649,8 @@ func (f *fn) emitDirectGCStructGet(reader *wasm.Reader, typeIndex, fieldIndex ui
 	}
 	var obj Reg
 	var done func()
+	oldFloor := f.spillFloor
+	raisedFloor := false
 	if gcResolveReuseEnabled && hasLocal && f.gcResolved.valid &&
 		f.gcResolved.local == local && f.gcResolved.typeIndex == typeIndex && required <= f.gcResolved.requiredBytes {
 		// The unchanged local and complete extent are already checked. No call
@@ -3629,11 +3661,17 @@ func (f *fn) emitDirectGCStructGet(reader *wasm.Reader, typeIndex, fieldIndex ui
 		f.stats.peep("gc-resolve-reuse")
 		f.stats.peep("gc-resolve-reuse-no-flush")
 	} else {
+		retain := f.retainGCResolvedAddress(reader, local, hasLocal)
+		if !retain && f.gcResolved.valid {
+			f.invalidateGCResolvedObject()
+		}
 		f.flush()
+		oldFloor = f.spillFloor
 		f.spillFloor = f.curSpillSlot()
+		raisedFloor = true
 		object := f.popValue()
 		obj, done = f.emitDirectGCObjectWithSubtypeCache(object, typeIndex, required, local, hasLocal, !final,
-			f.retainGCResolvedAddress(reader, local, hasLocal), spillCache, oldFloor)
+			retain, spillCache, oldFloor)
 	}
 	disp := int32(gc.PayloadOffset + off)
 	if scalar.typ.isFloat() {
@@ -3643,7 +3681,7 @@ func (f *fn) emitDirectGCStructGet(reader *wasm.Reader, typeIndex, fieldIndex ui
 		if f.gcResolved.valid && f.gcResolved.spill && !spillCache {
 			f.invalidateGCResolvedObject()
 		}
-		if !f.gcResolved.valid || !f.gcResolved.spill {
+		if raisedFloor && (!f.gcResolved.valid || !f.gcResolved.spill) {
 			f.spillFloor = oldFloor
 		}
 		f.pushFReg(x, scalar.typ)
@@ -3656,7 +3694,7 @@ func (f *fn) emitDirectGCStructGet(reader *wasm.Reader, typeIndex, fieldIndex ui
 	if f.gcResolved.valid && f.gcResolved.spill && !spillCache {
 		f.invalidateGCResolvedObject()
 	}
-	if !f.gcResolved.valid || !f.gcResolved.spill {
+	if raisedFloor && (!f.gcResolved.valid || !f.gcResolved.spill) {
 		f.spillFloor = oldFloor
 	}
 	f.pushReg(result, scalar.typ)
@@ -3675,6 +3713,9 @@ func (f *fn) emitDirectGCStructSet(typeIndex, fieldIndex uint32) bool {
 	}
 	valueRoot := f.s.back()
 	local, hasLocal := gcLocalProvenance(f.s.prev(f.s.baseOfValentBlock(valueRoot)))
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()
@@ -3713,6 +3754,9 @@ func (f *fn) emitDirectGCArrayLen(typeIndex uint32) bool {
 		kind = gcSharedStubResolveSubtypeObject
 	}
 	local, hasLocal := gcLocalProvenance(f.s.back())
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()
@@ -3733,6 +3777,9 @@ func (f *fn) emitDirectGCArrayGet(typeIndex uint32, helper uint32, knownIndex, k
 	}
 	indexRoot := f.s.back()
 	local, hasLocal := gcLocalProvenance(f.s.prev(f.s.baseOfValentBlock(indexRoot)))
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()
@@ -3844,6 +3891,9 @@ func (f *fn) emitDirectGCArraySet(typeIndex, knownIndex, knownLength uint32, log
 	valueRoot := f.s.back()
 	indexRoot := f.s.prev(f.s.baseOfValentBlock(valueRoot))
 	local, hasLocal := gcLocalProvenance(f.s.prev(f.s.baseOfValentBlock(indexRoot)))
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()

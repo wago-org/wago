@@ -17,7 +17,7 @@ import "github.com/wago-org/wago/src/core/compiler/wasm"
 // for large, adversarial bodies. Inline readers and custom instruction semantics
 // are deliberately excluded.
 func (f *fn) prepareGCPureIf(reader *wasm.Reader, op byte, minCtrl int) {
-	if op != 0x04 || !f.gcResolved.valid || f.unreachable || minCtrl != 0 ||
+	if op != 0x04 || !f.gcResolved.valid || f.gcResolved.spill || f.unreachable || minCtrl != 0 ||
 		f.moduleEH || len(f.customInstructions) != 0 || f.gcPureIfSites >= 16 {
 		return
 	}

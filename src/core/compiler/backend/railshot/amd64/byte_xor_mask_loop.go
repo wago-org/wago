@@ -316,6 +316,7 @@ func (f *fn) inspectByteXorMaskLoop(source *wasm.Reader) (p byteXorMaskPlan, ok 
 				return invLoc, base, walk(x, 0) && hasMod
 			}
 
+			var usedLoad [96]bool
 			var sawLane [2]bool
 			p.bufBaseLoc = -1
 			p.keyBaseLoc = -1
@@ -333,6 +334,8 @@ func (f *fn) inspectByteXorMaskLoop(source *wasm.Reader) (p byteXorMaskPlan, ok 
 				if la.op != 0x2d || lb.op != 0x2d {
 					return p, false
 				}
+				usedLoad[xv.a] = true
+				usedLoad[xv.b] = true
 				var keyLoad bxNode
 				hasI2, bLoc2, bBias2, okB2 := flatten(int(la.a))
 				if okB2 && hasI2 && bLoc2 == bLoc && bBias2 == bBias && la.memOff == st.memOff {
@@ -394,6 +397,11 @@ func (f *fn) inspectByteXorMaskLoop(source *wasm.Reader) (p byteXorMaskPlan, ok 
 			}
 			for l := 0; l < nStores; l++ {
 				if !sawLane[l] {
+					return p, false
+				}
+			}
+			for i := f.nLocals; i < n; i++ {
+				if nodes[i].op == 0x2d && !usedLoad[i] {
 					return p, false
 				}
 			}

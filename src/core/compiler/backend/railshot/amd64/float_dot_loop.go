@@ -291,6 +291,16 @@ func (f *fn) inspectFloatDotLoop(source *wasm.Reader) (p floatDotPlan, ok bool) 
 			if !okA || !okB {
 				return p, false
 			}
+			var usedLoad [192]bool
+			for k := 0; k < nProd; k++ {
+				usedLoad[prodA[k]] = true
+				usedLoad[prodB[k]] = true
+			}
+			for i := f.nLocals; i < n; i++ {
+				if nodes[i].op == 0x2b && !usedLoad[i] {
+					return p, false
+				}
+			}
 
 			latchIdx := -1
 			var limID int

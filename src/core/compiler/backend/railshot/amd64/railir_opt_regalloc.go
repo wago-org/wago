@@ -699,7 +699,7 @@ func (f *irFunc) foldDominatedBranches() bool {
 		neg := false
 		if cnd.op == irI32Eqz && cnd.arg0 != railIRNoVal {
 			inner := &f.nodes[cnd.arg0]
-			if inner.op.isCompare() && !inner.typ.isFloat() {
+			if inner.op.isCompare() && !inner.op.isFloatCompare() {
 				cnd = inner
 				neg = true
 			}
@@ -799,7 +799,7 @@ func (f *irFunc) foldDominatedBranches() bool {
 						ng := false
 						if cn.op == irI32Eqz && cn.arg0 != railIRNoVal {
 							inn := &f.nodes[cn.arg0]
-							if inn.op.isCompare() && !inn.typ.isFloat() {
+							if inn.op.isCompare() && !inn.op.isFloatCompare() {
 								cn = inn
 								ng = true
 							}
@@ -906,7 +906,7 @@ func (f *irFunc) foldDominatedBranches() bool {
 		neg := false
 		if nd.op == irI32Eqz && nd.arg0 != railIRNoVal && int(nd.arg0) < len(f.nodes) {
 			inner := &f.nodes[nd.arg0]
-			if inner.op.isCompare() && !inner.typ.isFloat() {
+			if inner.op.isCompare() && !inner.op.isFloatCompare() {
 				nd = inner
 				neg = true
 			}
@@ -1712,6 +1712,7 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 		if preCount != 1 || preID == railIRNoBlock {
 			continue
 		}
+		preUncond := f.blocks[preID].term == irTermJump
 		// Collect true natural-loop membership via backward BFS from all
 		// backedge predecessors dominated by hdrID, instead of an RPO range
 		// [hdrRPO..endRPO] which can omit loop blocks ordered after a backedge
@@ -2025,7 +2026,7 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 				if safeDiv {
 					canHoist = isInvariant(nd.arg0) && isInvariant(nd.arg1)
 				}
-			} else if nd.op == irLoad && (!sawEffectOrTrap || loadDominatedAccess(nd) || loadNeverTraps(nd)) && loadUnaliased(nd) {
+			} else if nd.op == irLoad && ((preUncond && !sawEffectOrTrap) || loadDominatedAccess(nd) || loadNeverTraps(nd)) && loadUnaliased(nd) {
 				canHoist = isInvariant(nd.arg0)
 			} else if nd.op == irGlobalGet {
 				if nd.sub == 1 {
@@ -3057,33 +3058,11 @@ func (f *irFunc) promoteLoopMemScalars(
 		if arg0 == railIRNoVal || int(arg0) >= len(f.nodes) {
 			return railIRNoVal, 0, false
 		}
-		base := arg0
-		off := uint64(imm32) + 0x10000
-		bn := &f.nodes[base]
-		if bn.op == irI32Add && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal {
-			a0, a1 := &f.nodes[bn.arg0], &f.nodes[bn.arg1]
-			if a1.op == irConstI32 && !a0.op.isConst() {
-				if sc := int32(a1.imm64); sc >= -0x10000 && sc <= 0x10000 {
-					base = bn.arg0
-					off = uint64(int64(off) + int64(sc))
-				}
-			} else if a0.op == irConstI32 && !a1.op.isConst() {
-				if sc := int32(a0.imm64); sc >= -0x10000 && sc <= 0x10000 {
-					base = bn.arg1
-					off = uint64(int64(off) + int64(sc))
-				}
-			}
-		} else if bn.op == irI32Sub && bn.arg0 != railIRNoVal && bn.arg1 != railIRNoVal {
-			a0, a1 := &f.nodes[bn.arg0], &f.nodes[bn.arg1]
-			if a1.op == irConstI32 && !a0.op.isConst() && uint32(a1.imm64) <= 0x10000 {
-				base = bn.arg0
-				off -= uint64(uint32(a1.imm64))
-			}
-		}
-		if !isInv(base) || f.nodes[base].op.isConst() {
+		// Never equate 32-bit wrapping irI32Add/irI32Sub with non-wrapping memarg.offset (imm32).
+		if !isInv(arg0) || f.nodes[arg0].op.isConst() {
 			return railIRNoVal, 0, false
 		}
-		return base, off, true
+		return arg0, uint64(imm32), true
 	}
 
 	type slotKey struct {
@@ -3279,7 +3258,7 @@ func (f *irFunc) promoteLoopMemScalars(
 			irPhiInput{pred: backPred, val: vPhi},
 		)
 		f.phis = append(f.phis, irPhiDesc{
-			valID: vPhi, block: hdrID, inStart: inStart, inCount: 2,
+			valID: vPhi, local: railIRNoVal, typ: c.key.typ, block: hdrID, inStart: inStart, inCount: 2, inCap: 2,
 		})
 		f.nodes = append(f.nodes, irNode{
 			op: irPhi, typ: c.key.typ, block: hdrID, arg0: phiIdx,
@@ -3306,7 +3285,11 @@ func (f *irFunc) promoteLoopMemScalars(
 			} else if nd.op == irStore && f.nodes[nd.arg1].typ == c.key.typ {
 				nd.dead = true
 				val := nd.arg1
-				if nv, ok := remap[val]; ok {
+				for steps := 0; steps < len(remap); steps++ {
+					nv, ok := remap[val]
+					if !ok || nv == val {
+						break
+					}
 					val = nv
 				}
 				curVal = val
@@ -3331,8 +3314,12 @@ func (f *irFunc) promoteLoopMemScalars(
 		return false
 	}
 	sub := func(v uint16) uint16 {
-		if nv, ok := remap[v]; ok {
-			return nv
+		for steps := 0; steps < len(remap); steps++ {
+			nv, ok := remap[v]
+			if !ok || nv == v {
+				break
+			}
+			v = nv
 		}
 		return v
 	}
@@ -3577,8 +3564,18 @@ func (f *irFunc) reduceLoopMulIVs(
 
 		initIsConst := f.nodes[c.iv.initVal].op.isConst()
 		initImm := f.nodes[c.iv.initVal].imm64
-		kIsConst := f.nodes[c.kVal].op.isConst()
-		kImm := f.nodes[c.kVal].imm64
+		kVal := c.kVal
+		kIsConst := f.nodes[kVal].op.isConst()
+		kImm := f.nodes[kVal].imm64
+		if kIsConst && f.nodes[kVal].block != preID && !dominates(f.nodes[kVal].block, preID) {
+			cloned := f.nodes[kVal]
+			cloned.block = preID
+			cloned.physReg = regNone
+			cloned.homeSlot = railIRNoSlot
+			kVal = uint16(len(f.nodes))
+			f.nodes = append(f.nodes, cloned)
+			pre.nodes = append(pre.nodes, kVal)
+		}
 		var initMul uint16
 		if initIsConst && kIsConst {
 			var prod uint64
@@ -3596,7 +3593,7 @@ func (f *irFunc) reduceLoopMulIVs(
 		} else {
 			initMul = uint16(len(f.nodes))
 			f.nodes = append(f.nodes, irNode{
-				op: mulOp, typ: c.iv.typ, arg0: c.iv.initVal, arg1: c.kVal, block: preID,
+				op: mulOp, typ: c.iv.typ, arg0: c.iv.initVal, arg1: kVal, block: preID,
 				physReg: regNone, homeSlot: railIRNoSlot,
 			})
 			pre.nodes = append(pre.nodes, initMul)
@@ -3604,7 +3601,7 @@ func (f *irFunc) reduceLoopMulIVs(
 
 		var stepMul uint16
 		if c.iv.step == 1 {
-			stepMul = c.kVal
+			stepMul = kVal
 		} else if kIsConst {
 			var sprod uint64
 			if is64 {
@@ -3633,7 +3630,7 @@ func (f *irFunc) reduceLoopMulIVs(
 			pre.nodes = append(pre.nodes, stepC)
 			stepMul = uint16(len(f.nodes))
 			f.nodes = append(f.nodes, irNode{
-				op: mulOp, typ: c.iv.typ, arg0: stepC, arg1: c.kVal, block: preID,
+				op: mulOp, typ: c.iv.typ, arg0: stepC, arg1: kVal, block: preID,
 				physReg: regNone, homeSlot: railIRNoSlot,
 			})
 			pre.nodes = append(pre.nodes, stepMul)
@@ -3648,7 +3645,7 @@ func (f *irFunc) reduceLoopMulIVs(
 			irPhiInput{pred: c.iv.backPred, val: mNext},
 		)
 		f.phis = append(f.phis, irPhiDesc{
-			valID: mPhi, block: hdrID, inStart: inStart, inCount: 2,
+			valID: mPhi, local: railIRNoVal, typ: c.iv.typ, block: hdrID, inStart: inStart, inCount: 2, inCap: 2,
 		})
 		f.nodes = append(f.nodes,
 			irNode{
@@ -8219,9 +8216,16 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			return false
 		}
 		finalEnd := irArenaMake[int32](f.tmpArena, nNodes)
+		ivIdx := irArenaMakeNoZero[int32](f.tmpArena, nNodes)
+		for i := range ivIdx {
+			ivIdx[i] = -1
+		}
 		for idx := range f.intervals {
 			iv := &f.intervals[idx]
-			finalEnd[iv.val] = iv.end
+			if iv.end >= finalEnd[iv.val] {
+				finalEnd[iv.val] = iv.end
+				ivIdx[iv.val] = int32(idx)
+			}
 		}
 		w := 0
 		for i, v := range gpSpillVals {
@@ -8304,6 +8308,21 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			if canRemat {
 				nd.remat = true
 				nd.homeSlot = railIRNoSlot
+				// Extend bNd's interval to cover the remat's full lifetime so
+				// assignAltSpillHomes (irAltHi32) and computeLoopLiveMasks know
+				// bNd.physReg remains live through every rematerialization site.
+				if nd.op != irLoad && nd.arg0 != railIRNoVal && int(nd.arg0) < nNodes {
+					needEnd := finalEnd[v]
+					if maxUsePos[v] > needEnd {
+						needEnd = maxUsePos[v]
+					}
+					if needEnd > finalEnd[nd.arg0] {
+						finalEnd[nd.arg0] = needEnd
+						if bi := ivIdx[nd.arg0]; bi >= 0 && f.intervals[bi].end < needEnd {
+							f.intervals[bi].end = needEnd
+						}
+					}
+				}
 				continue
 			}
 			gpSpills[w] = gpSpills[i]
@@ -10270,7 +10289,17 @@ func (f *irFunc) lendLoopRegisters(
 			}
 			sb := &f.blocks[s]
 			if sb.term == irTermTrap {
-				return
+				trapOnly := true
+				for _, nid := range sb.nodes {
+					nd := &f.nodes[nid]
+					if !nd.dead && nd.op != irNop && nd.op != irUnreachable {
+						trapOnly = false
+						break
+					}
+				}
+				if trapOnly {
+					return
+				}
 			}
 			if len(sb.preds) != 1 {
 				allIn := len(sb.preds) > 0
@@ -11597,9 +11626,17 @@ func (f *irFunc) promoteLoopGlobals(
 	type gRemapPair struct{ old, new uint16 }
 	var remap []gRemapPair
 	lookupRemap := func(v uint16) uint16 {
-		for _, p := range remap {
-			if p.old == v {
-				return p.new
+		for steps := 0; steps < len(remap); steps++ {
+			progressed := false
+			for _, p := range remap {
+				if p.old == v && p.new != v {
+					v = p.new
+					progressed = true
+					break
+				}
+			}
+			if !progressed {
+				break
 			}
 		}
 		return v
@@ -13128,10 +13165,14 @@ func (f *irFunc) fillBlockHoleRegisters(
 				if candIdx == nil {
 					candIdx = make(map[uint16]int, 16)
 				}
+				startPos := nd.pos
+				if nd.op == irParam {
+					startPos = 0
+				}
 				candIdx[nid] = len(cands)
 				cands = append(cands, localCand{
 					v:        nid,
-					startPos: nd.pos,
+					startPos: startPos,
 					endPos:   nd.pos,
 					isFloat:  nd.typ.isFloat(),
 				})
@@ -13225,13 +13266,17 @@ func (f *irFunc) fillBlockHoleRegisters(
 			if r == regNone || int(r) >= 32 {
 				continue
 			}
+			startPos := nd.pos
+			if nd.op == irParam {
+				startPos = 0
+			}
 			if nd.typ.isFloat() {
 				if !boundFP.has(r) {
-					fpSpans[r] = append(fpSpans[r], regSpan{start: nd.pos, end: endPos})
+					fpSpans[r] = append(fpSpans[r], regSpan{start: startPos, end: endPos})
 				}
 			} else {
 				if !boundGP.has(r) {
-					gpSpans[r] = append(gpSpans[r], regSpan{start: nd.pos, end: endPos})
+					gpSpans[r] = append(gpSpans[r], regSpan{start: startPos, end: endPos})
 				}
 			}
 		}

@@ -571,6 +571,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 			dstA, srcA     linAddr
 			scalarReg      Reg
 			scalarLoadAddr Reg
+			scalarLoadID   uint16
 			scalarFromLoad bool
 		}
 		var matchedLoads loadSet
@@ -652,6 +653,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 						}
 						res.srcA = sa
 						res.scalarLoadAddr = ar
+						res.scalarLoadID = scV
 						res.scalarFromLoad = true
 						return true
 					}
@@ -850,7 +852,28 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 
 				// --- Split path (dstStart <= sAddr < dstStart+vecBytes) ---
 				a.PatchRel32(brInRange, a.Len())
-				if !hasRemReg {
+				// The 4-element scalar bridge reloads *sAddr before each element; for 2x/4x
+				// unrolled loops this is only bit-exact when each subsequent unrolled lane
+				// had its own distinct post-store reload of *sAddr after the preceding store.
+				scalarBridgeSafe := true
+				if nStores > 1 {
+					hdrIdxOf := func(nid uint16) int {
+						for hi, hnid := range b.nodes {
+							if hnid == nid {
+								return hi
+							}
+						}
+						return -1
+					}
+					for li := 1; li < nStores; li++ {
+						if lanes[li].scalarLoadID == lanes[li-1].scalarLoadID ||
+							hdrIdxOf(lanes[li].scalarLoadID) <= hdrIdxOf(stores[li-1]) {
+							scalarBridgeSafe = false
+							break
+						}
+					}
+				}
+				if !hasRemReg || !scalarBridgeSafe {
 					skips = append(skips, a.JmpPlaceholder())
 				} else {
 					remReg := gpRegs[2]

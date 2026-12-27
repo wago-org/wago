@@ -1040,6 +1040,9 @@ func (f *fn) flushWithPressure(stageRegisterPressure bool) {
 	f.stats.addFlush()
 	f.invalidateGlobalsCache() // the cached cell ptr must not span a call/control boundary
 	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	if f.s.canonicalSlots {
 		return
 	}
@@ -2223,6 +2226,7 @@ func (f *fn) opTryTable(r *wasm.Reader) error {
 	f.ehTryDepth++
 	f.reconcileLocals()
 	f.publishCalleeSavedLocalsForEH()
+	f.storePinnedGlobals(false)
 	f.flush()
 	for i := range eh.catches {
 		clause := &eh.catches[i]
@@ -2271,6 +2275,7 @@ func (f *fn) opThrow(r *wasm.Reader) error {
 	}
 	f.reconcileLocals()
 	f.publishCalleeSavedLocalsForEH()
+	f.storePinnedGlobals(false)
 	f.flush()
 	f.a.MovReg64(R11, RBP)
 	f.a.TestSelf(R11, true)
@@ -2313,6 +2318,7 @@ func (f *fn) opThrowRef() error {
 	refSlot := slotOfLogicalTypes(types, len(types)-1)
 	f.reconcileLocals()
 	f.publishCalleeSavedLocalsForEH()
+	f.storePinnedGlobals(false)
 	f.flush()
 	f.a.Load64(R10, RSP, f.spillOff(refSlot))
 	f.a.TestSelf(R10, true)
@@ -3083,6 +3089,7 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 		leaSite := f.a.LeaRipPlaceholder(RAX) // RAX = &table
 		if compactIDs {
 			f.stats.peep("br-table-compact")
+			f.a.MovRegReg32(ireg, ireg)
 			f.a.LoadIdx(RDX, RAX, ireg, 0, 1, false, true) // RDX = target ID
 			f.a.LeaScaled(RDX, RDX, RDX, 2, 0)             // RDX = ID * 5
 			f.a.LeaScaled(RDX, RAX, RDX, 0, int32(len(labels)))

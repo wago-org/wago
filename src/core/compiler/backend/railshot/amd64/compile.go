@@ -4211,7 +4211,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 			return false
 		}
 		heap := typ.Ref().Heap()
-		if heap.Kind() == wasm.HeapTypeIndex {
+		if heap.Kind() == wasm.HeapTypeIndex && !heap.Type().Rec {
 			index := heap.Type().Index
 			if int(index) < len(gcTypeLayouts) && gcTypeLayouts[index].Type != nil {
 				kind := gcTypeLayouts[index].Type.Comp.Kind
@@ -4296,7 +4296,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// from the pool for a memory-touching call-making function) would be skipped for
 	// a caller whose own body never touched memory.
 	var inlinePlan inlineCallerPlan
-	if hasCall {
+	if hasCall && f.ehRootCap == 0 {
 		var known bool
 		inlinePlan, known = hints.inlineCaller.plan(hints.inlineCallerIndex, inlineTargets)
 		if !known {

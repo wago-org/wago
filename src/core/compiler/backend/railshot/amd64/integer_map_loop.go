@@ -250,9 +250,6 @@ func (f *fn) tryIntegerMapCandidate(r *wasm.Reader) (bool, error) {
 	}
 	ge := integerMapGuardEmitter{a: f.a, plan: guards, gp: gp, memorySize: memSize, slotBase: slotBase}
 	ge.emit()
-	if hasSLP && ge.failureN+int(slp.relationN) > len(ge.failures) {
-		hasSLP = false
-	}
 	if hasSLP {
 		for _, rel := range slp.relations[:slp.relationN] {
 			f.a.Load64(gp[0], RSP, ge.slot(ge.startSlot(int(rel.a))))

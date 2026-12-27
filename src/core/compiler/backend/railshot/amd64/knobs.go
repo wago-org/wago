@@ -44,12 +44,6 @@ func ensureOptimizationBindings() *optimization.Bindings {
 }
 
 func resolveSelection(opts CompileOptions) (optimization.Selection, error) {
-	if len(opts.Optimizations) == 0 &&
-		opts.OptimizationSnapshot == (OptimizationSnapshot{}) &&
-		len(opts.OptimizationDeltas) == 0 &&
-		!optBindingsInitialized.Load() && !hasWagoEnv {
-		return optimization.AllEnabledSelection(), nil
-	}
 	bindings := ensureOptimizationBindings()
 	return bindings.ResolveSnapshot(opts.Optimizations, opts.OptimizationSnapshot, opts.OptimizationDeltas)
 }

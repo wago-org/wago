@@ -1285,13 +1285,13 @@ func (f *irFunc) forwardDominatedLoads() {
 										if s1.arg2 != railIRNoVal {
 											if condImplies(cond, s1.arg2) && sameAddr(s1.arg0, pn.imm32, tAddr, loadOff) {
 												candLoad1 = pid
-												if sameAddr(s1.arg1, pn.imm32, fAddr, loadOff) {
+												if cond == s1.arg2 && sameAddr(s1.arg1, pn.imm32, fAddr, loadOff) {
 													fAddrSafe = true
 												}
 											} else if int(s1.arg2) < len(f.nodes) && f.nodes[s1.arg2].op == irI32Eqz &&
 												condImplies(cond, f.nodes[s1.arg2].arg0) && sameAddr(s1.arg1, pn.imm32, tAddr, loadOff) {
 												candLoad1 = pid
-												if sameAddr(s1.arg0, pn.imm32, fAddr, loadOff) {
+												if cond == f.nodes[s1.arg2].arg0 && sameAddr(s1.arg0, pn.imm32, fAddr, loadOff) {
 													fAddrSafe = true
 												}
 											}
@@ -3025,13 +3025,14 @@ func (f *irFunc) combineAdjacentByteLoads() bool {
 		}
 	}
 	loadEpoch := irArenaMake[int32](f.tmpArena, nNodes)
+	var epoch int32
 	changed := false
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
 		if len(b.nodes) < 4 {
 			continue
 		}
-		var epoch int32 = 1
+		epoch++
 		var newNodes []uint16
 		for i, nid := range b.nodes {
 			nd := &f.nodes[nid]

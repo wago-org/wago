@@ -225,6 +225,7 @@ func (f *fn) tryGCTrappingGuard(typeIndex uint32, nullable bool, r *wasm.Reader)
 	if !ok {
 		return false, nil
 	}
+	f.invalidateGCResolvedObject()
 	// Ordinary first-read materialization flushes the stack and clears transient
 	// pins. Establish the certificate and its lease together after that flush
 	// and the full resolver have returned, before any later instruction.

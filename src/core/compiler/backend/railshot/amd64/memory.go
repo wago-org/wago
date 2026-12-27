@@ -640,7 +640,7 @@ func (f *fn) straightLineLoadExtent(r *wasm.Reader, kind uint8, idx uint32, exte
 			if err != nil {
 				return extent
 			}
-			nextKind, nextIdx = 1, x
+			nextKind, nextIdx = 1, x+uint32(f.localBase)
 		case op == 0x23: // global.get
 			x, err := scan.U32()
 			if err != nil {
@@ -649,7 +649,7 @@ func (f *fn) straightLineLoadExtent(r *wasm.Reader, kind uint8, idx uint32, exte
 			nextKind, nextIdx = 2, x
 		case op == 0x21 || op == 0x22: // local.set / local.tee
 			x, err := scan.U32()
-			if err != nil || (kind == 1 && x == idx) {
+			if err != nil || (kind == 1 && x+uint32(f.localBase) == idx) {
 				return extent
 			}
 		case op >= 0x28 && op <= 0x35: // scalar loads

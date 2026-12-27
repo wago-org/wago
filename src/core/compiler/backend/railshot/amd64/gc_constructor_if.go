@@ -94,7 +94,7 @@ func (f *fn) tryForwardGCConstructorIf(reader *wasm.Reader, sourceType uint32, s
 		switch v.kind {
 		case stConst:
 		case stLocalRef, stLocalReg:
-			if v.aux == objectLocal {
+			if v.aux == objectLocal || len(f.intervalLast) == f.nLocals {
 				return fail()
 			}
 			v.kind, v.reg = stLocalRef, regNone

@@ -139,7 +139,10 @@ func (p gcArrayNewFillPlan) finish(f *fn, r *wasm.Reader) {
 	if p.objectLocal < 64 {
 		f.localWritten |= 1 << p.objectLocal
 	}
+	fact := f.gcPendingReference
 	f.setLocal(&p.afterSet, int(p.objectLocal), false)
+	f.storeGCLocalTypeFact(int(p.objectLocal), fact)
+	f.gcPendingReference = gcReferenceTypeFact{}
 	*r = p.afterFill
 	f.stats.peep("gc-array-new-fill-fusion")
 }

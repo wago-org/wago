@@ -71,6 +71,7 @@ const (
 	rDagSelect
 	rDagMaskToBool // converts 0xFFFFFFFF/0 mask -> 1/0 via vpsrld $31
 	rDagBoolToMask // converts nonzero/0 i32 -> 0xFFFFFFFF/0 via vpcmpeqd 0 + vpxor allOnes
+	rDagBit0ToMask // converts (x & 1) != 0 -> 0xFFFFFFFF/0 via vpslld $31 + vpsrad $31
 )
 
 type rDagAccSpec struct {
@@ -80,6 +81,7 @@ type rDagAccSpec struct {
 	exprRoot2 uint16 // second i32 operand for rDagAccSumMulU64 (railIRNoVal otherwise)
 	condRoot  uint16 // railIRNoVal if unconditional
 	condTrue  bool   // true: update when cond!=0; false: update when cond==0
+	condBit0  bool   // true: condRoot came from `and(cmp, guard)`, so test (guard & 1) != 0
 }
 
 type simdReduceDAGPlan struct {
@@ -854,7 +856,14 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 			if !okA || !okB || ivA != ivB || bnA != bnB {
 				return false
 			}
-			return int64(int32((acB+moB)-(acA+moA))) == lane*eb
+			// Keep non-wrapping memarg.offset (mo) separate from 32-bit wrapping addC (ac).
+			if moA == moB {
+				return int64(int32(acB-acA)) == lane*eb
+			}
+			if acA == acB {
+				return int64(moB)-int64(moA) == lane*eb
+			}
+			return false
 		}
 		if na.sub != nb.sub || na.imm64 != nb.imm64 {
 			return false
@@ -885,6 +894,8 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 		return true
 	}
 
+	var unrollExtraRoots [16]uint16
+	nUnrollExtraRoots := 0
 	for i := 0; i < nAcc; i++ {
 		ap := accPhis[i]
 		bn := &f.nodes[ap.backID]
@@ -1075,6 +1086,12 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 				preUnroll = pu
 				spec.op = aop
 				spec.exprRoot = terms[baseIdx]
+				for j := 0; j < nTerms; j++ {
+					if j != baseIdx && nUnrollExtraRoots < len(unrollExtraRoots) {
+						unrollExtraRoots[nUnrollExtraRoots] = terms[j]
+						nUnrollExtraRoots++
+					}
+				}
 			}
 		} else if bn.op == irSelect {
 			// Helper: classify cmp(exprV, ap.id) as min/max reduction op when
@@ -1132,12 +1149,14 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 							spec.exprRoot = exprV
 							spec.condRoot = cn.arg1
 							spec.condTrue = true
+							spec.condBit0 = true
 							matchedMinMax = true
 						} else if mmOp, ok := classifyMinMaxCmp(cn.arg1, exprV, false); ok {
 							spec.op = mmOp
 							spec.exprRoot = exprV
 							spec.condRoot = cn.arg0
 							spec.condTrue = true
+							spec.condBit0 = true
 							matchedMinMax = true
 						}
 					} else if !cn.dead && inLoop(cn.block) && cn.op == irSelect && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal && cn.arg2 != railIRNoVal {
@@ -1445,6 +1464,92 @@ func (f *irFunc) matchSIMDReduceDAGLoop(hdrID uint16) (simdReduceDAGPlan, bool) 
 	}
 	if nLoads == 0 && !usesIdx {
 		return plan, false
+	}
+	// Verify every live irLoad in the loop body is covered by the reduction DAG
+	// (including pre-unrolled sibling lanes) or a trap-guard load; otherwise an
+	// unreached OOB load would have its trap dropped by the vector pre-loop.
+	if nLoads > 0 {
+		var coveredLoads [16]uint16
+		nCoveredLoads := 0
+		addCoveredLoad := func(id uint16) {
+			for k := 0; k < nCoveredLoads; k++ {
+				if coveredLoads[k] == id {
+					return
+				}
+			}
+			if nCoveredLoads < len(coveredLoads) {
+				coveredLoads[nCoveredLoads] = id
+				nCoveredLoads++
+			}
+		}
+		for i := 0; i < nSeen; i++ {
+			if f.nodes[seen[i]].op == irLoad {
+				addCoveredLoad(seen[i])
+			}
+		}
+		for gi := 0; gi < nTrapGuards; gi++ {
+			if trapGuards[gi].fromLoad {
+				addCoveredLoad(trapGuards[gi].loadNID)
+			}
+		}
+		if nUnrollExtraRoots > 0 {
+			var uVis [64]uint16
+			nUVis := 0
+			var collectLoads func(nid uint16, depth int)
+			collectLoads = func(nid uint16, depth int) {
+				if depth > 24 || nid == railIRNoVal || int(nid) >= len(f.nodes) {
+					return
+				}
+				for k := 0; k < nUVis; k++ {
+					if uVis[k] == nid {
+						return
+					}
+				}
+				if nUVis < len(uVis) {
+					uVis[nUVis] = nid
+					nUVis++
+				}
+				nd := &f.nodes[nid]
+				if nd.dead || !inLoop(nd.block) {
+					return
+				}
+				if nd.op == irLoad {
+					addCoveredLoad(nid)
+					return
+				}
+				args, nA, extra := f.nodeArgs(nd)
+				for k := 0; k < nA; k++ {
+					collectLoads(args[k], depth+1)
+				}
+				for _, v := range extra {
+					collectLoads(v, depth+1)
+				}
+			}
+			for ui := 0; ui < nUnrollExtraRoots; ui++ {
+				collectLoads(unrollExtraRoots[ui], 0)
+			}
+		}
+		for bi := 0; bi < nLoopBlks; bi++ {
+			if twoBlock && bi == 0 {
+				continue
+			}
+			for _, nid := range f.blocks[loopBlks[bi]].nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op != irLoad {
+					continue
+				}
+				found := false
+				for k := 0; k < nCoveredLoads; k++ {
+					if coveredLoads[k] == nid {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return plan, false
+				}
+			}
+		}
 	}
 	// Conservative YMM budget check so isSIMDReduceDAGLoop never blocks unrolling when YMMs would overflow.
 	// Excess const/inv broadcasts spill to stack slots in emitSIMDReduceDAGLoop, so cap their YMM contribution.
@@ -2158,6 +2263,24 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 		return int8(idx)
 	}
 
+	buildAsBit0Mask := func(nid uint16) int8 {
+		r := buildVal(nid)
+		if !dagOK || r < 0 {
+			return -1
+		}
+		if nodes[r].isMask {
+			return r
+		}
+		if nNodes >= len(nodes) {
+			dagOK = false
+			return -1
+		}
+		idx := nNodes
+		nodes[idx] = rDagNode{kind: rDagBit0ToMask, nid: railIRNoVal, arg0: r, arg1: -1, arg2: -1, isMask: true}
+		nNodes++
+		return int8(idx)
+	}
+
 	var exprIdx [4]int8
 	var expr2Idx [4]int8
 	var condIdx [4]int8
@@ -2169,7 +2292,11 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 			expr2Idx[i] = -1
 		}
 		if plan.accs[i].condRoot != railIRNoVal {
-			condIdx[i] = buildAsMask(plan.accs[i].condRoot)
+			if plan.accs[i].condBit0 {
+				condIdx[i] = buildAsBit0Mask(plan.accs[i].condRoot)
+			} else {
+				condIdx[i] = buildAsMask(plan.accs[i].condRoot)
+			}
 		} else {
 			condIdx[i] = -1
 		}
@@ -2460,6 +2587,22 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 	for i := 0; i < nNodes; i++ {
 		if nodes[i].kind == rDagInv && nodes[i].invReg != regNone {
 			loopUsedGP |= 1 << uint(nodes[i].invReg)
+		}
+	}
+	// Reserve trap-guard boundNode registers BEFORE allocating source ptrRegs so
+	// Step 3 cannot overwrite a boundNode.physReg read in Step 3b!
+	for gi := 0; gi < plan.nTrapGuards; gi++ {
+		bn := plan.trapGuards[gi].boundNode
+		if bn != railIRNoVal && !e.ir.nodes[bn].op.isConst() {
+			r := e.ir.nodes[bn].physReg
+			if r != regNone {
+				if isBadGP(r) {
+					return -1
+				}
+				loopUsedGP |= 1 << uint(r)
+			} else if e.ir.nodes[bn].homeSlot == railIRNoSlot {
+				return -1
+			}
 		}
 	}
 	usedGP := uint32(hdr.loopLiveGP) | loopUsedGP
@@ -2815,6 +2958,12 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				a.AluRI(0, guardTmp0, int32(tg.memOff), false)
 				addBail(a.JccPlaceholder(condB))
 			}
+			// Ensure [guardTmp0, guardTmp0+4) does not overflow 32-bit and is within Wasm memory.
+			a.AluRI(7, guardTmp0, -4, false)
+			addBail(a.JccPlaceholder(condA))
+			a.LeaDisp(guardTmp1, guardTmp0, 4)
+			a.AluRM(0x3B, guardTmp1, RBX, -int32(bdCurBytes), true)
+			addBail(a.JccPlaceholder(condA))
 			a.Add64(guardTmp0, RBX)
 			a.Load32(guardTmp0, guardTmp0, 0)
 			if tg.shrShift != 0 {
@@ -3270,6 +3419,9 @@ func (e *irEmitter) tryEmitSIMDReduceDAGPreLoop(hdrID uint16) int {
 				a.YPcmpeqd(scratchYMM, scratchYMM, scratchYMM)
 				a.YPxor(dst, dst, scratchYMM)
 			}
+		case rDagBit0ToMask:
+			a.YPslldImm(dst, nodeVReg[nd.arg0], 31)
+			a.YPsradImm(dst, dst, 31)
 		case rDagSelect:
 			rT := nodeVReg[nd.arg0]
 			rF := nodeVReg[nd.arg1]

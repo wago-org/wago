@@ -576,6 +576,23 @@ func (b *irBuilder) recordBranchTo(targetIdx int, predBlk uint16, branchVal uint
 	})
 }
 
+// skipRailIRBlockType consumes a Wasm blocktype immediate, including typed
+// reference blocktypes (0x63 / 0x64 followed by an s33 heaptype).
+func skipRailIRBlockType(r *wasm.Reader) error {
+	peek := *r
+	b0, err := peek.Byte()
+	if err != nil {
+		return err
+	}
+	if b0 == 0x63 || b0 == 0x64 {
+		*r = peek
+		_, err = r.I64()
+		return err
+	}
+	_, err = r.I64()
+	return err
+}
+
 // scanLoopWrittenLocals finds all local indices modified inside a loop body.
 func (b *irBuilder) scanLoopWrittenLocals(r *wasm.Reader) ([]uint16, bool) {
 	peek := *r
@@ -590,7 +607,7 @@ func (b *irBuilder) scanLoopWrittenLocals(r *wasm.Reader) ([]uint16, bool) {
 		}
 		switch op {
 		case 0x02, 0x03, 0x04: // block, loop, if
-			if _, err := peek.I64(); err != nil {
+			if err := skipRailIRBlockType(&peek); err != nil {
 				return nil, false
 			}
 			depth++
@@ -1790,7 +1807,7 @@ func (b *irBuilder) skipConstIfArm(r *wasm.Reader, stopAtElse bool) (bool, error
 		}
 		switch op {
 		case 0x02, 0x03, 0x04:
-			if _, err := r.I64(); err != nil {
+			if err := skipRailIRBlockType(r); err != nil {
 				return false, errRailIRFallback
 			}
 			depth++
@@ -1898,7 +1915,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			if loops > 1 {
 				return false, 0, 0
 			}
-			if _, err := r.I64(); err != nil {
+			if err := skipRailIRBlockType(r); err != nil {
 				return false, 0, 0
 			}
 			continue
@@ -1924,7 +1941,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			}
 			continue
 		case 0x02, 0x04:
-			if _, err := r.I64(); err != nil {
+			if err := skipRailIRBlockType(r); err != nil {
 				return false, 0, 0
 			}
 			continue

@@ -483,7 +483,10 @@ func (f *fn) inspectPureLaneLoop(source *wasm.Reader) (*pureLanePlan, bool) {
 				} else if v.op == 0x72 {
 					if p.nodes[v.b].op == 0x41 && p.nodes[v.b].v >= 1 && p.nodes[v.b].v <= 0x7fffffff && posOK[v.a] {
 						posMin[i] = p.nodes[v.b].v
-						posMax[i] = posMax[v.a] | p.nodes[v.b].v
+						// Sound upper bound for x | c with 0 <= x <= posMax[a]:
+						// x can set any bit below bits.Len32(posMax[a]).
+						mask := uint32((uint64(1) << bits.Len32(posMax[v.a])) - 1)
+						posMax[i] = mask | p.nodes[v.b].v
 						posOK[i] = posMax[i] <= 0x7fffffff
 					}
 				}
@@ -1215,21 +1218,21 @@ func (f *fn) emitPureLaneLoop(source *wasm.Reader) {
 	//   dst = mulhi_u32(src, magic) (clobbers vTmp0, vTmp1, vTmp2).
 	emitMulHiU32 := func(dst, src Reg, magic uint32) {
 		splatConst(vTmp2, magic)
-		f.a.SseRR(0x66, 0x6f, vTmp0, src, false)
-		f.a.SseRR(0x66, 0xf4, vTmp0, vTmp2, false) // even lanes (0, 2) -> dwords 1, 3
+		f.a.SseRR(0x66, 0x6f, dst, src, false)
+		f.a.SseRR(0x66, 0xf4, dst, vTmp2, false)   // even lanes (0, 2) -> dwords 1, 3
 		f.a.Pshufd(vTmp1, src, 0xf5)               // odd lanes (1, 3) into dwords 0, 2
 		f.a.SseRR(0x66, 0xf4, vTmp1, vTmp2, false) // odd lanes (1, 3) -> dwords 1, 3
-		f.emitVShufps(dst, vTmp0, vTmp1, 0xdd)     // [e0_hi, e2_hi, o1_hi, o3_hi]
+		f.emitVShufps(dst, dst, vTmp1, 0xdd)       // [e0_hi, e2_hi, o1_hi, o3_hi]
 		f.a.Pshufd(dst, dst, 0xd8)                 // [e0_hi, o1_hi, e2_hi, o3_hi]
 	}
 	// Helper: signed 32x32->high32 across 4 lanes using SSE4.1 PMULDQ:
 	emitMulHiS32 := func(dst, src Reg, magic int32) {
 		splatConst(vTmp2, uint32(magic))
-		f.a.SseRR(0x66, 0x6f, vTmp0, src, false)
-		f.a.SseMapRR(0x66, 0x38, 0x28, vTmp0, vTmp2) // PMULDQ even lanes
+		f.a.SseRR(0x66, 0x6f, dst, src, false)
+		f.a.SseMapRR(0x66, 0x38, 0x28, dst, vTmp2)   // PMULDQ even lanes
 		f.a.Pshufd(vTmp1, src, 0xf5)                 // odd lanes (1, 3) into dwords 0, 2
 		f.a.SseMapRR(0x66, 0x38, 0x28, vTmp1, vTmp2) // PMULDQ odd lanes
-		f.emitVShufps(dst, vTmp0, vTmp1, 0xdd)
+		f.emitVShufps(dst, dst, vTmp1, 0xdd)
 		f.a.Pshufd(dst, dst, 0xd8)
 	}
 
@@ -1380,9 +1383,9 @@ func (f *fn) emitPureLaneLoop(source *wasm.Reader) {
 					magic, shift, add := railcore.MagicU(uint64(d), 32)
 					emitMulHiU32(dst, ra, uint32(magic))
 					if add {
-						opVPsubd.emit(f, vTmp0, ra, dst)
-						opVPsrldImm.emit(f, vTmp0, vTmp0, 1)
-						opVPaddd.emit(f, dst, dst, vTmp0)
+						opVPsubd.emit(f, vTmp1, ra, dst)
+						opVPsrldImm.emit(f, vTmp1, vTmp1, 1)
+						opVPaddd.emit(f, dst, dst, vTmp1)
 					}
 					if shift > 0 {
 						opVPsrldImm.emit(f, dst, dst, byte(shift))

@@ -31,7 +31,8 @@ type simdConstFillPlan struct {
 	iterBytes int64  // total contiguous bytes written per scalar iteration (elemSz * nStores)
 	hostBase  uint16 // optional loop-invariant irHostBase / irHostConstBase
 	baseNode  uint16 // optional loop-invariant base GP node
-	baseConst uint32 // constant bias added to address
+	addConst  uint32 // 32-bit wrapping constant bias from i32.add/i32.sub
+	memOff    uint32 // non-wrapping Wasm memarg.offset (must not wrap 32-bit!)
 	valNode   uint16 // constant or loop-invariant value node
 }
 
@@ -471,7 +472,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		}
 		var baseNode uint16 = railIRNoVal
 		var hostBase uint16 = railIRNoVal
-		var baseConst uint32
+		var addConst uint32
+		var memOff uint32
 		if isConstBase {
 			if st.arg0 != targetID || st.arg2 == railIRNoVal || int(st.arg2) >= len(f.nodes) {
 				return plan, false
@@ -486,29 +488,34 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			}
 			hostBase = st.arg2
 			if hb.op == irHostConstBase {
-				baseConst = 0
+				if st.imm32 != 0 {
+					return plan, false
+				}
+				memOff = 0
 			} else {
-				baseConst = st.imm32
+				memOff = st.imm32
 			}
 		} else if stScale != 0 {
 			wantScale := int64(1) << stScale
 			if addrStep*wantScale != elemSz {
 				return plan, false
 			}
+			memOff = st.imm32
 			if st.arg0 == targetID {
-				baseConst = st.imm32
+				addConst = 0
 			} else if isCountDn && ptrPhiID == railIRNoVal && st.arg0 == idxPhiID {
-				baseConst = st.imm32 + uint32(elemSz)
+				addConst = uint32(elemSz)
 			} else {
 				return plan, false
 			}
 		} else {
 			var okAddr bool
-			baseNode, baseConst, okAddr = f.matchSIMDConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, addrStep, st.imm32)
+			memOff = st.imm32
+			baseNode, addConst, okAddr = f.matchSIMDConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, addrStep, 0)
 			if !okAddr && isCountDn && ptrPhiID == railIRNoVal {
-				baseNode, baseConst, okAddr = f.matchSIMDConstFillAddr(st.arg0, idxPhiID, hdrID, bodyID, elemSz, addrStep, st.imm32)
+				baseNode, addConst, okAddr = f.matchSIMDConstFillAddr(st.arg0, idxPhiID, hdrID, bodyID, elemSz, addrStep, 0)
 				if okAddr {
-					baseConst += uint32(elemSz)
+					addConst += uint32(elemSz)
 				}
 			}
 			if !okAddr {
@@ -530,7 +537,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			iterBytes: elemSz,
 			hostBase:  hostBase,
 			baseNode:  baseNode,
-			baseConst: baseConst,
+			addConst:  addConst,
+			memOff:    memOff,
 			valNode:   st.arg1,
 		}
 		if isSIMDConstTripsTooSmall(f, idxPhiID, backPred, step, cmpOp, limNode, twoBlock, 16/elemSz) {
@@ -571,8 +579,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		return plan, false
 	}
 	var baseNode uint16 = railIRNoVal
-	var minConst uint32
-	var offs [32]uint32
+	var acs [32]uint32
+	var mos [32]uint32
 	for i := 0; i < nStores; i++ {
 		st := &f.nodes[storeIDs[i]]
 		stFlags := st.sub & irMemFlagMask
@@ -586,47 +594,87 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			}
 		}
 		var bn uint16 = railIRNoVal
-		var bc uint32
+		var ac, mo uint32
 		var okA bool
 		if stFlags == 0 && st0Scale == 0 {
-			bn, bc, okA = f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, st.imm32)
+			bn, ac, okA = f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, 0)
+			mo = st.imm32
 		} else if (stFlags&^irMemScaleMask) == 0 && st0Scale != 0 {
 			stScale := (st.sub & irMemScaleMask) >> irMemScaleShift
 			if stScale == st0Scale && st.arg0 == addrTarget {
-				bc, okA = st.imm32, true
+				mo, okA = st.imm32, true
 			}
-		} else if stFlags == irMemConstBaseFlag && st0Scale == 0 && st.arg2 != railIRNoVal && int(st.arg2) < len(f.nodes) && f.nodes[st.arg2].op == irHostConstBase {
+		} else if stFlags == irMemConstBaseFlag && st0Scale == 0 && st.arg2 != railIRNoVal && int(st.arg2) < len(f.nodes) && f.nodes[st.arg2].op == irHostConstBase && st.imm32 == 0 {
 			hbOff := f.nodes[st.arg2].imm32
-			bn, bc, okA = f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, hbOff)
+			bn, ac, okA = f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, 0)
+			mo = hbOff
 		}
 		if !okA {
 			return plan, false
 		}
 		if i == 0 {
 			baseNode = bn
-			minConst = bc
-		} else {
-			if bn != baseNode {
+		} else if bn != baseNode {
+			return plan, false
+		}
+		acs[i] = ac
+		mos[i] = mo
+	}
+	// Verify the nStores offsets cover a contiguous range WITHOUT mixing wrapping
+	// i32.add constants (acs) with non-wrapping memarg.offset (mos).
+	sameMO := true
+	sameAC := true
+	for i := 1; i < nStores; i++ {
+		if mos[i] != mos[0] {
+			sameMO = false
+		}
+		if acs[i] != acs[0] {
+			sameAC = false
+		}
+	}
+	if !sameMO && !sameAC {
+		return plan, false
+	}
+	var baseAC, baseMO uint32
+	seen := uint64(0)
+	if sameMO {
+		minAC := acs[0]
+		for i := 1; i < nStores; i++ {
+			if int32(acs[i]-minAC) < 0 {
+				minAC = acs[i]
+			}
+		}
+		for i := 0; i < nStores; i++ {
+			d := uint64(acs[i] - minAC)
+			if d%uint64(elemSz) != 0 {
 				return plan, false
 			}
-			if bc < minConst {
-				minConst = bc
+			slot := d / uint64(elemSz)
+			if slot >= uint64(nStores) {
+				return plan, false
+			}
+			seen |= uint64(1) << slot
+		}
+		baseAC, baseMO = minAC, mos[0]
+	} else {
+		minMO := mos[0]
+		for i := 1; i < nStores; i++ {
+			if mos[i] < minMO {
+				minMO = mos[i]
 			}
 		}
-		offs[i] = bc
-	}
-	// Verify the nStores offsets cover [minConst, minConst + nStores*elemSz) contiguously.
-	seen := uint64(0)
-	for i := 0; i < nStores; i++ {
-		d := offs[i] - minConst
-		if d%uint32(elemSz) != 0 {
-			return plan, false
+		for i := 0; i < nStores; i++ {
+			d := uint64(mos[i]) - uint64(minMO)
+			if d%uint64(elemSz) != 0 {
+				return plan, false
+			}
+			slot := d / uint64(elemSz)
+			if slot >= uint64(nStores) {
+				return plan, false
+			}
+			seen |= uint64(1) << slot
 		}
-		slot := d / uint32(elemSz)
-		if slot >= uint32(nStores) {
-			return plan, false
-		}
-		seen |= uint64(1) << slot
+		baseAC, baseMO = acs[0], minMO
 	}
 	if seen != (uint64(1)<<uint(nStores))-1 {
 		return plan, false
@@ -646,7 +694,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		iterBytes: iterBytes,
 		hostBase:  railIRNoVal,
 		baseNode:  baseNode,
-		baseConst: minConst,
+		addConst:  baseAC,
+		memOff:    baseMO,
 		valNode:   st0.arg1,
 	}
 	minT := int64(32) / iterBytes
@@ -750,6 +799,32 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		}
 	}
 
+	// Validate step/scale BEFORE emitting any machine code into a.B!
+	absStep := plan.step
+	if absStep < 0 {
+		absStep = -absStep
+	}
+	if plan.iterBytes < absStep || plan.iterBytes%absStep != 0 {
+		return -1
+	}
+	scaleShift := byte(0)
+	switch plan.iterBytes / absStep {
+	case 1:
+		scaleShift = 0
+	case 2:
+		scaleShift = 1
+	case 4:
+		scaleShift = 2
+	case 8:
+		scaleShift = 3
+	case 16:
+		scaleShift = 4
+	case 32:
+		scaleShift = 5
+	default:
+		return -1
+	}
+
 	useAVX2 := e.f.cpuHas(shared.AMD64AVX2)
 	a := e.f.a
 	var bailPatches [16]int
@@ -813,31 +888,6 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 
 	// Step 2: Convert EAX to kBytes (multiple of 64, >= 64).
-	absStep := plan.step
-	if absStep < 0 {
-		absStep = -absStep
-	}
-	if plan.iterBytes < absStep || plan.iterBytes%absStep != 0 {
-		return -1
-	}
-	scaleShift := byte(0)
-	switch plan.iterBytes / absStep {
-	case 1:
-		scaleShift = 0
-	case 2:
-		scaleShift = 1
-	case 4:
-		scaleShift = 2
-	case 8:
-		scaleShift = 3
-	case 16:
-		scaleShift = 4
-	case 32:
-		scaleShift = 5
-	default:
-		return -1
-	}
-
 	useOverlapTail := scaleShift == 0 && absStep >= 1 && absStep <= 32 && (absStep&(absStep-1)) == 0
 	if useOverlapTail {
 		if absStep > 1 && (!canSkipTail || plan.cmpOp != irI32Ne) {
@@ -897,11 +947,11 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		a.AluRM(0x03, RDX, RSP, baseSpillOff, false)
 		addBail(a.JccPlaceholder(condB))
 	}
-	if plan.baseConst != 0 {
+	if plan.addConst != 0 {
 		// Note: for wrapping count-up to 0 (e.g. idx = -6144 + 71680 = 65536),
 		// 32-bit addition intentionally wraps across 0 once to produce the real base address.
 		// Check [start, start + kBytes) does NOT wrap below!
-		a.AluRI(0, RDX, int32(plan.baseConst), false)
+		a.AluRI(0, RDX, int32(plan.addConst), false)
 		if !(limIsConst && limConst == 0 && plan.cmpOp == irI32Ne && !plan.isCountDn) {
 			addBail(a.JccPlaceholder(condB))
 		}
@@ -911,6 +961,14 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	a.AluRR(0x01, RDX, RAX, false)
 	addBail(a.JccPlaceholder(condB))
 	a.AluRR(0x29, RDX, RAX, false)
+	if plan.memOff != 0 {
+		// Non-wrapping Wasm memarg.offset: ALWAYS bail to scalar on 32-bit carry!
+		a.AluRI(0, RDX, int32(plan.memOff), false)
+		addBail(a.JccPlaceholder(condB))
+		a.AluRR(0x01, RDX, RAX, false)
+		addBail(a.JccPlaceholder(condB))
+		a.AluRR(0x29, RDX, RAX, false)
+	}
 
 	// Host pointer to start of kBytes range in RDX (EDX is already zero-extended to RDX).
 	if hostBaseReg != regNone {
@@ -1085,22 +1143,45 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		a.PatchRel32(jSmallFill, a.Len())
 		a.AluRI(7, RAX, 32, false)
 		j32to63 := a.JccPlaceholder(condAE)
-		// 16..31 bytes: 2 overlapping 16B stores.
-		a.MovdquStoreDisp(RDX, 0, 0)
-		a.AluRI(5, RAX, 16, false)
-		a.Add64(RDX, RAX)
-		a.MovdquStoreDisp(RDX, 0, 0)
-		jDone16 := a.JmpPlaceholder()
-		// 32..63 bytes: 4 overlapping 16B stores.
-		a.PatchRel32(j32to63, a.Len())
-		a.MovdquStoreDisp(RDX, 0, 0)
-		a.MovdquStoreDisp(RDX, 16, 0)
-		a.AluRI(5, RAX, 32, false)
-		a.Add64(RDX, RAX)
-		a.MovdquStoreDisp(RDX, 0, 0)
-		a.MovdquStoreDisp(RDX, 16, 0)
-		a.PatchRel32(jDoneBig, a.Len())
-		a.PatchRel32(jDone16, a.Len())
+		if plan.isCountDn && ptrReg == regNone {
+			// Countdown fill must write top-down so an iter-0 OOB trap at end-1
+			// never observes partial stores at lower addresses.
+			// 16..31 bytes: 2 overlapping 16B stores (high first, low second).
+			a.AluRI(5, RAX, 16, false)
+			a.Add64(RDX, RAX)
+			a.MovdquStoreDisp(RDX, 0, 0)
+			a.AluRR(0x29, RDX, RAX, true)
+			a.MovdquStoreDisp(RDX, 0, 0)
+			jDone16 := a.JmpPlaceholder()
+			// 32..63 bytes: 4 overlapping 16B stores (highest first, lowest last).
+			a.PatchRel32(j32to63, a.Len())
+			a.AluRI(5, RAX, 32, false)
+			a.Add64(RDX, RAX)
+			a.MovdquStoreDisp(RDX, 16, 0)
+			a.MovdquStoreDisp(RDX, 0, 0)
+			a.AluRR(0x29, RDX, RAX, true)
+			a.MovdquStoreDisp(RDX, 16, 0)
+			a.MovdquStoreDisp(RDX, 0, 0)
+			a.PatchRel32(jDoneBig, a.Len())
+			a.PatchRel32(jDone16, a.Len())
+		} else {
+			// 16..31 bytes: 2 overlapping 16B stores.
+			a.MovdquStoreDisp(RDX, 0, 0)
+			a.AluRI(5, RAX, 16, false)
+			a.Add64(RDX, RAX)
+			a.MovdquStoreDisp(RDX, 0, 0)
+			jDone16 := a.JmpPlaceholder()
+			// 32..63 bytes: 4 overlapping 16B stores.
+			a.PatchRel32(j32to63, a.Len())
+			a.MovdquStoreDisp(RDX, 0, 0)
+			a.MovdquStoreDisp(RDX, 16, 0)
+			a.AluRI(5, RAX, 32, false)
+			a.Add64(RDX, RAX)
+			a.MovdquStoreDisp(RDX, 0, 0)
+			a.MovdquStoreDisp(RDX, 16, 0)
+			a.PatchRel32(jDoneBig, a.Len())
+			a.PatchRel32(jDone16, a.Len())
+		}
 	}
 	if canSkipTail {
 		if limIsConst {

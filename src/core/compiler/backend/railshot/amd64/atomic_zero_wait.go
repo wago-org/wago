@@ -57,7 +57,16 @@ func (f *fn) atomicZeroNotify(d railshared.Atomic) error {
 	f.a.TestImm(align, 3, false)
 	f.trapIf(condNE, trapAtomicUnaligned)
 	f.release(align)
-	base, ea, _ := f.atomicMem(d.MemoryIndex, d.Offset, 4)
+	base, ea, disp := f.atomicMem(d.MemoryIndex, d.Offset, 4)
+	if f.guardMode && d.MemoryIndex == 0 && f.threadedMemory0 &&
+		f.cachedSharedMemoryBase() == R15 &&
+		f.memoryPageSizeLog2(0) == wasmPageLog {
+		// Guarded shared memory elides the explicit bounds check in indexedMemAddr
+		// and relies on the memory access itself to fault on guard pages.
+		probe := f.allocReg(maskOf(base).add(ea))
+		f.a.LoadIdx(probe, base, ea, disp, 4, false, false)
+		f.release(probe)
+	}
 	f.release(base)
 	f.release(ea)
 	// Preserve queue-event ordering even though no waiter can wake.

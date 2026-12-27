@@ -660,6 +660,9 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 			if f.blocks[hdrID].termCond != railIRNoVal {
 				bumpUse(f.blocks[hdrID].termCond)
 			}
+			for _, up := range phis {
+				bumpUse(up.backVal)
+			}
 			for _, nid := range origHNodes {
 				nd := &f.nodes[nid]
 				if nd.dead || nd.op.isConst() {
@@ -707,7 +710,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				if !((bn.arg0 == up.phiID && bn.arg1 != up.phiID) || (bn.arg1 == up.phiID && bn.arg0 != up.phiID)) {
 					continue
 				}
-				if useCnt[up.phiID] != 1 || useCnt[up.backVal] != 0 {
+				if useCnt[up.phiID] != 1 || useCnt[up.backVal] != 1 {
 					continue
 				}
 				if _, escPhi := directUseBlks[up.phiID]; escPhi {

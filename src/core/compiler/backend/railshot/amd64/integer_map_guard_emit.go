@@ -18,13 +18,13 @@ import (
 // four distinct leased GP registers, a memory-size register, and frame slots
 // containing zero-extended entry locals. It owns no allocator state.
 type integerMapGuardEmitter struct {
-	a          *amd64.Asm
-	plan       integerMapGuards
-	gp         [4]Reg
-	memorySize Reg
-	slotBase   int32
-	failures   [96]int
-	failureN   int
+	a           *amd64.Asm
+	plan        integerMapGuards
+	gp          [4]Reg
+	memorySize  Reg
+	slotBase    int32
+	failuresBuf [96]int
+	failures    []int
 }
 
 func (e *integerMapGuardEmitter) slot(i int) int32    { return e.slotBase + int32(i*8) }
@@ -32,11 +32,13 @@ func (e *integerMapGuardEmitter) countSlot() int      { return int(e.plan.localN
 func (e *integerMapGuardEmitter) startSlot(i int) int { return e.countSlot() + 1 + 2*i }
 func (e *integerMapGuardEmitter) endSlot(i int) int   { return e.startSlot(i) + 1 }
 func (e *integerMapGuardEmitter) fail(cc Cond) {
-	e.failures[e.failureN] = e.a.JccPlaceholder(cc)
-	e.failureN++
+	if e.failures == nil {
+		e.failures = e.failuresBuf[:0]
+	}
+	e.failures = append(e.failures, e.a.JccPlaceholder(cc))
 }
 func (e *integerMapGuardEmitter) patchFallback(target int) {
-	for _, site := range e.failures[:e.failureN] {
+	for _, site := range e.failures {
 		e.a.PatchRel32(site, target)
 	}
 }

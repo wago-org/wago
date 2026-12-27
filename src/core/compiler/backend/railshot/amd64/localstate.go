@@ -203,7 +203,13 @@ func (f *fn) materializeZeroLocal(x int, needSlot bool) {
 	if needSlot {
 		r := f.allocReg(0)
 		f.a.XorSelf32(r)
-		f.storeFrameInt(f.localAddr(x), r, f.localType[x])
+		if f.localType[x] == mtV128 {
+			off := f.localAddr(x)
+			f.a.Store64(RSP, off, r)
+			f.a.Store64(RSP, off+8, r)
+		} else {
+			f.storeFrameInt(f.localAddr(x), r, f.localType[x])
+		}
 		f.release(r)
 		f.locals[x].state = lsMem
 	}
@@ -340,13 +346,28 @@ func (f *fn) deadCallLocalPosition() (uint32, bool) {
 	return uint32(f.wasmPC - f.tracePCBase), true
 }
 
-// reloadLocalsForCall restores every pinned local after a call — only for the
-// non-STACK_REG model (usesCalls false); STACK_REG reloads lazily on read.
+// reloadLocalsForCall restores caller-saved pinned locals after an internal
+// call — only for the non-STACK_REG model (usesCalls false); STACK_REG reloads
+// lazily on read. Callee-saved locals were not spilled before the call and
+// remain live in their registers.
 func (f *fn) reloadLocalsForCall() {
+	f.reloadLocalsForCallMode(false)
+}
+
+// reloadAllLocalsForCall restores every pinned local after an external/host
+// call that was preceded by spillAllLocalsForCall.
+func (f *fn) reloadAllLocalsForCall() {
+	f.reloadLocalsForCallMode(true)
+}
+
+func (f *fn) reloadLocalsForCallMode(reloadAll bool) {
 	if f.usesCalls {
 		return
 	}
 	for _, x := range f.pinnedLocals {
+		if !reloadAll && f.isCalleeSavedLocalIndex(x) {
+			continue
+		}
 		f.loadLocalReg(x, f.locals[x].reg, f.locals[x].isFloat)
 	}
 }

@@ -11,6 +11,7 @@ package amd64
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -98,18 +99,25 @@ func BuildExceptionRootMaps(m *wasm.Module) ([]nativeabi.FunctionRootMap, error)
 		if !ok {
 			return nil, fmt.Errorf("exception root map function %d type is unavailable", function)
 		}
-		nLocals, err := countLocals(ft.Params, m.Code[function].Locals)
-		if err != nil {
+		if _, err := countLocals(ft.Params, m.Code[function].Locals); err != nil {
 			return nil, fmt.Errorf("exception root map function %d locals: %w", function, err)
+		}
+		nLocalSlots := 0
+		for _, p := range ft.Params {
+			nLocalSlots += mtOf(p).stackSlots()
+		}
+		for _, run := range m.Code[function].Locals.Runs {
+			nLocalSlots += int(run.Count) * mtOf(run.Type).stackSlots()
 		}
 		shape := shared.EHFrameShape{TryRecords: legacyEHTryRecords, RootRecords: legacyEHRootRecords}
 		if len(m.Code[function].BodyBytes) != 0 {
+			var err error
 			shape, err = shared.ScanEHFrameShape(&classifier, m.Code[function].BodyBytes)
 			if err != nil {
 				return nil, fmt.Errorf("exception root map function %d: %w", function, err)
 			}
 		}
-		frameBytes := frameHdrBytes + 8*nLocals + (shape.TryRecords*ehRecordSlots+shape.RootRecords*ehRootSlots)*8
+		frameBytes := frameHdrBytes + 8*nLocalSlots + (shape.TryRecords*ehRecordSlots+shape.RootRecords*ehRootSlots)*8
 		rootCount := 0
 		var slots []nativeabi.RootSlot
 		r := wasm.NewReader(m.Code[function].BodyBytes)
@@ -153,7 +161,7 @@ func BuildExceptionRootMaps(m *wasm.Module) ([]nativeabi.FunctionRootMap, error)
 				if rootCount >= shape.RootRecords {
 					return nil, fmt.Errorf("exception root map function %d exceeds %d reserved roots", function, shape.RootRecords)
 				}
-				rootOff := frameHdrBytes + 8*nLocals + shape.TryRecords*ehRecordSlots*8 + rootCount*ehRootSlots*8
+				rootOff := frameHdrBytes + 8*nLocalSlots + shape.TryRecords*ehRecordSlots*8 + rootCount*ehRootSlots*8
 				if kind == wasm.CatchRef {
 					tagType, ok := moduleTagType(m, tag)
 					if !ok {
@@ -163,12 +171,18 @@ func BuildExceptionRootMaps(m *wasm.Module) ([]nativeabi.FunctionRootMap, error)
 					if !m.ResolveTypeFunc(tagType.Type.Index, &tagFunc) || len(tagFunc.Params) > ehMaxPayloadWords {
 						return nil, fmt.Errorf("exception root map function %d tag %d payload is unsupported", function, tag)
 					}
+					startSlot := len(slots)
 					for payload, typ := range tagFunc.Params {
 						rootKind, isReference := shared.EHPayloadRootKind(m, typ)
 						if isReference {
 							lane := shared.EHPayloadLane(m, typ, payload)
 							slots = append(slots, nativeabi.RootSlot{Offset: uint32(rootOff + 8 + lane*8), Kind: rootKind})
 						}
+					}
+					if len(slots)-startSlot > 1 {
+						sort.Slice(slots[startSlot:], func(i, j int) bool {
+							return slots[startSlot+i].Offset < slots[startSlot+j].Offset
+						})
 					}
 				} else {
 					if !catchAllReady {

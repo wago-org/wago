@@ -77,7 +77,7 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 	changed := false
 	for _, mID := range f.rpo {
 		m := &f.blocks[mID]
-		if m.isLoopHdr || m.term != irTermBranch || m.termCond == railIRNoVal ||
+		if mID == 0 || m.isLoopHdr || m.term != irTermBranch || m.termCond == railIRNoVal ||
 			m.succ0 == railIRNoBlock || m.succ1 == railIRNoBlock || m.succ0 == m.succ1 {
 			continue
 		}
@@ -119,6 +119,31 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 		p := &f.phis[condNd.arg0]
 		if p.inCount < 2 {
 			continue
+		}
+		hoistedConsts := false
+		hoistMConstsToEntry := func() {
+			if hoistedConsts {
+				return
+			}
+			hoistedConsts = true
+			b0 := &f.blocks[0]
+			kept := m.nodes[:0]
+			for _, nid := range m.nodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && nd.op.isConst() {
+					nd.block = 0
+					if b0.term == irTermBranch && b0.termCond != railIRNoVal && len(b0.nodes) > 0 && b0.nodes[len(b0.nodes)-1] == b0.termCond {
+						last := b0.nodes[len(b0.nodes)-1]
+						b0.nodes[len(b0.nodes)-1] = nid
+						b0.nodes = append(b0.nodes, last)
+					} else {
+						b0.nodes = append(b0.nodes, nid)
+					}
+					continue
+				}
+				kept = append(kept, nid)
+			}
+			m.nodes = kept
 		}
 		for k := uint16(0); k < p.inCount; {
 			inp := f.phiInputs[p.inStart+uint32(k)]
@@ -234,6 +259,7 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 				k++
 				continue
 			}
+			hoistMConstsToEntry()
 			tgt.preds = append(tgt.preds, predID)
 			if tgtHasPhi {
 				for _, pnid := range tgt.phis {
@@ -274,13 +300,50 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 			m.phis = m.phis[:0]
 			m.nodes = append([]uint16{phiID}, m.nodes...)
 		} else if p.inCount == 0 {
+			origS0, origS1 := m.succ0, m.succ1
 			condNd.dead = true
 			if invertCond {
 				f.nodes[m.termCond].dead = true
 			}
 			m.phis = m.phis[:0]
 			m.term = irTermNone
+			m.termCond = railIRNoVal
 			m.succ0, m.succ1 = railIRNoBlock, railIRNoBlock
+			prunePred := func(succID uint16) {
+				if succID == railIRNoBlock || int(succID) >= len(f.blocks) {
+					return
+				}
+				sb := &f.blocks[succID]
+				wp := 0
+				for _, pr := range sb.preds {
+					if pr != mID {
+						sb.preds[wp] = pr
+						wp++
+					}
+				}
+				sb.preds = sb.preds[:wp]
+				for _, pnid := range sb.phis {
+					if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+						continue
+					}
+					tp := &f.phis[f.nodes[pnid].arg0]
+					for ti := uint16(0); ti < tp.inCount; {
+						if f.phiInputs[tp.inStart+uint32(ti)].pred == mID {
+							last := tp.inCount - 1
+							if ti < last {
+								f.phiInputs[tp.inStart+uint32(ti)] = f.phiInputs[tp.inStart+uint32(last)]
+							}
+							tp.inCount--
+						} else {
+							ti++
+						}
+					}
+				}
+			}
+			prunePred(origS0)
+			if origS1 != origS0 {
+				prunePred(origS1)
+			}
 		}
 	}
 	if changed {

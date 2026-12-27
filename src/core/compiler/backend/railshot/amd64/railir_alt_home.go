@@ -232,6 +232,13 @@ func (f *irFunc) assignAltSpillHomes(calleeSavedGP, calleeSavedFP, excludeGP reg
 			markNeeds64(vn.arg1, depth+1)
 		} else if vn.op == irCopy {
 			markNeeds64(vn.arg0, depth+1)
+		} else if vn.op == irPhi && vn.physReg != regNone {
+			p := &f.phis[vn.arg0]
+			for k := uint16(0); k < p.inCount; k++ {
+				if inVal := f.phiInputs[p.inStart+uint32(k)].val; inVal != v {
+					markNeeds64(inVal, depth+1)
+				}
+			}
 		}
 	}
 

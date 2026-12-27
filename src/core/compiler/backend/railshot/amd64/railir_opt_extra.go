@@ -16,6 +16,43 @@ func (f *irFunc) foldSwitchChainsToBrTable() bool {
 	if len(f.rpo) < 6 || len(f.nodes) >= railIRMaxNodes-4 {
 		return false
 	}
+	nInitNodes := len(f.nodes)
+	useMark := f.tmpArena.Mark()
+	defer f.tmpArena.Rewind(useMark)
+	useCnt := irArenaMake[uint32](f.tmpArena, nInitNodes)
+	incUse := func(v uint16) {
+		if v != railIRNoVal && int(v) < nInitNodes {
+			useCnt[v]++
+		}
+	}
+	for _, bid := range f.rpo {
+		b := &f.blocks[bid]
+		if b.termCond != railIRNoVal {
+			incUse(b.termCond)
+		}
+		for _, pnid := range b.phis {
+			if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+				continue
+			}
+			pd := &f.phis[f.nodes[pnid].arg0]
+			for k := uint16(0); k < pd.inCount; k++ {
+				incUse(f.phiInputs[pd.inStart+uint32(k)].val)
+			}
+		}
+		for _, nid := range b.nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			args, nA, extra := f.nodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				incUse(args[i])
+			}
+			for _, v := range extra {
+				incUse(v)
+			}
+		}
+	}
 
 	matchEqConst := func(b *irBlock) (key uint16, c int32, matchBlk, nextBlk uint16, ok bool) {
 		if b.term != irTermBranch || b.termCond == railIRNoVal || int(b.termCond) >= len(f.nodes) {
@@ -56,14 +93,17 @@ func (f *irFunc) foldSwitchChainsToBrTable() bool {
 	}
 
 	// Only allow intermediate link blocks that contain nothing except their branch
-	// comparison and pure constant nodes (which we hoist to head on fold).
+	// comparison (with no external uses!) and pure constant nodes (which we hoist to head on fold).
 	isPureLinkBlock := func(b *irBlock) bool {
 		if len(b.phis) != 0 {
 			return false
 		}
 		for _, nid := range b.nodes {
 			nd := &f.nodes[nid]
-			if nd.dead || nid == b.termCond || nd.op.isConst() {
+			if nd.dead || nd.op.isConst() {
+				continue
+			}
+			if nid == b.termCond && int(nid) < nInitNodes && useCnt[nid] == 1 {
 				continue
 			}
 			return false
@@ -739,7 +779,7 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 						}
 						return false
 					}
-					seenAliasingLoad := false
+					seenTrapOrAlias := false
 					for hi := len(head.nodes) - 1; hi >= 0; hi-- {
 						hnid := head.nodes[hi]
 						hnd := &f.nodes[hnid]
@@ -751,18 +791,17 @@ func (f *irFunc) ifConvertDiamonds(allowCondStore bool) bool {
 								st.arg0 = hnd.arg0
 								return stID, hnid, false, true
 							}
-							if !isDisjointFromSt(hnd) {
-								seenAliasingLoad = true
-							}
+							seenTrapOrAlias = true
 							continue
 						}
 						if hnd.op == irStore {
 							if hnd.imm32 == st.imm32 && hnd.sub == st.sub &&
 								hnd.arg1 != railIRNoVal && f.nodes[hnd.arg1].typ == wantTyp && sameAddrExpr(hnd.arg0, st.arg0, 3) {
 								st.arg0 = hnd.arg0
-								return stID, hnid, seenAliasingLoad, true
+								return stID, hnid, seenTrapOrAlias, true
 							}
 							if isDisjointFromSt(hnd) {
+								seenTrapOrAlias = true
 								continue
 							}
 							break
@@ -1495,7 +1534,7 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 		reorderedInPlace := make([]bool, len(mBlk.phis))
 		if mutuallyExclusive && jumpIsTrue && len(f.nodes)+len(mBlk.phis)+4 < int(railIRNoVal) {
 			onlyTwoPredsPreview := len(mBlk.preds) == 2 && !mBlk.isLoopHdr
-			usedOutsideMPhi := func(val uint16) bool {
+			usedOutsideMPhi := func(val, skipPhiNID, skipPred uint16) bool {
 				if bCondID == val {
 					return true
 				}
@@ -1524,16 +1563,17 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 							}
 						}
 					}
-					if bid == mID {
-						continue
-					}
 					for _, pnid := range b.phis {
 						if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
 							continue
 						}
 						p := &f.phis[f.nodes[pnid].arg0]
 						for k := uint16(0); k < p.inCount; k++ {
-							if f.phiInputs[p.inStart+uint32(k)].val == val {
+							inp := f.phiInputs[p.inStart+uint32(k)]
+							if bid == mID && pnid == skipPhiNID && inp.pred == skipPred {
+								continue
+							}
+							if inp.val == val {
 								return true
 							}
 						}
@@ -1561,7 +1601,7 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 					if !vfn.dead && vfn.block == branchArm && vfn.op == irSelect &&
 						vfn.arg2 == mutExInnerCond &&
 						vfn.arg1 != railIRNoVal && int(vfn.arg1) < len(f.nodes) &&
-						f.nodes[vfn.arg1].block != branchArm && !usedOutsideMPhi(vF) {
+						f.nodes[vfn.arg1].block != branchArm && !usedOutsideMPhi(vF, pnid, falsePred) {
 						xBase := vfn.arg1
 						is64Phi := pnd.typ == mtI64
 						extractAddConst := func(id, base uint16) (int64, bool) {
@@ -1637,12 +1677,6 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 								xNext = uint16(len(f.nodes))
 								f.nodes = append(f.nodes, irNode{op: addOp, typ: pnd.typ, arg0: xBase, arg1: vF, arg2: railIRNoVal, block: headID, physReg: regNone, homeSlot: railIRNoSlot})
 							}
-							for _, bnid := range bb.nodes {
-								bn := &f.nodes[bnid]
-								if !bn.dead && bn.op == irSelect && bn.arg0 == oldSub && bn.arg2 == innerCond {
-									bn.arg0 = xNext
-								}
-							}
 							posVF := -1
 							for bi, bnid := range bb.nodes {
 								if bnid == vF {
@@ -1654,6 +1688,12 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 								bb.nodes = append(bb.nodes, 0)
 								copy(bb.nodes[posVF+2:], bb.nodes[posVF+1:])
 								bb.nodes[posVF+1] = xNext
+								for _, bnid := range bb.nodes[posVF+2:] {
+									bn := &f.nodes[bnid]
+									if !bn.dead && bn.op == irSelect && bn.arg0 == oldSub && bn.arg2 == innerCond {
+										bn.arg0 = xNext
+									}
+								}
 							} else {
 								bb.nodes = append(bb.nodes, xNext)
 							}
@@ -2187,6 +2227,7 @@ func (f *irFunc) sinkBitmaskSelectChains() bool {
 		chainID := uint16(len(f.blocks))
 		mergeID := chainID + 1
 		origTerm := b.term
+		origTermOvf := b.termOvf
 		origTermCond := b.termCond
 		origSucc0 := b.succ0
 		origSucc1 := b.succ1
@@ -2220,40 +2261,56 @@ func (f *irFunc) sinkBitmaskSelectChains() bool {
 		)
 		phiIdx := uint16(len(f.phis))
 		resPhiID := uint16(len(f.nodes))
-		f.phis = append(f.phis, irPhiDesc{valID: resPhiID, block: mergeID, inStart: phiInStart, inCount: 2})
+		f.phis = append(f.phis, irPhiDesc{valID: resPhiID, local: railIRNoVal, typ: mtI32, block: mergeID, inStart: phiInStart, inCount: 2, inCap: 2})
 		f.nodes = append(f.nodes, irNode{op: irPhi, typ: mtI32, block: mergeID, arg0: phiIdx, physReg: regNone, homeSlot: -1})
 
 		f.blocks = append(f.blocks,
 			irBlock{
-				nodes:     chainNodes,
-				preds:     []uint16{bid},
-				term:      irTermJump,
-				succ0:     mergeID,
-				succ1:     railIRNoBlock,
-				loopDepth: origLoopDepth,
+				id:            chainID,
+				nodes:         chainNodes,
+				preds:         []uint16{bid},
+				term:          irTermJump,
+				termCond:      railIRNoVal,
+				succ0:         mergeID,
+				succ1:         railIRNoBlock,
+				loopDepth:     origLoopDepth,
+				loopEndBlk:    railIRNoBlock,
+				idom:          railIRNoBlock,
+				loopScalarOff: -1,
 			},
 			irBlock{
-				phis:       []uint16{resPhiID},
-				nodes:      mergeNodes,
-				preds:      []uint16{bid, chainID},
-				term:       origTerm,
-				termCond:   origTermCond,
-				succ0:      origSucc0,
-				succ1:      origSucc1,
-				tableStart: origTableStart,
-				tableCount: origTableCount,
-				loopDepth:  origLoopDepth,
+				id:            mergeID,
+				phis:          []uint16{resPhiID},
+				nodes:         mergeNodes,
+				preds:         []uint16{bid, chainID},
+				term:          origTerm,
+				termOvf:       origTermOvf,
+				termCond:      origTermCond,
+				succ0:         origSucc0,
+				succ1:         origSucc1,
+				tableStart:    origTableStart,
+				tableCount:    origTableCount,
+				loopDepth:     origLoopDepth,
+				loopEndBlk:    railIRNoBlock,
+				idom:          railIRNoBlock,
+				loopScalarOff: -1,
 			},
 		)
 		// Re-fetch b after append.
 		b = &f.blocks[bid]
 		b.nodes = headNodes
 		b.term = irTermBranch
+		b.termOvf = false
 		b.termCond = tstID
 		b.succ0 = chainID
 		b.succ1 = mergeID
 		b.tableStart = 0
 		b.tableCount = 0
+		for bi := range f.blocks {
+			if f.blocks[bi].loopEndBlk == bid {
+				f.blocks[bi].loopEndBlk = mergeID
+			}
+		}
 
 		for _, nid := range chainNodes {
 			f.nodes[nid].block = chainID
@@ -3058,7 +3115,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 					if (u.phiBlk != railIRNoBlock && retiredHdr[u.phiBlk]) || (u.phiBlk == railIRNoBlock && retiredHdr[u.useBlk]) {
 						continue
 					}
-					if u.useBlk != hdrID {
+					if u.phiBlk != railIRNoBlock || u.useBlk != hdrID {
 						badUse = true
 						break
 					}
@@ -3100,7 +3157,7 @@ func (f *irFunc) rotateTopTestedLoops(idomValid bool) bool {
 						continue
 					}
 					if hdrNodeSet[eu.val] {
-						if eu.useBlk != hdrID {
+						if eu.phiBlk != railIRNoBlock || eu.useBlk != hdrID {
 							badUse = true
 							break
 						}
