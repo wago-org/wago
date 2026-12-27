@@ -1,0 +1,1327 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+package t2
+
+func (f *Func) isNonNullAddr(addrID uint16) bool {
+	if addrID == NoVal || int(addrID) >= len(f.Nodes) {
+		return false
+	}
+	an := &f.Nodes[addrID]
+	if an.Op != OpGCV6Decode || an.Arg0 == NoVal || int(an.Arg0) >= len(f.Nodes) {
+		return false
+	}
+	rn := &f.Nodes[an.Arg0]
+	return (rn.Op == OpParam && rn.Imm32 < 64 && f.NonNullParams&(1<<rn.Imm32) != 0) ||
+		rn.Op == OpGCV6AsNonNull ||
+		rn.Op == OpGCV6StructAlloc || rn.Op == OpGCV6ArrayAlloc ||
+		(rn.Op == OpGCV6RefCast && rn.Sub&1 == 0)
+}
+
+// cseDominatedGCV6Metadata eliminates dominated duplicate WasmGC v6 metadata
+// nodes (OpGCV6AsNonNull, OpGCV6Decode, OpGCV6ArrayLen, and payload addr+8).
+func (f *Func) cseDominatedGCV6Metadata(domIn, domOut []int32) {
+	nNodes := len(f.Nodes)
+	if nNodes == 0 || len(f.RPO) == 0 {
+		return
+	}
+	hasGC := false
+	for i := range f.Nodes {
+		nd := &f.Nodes[i]
+		if !nd.Dead && (nd.Op == OpGCV6AsNonNull || nd.Op == OpGCV6Decode || nd.Op == OpGCV6ArrayLen || nd.Op == OpGCV6TypeHeader) {
+			hasGC = true
+			break
+		}
+	}
+	if !hasGC {
+		return
+	}
+
+	dominates := func(a, b uint16) bool {
+		ia := domIn[a]
+		return ia != 0 && ia <= domIn[b] && domOut[b] <= domOut[a]
+	}
+
+	// Prove non-null SSA values (non-null params, AsNonNull, non-null RefCast,
+	// and phis whose every incoming edge is non-null or guarded by a branch
+	// proving val != 0).
+	edgeProvesNonNull := func(pred, dst, val uint16) bool {
+		if pred == NoBlock || int(pred) >= len(f.Blocks) || val == NoVal {
+			return false
+		}
+		pb := &f.Blocks[pred]
+		if pb.Term != TermBranch || pb.TermCond == NoVal || int(pb.TermCond) >= nNodes {
+			return false
+		}
+		cn := &f.Nodes[pb.TermCond]
+		if pb.TermCond == val && pb.Succ0 == dst && pb.Succ1 != dst {
+			return true
+		}
+		switch cn.Op {
+		case OpI64Eqz, OpI32Eqz:
+			return cn.Arg0 == val && pb.Succ1 == dst && pb.Succ0 != dst
+		case OpI64Ne, OpI32Ne:
+			if pb.Succ0 == dst && pb.Succ1 != dst {
+				if cn.Arg0 == val && cn.Arg1 != NoVal && f.Nodes[cn.Arg1].Op.IsConst() && f.Nodes[cn.Arg1].Imm64 == 0 {
+					return true
+				}
+				if cn.Arg1 == val && cn.Arg0 != NoVal && f.Nodes[cn.Arg0].Op.IsConst() && f.Nodes[cn.Arg0].Imm64 == 0 {
+					return true
+				}
+			}
+		case OpI64Eq, OpI32Eq:
+			if pb.Succ1 == dst && pb.Succ0 != dst {
+				if cn.Arg0 == val && cn.Arg1 != NoVal && f.Nodes[cn.Arg1].Op.IsConst() && f.Nodes[cn.Arg1].Imm64 == 0 {
+					return true
+				}
+				if cn.Arg1 == val && cn.Arg0 != NoVal && f.Nodes[cn.Arg0].Op.IsConst() && f.Nodes[cn.Arg0].Imm64 == 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	nonNull := make([]bool, nNodes)
+	for i := range f.Nodes {
+		nd := &f.Nodes[i]
+		if nd.Dead {
+			continue
+		}
+		if (nd.Op == OpParam && nd.Imm32 < 64 && f.NonNullParams&(1<<nd.Imm32) != 0) ||
+			nd.Op == OpGCV6AsNonNull ||
+			nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc ||
+			(nd.Op == OpGCV6RefCast && nd.Sub&1 == 0) {
+			nonNull[i] = true
+		}
+	}
+	for iter := 0; iter < 4; iter++ {
+		prog := false
+		for pi := range f.Phis {
+			pd := &f.Phis[pi]
+			if pd.InCount == 0 || nonNull[pd.ValID] || f.Nodes[pd.ValID].Dead {
+				continue
+			}
+			allNN := true
+			for k := uint16(0); k < pd.InCount; k++ {
+				inp := f.PhiInputs[pd.InStart+uint32(k)]
+				if inp.Val == NoVal || inp.Val == pd.ValID {
+					continue
+				}
+				if !nonNull[inp.Val] && !edgeProvesNonNull(inp.Pred, pd.Block, inp.Val) {
+					allNN = false
+					break
+				}
+			}
+			if allNN {
+				nonNull[pd.ValID] = true
+				prog = true
+			}
+		}
+		if !prog {
+			break
+		}
+	}
+
+	type cseEntry struct {
+		op    Op
+		arg0  uint16
+		blk   uint16
+		val   uint16
+		epoch uint32
+	}
+	seen := make([]cseEntry, 0, 16)
+	var remap []uint16
+	resolve := func(v uint16) uint16 {
+		if remap == nil || v == NoVal || int(v) >= len(remap) {
+			return v
+		}
+		for remap[v] != v {
+			v = remap[v]
+		}
+		return v
+	}
+
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		var gcEpoch uint32
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			// Canonicalize inputs first so cascaded Decode(AsNonNull(x)) and
+			// ArrayLen(Decode(x)) and Payload(Decode(x)+8) unify in one RPO pass.
+			if remap != nil {
+				if nd.Arg0 != NoVal && nd.Op != OpPhi && nd.Op != OpCall && nd.Op != OpCallIndirect {
+					nd.Arg0 = resolve(nd.Arg0)
+				}
+				if nd.Arg1 != NoVal && nd.Op != OpPhi && nd.Op != OpCall && nd.Op != OpCallIndirect {
+					nd.Arg1 = resolve(nd.Arg1)
+				}
+				if nd.Arg2 != NoVal && (nd.Op == OpSelect || nd.Op == OpMemCopy || nd.Op == OpMemFill || nd.Op == OpV128Ternary || ((nd.Op == OpLoad || nd.Op == OpStore) && nd.Sub&MemConstBaseFlag != 0)) {
+					nd.Arg2 = resolve(nd.Arg2)
+				}
+			}
+			if nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc || (f.HasAllocCall && (nd.Op == OpCall || nd.Op == OpCallIndirect)) {
+				gcEpoch++
+				continue
+			}
+
+			var keyOp Op
+			var keyArg uint16
+			checkGCPath := false
+			switch nd.Op {
+			case OpGCV6AsNonNull:
+				// Eliminate AsNonNull if arg0 is already provably non-null (or
+				// immediately guarded by single-predecessor branch proving arg0 != 0).
+				if nd.Arg0 != NoVal && (nonNull[nd.Arg0] || (len(b.Preds) == 1 && edgeProvesNonNull(b.Preds[0], bid, nd.Arg0))) {
+					if remap == nil {
+						remap = make([]uint16, nNodes)
+						for i := range remap {
+							remap[i] = uint16(i)
+						}
+					}
+					remap[nid] = nd.Arg0
+					nd.Dead = true
+					continue
+				}
+				keyOp = nd.Op
+				keyArg = nd.Arg0
+			case OpGCV6TypeHeader:
+				keyOp = nd.Op
+				keyArg = uint16(nd.Imm32)
+			case OpGCV6Decode:
+				if f.HasGCAlloc {
+					checkGCPath = true
+				}
+				keyOp = nd.Op
+				keyArg = nd.Arg0
+			case OpGCV6ArrayLen:
+				// Array length is immutable: if decoding a known OpGCV6ArrayAlloc,
+				// fold directly to the allocation's length operand (enabling BCE!).
+				if nd.Arg0 != NoVal && f.Nodes[nd.Arg0].Op == OpGCV6Decode {
+					ref := f.Nodes[nd.Arg0].Arg0
+					if ref != NoVal && f.Nodes[ref].Op == OpGCV6AsNonNull {
+						ref = f.Nodes[ref].Arg0
+					}
+					if ref != NoVal && f.Nodes[ref].Op == OpGCV6ArrayAlloc {
+						lenVal := f.Nodes[ref].Arg0
+						if lenVal != NoVal && dominates(f.Nodes[lenVal].Block, bid) {
+							if remap == nil {
+								remap = make([]uint16, nNodes)
+								for i := range remap {
+									remap[i] = uint16(i)
+								}
+							}
+							remap[nid] = lenVal
+							nd.Dead = true
+							continue
+						}
+					}
+				}
+				if f.HasGCAlloc {
+					checkGCPath = true
+				}
+				keyOp = nd.Op
+				keyArg = nd.Arg0
+			case OpI64Add:
+				if f.HasGCAlloc {
+					checkGCPath = true
+				}
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal &&
+					f.Nodes[nd.Arg0].Op == OpGCV6Decode &&
+					f.Nodes[nd.Arg1].Op == OpConstI64 && f.Nodes[nd.Arg1].Imm64 == 8 {
+					keyOp = OpI64Add
+					keyArg = nd.Arg0
+				} else {
+					continue
+				}
+			default:
+				continue
+			}
+
+			found := NoVal
+			for _, e := range seen {
+				if e.op == keyOp && e.arg0 == keyArg {
+					if checkGCPath {
+						if e.blk == bid && e.epoch == gcEpoch {
+							found = e.val
+							break
+						}
+					} else if dominates(e.blk, bid) {
+						found = e.val
+						break
+					}
+				}
+			}
+			if found != NoVal {
+				if remap == nil {
+					remap = make([]uint16, nNodes)
+					for i := range remap {
+						remap[i] = uint16(i)
+					}
+				}
+				remap[nid] = found
+				nd.Dead = true
+			} else {
+				seen = append(seen, cseEntry{op: keyOp, arg0: keyArg, blk: bid, val: nid, epoch: gcEpoch})
+			}
+		}
+	}
+	if remap == nil {
+		return
+	}
+
+	// Rewrite any remaining references (calls, terminators, phis, and non-RPO nodes).
+	for i := range f.Nodes {
+		nd := &f.Nodes[i]
+		if nd.Dead || nd.Op == OpPhi {
+			continue
+		}
+		if nd.Op == OpCall || nd.Op == OpCallIndirect {
+			if nd.Op == OpCallIndirect && nd.Arg2 != NoVal {
+				nd.Arg2 = resolve(nd.Arg2)
+			}
+			continue
+		}
+		if nd.Arg0 != NoVal {
+			nd.Arg0 = resolve(nd.Arg0)
+		}
+		if nd.Arg1 != NoVal {
+			nd.Arg1 = resolve(nd.Arg1)
+		}
+		if nd.Arg2 != NoVal {
+			nd.Arg2 = resolve(nd.Arg2)
+		}
+	}
+	for i := range f.ExtraArgs {
+		f.ExtraArgs[i] = resolve(f.ExtraArgs[i])
+	}
+	for i := range f.PhiInputs {
+		if f.PhiInputs[i].Val != NoVal {
+			f.PhiInputs[i].Val = resolve(f.PhiInputs[i].Val)
+		}
+	}
+	for i := range f.Blocks {
+		b := &f.Blocks[i]
+		if b.TermCond != NoVal {
+			b.TermCond = resolve(b.TermCond)
+		}
+	}
+}
+
+// runV6LoopFreeCSE computes the dominator tree for loop-free WasmGC v6
+// functions and runs cseDominatedGCV6Metadata so chained casts/decodes/headers
+// share a single dominated load.
+func (f *Func) runV6LoopFreeCSE() {
+	if len(f.Nodes) == 0 || len(f.RPO) < 2 {
+		return
+	}
+	if cap(f.RARPOIdx) < len(f.Blocks) {
+		f.RARPOIdx = SlabMakeNoZero[int](f.Slab, len(f.Blocks))
+	} else {
+		f.RARPOIdx = f.RARPOIdx[:len(f.Blocks)]
+	}
+	rpoIdx := f.RARPOIdx
+	for i := range rpoIdx {
+		rpoIdx[i] = -1
+	}
+	for i, bid := range f.RPO {
+		rpoIdx[bid] = i
+	}
+	if cap(f.RAIdom) < len(f.Blocks) {
+		f.RAIdom = SlabMakeNoZero[int](f.Slab, len(f.Blocks))
+	} else {
+		f.RAIdom = f.RAIdom[:len(f.Blocks)]
+	}
+	idom := f.RAIdom
+	for i := range idom {
+		idom[i] = -1
+	}
+	idom[f.RPO[0]] = int(f.RPO[0])
+	intersect := func(b1, b2 int) int {
+		for b1 != b2 {
+			for rpoIdx[b1] > rpoIdx[b2] {
+				b1 = idom[b1]
+			}
+			for rpoIdx[b2] > rpoIdx[b1] {
+				b2 = idom[b2]
+			}
+		}
+		return b1
+	}
+	for {
+		changed := false
+		for _, bid := range f.RPO[1:] {
+			newIDom := -1
+			for _, p := range f.Blocks[bid].Preds {
+				if rpoIdx[p] >= 0 && idom[p] >= 0 {
+					if newIDom < 0 {
+						newIDom = int(p)
+					} else {
+						newIDom = intersect(int(p), newIDom)
+					}
+				}
+			}
+			if newIDom >= 0 && idom[bid] != newIDom {
+				idom[bid] = newIDom
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	domIn, domOut := f.buildDomTimes(idom)
+	f.cseDominatedGCV6Metadata(domIn, domOut)
+}
+
+// elimGCV6BoundsChecks eliminates redundant OpGCV6BoundsCheck(idx, arrLen) nodes
+// dominated by a signed or unsigned range check proving 0 <= idx < arrLen.
+// Uses f.RAIdom / f.RARPOIdx already computed by runLICM.
+func (f *Func) elimGCV6BoundsChecks() {
+	nNodes := len(f.Nodes)
+	if nNodes == 0 || len(f.RAIdom) < len(f.Blocks) || len(f.RARPOIdx) < len(f.Blocks) {
+		return
+	}
+	hasCheck := false
+	for i := range f.Nodes {
+		if !f.Nodes[i].Dead && (f.Nodes[i].Op == OpGCV6BoundsCheck || f.Nodes[i].Op == OpGCV6AsNonNull) {
+			hasCheck = true
+			break
+		}
+	}
+	if !hasCheck {
+		return
+	}
+
+	rpoIdx := f.RARPOIdx
+	idom := f.RAIdom
+	dominates := func(a, b uint16) bool {
+		if a == b {
+			return true
+		}
+		if rpoIdx[a] < 0 || rpoIdx[b] < 0 {
+			return false
+		}
+		cur := int(b)
+		for cur >= 0 && rpoIdx[cur] > rpoIdx[a] {
+			next := idom[cur]
+			if next == cur {
+				break
+			}
+			cur = next
+		}
+		return cur == int(a)
+	}
+
+	// Step 1: Collect provably non-negative i32 SSA values (0 <= int32(v) <= 0x7fffffff).
+	nonNeg := make([]bool, nNodes)
+	for i := range f.Nodes {
+		nd := &f.Nodes[i]
+		if nd.Dead {
+			continue
+		}
+		switch nd.Op {
+		case OpConstI32:
+			if int32(nd.Imm64) >= 0 {
+				nonNeg[i] = true
+			}
+		case OpLoad, OpGCV6StructGet, OpGCV6ArrayLoad:
+			sub := nd.Sub &^ MemFlagMask
+			if sub == MemI8U || sub == MemI16U {
+				nonNeg[i] = true
+			}
+		case OpI32And:
+			if (nd.Arg0 != NoVal && f.Nodes[nd.Arg0].Op == OpConstI32 && int32(f.Nodes[nd.Arg0].Imm64) >= 0) ||
+				(nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 && int32(f.Nodes[nd.Arg1].Imm64) >= 0) {
+				nonNeg[i] = true
+			}
+		case OpI32ShrU:
+			if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 && (f.Nodes[nd.Arg1].Imm64&31) >= 1 {
+				nonNeg[i] = true
+			}
+		}
+	}
+
+	// Step 1b: Proven non-negative loop induction phis:
+	//   phi(preheader: nonNeg, backedge: phi + step) with 1 <= step <= 0x3fffffff
+	//   where the loop continues only when phi <s bound (or phi+step <s bound when
+	//   preVal + step cannot overflow int32) and bound + (step - 1) <= 0x7fffffff.
+	//   Note: when step == 1, ANY signed i32 bound guarantees phi <= 0x7ffffffe so
+	//   phi + 1 <= 0x7fffffff can never overflow int32.
+	isSmallUnsignedLoad := func(v uint16) bool {
+		if v == NoVal || int(v) >= nNodes {
+			return false
+		}
+		nd := &f.Nodes[v]
+		if nd.Op == OpLoad || nd.Op == OpGCV6StructGet || nd.Op == OpGCV6ArrayLoad {
+			sub := nd.Sub &^ MemFlagMask
+			return sub == MemI8U || sub == MemI16U
+		}
+		return false
+	}
+	for pi := range f.Phis {
+		pd := &f.Phis[pi]
+		if pd.Typ != MtI32 || f.Nodes[pd.ValID].Dead || pd.InCount != 2 {
+			continue
+		}
+		hdr := &f.Blocks[pd.Block]
+		if !hdr.IsLoopHdr {
+			continue
+		}
+		in0 := f.PhiInputs[pd.InStart]
+		in1 := f.PhiInputs[pd.InStart+1]
+		var preVal, backVal uint16
+		var backBlk uint16
+		if rpoIdx[in0.Pred] < rpoIdx[pd.Block] && rpoIdx[in1.Pred] >= rpoIdx[pd.Block] {
+			preVal, backVal, backBlk = in0.Val, in1.Val, in1.Pred
+		} else if rpoIdx[in1.Pred] < rpoIdx[pd.Block] && rpoIdx[in0.Pred] >= rpoIdx[pd.Block] {
+			preVal, backVal, backBlk = in1.Val, in0.Val, in0.Pred
+		} else {
+			continue
+		}
+		if preVal == NoVal || backVal == NoVal || !nonNeg[preVal] {
+			continue
+		}
+		bn := &f.Nodes[backVal]
+		if bn.Op != OpI32Add {
+			continue
+		}
+		var step int32
+		if bn.Arg0 == pd.ValID && bn.Arg1 != NoVal && f.Nodes[bn.Arg1].Op == OpConstI32 {
+			step = int32(f.Nodes[bn.Arg1].Imm64)
+		} else if bn.Arg1 == pd.ValID && bn.Arg0 != NoVal && f.Nodes[bn.Arg0].Op == OpConstI32 {
+			step = int32(f.Nodes[bn.Arg0].Imm64)
+		} else {
+			continue
+		}
+		if step <= 0 || step > 0x3fffffff {
+			continue
+		}
+		// Ensure preVal + step cannot overflow int32 on iteration 1 if guarded by backVal <s bound.
+		preSmall := false
+		if pn := &f.Nodes[preVal]; pn.Op == OpConstI32 {
+			c := int64(int32(pn.Imm64))
+			preSmall = c >= 0 && c+int64(step) <= 0x7fffffff
+		} else if isSmallUnsignedLoad(preVal) && step <= 0x7fff0000 {
+			preSmall = true
+		}
+		// Ensure bound - 1 + step cannot overflow int32.
+		boundSafeForStep := func(v uint16) bool {
+			if v == NoVal || int(v) >= nNodes {
+				return false
+			}
+			if step == 1 {
+				// Signed comparison `<s bound` implies LHS <= 0x7ffffffe, so LHS + 1 <= 0x7fffffff.
+				return true
+			}
+			nd := &f.Nodes[v]
+			if nd.Op == OpConstI32 {
+				return int64(int32(nd.Imm64))+int64(step-1) <= 0x7fffffff
+			}
+			return isSmallUnsignedLoad(v) && step <= 0x7fff0000
+		}
+		// Ensure bound - 1 + 2*step cannot overflow int32 so even on an exiting
+		// iteration after a taken `phi <s bound` backedge, `backVal = phi + step`
+		// stays non-negative.
+		boundSafeForTwoSteps := func(v uint16) bool {
+			if v == NoVal || int(v) >= nNodes {
+				return false
+			}
+			nd := &f.Nodes[v]
+			if nd.Op == OpConstI32 {
+				return int64(int32(nd.Imm64))-1+2*int64(step) <= 0x7fffffff
+			}
+			return isSmallUnsignedLoad(v) && step <= 0x3fff0000
+		}
+		// Check if backBlk (bottom-tested loop) or hdr (top-tested loop) guards
+		// the backedge with `phi <s bound` or `phi + step <s bound`.
+		// Return (okPhi, okBack) separately: `phi <s bound` proves the backedge
+		// input stays non-negative (so phi >= 0), but on the exiting iteration
+		// `phi + step` can still wrap to negative unless preSmall && bound - 1 + 2*step <= 0x7fffffff.
+		guardedPhi, guardedBack := false, false
+		checkGuard := func(blk *Block, loopSucc uint16) (bool, bool) {
+			if blk.Term != TermBranch || blk.TermCond == NoVal || blk.Succ0 == blk.Succ1 {
+				return false, false
+			}
+			cn := &f.Nodes[blk.TermCond]
+			isTrueEdge := blk.Succ0 == loopSucc
+			if !isTrueEdge && blk.Succ1 != loopSucc {
+				return false, false
+			}
+			op := cn.Op
+			a0, a1 := cn.Arg0, cn.Arg1
+			if op == OpI32Eqz && a0 != NoVal {
+				cn = &f.Nodes[a0]
+				op, a0, a1 = cn.Op, cn.Arg0, cn.Arg1
+				isTrueEdge = !isTrueEdge
+			}
+			evalBound := func(lhs, bound uint16) (bool, bool) {
+				if !boundSafeForStep(bound) {
+					return false, false
+				}
+				if lhs == backVal && preSmall {
+					// On iter 0, preSmall proves 0 <= preVal + step <= 0x7fffffff;
+					// on iter k >= 1, previous taken backedge proved phi <s bound,
+					// so boundSafeForStep proves 0 <= phi + step <= 0x7fffffff even
+					// on the exiting iteration.
+					return true, true
+				}
+				if lhs == pd.ValID {
+					return true, preSmall && boundSafeForTwoSteps(bound)
+				}
+				return false, false
+			}
+			if isTrueEdge {
+				if op == OpI32LtS {
+					return evalBound(a0, a1)
+				}
+				if op == OpI32GtS {
+					return evalBound(a1, a0)
+				}
+			} else {
+				if op == OpI32GeS {
+					return evalBound(a0, a1)
+				}
+				if op == OpI32LeS {
+					return evalBound(a1, a0)
+				}
+			}
+			return false, false
+		}
+		if okP, okB := checkGuard(&f.Blocks[backBlk], pd.Block); okP {
+			guardedPhi, guardedBack = okP, okB
+		} else if hdr.Term == TermBranch {
+			if hdr.Succ0 != NoBlock && len(f.Blocks[hdr.Succ0].Preds) == 1 && dominates(hdr.Succ0, backBlk) {
+				if okP, okB := checkGuard(hdr, hdr.Succ0); okP {
+					guardedPhi, guardedBack = okP, okB
+				}
+			}
+			if !guardedPhi && hdr.Succ1 != NoBlock && len(f.Blocks[hdr.Succ1].Preds) == 1 && dominates(hdr.Succ1, backBlk) {
+				if okP, okB := checkGuard(hdr, hdr.Succ1); okP {
+					guardedPhi, guardedBack = okP, okB
+				}
+			}
+		}
+		if guardedPhi {
+			nonNeg[pd.ValID] = true
+			if guardedBack {
+				nonNeg[backVal] = true
+			}
+		}
+	}
+
+	// Step 2: Collect branch-proven (idx, arrLen) facts on single-predecessor blocks
+	// and on bottom-tested rotated loop induction phis (whose preheader proves
+	// 0 <= preVal < arrLen and whose backedge proves backVal < arrLen), then
+	// eliminate dominated OpGCV6BoundsCheck(idx, arrLen) nodes.
+	type boundFact struct {
+		blk    uint16
+		idx    uint16
+		arrLen uint16
+	}
+	var facts []boundFact
+
+	// Helper: extract (idx, arrLen) proven by branch edge pred -> dst (returns
+	// NoVal if none). When requireNonNegIdx is true, signed comparisons
+	// require nonNeg[idx].
+	edgeBound := func(pred, dst uint16, checkNonNeg bool) (uint16, uint16) {
+		p := &f.Blocks[pred]
+		if p.Term != TermBranch || p.TermCond == NoVal {
+			return NoVal, NoVal
+		}
+		isTrueEdge := p.Succ0 == dst
+		if !isTrueEdge && p.Succ1 != dst {
+			return NoVal, NoVal
+		}
+		if p.Succ0 == p.Succ1 {
+			return NoVal, NoVal
+		}
+		cn := &f.Nodes[p.TermCond]
+		op, a0, a1 := cn.Op, cn.Arg0, cn.Arg1
+		if op == OpI32Eqz && a0 != NoVal {
+			cn = &f.Nodes[a0]
+			op, a0, a1 = cn.Op, cn.Arg0, cn.Arg1
+			isTrueEdge = !isTrueEdge
+		}
+		if isTrueEdge {
+			switch op {
+			case OpI32LtU:
+				return a0, a1
+			case OpI32GtU:
+				return a1, a0
+			case OpI32LtS:
+				if a0 != NoVal && (!checkNonNeg || nonNeg[a0]) {
+					return a0, a1
+				}
+			case OpI32GtS:
+				if a1 != NoVal && (!checkNonNeg || nonNeg[a1]) {
+					return a1, a0
+				}
+			}
+		} else {
+			switch op {
+			case OpI32GeU:
+				return a0, a1
+			case OpI32LeU:
+				return a1, a0
+			case OpI32GeS:
+				if a0 != NoVal && (!checkNonNeg || nonNeg[a0]) {
+					return a0, a1
+				}
+			case OpI32LeS:
+				if a1 != NoVal && (!checkNonNeg || nonNeg[a1]) {
+					return a1, a0
+				}
+			}
+		}
+		return NoVal, NoVal
+	}
+
+	// Step 2a: Single-predecessor branch-proven bounds.
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if len(b.Preds) != 1 {
+			continue
+		}
+		idx, arrLen := edgeBound(b.Preds[0], bid, true)
+		if idx != NoVal && arrLen != NoVal {
+			facts = append(facts, boundFact{blk: bid, idx: idx, arrLen: arrLen})
+		}
+	}
+
+	// Step 2b: Bottom-tested rotated loop induction phis.
+	// If phi(preBlk: preVal, backBlk: backVal) is nonNeg, backBlk -> hdr proves
+	// backVal < arrLen, and preBlk is dominated by a fact proving preVal < arrLen
+	// (including constant preVal == K with a dominating `arrLen > K` / `K < arrLen`),
+	// then `0 <= phi < arrLen` holds at hdr!
+	for pi := range f.Phis {
+		pd := &f.Phis[pi]
+		if pd.Typ != MtI32 || f.Nodes[pd.ValID].Dead || pd.InCount != 2 {
+			continue
+		}
+		hdr := &f.Blocks[pd.Block]
+		if !hdr.IsLoopHdr {
+			continue
+		}
+		in0 := f.PhiInputs[pd.InStart]
+		in1 := f.PhiInputs[pd.InStart+1]
+		var preBlk, preVal, backBlk, backVal uint16
+		if rpoIdx[in0.Pred] < rpoIdx[pd.Block] && rpoIdx[in1.Pred] >= rpoIdx[pd.Block] {
+			preBlk, preVal, backBlk, backVal = in0.Pred, in0.Val, in1.Pred, in1.Val
+		} else if rpoIdx[in1.Pred] < rpoIdx[pd.Block] && rpoIdx[in0.Pred] >= rpoIdx[pd.Block] {
+			preBlk, preVal, backBlk, backVal = in1.Pred, in1.Val, in0.Pred, in0.Val
+		} else {
+			continue
+		}
+		if preVal == NoVal || backVal == NoVal {
+			continue
+		}
+		bIdx, arrLen := edgeBound(backBlk, pd.Block, true)
+		if bIdx != backVal || arrLen == NoVal {
+			continue
+		}
+		// Verify preVal < arrLen holds on entry from preBlk.
+		preOK := false
+		// Case 0: both preVal and arrLen are compile-time constants with uint32(preVal) < uint32(arrLen).
+		if f.Nodes[preVal].Op == OpConstI32 && f.Nodes[arrLen].Op == OpConstI32 &&
+			uint32(f.Nodes[preVal].Imm64) < uint32(f.Nodes[arrLen].Imm64) {
+			preOK = true
+		}
+		// Case 1: direct edge preBlk -> hdr proves preVal < arrLen.
+		if !preOK {
+			if pIdx, pLen := edgeBound(preBlk, pd.Block, true); pLen == arrLen && pIdx == preVal {
+				preOK = true
+			}
+		}
+		// Case 2: a dominating single-pred fact proves preVal < arrLen (or const K <= preVal? No: const preVal <= K < arrLen).
+		if !preOK && nonNeg[preVal] {
+			preIsConst := f.Nodes[preVal].Op == OpConstI32
+			preConst := int32(f.Nodes[preVal].Imm64)
+			for _, fc := range facts {
+				if fc.arrLen != arrLen || !dominates(fc.blk, preBlk) {
+					continue
+				}
+				if fc.idx == preVal {
+					preOK = true
+					break
+				}
+				// If preVal is constant C >= 0 and a dominating fact proves K < arrLen with K >= C, then C < arrLen!
+				if preIsConst && f.Nodes[fc.idx].Op == OpConstI32 && int32(f.Nodes[fc.idx].Imm64) >= preConst {
+					preOK = true
+					break
+				}
+			}
+		}
+		if preOK {
+			facts = append(facts, boundFact{blk: pd.Block, idx: pd.ValID, arrLen: arrLen})
+		}
+	}
+
+	// Step 2c: Countdown loop induction phis:
+	//   phi(preBlk: const start >= 0, backBlk: phi - step) with 1 <= step <= 0x3fffffff.
+	//   On any block dominated by a branch proving phi >=s 0 (or !(phi <s 0)),
+	//   0 <= phi <= start holds, so uint32(phi) < uint32(L) for any constant L > start.
+	type constUpperFact struct {
+		blk   uint16
+		idx   uint16
+		limit uint32 // proven: uint32(idx) < limit
+	}
+	var upperFacts []constUpperFact
+	for pi := range f.Phis {
+		pd := &f.Phis[pi]
+		if pd.Typ != MtI32 || f.Nodes[pd.ValID].Dead || pd.InCount != 2 {
+			continue
+		}
+		hdr := &f.Blocks[pd.Block]
+		if !hdr.IsLoopHdr {
+			continue
+		}
+		in0 := f.PhiInputs[pd.InStart]
+		in1 := f.PhiInputs[pd.InStart+1]
+		var preBlk, preVal, backBlk, backVal uint16
+		if rpoIdx[in0.Pred] < rpoIdx[pd.Block] && rpoIdx[in1.Pred] >= rpoIdx[pd.Block] {
+			preBlk, preVal, backBlk, backVal = in0.Pred, in0.Val, in1.Pred, in1.Val
+		} else if rpoIdx[in1.Pred] < rpoIdx[pd.Block] && rpoIdx[in0.Pred] >= rpoIdx[pd.Block] {
+			preBlk, preVal, backBlk, backVal = in1.Pred, in1.Val, in0.Pred, in0.Val
+		} else {
+			continue
+		}
+		_ = preBlk
+		if preVal == NoVal || backVal == NoVal || f.Nodes[preVal].Op != OpConstI32 {
+			continue
+		}
+		start := int32(f.Nodes[preVal].Imm64)
+		if start < 0 || start >= 0x3fffffff {
+			continue
+		}
+		bn := &f.Nodes[backVal]
+		isDec := false
+		if bn.Op == OpI32Sub && bn.Arg0 == pd.ValID && bn.Arg1 != NoVal && f.Nodes[bn.Arg1].Op == OpConstI32 {
+			step := int32(f.Nodes[bn.Arg1].Imm64)
+			isDec = step >= 1 && step <= 0x3fffffff
+		} else if bn.Op == OpI32Add && ((bn.Arg0 == pd.ValID && bn.Arg1 != NoVal && f.Nodes[bn.Arg1].Op == OpConstI32 && int32(f.Nodes[bn.Arg1].Imm64) <= -1 && int32(f.Nodes[bn.Arg1].Imm64) >= -0x3fffffff) ||
+			(bn.Arg1 == pd.ValID && bn.Arg0 != NoVal && f.Nodes[bn.Arg0].Op == OpConstI32 && int32(f.Nodes[bn.Arg0].Imm64) <= -1 && int32(f.Nodes[bn.Arg0].Imm64) >= -0x3fffffff)) {
+			isDec = true
+		}
+		if !isDec {
+			continue
+		}
+		checkGeZero := func(blk *Block, val uint16) uint16 {
+			if blk.Term != TermBranch || blk.TermCond == NoVal || blk.Succ0 == blk.Succ1 {
+				return NoBlock
+			}
+			cn := &f.Nodes[blk.TermCond]
+			op, a0, a1 := cn.Op, cn.Arg0, cn.Arg1
+			inv := false
+			if op == OpI32Eqz && a0 != NoVal {
+				cn = &f.Nodes[a0]
+				op, a0, a1 = cn.Op, cn.Arg0, cn.Arg1
+				inv = true
+			}
+			if op == OpI32GeS && a0 == val && a1 != NoVal && f.Nodes[a1].Op == OpConstI32 && int32(f.Nodes[a1].Imm64) == 0 {
+				if inv {
+					return blk.Succ1
+				}
+				return blk.Succ0
+			}
+			if op == OpI32LtS && a0 == val && a1 != NoVal && f.Nodes[a1].Op == OpConstI32 && int32(f.Nodes[a1].Imm64) == 0 {
+				if inv {
+					return blk.Succ0
+				}
+				return blk.Succ1
+			}
+			return NoBlock
+		}
+		// Top-tested countdown loop: header branches on phi >=s 0 -> bodyBlk,
+		// and bodyBlk must dominate backBlk so phi < 0 cannot reach backBlk and wrap.
+		if bodyBlk := checkGeZero(hdr, pd.ValID); bodyBlk != NoBlock && len(f.Blocks[bodyBlk].Preds) == 1 && dominates(bodyBlk, backBlk) {
+			upperFacts = append(upperFacts, constUpperFact{blk: bodyBlk, idx: pd.ValID, limit: uint32(start) + 1})
+		} else if checkGeZero(&f.Blocks[backBlk], backVal) == pd.Block {
+			// Bottom-tested rotated countdown loop: preVal = start >= 0 and backedge
+			// only returns to hdr when backVal >=s 0, so 0 <= phi <= start at hdr!
+			upperFacts = append(upperFacts, constUpperFact{blk: pd.Block, idx: pd.ValID, limit: uint32(start) + 1})
+		}
+	}
+
+	// Step 2d: Dominated OpGCV6AsNonNull elision.
+	// On any single-pred edge proving x != 0 (e.g. false edge of ref.is_null),
+	// or after a dominating OpGCV6AsNonNull(x), mark subsequent OpGCV6AsNonNull(x)
+	// with sub=1 so emission skips the redundant null trap.
+	type nonNullFact struct {
+		blk uint16
+		val uint16
+	}
+	var nnFacts []nonNullFact
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if len(b.Preds) == 1 {
+			p := &f.Blocks[b.Preds[0]]
+			if p.Term == TermBranch && p.TermCond != NoVal && p.Succ0 != p.Succ1 {
+				isTrue := p.Succ0 == bid
+				cn := &f.Nodes[p.TermCond]
+				op, a0, a1 := cn.Op, cn.Arg0, cn.Arg1
+				if op == OpI32Eqz && a0 != NoVal {
+					cn = &f.Nodes[a0]
+					op, a0, a1 = cn.Op, cn.Arg0, cn.Arg1
+					isTrue = !isTrue
+				}
+				var nnVal uint16 = NoVal
+				if !isTrue && (op == OpI64Eqz || op == OpI32Eqz) {
+					nnVal = a0
+				} else if !isTrue && (op == OpI64Eq || op == OpI32Eq) && a1 != NoVal && f.Nodes[a1].Op.IsConst() && f.Nodes[a1].Imm64 == 0 {
+					nnVal = a0
+				} else if isTrue && (op == OpI64Ne || op == OpI32Ne) && a1 != NoVal && f.Nodes[a1].Op.IsConst() && f.Nodes[a1].Imm64 == 0 {
+					nnVal = a0
+				}
+				if nnVal != NoVal {
+					nnFacts = append(nnFacts, nonNullFact{blk: bid, val: nnVal})
+				}
+			}
+		}
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op != OpGCV6AsNonNull || nd.Sub != 0 {
+				continue
+			}
+			known := false
+			for _, nf := range nnFacts {
+				if nf.val == nd.Arg0 && dominates(nf.blk, bid) {
+					known = true
+					break
+				}
+			}
+			if known {
+				nd.Sub = 1
+			} else {
+				nnFacts = append(nnFacts, nonNullFact{blk: bid, val: nd.Arg0})
+			}
+		}
+	}
+
+	// Walk blocks in RPO order so every surviving OpGCV6BoundsCheck(idx, arrLen)
+	// also proves `uint32(idx) < uint32(arrLen)` for all subsequent checks in the
+	// same block and all dominated blocks.
+	for _, bid := range f.RPO {
+		for _, nid := range f.Blocks[bid].Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op != OpGCV6BoundsCheck {
+				continue
+			}
+			arg1IsConst := nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32
+			arg1Const := uint32(0)
+			if arg1IsConst {
+				arg1Const = uint32(f.Nodes[nd.Arg1].Imm64)
+			}
+			if arg1IsConst && nd.Arg0 != NoVal && f.Nodes[nd.Arg0].Op == OpConstI32 && uint32(f.Nodes[nd.Arg0].Imm64) < arg1Const {
+				nd.Dead = true
+				continue
+			}
+			elided := false
+			for _, fc := range facts {
+				if fc.idx != nd.Arg0 || !dominates(fc.blk, bid) {
+					continue
+				}
+				if fc.arrLen == nd.Arg1 || (arg1IsConst && f.Nodes[fc.arrLen].Op == OpConstI32 && uint32(f.Nodes[fc.arrLen].Imm64) <= arg1Const) {
+					nd.Dead = true
+					elided = true
+					break
+				}
+			}
+			if !elided && arg1IsConst {
+				for _, uf := range upperFacts {
+					if uf.idx == nd.Arg0 && uf.limit <= arg1Const && dominates(uf.blk, bid) {
+						nd.Dead = true
+						elided = true
+						break
+					}
+				}
+			}
+			if !elided {
+				facts = append(facts, boundFact{blk: bid, idx: nd.Arg0, arrLen: nd.Arg1})
+			}
+		}
+	}
+}
+
+// promoteLoopStructFields promotes mutable scalar fields of a single
+// loop-invariant struct in a call-free, alloc-free, trap-free single-block
+// natural loop to loop-carried SSA phis (loading initial values in the
+// preheader and storing final values back on loop exit).
+func (f *Func) promoteLoopStructFields() {
+	if len(f.Blocks) < 3 || len(f.RPO) < 3 || len(f.RARPOIdx) < len(f.Blocks) {
+		return
+	}
+	rpoIdx := f.RARPOIdx
+
+	type fieldSpec struct {
+		off       uint32
+		storeKind uint8
+		typ       MachineType
+		phiVal    uint16
+		curVal    uint16
+	}
+
+	for _, hdrID := range f.RPO {
+		hdr := &f.Blocks[hdrID]
+		if !hdr.IsLoopHdr || hdr.Term != TermBranch || len(hdr.Preds) != 2 {
+			continue
+		}
+		var preID uint16 = NoBlock
+		hasSelfPred := false
+		for _, p := range hdr.Preds {
+			if p == hdrID {
+				hasSelfPred = true
+			} else if rpoIdx[p] >= 0 && rpoIdx[p] < rpoIdx[hdrID] {
+				preID = p
+			}
+		}
+		if !hasSelfPred || preID == NoBlock {
+			continue
+		}
+		var exitID uint16 = NoBlock
+		if hdr.Succ0 == hdrID && hdr.Succ1 != hdrID {
+			exitID = hdr.Succ1
+		} else if hdr.Succ1 == hdrID && hdr.Succ0 != hdrID {
+			exitID = hdr.Succ0
+		} else {
+			continue
+		}
+		if exitID == NoBlock || len(f.Blocks[exitID].Preds) != 1 || f.Blocks[exitID].Preds[0] != hdrID {
+			continue
+		}
+
+		// Verify all nodes in hdr are non-trapping, call-free, alloc-free, and
+		// collect the single loop-invariant mutated struct baseAddr and fields.
+		baseAddr := NoVal
+		var fields [8]fieldSpec
+		nFields := 0
+		ok := true
+		for _, nid := range hdr.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			switch nd.Op {
+			case OpGCV6StructSet:
+				if nd.Arg0 == NoVal || f.Nodes[nd.Arg0].Block == hdrID || nd.Sub&MemRefBarrierFlag != 0 {
+					ok = false
+					break
+				}
+				sk := nd.Sub &^ MemFlagMask
+				var ftyp MachineType
+				switch sk {
+				case MemI8S, MemI8U, MemI16S, MemI16U, MemI32:
+					ftyp = MtI32
+				case MemI64:
+					ftyp = MtI64
+				default:
+					ok = false
+				}
+				if !ok {
+					break
+				}
+				if baseAddr == NoVal {
+					baseAddr = nd.Arg0
+				} else if baseAddr != nd.Arg0 {
+					ok = false
+					break
+				}
+				found := -1
+				for k := 0; k < nFields; k++ {
+					if fields[k].off == nd.Imm32 {
+						if fields[k].storeKind != sk {
+							ok = false
+						}
+						found = k
+						break
+					}
+				}
+				if found < 0 {
+					if nFields >= len(fields) {
+						ok = false
+						break
+					}
+					fields[nFields] = fieldSpec{off: nd.Imm32, storeKind: sk, typ: ftyp}
+					nFields++
+				}
+			case OpGCV6StructGet:
+				// Checked in second pass once baseAddr and fields are known.
+			case OpPhi, OpCopy, OpGlobalGet, OpGlobalSet:
+			default:
+				if !nd.Op.IsPure() {
+					ok = false
+				}
+			}
+			if !ok {
+				break
+			}
+		}
+		if !ok || nFields == 0 || baseAddr == NoVal || !f.isNonNullAddr(baseAddr) {
+			continue
+		}
+		// Second pass: ensure no aliasing OpGCV6StructGet and compatible field kinds.
+		for _, nid := range hdr.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op != OpGCV6StructGet {
+				continue
+			}
+			if nd.Arg0 != baseAddr {
+				if nd.Sub&MemConstBaseFlag == 0 {
+					ok = false
+					break
+				}
+				continue
+			}
+			gk := nd.Sub &^ MemFlagMask
+			for k := 0; k < nFields; k++ {
+				if fields[k].off != nd.Imm32 {
+					continue
+				}
+				sk := fields[k].storeKind
+				compat := false
+				switch sk {
+				case MemI8S, MemI8U:
+					compat = gk == MemI8S || gk == MemI8U
+				case MemI16S, MemI16U:
+					compat = gk == MemI16S || gk == MemI16U
+				case MemI32:
+					compat = gk == MemI32
+				case MemI64:
+					compat = gk == MemI64
+				}
+				if !compat {
+					ok = false
+				}
+				break
+			}
+			if !ok {
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+
+		// Ensure we have room for new nodes/phis.
+		if len(f.Nodes)+nFields*4+16 >= int(NoVal) {
+			continue
+		}
+
+		// 1. Insert initial loads into preID (before termCond if present).
+		pb := &f.Blocks[preID]
+		appendPre := func(nid uint16) {
+			if pb.Term == TermBranch && pb.TermCond != NoVal && len(pb.Nodes) > 0 && pb.Nodes[len(pb.Nodes)-1] == pb.TermCond {
+				last := pb.Nodes[len(pb.Nodes)-1]
+				pb.Nodes[len(pb.Nodes)-1] = nid
+				pb.Nodes = append(pb.Nodes, last)
+				return
+			}
+			pb.Nodes = append(pb.Nodes, nid)
+		}
+
+		var newPhis [8]uint16
+		for k := 0; k < nFields; k++ {
+			initSub := fields[k].storeKind
+			if initSub == MemI8S {
+				initSub = MemI8U
+			} else if initSub == MemI16S {
+				initSub = MemI16U
+			}
+			initID := uint16(len(f.Nodes))
+			f.Nodes = append(f.Nodes, Node{
+				Op:    OpGCV6StructGet,
+				Typ:   fields[k].typ,
+				Sub:   initSub,
+				Arg0:  baseAddr,
+				Arg1:  NoVal,
+				Arg2:  NoVal,
+				Imm32: fields[k].off,
+				Block: preID,
+			})
+			appendPre(initID)
+
+			phiIdx := uint16(len(f.Phis))
+			inStart := uint32(len(f.PhiInputs))
+			f.PhiInputs = append(f.PhiInputs,
+				PhiInput{Pred: preID, Val: initID},
+				PhiInput{Pred: hdrID, Val: NoVal},
+			)
+			phiValID := uint16(len(f.Nodes))
+			f.Nodes = append(f.Nodes, Node{
+				Op:    OpPhi,
+				Typ:   fields[k].typ,
+				Arg0:  phiIdx,
+				Arg1:  NoVal,
+				Arg2:  NoVal,
+				Block: hdrID,
+			})
+			f.Phis = append(f.Phis, PhiDesc{
+				ValID:   phiValID,
+				Local:   0xFFFF,
+				Block:   hdrID,
+				Typ:     fields[k].typ,
+				InStart: inStart,
+				InCount: 2,
+				InCap:   2,
+			})
+			hdr.Phis = append(hdr.Phis, phiValID)
+			fields[k].phiVal = phiValID
+			fields[k].curVal = phiValID
+			newPhis[k] = phiValID
+		}
+
+		// 2. Rewrite hdr.Nodes in order, replacing promoted StructGet/StructSet.
+		remap := make(map[uint16]uint16, 16)
+		resolve := func(v uint16) uint16 {
+			for {
+				nv, ok := remap[v]
+				if !ok || nv == v {
+					return v
+				}
+				v = nv
+			}
+		}
+
+		_ = newPhis
+		newHdrNodes := make([]uint16, 0, len(hdr.Nodes)+nFields*2)
+		for _, nid := range hdr.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			if nd.Op != OpPhi {
+				f.RemapNodeArgs(nd, resolve)
+			}
+			if nd.Op == OpGCV6StructGet && nd.Arg0 == baseAddr {
+				k := -1
+				for i := 0; i < nFields; i++ {
+					if fields[i].off == nd.Imm32 {
+						k = i
+						break
+					}
+				}
+				if k >= 0 {
+					gk := nd.Sub &^ MemFlagMask
+					rep := fields[k].curVal
+					switch gk {
+					case MemI8S:
+						extID := uint16(len(f.Nodes))
+						f.Nodes = append(f.Nodes, Node{
+							Op: OpI32Extend8S, Typ: MtI32, Arg0: rep, Arg1: NoVal, Arg2: NoVal, Block: hdrID,
+						})
+						newHdrNodes = append(newHdrNodes, extID)
+						rep = extID
+					case MemI8U:
+						maskID := uint16(len(f.Nodes))
+						f.Nodes = append(f.Nodes, Node{
+							Op: OpConstI32, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xff, Remat: true, Block: hdrID,
+						})
+						andID := uint16(len(f.Nodes))
+						f.Nodes = append(f.Nodes, Node{
+							Op: OpI32And, Typ: MtI32, Arg0: rep, Arg1: maskID, Arg2: NoVal, Block: hdrID,
+						})
+						newHdrNodes = append(newHdrNodes, maskID, andID)
+						rep = andID
+					case MemI16S:
+						extID := uint16(len(f.Nodes))
+						f.Nodes = append(f.Nodes, Node{
+							Op: OpI32Extend16S, Typ: MtI32, Arg0: rep, Arg1: NoVal, Arg2: NoVal, Block: hdrID,
+						})
+						newHdrNodes = append(newHdrNodes, extID)
+						rep = extID
+					case MemI16U:
+						maskID := uint16(len(f.Nodes))
+						f.Nodes = append(f.Nodes, Node{
+							Op: OpConstI32, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xffff, Remat: true, Block: hdrID,
+						})
+						andID := uint16(len(f.Nodes))
+						f.Nodes = append(f.Nodes, Node{
+							Op: OpI32And, Typ: MtI32, Arg0: rep, Arg1: maskID, Arg2: NoVal, Block: hdrID,
+						})
+						newHdrNodes = append(newHdrNodes, maskID, andID)
+						rep = andID
+					}
+					remap[nid] = rep
+					nd.Dead = true
+					continue
+				}
+			}
+			if nd.Op == OpGCV6StructSet && nd.Arg0 == baseAddr {
+				k := -1
+				for i := 0; i < nFields; i++ {
+					if fields[i].off == nd.Imm32 {
+						k = i
+						break
+					}
+				}
+				if k >= 0 {
+					fields[k].curVal = nd.Arg1
+					nd.Dead = true
+					continue
+				}
+			}
+			newHdrNodes = append(newHdrNodes, nid)
+		}
+		hdr.Nodes = newHdrNodes
+
+		// 3. Patch promoted phis' backedge inputs to final curVal.
+		for k := 0; k < nFields; k++ {
+			phiIdx := f.Nodes[fields[k].phiVal].Arg0
+			pd := &f.Phis[phiIdx]
+			f.PhiInputs[pd.InStart+1].Val = fields[k].curVal
+		}
+
+		// 4. Rewrite any remaining uses of dead StructGets in terminators, phis, and other blocks.
+		if len(remap) > 0 {
+			for bi := range f.Blocks {
+				b := &f.Blocks[bi]
+				if b.TermCond != NoVal {
+					b.TermCond = resolve(b.TermCond)
+				}
+				if uint16(bi) != hdrID {
+					for _, nid := range b.Nodes {
+						nd := &f.Nodes[nid]
+						if !nd.Dead && nd.Op != OpPhi {
+							f.RemapNodeArgs(nd, resolve)
+						}
+					}
+				}
+			}
+			for i := range f.PhiInputs {
+				if f.PhiInputs[i].Val != NoVal {
+					f.PhiInputs[i].Val = resolve(f.PhiInputs[i].Val)
+				}
+			}
+		}
+
+		// 5. Store final promoted field values back to the struct at exitID entry.
+		eb := &f.Blocks[exitID]
+		exitStores := make([]uint16, 0, nFields+len(eb.Nodes))
+		for k := 0; k < nFields; k++ {
+			stID := uint16(len(f.Nodes))
+			f.Nodes = append(f.Nodes, Node{
+				Op:    OpGCV6StructSet,
+				Typ:   MtNone,
+				Sub:   fields[k].storeKind,
+				Arg0:  baseAddr,
+				Arg1:  fields[k].curVal,
+				Arg2:  NoVal,
+				Imm32: fields[k].off,
+				Block: exitID,
+			})
+			exitStores = append(exitStores, stID)
+		}
+		exitStores = append(exitStores, eb.Nodes...)
+		eb.Nodes = exitStores
+	}
+}
+
+// appendPhiInputAlloc appends (pred, val) to phi phiIdx, relocating phiInputs
+// into a fresh slice when the phi's current capacity is full.

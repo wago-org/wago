@@ -7,6 +7,8 @@
 
 package t2
 
+import "math/bits"
+
 // Arch identifies a native codegen backend sharing the Tier 2/3 SSA core.
 type Arch uint8
 
@@ -72,6 +74,66 @@ type Target struct {
 	AddrModes TargetAddrModes
 	Caps      TargetCaps
 }
+
+// OffEncodable reports whether byte offset off fits as a single immediate
+// displacement in a memory access of kind sub on target t.
+func (t *Target) OffEncodable(sub uint8, off uint32) bool {
+	switch t.Arch {
+	case ArchARM64:
+		s := sub &^ MemFlagMask
+		sz := uint32(MemSizeBytes(s))
+		if off%sz == 0 && off/sz <= 4095 {
+			return true
+		}
+		if (s == MemI32 || s == MemI32U || s == MemI64 || s == MemV128) && off <= 255 {
+			return true
+		}
+		return false
+	case ArchAMD64:
+		return off <= 0x7FFF_FFFF
+	case ArchRISCV64:
+		return off <= 2047
+	default:
+		return off <= t.AddrModes.MaxImmDisp
+	}
+}
+
+func arm64LogicalImm(imm uint64, is64 bool) bool {
+	if !is64 {
+		imm &= 0xFFFFFFFF
+		imm |= imm << 32
+	}
+	if imm == 0 || imm == ^uint64(0) {
+		return false
+	}
+	size := 64
+	for size > 2 {
+		size /= 2
+		mask := (uint64(1) << uint(size)) - 1
+		if imm&mask != (imm>>uint(size))&mask {
+			size *= 2
+			break
+		}
+	}
+	if !is64 && size == 64 {
+		return false
+	}
+	mask := ^uint64(0)
+	if size < 64 {
+		mask = (uint64(1) << uint(size)) - 1
+	}
+	e := imm & mask
+	ones := bits.OnesCount64(e)
+	if ones == 0 || ones == size {
+		return false
+	}
+	previous := (e<<1 | e>>uint(size-1)) & mask
+	start := e &^ previous
+	return start != 0 && start&(start-1) == 0
+}
+
+func arm64LogicalImm32(v uint32) bool { return arm64LogicalImm(uint64(v), false) }
+func arm64LogicalImm64(v uint64) bool { return arm64LogicalImm(v, true) }
 
 // TargetAMD64 describes the x86-64 Railshot Tier 2/3 backend configuration.
 // Registers match src/core/encoder/amd64: RAX=0, RCX=1, RDX=2, RBX=3, RSP=4,

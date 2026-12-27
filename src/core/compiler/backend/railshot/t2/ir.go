@@ -614,6 +614,15 @@ func (op Op) IsCompare() bool {
 	return (op >= OpI32Eq && op <= OpI64GeU) || (op >= OpF32Eq && op <= OpF64Ge) || op == OpI32Eqz || op == OpI64Eqz
 }
 
+func (op Op) IsFloatCompare() bool {
+	return op >= OpF32Eq && op <= OpF64Ge
+}
+
+func (op Op) IsOrderedFloatCompare() bool {
+	return op == OpF32Gt || op == OpF32Ge || op == OpF32Lt || op == OpF32Le ||
+		op == OpF64Gt || op == OpF64Ge || op == OpF64Lt || op == OpF64Le
+}
+
 func (op Op) HasResult() bool {
 	switch op {
 	case OpNop, OpGlobalSet, OpStore, OpMemCopy, OpMemFill, OpUnreachable, OpSpillGap, OpGCV6StructSet, OpGCV6BoundsCheck:
@@ -881,6 +890,67 @@ func init() {
 	}
 }
 
+// target returns the active Target descriptor (defaulting to TargetARM64 if nil).
+func (f *Func) target() *Target {
+	if f.Target != nil {
+		return f.Target
+	}
+	return &TargetARM64
+}
+
+// RemapNodeArgs replaces every ValueID operand of non-const, non-phi node nd via fn.
+func (f *Func) RemapNodeArgs(nd *Node, fn func(uint16) uint16) {
+	switch nd.Op {
+	case OpCall, OpCallIndirect:
+		for k := uint16(0); k < nd.Arg1; k++ {
+			f.ExtraArgs[nd.Arg0+k] = fn(f.ExtraArgs[nd.Arg0+k])
+		}
+	case OpSelect, OpMemCopy, OpMemFill, OpV128Ternary:
+		nd.Arg0 = fn(nd.Arg0)
+		nd.Arg1 = fn(nd.Arg1)
+		nd.Arg2 = fn(nd.Arg2)
+	case OpParam, OpConstI32, OpConstI64, OpConstF32, OpConstF64, OpGlobalGet, OpMemSize, OpHostConstBase, OpConstV128, OpReloadGap, OpUnreachable, OpNop, OpPhi, OpGCV6RefFunc, OpGCV6TypeHeader:
+	case OpLoad:
+		nd.Arg0 = fn(nd.Arg0)
+		if nd.Sub&MemConstBaseFlag != 0 {
+			nd.Arg2 = fn(nd.Arg2)
+		}
+	case OpStore:
+		nd.Arg0 = fn(nd.Arg0)
+		nd.Arg1 = fn(nd.Arg1)
+		if nd.Sub&MemConstBaseFlag != 0 {
+			nd.Arg2 = fn(nd.Arg2)
+		}
+	case OpCopy, OpHostBase, OpGlobalSet, OpSpillGap, OpI32Eqz, OpI64Eqz, OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap,
+		OpI64Clz, OpI64Ctz, OpI64Popcnt, OpPrefixXor,
+		OpF32Abs, OpF32Neg, OpF32Ceil, OpF32Floor, OpF32Trunc, OpF32Nearest, OpF32Sqrt,
+		OpF64Abs, OpF64Neg, OpF64Ceil, OpF64Floor, OpF64Trunc, OpF64Nearest, OpF64Sqrt,
+		OpI32WrapI64, OpI64ExtendI32S, OpI64ExtendI32U,
+		OpI32Extend8S, OpI32Extend16S, OpI64Extend8S, OpI64Extend16S, OpI64Extend32S,
+		OpI32TruncF32S, OpI32TruncF32U, OpI32TruncF64S, OpI32TruncF64U,
+		OpI64TruncF32S, OpI64TruncF32U, OpI64TruncF64S, OpI64TruncF64U,
+		OpI32TruncSatF32S, OpI32TruncSatF32U, OpI32TruncSatF64S, OpI32TruncSatF64U,
+		OpI64TruncSatF32S, OpI64TruncSatF32U, OpI64TruncSatF64S, OpI64TruncSatF64U,
+		OpF32ConvertI32S, OpF32ConvertI32U, OpF32ConvertI64S, OpF32ConvertI64U,
+		OpF32DemoteF64, OpF64ConvertI32S, OpF64ConvertI32U, OpF64ConvertI64S, OpF64ConvertI64U,
+		OpF64PromoteF32, OpI32ReinterpretF32, OpI64ReinterpretF64, OpF32ReinterpretI32, OpF64ReinterpretI64, OpV128Unary,
+		OpGCV6Decode, OpGCV6AsNonNull, OpGCV6ArrayLen, OpGCV6StructGet, OpGCV6RefTest, OpGCV6RefCast, OpGCV6ArrayAlloc:
+		nd.Arg0 = fn(nd.Arg0)
+	case OpGCV6StructAlloc:
+		if nd.Arg0 != NoVal {
+			nd.Arg0 = fn(nd.Arg0)
+		}
+		if nd.Arg1 != NoVal {
+			nd.Arg1 = fn(nd.Arg1)
+		}
+	default:
+		nd.Arg0 = fn(nd.Arg0)
+		if nd.Arg1 != NoVal {
+			nd.Arg1 = fn(nd.Arg1)
+		}
+	}
+}
+
 // VisitNodeArgs invokes fn on a pointer to every ValueID operand of non-const, non-phi node nd.
 func (f *Func) VisitNodeArgs(nd *Node, fn func(*uint16)) {
 	switch nd.Op {
@@ -1037,6 +1107,10 @@ type Func struct {
 	Fused          []bool
 	RegAllocated   bool
 
+	// Optional vectorizable-loop predicate and cached per-header VecPlans.
+	VecLoopMatcher func(f *Func, hdrID uint16) bool
+	VecPlans       map[uint16]*VecPlan
+
 	// Pooled geometric slabs reused across compilations.
 	Slab    *Slab
 	TmpSlab *Slab
@@ -1126,6 +1200,21 @@ func (f *Func) InvalidateVecPlans() {
 	for i := range f.Blocks {
 		f.Blocks[i].HasVecPlan = false
 	}
+	if f.VecPlans != nil {
+		clear(f.VecPlans)
+	}
+}
+
+// IsVectorizableLoop reports whether loop header hdrID has a matched VecPlan
+// or satisfies the backend's attached VecLoopMatcher.
+func (f *Func) IsVectorizableLoop(hdrID uint16) bool {
+	if int(hdrID) < len(f.Blocks) && f.Blocks[hdrID].HasVecPlan {
+		return true
+	}
+	if f.VecLoopMatcher != nil {
+		return f.VecLoopMatcher(f, hdrID)
+	}
+	return f.MatchVecPlan(hdrID) != nil
 }
 
 var funcPool = sync.Pool{
@@ -1300,6 +1389,10 @@ func ResetFunc(f *Func) *Func {
 	f.UsedCSGP = 0
 	f.UsedCSFP = 0
 	f.RegAllocated = false
+	f.VecLoopMatcher = nil
+	if f.VecPlans != nil {
+		clear(f.VecPlans)
+	}
 	if f.PromotedLo32GP != 0 {
 		f.PromotedLo32GP = 0
 		if f.Lo32Ranges != nil {
@@ -1333,6 +1426,8 @@ func ReleaseFunc(f *Func) {
 	}
 	f.CallSiteOf = nil
 	f.Target = nil
+	f.VecLoopMatcher = nil
+	f.VecPlans = nil
 	if f.builder != nil {
 		*f.builder = irBuilder{}
 	}
