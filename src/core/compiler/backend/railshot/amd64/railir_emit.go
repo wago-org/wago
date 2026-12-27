@@ -1235,7 +1235,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 					e.fused[prevEmit] = true
 				}
 			} else if prevEmit != railIRNoVal && prevPrevEmit != railIRNoVal && !e.fused[prevEmit] && !e.fused[prevPrevEmit] && !hasFusedArg &&
-				(nd.op == irI32Sub || nd.op == irI64Sub) && nd.sub&irAluNeedOF == 0 &&
+				(nd.op == irI32Sub || nd.op == irI64Sub) &&
 				prevEmit == nd.arg0 && prevPrevEmit == nd.arg1 &&
 				e.useCount[prevEmit] == 1 && e.useCount[prevPrevEmit] == 2 {
 				wantXor, wantShr, wantConst, wantMask, wantShift := irI32Xor, irI32ShrS, irConstI32, uint64(31), uint64(31)
@@ -1251,7 +1251,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 					e.fused[prevEmit] = true
 					e.fused[prevPrevEmit] = true
 				}
-			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI32Add && nd.sub&irAluNeedOF == 0 && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI32Add && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
 				pn := &e.ir.nodes[prevEmit]
 				if pn.op == irSelect && pn.typ == mtI32 && pn.arg0 != railIRNoVal && pn.arg1 != railIRNoVal &&
 					e.ir.nodes[pn.arg0].op == irConstI32 && e.ir.nodes[pn.arg1].op == irConstI32 {
@@ -1268,7 +1268,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 						}
 					}
 				}
-			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI64Add && nd.sub&irAluNeedOF == 0 && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.op == irI64Add && (prevEmit == nd.arg0 || prevEmit == nd.arg1) && e.useCount[prevEmit] == 1 {
 				pn := &e.ir.nodes[prevEmit]
 				if pn.op == irI64Shl && pn.arg1 != railIRNoVal {
 					if cn := &e.ir.nodes[pn.arg1]; cn.op.isConst() {
@@ -6243,7 +6243,6 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	}
 
 	// 5. Emit prologue (or fast-path shrink-wrapped prefix) and RPO basic blocks.
-	ir.sinkColdPostLoopBlocksForLayout()
 	e.computeUsesAndFusions()
 	// Strip callee-saved registers that were only held by nodes eliminated via
 	// post-regalloc fusion (e.g. loads folded into AVX memory operands) or pruned
@@ -7070,10 +7069,6 @@ func tryCompileRailIR(
 			ir.runDCE()
 		}
 		ir.scheduleTermCondEarly()
-		if ir.hasAnyLoop {
-			ir.splitInnerLoopMultiPredExits()
-		}
-		ir.sinkColdPostLoopBlocksForLayout()
 		if ir.hasAnyCall {
 			ir.splitCallFreeLoopExits()
 			ir.splitOuterLoopGaps()
@@ -7155,7 +7150,7 @@ func tryCompileRailIR(
 		unwrappedEqz := false
 		for _, bid := range ir.rpo {
 			b := &ir.blocks[bid]
-			if b.term == irTermBranch && !b.termOvf && b.termCond != railIRNoVal {
+			if b.term == irTermBranch && b.termCond != railIRNoVal {
 				for {
 					cn := &ir.nodes[b.termCond]
 					if cn.dead {
@@ -7188,10 +7183,6 @@ func tryCompileRailIR(
 		}
 	}
 	if !fastTier {
-		if ir.opFlags&irFlagSelect != 0 {
-			ir.clusterCondSelects()
-		}
-		ir.splitLoopExitBackedgeVals()
 	}
 	ir.markConstRemat()
 	ir.markPreRegAllocFusions()

@@ -2388,7 +2388,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				}
 			}
 		}
-		if hasMemOp && (f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID) || f.isNeonF64x2DotLoop(hdrID)) {
+		if hasMemOp && (f.isNeonArrayVectorizable(hdrID) || f.isNeonConstFillLoop(hdrID) || f.isNeonMapLoop(hdrID) || f.isNeonIndexedCopyLoop(hdrID) || f.isNeonReduceDAGLoop(hdrID)) {
 			continue
 		}
 		effFactor := factor
