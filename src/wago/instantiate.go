@@ -87,21 +87,23 @@ func (*Compiled) instantiable() {}
 // It accepts InstantiateOptions, Imports, nil, or no second argument. The Imports
 // form keeps older callers source-compatible while the options struct remains the
 // extensible form for newer code.
-var instantiatePathWarmed atomic.Bool
-
-//go:noinline
-func warmBoxedInterfaceSpan(v any) bool {
-	return v != nil
-}
+var (
+	instantiatePathWarmed  atomic.Bool
+	warmBoxedInterfaceSink atomic.Pointer[InstantiateOptions]
+)
 
 //go:noinline
 func warmFastInstantiatePath() {
 	if instantiatePathWarmed.Swap(true) {
 		return
 	}
-	var zero InstantiateOptions
-	_ = isZeroInstantiateOptions(&zero)
-	_ = warmBoxedInterfaceSpan(zero)
+	// Pre-warm the InstantiateOptions (scan mspan) in mcache so the first
+	// value-boxed Instantiate(compiled, opts) call does not pay a cold 8KB
+	// mcentral/mheap span refill. Clear immediately so nothing is retained.
+	zero := new(InstantiateOptions)
+	_ = isZeroInstantiateOptions(zero)
+	warmBoxedInterfaceSink.Store(zero)
+	warmBoxedInterfaceSink.Store(nil)
 }
 
 func Instantiate(source Instantiable, opts ...any) (*Instance, error) {
