@@ -5207,6 +5207,16 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 		}
 	}
 
+	isI32BinConstOp := func(op irOp) bool {
+		switch op {
+		case irI32Add, irI32Sub, irI32And, irI32Or, irI32Xor,
+			irI32Shl, irI32ShrU, irI32ShrS,
+			irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU,
+			irI32LeS, irI32LeU, irI32GeS, irI32GeU:
+			return true
+		}
+		return false
+	}
 	evalI32BinConst := func(op irOp, lhs, rhs uint32) (uint32, bool) {
 		switch op {
 		case irI32Add:
@@ -5330,7 +5340,7 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 			}
 			// Fold comparisons/bitwise ops between a 0/1 boolean (ub <= 1) and a constant:
 			// e.g. gt_s(b, 0) -> b, le_s(b, 0) -> eqz(b), ne(b, 0) -> b, eq(b, 0) -> eqz(b).
-			if nd.op != irSelect && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if isI32BinConstOp(nd.op) && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
 				a0, a1 := nd.arg0, nd.arg1
 				var bID uint16 = railIRNoVal
 				var k uint32
@@ -5391,7 +5401,7 @@ func (f *irFunc) peepholeKnownNonNeg() bool {
 					}
 				}
 			}
-			if nd.op != irSelect && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
+			if isI32BinConstOp(nd.op) && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
 				a0, a1 := nd.arg0, nd.arg1
 				var selID uint16 = railIRNoVal
 				var k uint32

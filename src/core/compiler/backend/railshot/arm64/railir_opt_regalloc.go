@@ -19202,7 +19202,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			hdrRPO := rpoIdx[bid]
 			for _, hPhi := range hb.phis {
 				hNd := &f.nodes[hPhi]
-				if hNd.dead || hNd.remat || hNd.physReg == regNone || irIsFPBank(hNd.typ) != isFloat || holeShared[hPhi] || seenH[hPhi] {
+				if hNd.dead || hNd.remat || hNd.physReg == regNone || irIsFPBank(hNd.typ) != isFloat || seenH[hPhi] {
 					continue
 				}
 				hPd := &f.phis[hNd.arg0]
@@ -19283,6 +19283,14 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			}
 		}
 		checkUse := func(v uint16, useBlk uint16, phiTarget uint16, phiPred uint16) {
+			if v != railIRNoVal && int(v) < nNodes && f.nodes[v].remat && !f.nodes[v].op.isConst() && f.nodes[v].arg0 != railIRNoVal {
+				base := f.nodes[v].arg0
+				if ci, ok := candHMap[base]; ok && !badCand[ci] {
+					if rpoIdx[useBlk] >= rpoIdx[f.nodes[candM[ci]].block] {
+						badCand[ci] = true
+					}
+				}
+			}
 			if ci, ok := candHMap[v]; ok && !badCand[ci] {
 				if phiTarget != candM[ci] && rpoIdx[useBlk] >= rpoIdx[f.nodes[candM[ci]].block] {
 					badCand[ci] = true

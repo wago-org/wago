@@ -88,10 +88,8 @@ func parseAltHomeConfig(v string) altHomeConfig {
 			enableTierB2: true,
 			enableTierC:  true,
 		}
-	default: // "" -> Tier A (hi32 zero-host-overhead LSR/BFI in loops): -1.4% public / -1.1% scorp on Apple Silicon
-		return altHomeConfig{
-			enableTierA: true,
-		}
+	default: // "" -> off: hi32 BFI creates false 64-bit RAW dependencies on Apple Silicon (hurts spill-heavy loops by up to -20% and adds compile time)
+		return altHomeConfig{}
 	}
 }
 

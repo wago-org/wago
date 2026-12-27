@@ -598,6 +598,11 @@ func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 			e.scratchGPVal[slot] = v
 			return scratch
 		}
+		if e.x16HostBaseVal == v {
+			e.f.a.MovReg64(scratch, X16)
+			e.scratchGPVal[slot] = v
+			return scratch
+		}
 	} else if scratch == X16 {
 		if e.x16HostBaseVal == v {
 			return X16
@@ -774,7 +779,10 @@ func (e *irEmitter) commitGP(nd *irNode, r Reg) {
 		}
 		return
 	}
-	if e.skipSpillStoreGP && r == X1 && e.curEmitNode != railIRNoVal {
+	if e.skipSpillStoreGP && e.curEmitNode != railIRNoVal {
+		if r != X1 {
+			e.f.a.MovReg64(X1, r)
+		}
 		e.scratchGPVal[0] = e.curEmitNode
 		return
 	}
@@ -795,6 +803,8 @@ func (e *irEmitter) commitGP(nd *irNode, r Reg) {
 				e.scratchGPVal[0] = e.curEmitNode
 			} else if r == X17 {
 				e.scratchGPVal[1] = e.curEmitNode
+			} else if r == X16 {
+				e.x16HostBaseVal = e.curEmitNode
 			}
 			return
 		}
@@ -806,6 +816,8 @@ func (e *irEmitter) commitGP(nd *irNode, r Reg) {
 				e.scratchGPVal[0] = e.curEmitNode
 			} else if r == X17 {
 				e.scratchGPVal[1] = e.curEmitNode
+			} else if r == X16 {
+				e.x16HostBaseVal = e.curEmitNode
 			}
 		}
 	}
@@ -1324,14 +1336,12 @@ func (e *irEmitter) computeUsesAndFusions() {
 						e.fused[nd.arg1] = true
 					} else if nd.op == irI32Add && (prevEmit == nd.arg1 || prevEmit == nd.arg0) && e.useCount[prevEmit] == 1 && e.ir.nodes[prevEmit].op == irI32Mul {
 						pn := &e.ir.nodes[prevEmit]
-						// Keep small constant multiplies (3, 5, 7, 9) un-fused so irI32Mul
-						// emits 1-2 cycle shift-add/sub instead of 4-cycle MADD.
+						// Keep x*7 un-fused so irI32Mul emits 2-cycle (x<<3)-x instead of 4-cycle MADD.
+						// Multipliers of the form (3|5|9)<<k ARE fused because tryEmitFusedALU
+						// lowers add(base, x*((3|5|9)<<k)) into 2-cycle shifted-ADD+ADD!
 						smallConstMul := false
-						if pn.arg1 != railIRNoVal && e.ir.nodes[pn.arg1].op == irConstI32 {
-							switch uint32(e.ir.nodes[pn.arg1].imm64) {
-							case 3, 5, 7, 9:
-								smallConstMul = true
-							}
+						if pn.arg1 != railIRNoVal && e.ir.nodes[pn.arg1].op == irConstI32 && uint32(e.ir.nodes[pn.arg1].imm64) == 7 {
+							smallConstMul = true
 						}
 						if !smallConstMul {
 							other := nd.arg0
@@ -1992,6 +2002,53 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 		}
 		if f1 {
 			m1 = e.ir.nodes[m1].arg0
+		}
+		if !f0 && !f1 {
+			// Strength-reduce add/sub(other, mul(x, (3|5|9) << k)) into 2-cycle
+			// shifted-ADD + shifted-ADD/SUB (no immediate load, no 4-cycle MADD!).
+			var xID uint16 = railIRNoVal
+			var cVal uint64
+			if is64 {
+				if e.ir.nodes[m1].op == irConstI64 {
+					xID, cVal = m0, e.ir.nodes[m1].imm64
+				} else if e.ir.nodes[m0].op == irConstI64 {
+					xID, cVal = m1, e.ir.nodes[m0].imm64
+				}
+			} else {
+				if e.ir.nodes[m1].op == irConstI32 {
+					xID, cVal = m0, uint64(uint32(e.ir.nodes[m1].imm64))
+				} else if e.ir.nodes[m0].op == irConstI32 {
+					xID, cVal = m1, uint64(uint32(e.ir.nodes[m0].imm64))
+				}
+			}
+			if xID != railIRNoVal && cVal > 0 {
+				tz := uint8(bits.TrailingZeros64(cVal))
+				odd := cVal >> tz
+				maxTz := uint8(31)
+				if is64 {
+					maxTz = 63
+				}
+				if tz <= maxTz && (odd == 3 || odd == 5 || odd == 9) {
+					sh := uint8(1)
+					if odd == 5 {
+						sh = 2
+					} else if odd == 9 {
+						sh = 3
+					}
+					rX := loadSafe(xID)
+					rA := loadSafe(otherID)
+					e.clobberX16()
+					a.AddShiftedReg(X16, rX, rX, a64.RegShiftLSL, sh, w32)
+					d := e.destGP(nd, X1)
+					if nd.op == irI32Sub || nd.op == irI64Sub {
+						a.SubShiftedReg(d, rA, X16, a64.RegShiftLSL, tz, w32)
+					} else {
+						a.AddShiftedReg(d, rA, X16, a64.RegShiftLSL, tz, w32)
+					}
+					e.commitGP(nd, d)
+					return true
+				}
+			}
 		}
 		rN := loadSafe(m0)
 		rM := loadSafe(m1)
@@ -9729,9 +9786,11 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 				switch nd.op {
 				case irI32Add, irI64Add, irI32Sub, irI64Sub, irI32Mul, irI64Mul,
 					irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor,
+					irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
+					irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
 					irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
 					irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
-					irI32Bswap:
+					irI32Bswap, irLoad, irGlobalGet, irSelect:
 					for nj := ni + 1; nj < len(b.nodes); nj++ {
 						nxID := b.nodes[nj]
 						nx := &ir.nodes[nxID]
@@ -9744,6 +9803,11 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 							irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor:
 							if noFused && nx.sub == 0 && (e.flagsOnly == nil || !e.flagsOnly[nxID]) &&
 								(nx.arg0 == nid || (nx.arg1 == nid && nx.arg0 != railIRNoVal && ir.nodes[nx.arg0].physReg != regNone)) {
+								e.skipSpillStoreGP = true
+							}
+						case irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
+							irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr:
+							if noFused && nx.arg0 == nid && nx.arg1 != railIRNoVal && ir.nodes[nx.arg1].op.isConst() {
 								e.skipSpillStoreGP = true
 							}
 						case irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
