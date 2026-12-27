@@ -182,7 +182,15 @@ func releaseGuardedJobMemory(j *JobMemory) bool {
 // rearmGuarded adjusts protections when the next size differs. Runs off the
 // cache lock.
 func (j *JobMemory) decommitGuarded() error {
-	used := uintptr(roundUpPage(j.curBytes()))
+	if j.dirtyTracked > 0 {
+		if err := j.DisableDirtyTracking(); err != nil {
+			return err
+		}
+	}
+	var used uintptr
+	if cur := j.curBytes(); cur > 0 {
+		used = uintptr(roundUpPage(cur))
+	}
 	initial := uintptr(j.linLen)
 	if used == 0 && initial == 0 {
 		return nil
@@ -234,6 +242,8 @@ func (j *JobMemory) rearmGuarded(linBytes, maxBytes int) error {
 	// committed initial region without a uintptr->Pointer round-trip.
 	j.mem = unsafe.Slice(&j.mem[0], j.linOff+linBytes)
 	j.linLen = linBytes
+	j.dirtyTracked = 0
+	j.dirtyBitmap = j.dirtyBitmap[:0]
 	clear(j.mem[j.linOff-basedataSize : j.linOff]) // basedata: match fresh-mmap zeroing
 	// A cached secondary memory may still name the previous instance's primary.
 	j.SetGuardOwner(linBase)

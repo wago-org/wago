@@ -13,7 +13,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	goruntime "runtime"
-	"unsafe"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/runtime/abi"
@@ -33,11 +32,11 @@ func (e *Engine) enterPreparedIntRV64(code, home uintptr, bounded bool, a0, a1, 
 		return 0, fmt.Errorf("jit: invalid RV64 prepared integer entry")
 	}
 	view := e.RV64InvocationViewPointer()
-	*(*uint64)(unsafe.Pointer(home - abi.RV64InvocationViewOffset)) = uint64(view)
+	*(*uint64)(offHeapPointer(home - abi.RV64InvocationViewOffset)) = uint64(view)
 	args, results := e.stack[:32], e.stack[32:40]
 	clear(results)
 	e.prepareNativeInvocation(args, results)
-	trap := uintptr(*(*uint64)(unsafe.Pointer(home - abi.TrapCellPtrOffset)))
+	trap := uintptr(*(*uint64)(offHeapPointer(home - abi.TrapCellPtrOffset)))
 	if trap == 0 {
 		return 0, fmt.Errorf("jit: missing RV64 prepared trap cell")
 	}
@@ -84,6 +83,7 @@ func ConsumePreparedIntTrap(trap []byte) error {
 	if tc == TrapNone {
 		return nil
 	}
-	storeTrap(trap, 0)
-	return trapErrorFromBuffer(tc, trap)
+	err := trapErrorFromBuffer(tc, trap)
+	clearTrapUnlessInterrupted(trap)
+	return err
 }

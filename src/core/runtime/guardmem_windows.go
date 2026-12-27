@@ -124,7 +124,14 @@ func releaseGuardedJobMemory(j *JobMemory) bool {
 }
 
 func (j *JobMemory) decommitGuarded() error {
-	used := uintptr(roundUpPage(j.curBytes()))
+	extent := j.curBytes()
+	if j.linLen > extent {
+		extent = j.linLen
+	}
+	if extent <= 0 {
+		return nil
+	}
+	used := uintptr(roundUpPage(extent))
 	if used == 0 {
 		return nil
 	}

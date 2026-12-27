@@ -177,10 +177,15 @@ func (c *Collector) Close() {
 	if c == nil || c.closed {
 		return
 	}
+	c.closed = true
 	if c.v6 != nil {
 		c.v6Close()
 	}
-	c.closed = true
+	if c.nativeView != nil {
+		gen := c.nativeView.RefreshGeneration + 1
+		*c.nativeView = NativeCollectorView{RefreshGeneration: gen}
+	}
+	c.notifyCollectorClosed()
 }
 
 // AddTypes appends immutable Runtime-domain type descriptors without relocating

@@ -26,13 +26,20 @@ func (s *Store) CollectMajor() {
 	}
 	if s.cfg.Mode == ModeDredge {
 		// Wait for any in-flight worker cycle, then run one synchronously via worker protocol.
-		for s.workerScheduled.Load() {
+		for {
+			if s.closed.Load() {
+				return
+			}
+			if s.workerScheduled.CompareAndSwap(false, true) {
+				if s.closed.Load() {
+					s.workerScheduled.Store(false)
+					return
+				}
+				s.runConcurrentCycle()
+				return
+			}
 			time.Sleep(100 * time.Microsecond)
 		}
-		if s.workerScheduled.CompareAndSwap(false, true) {
-			s.runConcurrentCycle()
-		}
-		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -62,7 +69,8 @@ func (s *Store) CollectMajorLocked() {
 	if !s.cycleActive {
 		s.startMajorCycleLocked()
 	}
-	// Drain all remaining mark work synchronously.
+	// Drain any locally buffered SATB entries and all remaining mark work synchronously.
+	s.FlushSATBLocal()
 	s.drainMarkWorkLocked(-1)
 	s.finishMajorCycleLocked()
 	s.finishAllSweepLocked()
@@ -234,6 +242,9 @@ func (s *Store) markRef(ref types.WasmRef) bool {
 	switch kind {
 	case cage.ChunkTenured, cage.ChunkTenuredNoPtr:
 		blk := c.BlockAt(c.AddrToChunk(addr))
+		if blk.StoreID != s.ID {
+			return false
+		}
 		off := addr - uintptr(unsafe.Pointer(blk))
 		if !blk.SetMarkBit(off) {
 			return false
@@ -266,7 +277,7 @@ func (s *Store) markRef(ref types.WasmRef) bool {
 
 	case cage.ChunkLOSHead, cage.ChunkLOSTail:
 		los := c.LookupLOSHead(addr)
-		if los == nil || los.Marked != 0 {
+		if los == nil || los.StoreID != s.ID || los.Marked != 0 {
 			return false
 		}
 		los.Marked = 1
@@ -300,7 +311,7 @@ func (s *Store) recordIncomingSlot(slotAddr uintptr, targetRef types.WasmRef, ow
 		return
 	}
 	targetBlk := c.BlockAt(c.AddrToChunk(targetAddr))
-	if targetBlk.IsEvacCandidate == 0 || targetBlk.EvacAbort != 0 {
+	if targetBlk.StoreID != s.ID || targetBlk.IsEvacCandidate == 0 || targetBlk.EvacAbort != 0 {
 		return
 	}
 	if s.incomingByChunk == nil {
@@ -310,7 +321,6 @@ func (s *Store) recordIncomingSlot(slotAddr uintptr, targetRef types.WasmRef, ow
 	if len(slots) >= s.cfg.MaxIncomingPerBlock || s.incomingTotal >= s.cfg.MaxIncomingTotal {
 		targetBlk.EvacAbort = 1
 		delete(s.incomingByChunk, targetBlk.ChunkIdx)
-		s.Stats.EvacAborts++
 		return
 	}
 	s.incomingByChunk[targetBlk.ChunkIdx] = append(slots, slotAddr)
@@ -512,6 +522,7 @@ func (s *Store) finishMajorCycleLocked() {
 		}
 		if blk.EvacAbort != 0 {
 			abortedCandidates = append(abortedCandidates, blk)
+			s.Stats.EvacAborts++
 			continue
 		}
 		activeCandidates = append(activeCandidates, blk)
@@ -576,6 +587,10 @@ func (s *Store) finishMajorCycleLocked() {
 
 	s.cycleActive = false
 	s.holeReuseFrozen = false
+	for _, sl := range s.quarantineSlabs {
+		c.FreeNurserySlab(sl.chunk, sl.chunks)
+	}
+	s.quarantineSlabs = s.quarantineSlabs[:0]
 	s.sweepIdx = 0
 	s.sweepPtrEnd = len(s.tenuredBlocks)
 	s.sweepNoPtrEnd = len(s.tenuredNoPtrBlocks)
@@ -795,6 +810,7 @@ func (s *Store) sweepOneBlock(blk *cage.BlockHeader) (isEmpty bool, isPartial bo
 	clear(blk.ScannedBits[:])
 	blk.InScanQueue = 0
 	blk.ScanState.Store(0)
+	blk.SweptCycle = s.currentCycle
 
 	if occ == 0 {
 		clear(blk.LineMarks[:])

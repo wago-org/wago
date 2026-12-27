@@ -10,7 +10,7 @@ package gc
 import (
 	"fmt"
 
-	"github.com/wago-org/wago/internal/gc/cage"
+	v6types "github.com/wago-org/wago/internal/gc/types"
 )
 
 // EnableCheckedHandles enables per-object generation bookkeeping for the
@@ -24,6 +24,9 @@ func (c *Collector) EnableCheckedHandles() error {
 	}
 	c.checkedEnabled = true
 	c.SetPretenureAlloc(true)
+	if c.v6 != nil && c.v6.store != nil {
+		c.v6.store.SetDisableEvacuation(true)
+	}
 	if c.checkedGen == nil {
 		c.checkedGen = make(map[Ref]uint64)
 	}
@@ -39,22 +42,14 @@ func (c *Collector) recordCheckedAlloc(ref Ref) {
 }
 
 func (c *Collector) v6CheckedRefLive(ref Ref) bool {
-	_, _, addr, err := c.v6LookupDesc(ref)
-	if err != nil {
+	if c == nil || c.closed || c.v6 == nil {
 		return false
 	}
-	entry := c.v6.engine.Cage.LookupAddr(addr)
-	switch cage.EntryKind(entry) {
-	case cage.ChunkFree:
+	if !c.v6.store.IsCheckedRefLive(v6types.WasmRef(ref)) {
 		return false
-	case cage.ChunkTenured, cage.ChunkTenuredNoPtr:
-		chunk := c.v6.engine.Cage.AddrToChunk(addr)
-		blockBase := c.v6.engine.Cage.ChunkAddr(chunk)
-		block := (*cage.BlockHeader)(cage.Ptr(blockBase))
-		return block.HasAllocBit(addr - blockBase)
-	default:
-		return true
 	}
+	_, _, _, err := c.v6LookupDesc(ref)
+	return err == nil
 }
 
 func (c *Collector) pruneCheckedAfterCollect() {
@@ -73,6 +68,7 @@ func (c *Collector) CheckedIdentity(ref Ref) (uint64, error) {
 	if err := c.errIfClosed(); err != nil {
 		return 0, err
 	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	if !c.checkedEnabled {
 		return 0, fmt.Errorf("gc: generation bookkeeping unavailable")
 	}

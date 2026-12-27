@@ -124,6 +124,9 @@ func (p *parallelMarkState) markRef(workerIdx int, ref types.WasmRef) {
 	switch kind {
 	case cage.ChunkTenured, cage.ChunkTenuredNoPtr:
 		blk := c.BlockAt(c.AddrToChunk(addr))
+		if blk.StoreID != s.ID {
+			return
+		}
 		off := addr - uintptr(unsafe.Pointer(blk))
 		if !blk.SetMarkBitAtomic(off) {
 			return
@@ -144,7 +147,7 @@ func (p *parallelMarkState) markRef(workerIdx int, ref types.WasmRef) {
 
 	case cage.ChunkLOSHead, cage.ChunkLOSTail:
 		los := c.LookupLOSHead(addr)
-		if los == nil {
+		if los == nil || los.StoreID != s.ID {
 			return
 		}
 		if !los.MarkState.CompareAndSwap(0, 1) {
@@ -168,7 +171,7 @@ func (p *parallelMarkState) recordIncoming(slotAddr uintptr, targetRef types.Was
 		return
 	}
 	targetBlk := c.BlockAt(c.AddrToChunk(targetAddr))
-	if targetBlk.IsEvacCandidate == 0 {
+	if targetBlk.StoreID != p.s.ID || targetBlk.IsEvacCandidate == 0 {
 		return
 	}
 	*local = append(*local, incomingPair{chunkIdx: targetBlk.ChunkIdx, slotAddr: slotAddr})
@@ -182,7 +185,7 @@ func (p *parallelMarkState) markRefInBlock(workerIdx int, ref types.WasmRef, cur
 	}
 	if types.IsHeapRef(ref) {
 		addr := p.s.Engine.Cage.RefToAddr(ref)
-		if (addr ^ curBlkBase) < cage.ChunkSize {
+		if addr >= curBlkBase && addr-curBlkBase < cage.ChunkSize {
 			off := addr - curBlkBase
 			if !curBlk.SetMarkBitAtomic(off) {
 				return
@@ -568,7 +571,6 @@ func (s *Store) drainMarkWorkConcurrent() {
 			if len(slots) >= s.cfg.MaxIncomingPerBlock || s.incomingTotal >= s.cfg.MaxIncomingTotal {
 				targetBlk.EvacAbort = 1
 				delete(s.incomingByChunk, ip.chunkIdx)
-				s.Stats.EvacAborts++
 				continue
 			}
 			s.incomingByChunk[ip.chunkIdx] = append(slots, ip.slotAddr)

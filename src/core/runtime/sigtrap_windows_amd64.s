@@ -39,12 +39,14 @@ scan:
 	JCC	next
 	MOVQ	16(R10), BX             // region.linMem (fault-address base)
 	MOVQ	24(R10), AX             // region.ownerLinMem
+	TESTQ	AX, AX
+	JZ	next
+	CMPQ	144(R15), $0
+	JE	next
 	CMPQ	144(R15), AX            // CONTEXT.Rbx is the primary linMem
 	JE	matched
 	CMPQ	AX, $-1                 // GuardSharedOwner (^uintptr(0))?
 	JNE	next
-	CMPQ	144(R15), $0
-	JE	next
 	CMPQ	240(R15), BX            // CONTEXT.R15 (+240) == region.linMem
 	JNE	next
 matched:
@@ -141,8 +143,8 @@ TEXT ·guardCommitPage(SB), NOSPLIT|NOFRAME, $0-0
 	POPQ	R11
 	MOVQ	R11, 8(SP)
 	MOVQ	SP, R11
-	ANDQ	$-16, SP
-	SUBQ	$208, SP                // shadow + GP/flags + XMM0..5 + original frame
+	ANDQ	$-32, SP
+	SUBQ	$640, SP                // shadow(32) + GP/flags(64) + YMM0..15(512) + framePtr(32)
 	MOVQ	AX, 32(SP)
 	MOVQ	CX, 40(SP)
 	MOVQ	DX, 48(SP)
@@ -154,13 +156,35 @@ TEXT ·guardCommitPage(SB), NOSPLIT|NOFRAME, $0-0
 	MOVQ	8(R11), AX             // original flags
 	MOVQ	AX, 88(SP)
 	LEAQ	16(R11), R11           // original synthetic frame
-	MOVQ	R11, 192(SP)
+	MOVQ	R11, 608(SP)
+	CMPL	·guardHasAVX(SB), $0
+	JNE	saveYMM
 	MOVOU	X0, 96(SP)
 	MOVOU	X1, 112(SP)
 	MOVOU	X2, 128(SP)
 	MOVOU	X3, 144(SP)
 	MOVOU	X4, 160(SP)
 	MOVOU	X5, 176(SP)
+	JMP	doVirtualAlloc
+saveYMM:
+	VMOVDQU	Y0, 96(SP)
+	VMOVDQU	Y1, 128(SP)
+	VMOVDQU	Y2, 160(SP)
+	VMOVDQU	Y3, 192(SP)
+	VMOVDQU	Y4, 224(SP)
+	VMOVDQU	Y5, 256(SP)
+	VMOVDQU	Y6, 288(SP)
+	VMOVDQU	Y7, 320(SP)
+	VMOVDQU	Y8, 352(SP)
+	VMOVDQU	Y9, 384(SP)
+	VMOVDQU	Y10, 416(SP)
+	VMOVDQU	Y11, 448(SP)
+	VMOVDQU	Y12, 480(SP)
+	VMOVDQU	Y13, 512(SP)
+	VMOVDQU	Y14, 544(SP)
+	VMOVDQU	Y15, 576(SP)
+	VZEROUPPER
+doVirtualAlloc:
 	MOVQ	0(R11), CX              // allocation-aligned page from VEH frame
 	MOVQ	$65536, DX
 	MOVQ	$0x1000, R8            // MEM_COMMIT
@@ -169,12 +193,33 @@ TEXT ·guardCommitPage(SB), NOSPLIT|NOFRAME, $0-0
 	CALL	AX
 	TESTQ	AX, AX
 	JZ	commitfailed
+	CMPL	·guardHasAVX(SB), $0
+	JNE	restoreYMM
 	MOVOU	96(SP), X0
 	MOVOU	112(SP), X1
 	MOVOU	128(SP), X2
 	MOVOU	144(SP), X3
 	MOVOU	160(SP), X4
 	MOVOU	176(SP), X5
+	JMP	restoreRegs
+restoreYMM:
+	VMOVDQU	96(SP), Y0
+	VMOVDQU	128(SP), Y1
+	VMOVDQU	160(SP), Y2
+	VMOVDQU	192(SP), Y3
+	VMOVDQU	224(SP), Y4
+	VMOVDQU	256(SP), Y5
+	VMOVDQU	288(SP), Y6
+	VMOVDQU	320(SP), Y7
+	VMOVDQU	352(SP), Y8
+	VMOVDQU	384(SP), Y9
+	VMOVDQU	416(SP), Y10
+	VMOVDQU	448(SP), Y11
+	VMOVDQU	480(SP), Y12
+	VMOVDQU	512(SP), Y13
+	VMOVDQU	544(SP), Y14
+	VMOVDQU	576(SP), Y15
+restoreRegs:
 	MOVQ	88(SP), AX
 	PUSHQ	AX
 	POPFQ
@@ -185,7 +230,7 @@ TEXT ·guardCommitPage(SB), NOSPLIT|NOFRAME, $0-0
 	MOVQ	64(SP), R9
 	MOVQ	72(SP), R10
 	MOVQ	80(SP), R11
-	MOVQ	192(SP), SP            // restore synthetic frame independently of alignment
+	MOVQ	608(SP), SP            // restore synthetic frame independently of alignment
 	LEAQ	32(SP), SP             // retry PC; leave restored flags unchanged
 	RET
 commitfailed:

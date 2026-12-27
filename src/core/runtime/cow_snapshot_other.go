@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (!linux && !darwin) || tinygo
+//go:build (windows && (amd64 || arm64)) || ((linux || darwin) && (amd64 || arm64) && tinygo)
 
 package runtime
 
@@ -79,7 +79,7 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 	}
 	j.putU32(offActualLinMemByteSize, uint32(snapBytes))
 	j.putU64(offActualLinMemByteSize64, uint64(snapBytes))
-	j.putU32(offLinMemWasmSize, uint32(snapBytes/65536))
+	j.putU32(offLinMemWasmSize, uint32(uint64(snapBytes)>>j.PageSizeLog2()))
 	j.putU32(offMaxLinMemPages, b.maxPages)
 	return nil
 }

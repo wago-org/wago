@@ -38,7 +38,9 @@ func (p *PreparedHostScalarCall) callFixedContext(access runtimebridge.HostScala
 	if p == nil || p.engine == nil || !p.boundedSegments || !p.fixed || !access.Granted() || context == nil || fixed == nil || fallback == nil {
 		return fmt.Errorf("jit: invalid prepared bounded host context")
 	}
-	clearTrapUnlessInterrupted(p.trap)
+	if clearTrapUnlessInterrupted(p.trap) {
+		return trapErrorFromBuffer(TrapInterrupted, p.trap)
+	}
 	used, err := p.engine.tryInlinePreparedHostContext(p, context, fixed, integer)
 	if !used {
 		err = p.engine.callWithBoundedHostLoop(p.code, p.serArgs, p.linMemBase, p.trap, p.results, p.ctrl, p.fixedSlots, fallback)

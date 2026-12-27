@@ -104,6 +104,10 @@ func (a *JITArena) Emit(maxBytes, align int, writeFn func(dst []byte) (int, erro
 	dst := slab.mem[start : start+maxBytes : start+maxBytes]
 	lockJITThread()
 	pthreadJITWriteProtectNP(0)
+	defer func() {
+		pthreadJITWriteProtectNP(1)
+		unlockJITThread()
+	}()
 	n, werr := writeFn(dst)
 	if werr == nil && (n < 0 || n > maxBytes) {
 		werr = fmt.Errorf("jit: emit wrote %d bytes (limit %d)", n, maxBytes)
@@ -112,8 +116,6 @@ func (a *JITArena) Emit(maxBytes, align int, writeFn func(dst []byte) (int, erro
 		addr = uintptr(unsafe.Pointer(&slab.mem[start]))
 		sysIcacheInvalidate(addr, n)
 	}
-	pthreadJITWriteProtectNP(1)
-	unlockJITThread()
 	if werr != nil {
 		return 0, 0, werr
 	}
@@ -190,6 +192,10 @@ func (a *JITArena) PublishBatchAtOffset(needBytes, align int, writeFn func(slab 
 	}
 	lockJITThread()
 	pthreadJITWriteProtectNP(0)
+	defer func() {
+		pthreadJITWriteProtectNP(1)
+		unlockJITThread()
+	}()
 	n, werr := writeFn(s.mem, start)
 	if werr == nil && (n < 0 || start+n > len(s.mem)) {
 		werr = fmt.Errorf("jit: batch wrote %d bytes past slab limit %d", n, len(s.mem)-start)
@@ -198,8 +204,6 @@ func (a *JITArena) PublishBatchAtOffset(needBytes, align int, writeFn func(slab 
 		addr := uintptr(unsafe.Pointer(&s.mem[start]))
 		sysIcacheInvalidate(addr, n)
 	}
-	pthreadJITWriteProtectNP(1)
-	unlockJITThread()
 	if werr != nil {
 		return 0, 0, werr
 	}

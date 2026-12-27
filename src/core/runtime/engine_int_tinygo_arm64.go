@@ -130,6 +130,7 @@ func ConsumePreparedIntTrap(trap []byte) error {
 	if tc == TrapNone {
 		return nil
 	}
-	storeTrap(trap, 0)
-	return trapErrorFromBuffer(tc, trap)
+	err := trapErrorFromBuffer(tc, trap)
+	clearTrapUnlessInterrupted(trap)
+	return err
 }

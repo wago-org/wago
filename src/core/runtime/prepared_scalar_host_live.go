@@ -35,7 +35,9 @@ func (p *PreparedScalarHost) Call(code, linMem uintptr, context unsafe.Pointer, 
 	if p.detached != nil {
 		linMem = p.detachedBase()
 	}
-	clearTrapUnlessInterrupted(p.trap)
+	if clearTrapUnlessInterrupted(p.trap) {
+		return trapErrorFromBuffer(TrapInterrupted, p.trap)
+	}
 	storeOffHeapU64(linMem-abi.TrapCellPtrOffset, uint64(slicePtr(p.trap)))
 	binary.LittleEndian.PutUint64(p.ctrl[hcTrampoline:], uint64(p.bridge))
 	defer func() {
@@ -54,13 +56,15 @@ func (p *PreparedScalarHost) Call(code, linMem uintptr, context unsafe.Pointer, 
 
 // CallView retains result clearing and borrowed-view shape checks in the live owner.
 func (p *PreparedScalarHost) CallView(code, linMem uintptr, context unsafe.Pointer, fixed FixedHostContextCallView) error {
-	if p == nil || p.engine == nil || (goruntime.GOARCH == "amd64" && p.mode != 1 || goruntime.GOARCH != "amd64" && p.mode == 0) || linMem == 0 || context == nil || fixed == nil {
+	if p == nil || p.engine == nil || p.mode != 1 || linMem == 0 || context == nil || fixed == nil {
 		return fmt.Errorf("jit: invalid prepared scalar host call")
 	}
 	if p.detached != nil {
 		linMem = p.detachedBase()
 	}
-	clearTrapUnlessInterrupted(p.trap)
+	if clearTrapUnlessInterrupted(p.trap) {
+		return trapErrorFromBuffer(TrapInterrupted, p.trap)
+	}
 	storeOffHeapU64(linMem-abi.TrapCellPtrOffset, uint64(slicePtr(p.trap)))
 	binary.LittleEndian.PutUint64(p.ctrl[hcTrampoline:], uint64(p.bridge))
 	defer func() {

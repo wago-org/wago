@@ -107,7 +107,12 @@ func (c *Collector) Profile() Profile {
 	}
 	return c.heap.Profile()
 }
-func (c *Collector) Stats() Stats { return c.heap.Stats() }
+func (c *Collector) Stats() Stats {
+	if c == nil || c.heap == nil {
+		return Stats{}
+	}
+	return c.heap.Stats()
+}
 func (c *Collector) AddTypes(types []TypeDesc) error {
 	if err := c.available(); err != nil {
 		return err

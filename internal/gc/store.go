@@ -152,6 +152,7 @@ type Store struct {
 	incomingTotal   int
 	quarantineEmpty []*cage.BlockHeader
 	quarantineEvac  []*cage.BlockHeader
+	quarantineSlabs []bumpSlab // nursery slabs deferred until cycleActive == false
 
 	// Incremental sweep state (SLUICE) / concurrent sweep output (DREDGE).
 	// sweepPtrEnd / sweepNoPtrEnd snapshot slice lengths at cycle end so
@@ -250,10 +251,14 @@ func (s *Store) closeInternal() {
 	for _, sl := range s.bumpPinnedNoPtrSlabs {
 		c.FreeNurserySlab(sl.chunk, sl.chunks)
 	}
+	for _, sl := range s.quarantineSlabs {
+		c.FreeNurserySlab(sl.chunk, sl.chunks)
+	}
 	s.bumpSlabs = nil
 	s.bumpNoPtrSlabs = nil
 	s.bumpPinnedPtrSlabs = nil
 	s.bumpPinnedNoPtrSlabs = nil
+	s.quarantineSlabs = nil
 	s.bumpFloor = 0
 	s.bumpNoPtrFloor = 0
 	decommitted := make(map[*cage.BlockHeader]struct{}, len(s.tenuredBlocks)+len(s.warmPool)+len(s.quarantineEmpty)+len(s.quarantineEvac))
@@ -314,6 +319,128 @@ func (s *Store) SetPretenureAlloc(enabled bool) { s.pretenureAlloc = enabled }
 
 // PretenureAlloc reports whether instantiation-time pretenuring is active.
 func (s *Store) PretenureAlloc() bool { return s.pretenureAlloc }
+
+// SetDisableEvacuation disables or enables tenured block evacuation during
+// major GC cycles (used by checked Go handles that pin object identities).
+func (s *Store) SetDisableEvacuation(disable bool) { s.cfg.DisableEvacuation = disable }
+
+// IsInActiveNursery reports whether addr is an 8-byte-aligned address inside
+// the active allocated portion of this Store's nursery or bump slabs.
+func (s *Store) IsInActiveNursery(addr uintptr) bool {
+	if (addr & (cage.GranuleSize - 1)) != 0 {
+		return false
+	}
+	c := s.Engine.Cage
+	if addr < c.Base() || addr >= c.Base()+cage.HeapEndOffset {
+		return false
+	}
+	chunkIdx := c.AddrToChunk(addr)
+	if s.nurserySlabChunks > 0 && chunkIdx >= s.nurserySlabChunk && chunkIdx < s.nurserySlabChunk+s.nurserySlabChunks {
+		return addr >= s.nurserySlabStart && addr < s.Ctx.AllocPtr
+	}
+	if s.nurseryNoPtrSlabChunks > 0 && chunkIdx >= s.nurseryNoPtrSlabChunk && chunkIdx < s.nurseryNoPtrSlabChunk+s.nurseryNoPtrSlabChunks {
+		return addr >= s.nurseryNoPtrSlabStart && addr < s.Ctx.NoPtrAllocPtr
+	}
+	if s.curNursery != nil && chunkIdx == s.curNursery.ChunkIdx {
+		return addr >= cage.BlockPayloadStart(s.curNursery) && addr < s.Ctx.AllocPtr
+	}
+	if s.curNurseryNoPtr != nil && chunkIdx == s.curNurseryNoPtr.ChunkIdx {
+		return addr >= cage.BlockPayloadStart(s.curNurseryNoPtr) && addr < s.Ctx.NoPtrAllocPtr
+	}
+	for _, b := range s.nurseryBlocks {
+		if b.ChunkIdx == chunkIdx {
+			off := addr - uintptr(unsafe.Pointer(b))
+			return off >= cage.BlockHeaderSize && off < cage.ChunkSize
+		}
+	}
+	for _, b := range s.nurseryNoPtrBlocks {
+		if b.ChunkIdx == chunkIdx {
+			off := addr - uintptr(unsafe.Pointer(b))
+			return off >= cage.BlockHeaderSize && off < cage.ChunkSize
+		}
+	}
+	for _, sl := range s.bumpSlabs {
+		if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+			return true
+		}
+	}
+	for _, sl := range s.bumpNoPtrSlabs {
+		if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+			return true
+		}
+	}
+	for _, sl := range s.bumpPinnedPtrSlabs {
+		if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+			return true
+		}
+	}
+	for _, sl := range s.bumpPinnedNoPtrSlabs {
+		if chunkIdx >= sl.chunk && chunkIdx < sl.chunk+sl.chunks {
+			return true
+		}
+	}
+	return false
+}
+
+// IsCheckedRefLive reports whether a valid heap ref is live, rejecting both
+// swept dead objects and unswept dead objects from a recently completed major
+// cycle whose incremental or concurrent sweep has not yet finished.
+// Caller owns the Store mutator lock (e.g. via EnterRunning / v6EnterDredge).
+func (s *Store) IsCheckedRefLive(ref types.WasmRef) bool {
+	if !types.IsHeapRef(ref) {
+		return false
+	}
+	if s.sweepPending && s.cfg.Mode == ModeDredge && s.workerScheduled.Load() {
+		s.ensureNativeMuLocked()
+		for s.sweepPending && s.workerScheduled.Load() && !s.closed.Load() {
+			prevState := s.state
+			s.state = StateParked
+			s.mu.Unlock()
+			runtime.Gosched()
+			s.mu.Lock()
+			for s.handshakeActive {
+				s.handshakeCond.Wait()
+			}
+			s.state = prevState
+		}
+	}
+	c := s.Engine.Cage
+	addr := c.RefToAddr(ref)
+	if (addr & (cage.GranuleSize - 1)) != 0 {
+		return false
+	}
+	e := c.LookupAddr(addr)
+	switch cage.EntryKind(e) {
+	case cage.ChunkFree, cage.ChunkLOSTail:
+		return false
+	case cage.ChunkTenured, cage.ChunkTenuredNoPtr:
+		blk := c.BlockAt(c.AddrToChunk(addr))
+		if blk.StoreID != s.ID {
+			return false
+		}
+		off := addr - uintptr(unsafe.Pointer(blk))
+		if off < cage.BlockHeaderSize || off >= cage.ChunkSize || !blk.HasAllocBit(off) {
+			return false
+		}
+		if s.sweepPending && cage.EntryAllocCycle(e) < s.currentCycle && blk.SweptCycle < s.currentCycle {
+			return blk.HasMarkBit(off)
+		}
+		return true
+	case cage.ChunkLOSHead:
+		los := c.LookupLOSHead(addr)
+		if los == nil || los.StoreID != s.ID || addr != cage.LOSObjectAddr(los) {
+			return false
+		}
+		if s.sweepPending && los.AllocCycle < s.currentCycle {
+			return los.Marked != 0
+		}
+		return true
+	case cage.ChunkNursery:
+		return s.IsInActiveNursery(addr)
+	default:
+		return false
+	}
+}
 
 // CheckpointBumpInit pins any objects allocated during module instantiation
 // (such as a (start) function that initializes module globals) as permanent
@@ -399,10 +526,13 @@ func (s *Store) EnterNative() {
 		return
 	}
 	if !s.workerScheduled.Load() && s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) && !s.nurseryAdapted.Load() {
-		s.state = StateRunning
-		s.nativeFastUnlocked = true
 		s.nativeHeld.Store(true)
-		return
+		if !s.workerScheduled.Load() && s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) && !s.nurseryAdapted.Load() {
+			s.state = StateRunning
+			s.nativeFastUnlocked = true
+			return
+		}
+		s.nativeHeld.Store(false)
 	}
 	s.EnterRunning()
 	s.nativeFastUnlocked = false
@@ -918,19 +1048,22 @@ func (s *Store) returnBlockToWarmPool(hdr *cage.BlockHeader, nowNano int64) {
 	if hdr == nil {
 		return
 	}
+	if len(s.warmPool) >= s.cfg.WarmFloorBlocks {
+		s.ensureNativeMuLocked()
+	}
 	hdr.Next = nil
 	hdr.ScanNext = nil
 	hdr.IdleSince = nowNano
 	s.warmPool = append(s.warmPool, hdr)
-	if len(s.warmPool) > s.cfg.WarmFloorBlocks {
-		s.ensureNativeMuLocked()
-	}
 	s.warmPoolLen.Store(int32(len(s.warmPool)))
 }
 
 // decayWarmPoolLocked decommits idle excess blocks above WarmFloorBlocks whose
 // IdleSince is older than DecayWindow. Caller holds s.mu.
 func (s *Store) decayWarmPoolLocked(nowNano int64, maxDecommit int) int {
+	if s.cycleActive {
+		return 0
+	}
 	excess := len(s.warmPool) - s.cfg.WarmFloorBlocks
 	if excess <= 0 {
 		return 0
@@ -953,6 +1086,17 @@ func (s *Store) decayWarmPoolLocked(nowNano int64, maxDecommit int) int {
 	return decommitted
 }
 
+func (s *Store) storeNurseryLimit(dst *uintptr, end uintptr) {
+	if atomic.LoadUint32(&s.Ctx.Poll) != 0 {
+		atomic.StoreUintptr(dst, 0)
+		return
+	}
+	atomic.StoreUintptr(dst, end)
+	if atomic.LoadUint32(&s.Ctx.Poll) != 0 {
+		atomic.StoreUintptr(dst, 0)
+	}
+}
+
 func (s *Store) tryDecayWarmPool(nowNano int64) {
 	if s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) && !s.nurseryAdapted.Load() {
 		return
@@ -961,7 +1105,7 @@ func (s *Store) tryDecayWarmPool(nowNano int64) {
 		return
 	}
 	defer s.mu.Unlock()
-	if s.closed.Load() {
+	if s.closed.Load() || s.nativeHeld.Load() || s.cycleActive || (s.warmPoolLen.Load() <= int32(s.cfg.WarmFloorBlocks) && !s.nurseryAdapted.Load()) {
 		return
 	}
 	s.decayWarmPoolLocked(nowNano, 64)
@@ -974,7 +1118,7 @@ func (s *Store) tryDecayWarmPool(nowNano int64) {
 				s.nurserySlabChunk = chunk
 				s.nurserySlabChunks = 32
 				s.Ctx.AllocPtr = start
-				atomic.StoreUintptr(&s.Ctx.AllocLimit, end)
+				s.storeNurseryLimit(&s.Ctx.AllocLimit, end)
 			}
 		}
 		if s.nurseryNoPtrSlabChunks > 32 {
@@ -985,7 +1129,7 @@ func (s *Store) tryDecayWarmPool(nowNano int64) {
 				s.nurseryNoPtrSlabChunk = chunk
 				s.nurseryNoPtrSlabChunks = 32
 				s.Ctx.NoPtrAllocPtr = start
-				atomic.StoreUintptr(&s.Ctx.NoPtrLimit, end)
+				s.storeNurseryLimit(&s.Ctx.NoPtrLimit, end)
 			}
 		}
 		s.cfg.NurseryBlocks = 32
@@ -1360,13 +1504,7 @@ func (s *Store) allocNurserySlow(size uint32, ptrFree bool) (uintptr, error) {
 			}
 		}
 	}
-	storeNurseryLimit := func(dst *uintptr, end uintptr) {
-		if atomic.LoadUint32(&s.Ctx.Poll) != 0 {
-			atomic.StoreUintptr(dst, 0)
-		} else {
-			atomic.StoreUintptr(dst, end)
-		}
-	}
+	storeNurseryLimit := s.storeNurseryLimit
 	// Claim an initial 2-chunk (64 KiB) contiguous nursery slab for the first
 	// allocation of each kind (demand-paged by OS, zero RSS for untouched pages).
 	// If a Store overflows its 64 KiB slab, mark wantGrow so the next empty

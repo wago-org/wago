@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build darwin && arm64 && !tinygo && !wago_target_tinygo && !wago_standalone_no_plugins
+//go:build darwin && arm64 && !tinygo && !wago_target_tinygo && !wago_standalone_no_plugins && !wago_no_guardpage
 
 #include "textflag.h"
 

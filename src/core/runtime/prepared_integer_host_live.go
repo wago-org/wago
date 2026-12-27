@@ -29,7 +29,9 @@ func (p *PreparedScalarHost) CallInteger(code, linMem uintptr, context unsafe.Po
 	if p.detached != nil {
 		linMem = p.detachedBase()
 	}
-	clearTrapUnlessInterrupted(p.trap)
+	if clearTrapUnlessInterrupted(p.trap) {
+		return trapErrorFromBuffer(TrapInterrupted, p.trap)
+	}
 	storeOffHeapU64(linMem-abi.TrapCellPtrOffset, uint64(slicePtr(p.trap)))
 	binary.LittleEndian.PutUint64(p.ctrl[hcTrampoline:], uint64(p.bridge))
 	defer func() {
@@ -56,7 +58,9 @@ func (p *PreparedScalarHost) CallIntegerView(code, linMem uintptr, context unsaf
 	if p.detached != nil {
 		linMem = p.detachedBase()
 	}
-	clearTrapUnlessInterrupted(p.trap)
+	if clearTrapUnlessInterrupted(p.trap) {
+		return trapErrorFromBuffer(TrapInterrupted, p.trap)
+	}
 	storeOffHeapU64(linMem-abi.TrapCellPtrOffset, uint64(slicePtr(p.trap)))
 	binary.LittleEndian.PutUint64(p.ctrl[hcTrampoline:], uint64(p.bridge))
 	defer func() {
@@ -80,7 +84,9 @@ func (p *PreparedScalarHost) CallIntegerI32(code, linMem uintptr, fixed func(int
 	if p.detached != nil {
 		linMem = p.detachedBase()
 	}
-	clearTrapUnlessInterrupted(p.trap)
+	if clearTrapUnlessInterrupted(p.trap) {
+		return trapErrorFromBuffer(TrapInterrupted, p.trap)
+	}
 	storeOffHeapU64(linMem-abi.TrapCellPtrOffset, uint64(slicePtr(p.trap)))
 	binary.LittleEndian.PutUint64(p.ctrl[hcTrampoline:], uint64(p.bridge))
 	defer func() {

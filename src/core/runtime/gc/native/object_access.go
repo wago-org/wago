@@ -97,6 +97,7 @@ func (c *Collector) NewRefArrayWithRoots(typeID TypeID, length uint32, init Root
 	if init == nil {
 		return Null(), errors.New("gc: nil array initializer root slot")
 	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	v := RefValue(init.GetRef())
 	return c.v6NewArray(typeID, length, &v, nil, false, withExtraRoot(roots, init))
 }
@@ -118,6 +119,7 @@ func (c *Collector) NewArrayDefaultPrevalidatedWithRoots(typeID TypeID, length u
 }
 
 func (c *Collector) ObjectType(ref Ref) (TypeID, error) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, _, _, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return 0, err
@@ -130,6 +132,7 @@ func (c *Collector) ArrayLen(ref Ref) (uint32, error) {
 }
 
 func (c *Collector) ArrayLenTyped(ref Ref, required TypeID, exact bool) (length uint32, actual TypeID, matched bool, err error) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, _, _, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return 0, 0, false, err
@@ -147,6 +150,7 @@ func (c *Collector) StructGet(ref Ref, field uint32) (Value, error) {
 }
 
 func (c *Collector) StructGetTyped(ref Ref, required TypeID, exact bool, field uint32) (value Value, actual TypeID, matched bool, err error) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, _, _, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return Value{}, 0, false, err
@@ -172,6 +176,7 @@ func (c *Collector) StructSet(ref Ref, field uint32, value Value) error {
 }
 
 func (c *Collector) StructSetTyped(ref Ref, required TypeID, exact bool, field uint32, value Value) (actual TypeID, matched bool, err error) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, _, _, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return 0, false, err
@@ -189,6 +194,7 @@ func (c *Collector) ArrayGet(ref Ref, index uint32) (Value, error) {
 }
 
 func (c *Collector) ArrayGetTyped(ref Ref, required TypeID, exact bool, index uint32) (value Value, actual TypeID, matched bool, err error) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, _, _, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return Value{}, 0, false, err
@@ -210,6 +216,7 @@ func (c *Collector) ArraySetDeferredBarrier(ref Ref, index uint32, value Value) 
 }
 
 func (c *Collector) ArraySetTyped(ref Ref, required TypeID, exact bool, index uint32, value Value) (actual TypeID, matched bool, err error) {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	d, _, _, err := c.v6LookupDesc(ref)
 	if err != nil {
 		return 0, false, err

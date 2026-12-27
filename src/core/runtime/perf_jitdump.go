@@ -82,23 +82,30 @@ func OpenPerfJitDump(dir string) (*PerfJitDumpWriter, error) {
 	}
 	pid := os.Getpid()
 	path := filepath.Join(dir, fmt.Sprintf("jit-%d.dump", pid))
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("runtime: open jitdump %q: %w", path, err)
 	}
-	var hdr [jitDumpHeaderSize]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], jitDumpMagic)
-	binary.LittleEndian.PutUint32(hdr[4:8], jitDumpVersion)
-	binary.LittleEndian.PutUint32(hdr[8:12], jitDumpHeaderSize)
-	binary.LittleEndian.PutUint32(hdr[12:16], jitDumpELFMachine())
-	binary.LittleEndian.PutUint32(hdr[16:20], 0) // pad1
-	binary.LittleEndian.PutUint32(hdr[20:24], uint32(pid))
-	binary.LittleEndian.PutUint64(hdr[24:32], uint64(time.Now().UnixNano()))
-	binary.LittleEndian.PutUint64(hdr[32:40], 0) // flags
 	bw := bufio.NewWriterSize(f, 32<<10)
-	if _, err := bw.Write(hdr[:]); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("runtime: write jitdump header: %w", err)
+	info, statErr := f.Stat()
+	if statErr != nil || info.Size() == 0 {
+		var hdr [jitDumpHeaderSize]byte
+		binary.LittleEndian.PutUint32(hdr[0:4], jitDumpMagic)
+		binary.LittleEndian.PutUint32(hdr[4:8], jitDumpVersion)
+		binary.LittleEndian.PutUint32(hdr[8:12], jitDumpHeaderSize)
+		binary.LittleEndian.PutUint32(hdr[12:16], jitDumpELFMachine())
+		binary.LittleEndian.PutUint32(hdr[16:20], 0) // pad1
+		binary.LittleEndian.PutUint32(hdr[20:24], uint32(pid))
+		binary.LittleEndian.PutUint64(hdr[24:32], uint64(time.Now().UnixNano()))
+		binary.LittleEndian.PutUint64(hdr[32:40], 0) // flags
+		if _, err := bw.Write(hdr[:]); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("runtime: write jitdump header: %w", err)
+		}
+		if err := bw.Flush(); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("runtime: flush jitdump header: %w", err)
+		}
 	}
 	return &PerfJitDumpWriter{file: f, bw: bw, path: path}, nil
 }
@@ -125,10 +132,23 @@ func (w *PerfJitDumpWriter) WriteSymbol(sym PerfSymbol) error {
 	ts := uint64(time.Now().UnixNano())
 
 	if len(sym.DebugLines) > 0 {
-		totalSize := uint32(jitDumpDebugHdr)
-		for _, dl := range sym.DebugLines {
-			totalSize += 16 + uint32(len(dl.File)) + 1
+		totalSize64 := uint64(jitDumpDebugHdr)
+		sanitizedFiles := make([][]byte, len(sym.DebugLines))
+		for i, dl := range sym.DebugLines {
+			fb := []byte(dl.File)
+			for j, b := range fb {
+				if b == 0 {
+					fb = fb[:j]
+					break
+				}
+			}
+			sanitizedFiles[i] = fb
+			totalSize64 += 16 + uint64(len(fb)) + 1
+			if totalSize64 > uint64(^uint32(0)) {
+				return fmt.Errorf("runtime: jitdump debug info record exceeds uint32 size")
+			}
 		}
+		totalSize := uint32(totalSize64)
 		buf := make([]byte, 0, totalSize)
 		var recHdr [jitDumpDebugHdr]byte
 		binary.LittleEndian.PutUint32(recHdr[0:4], jitDumpCodeDebugInfo)
@@ -137,13 +157,13 @@ func (w *PerfJitDumpWriter) WriteSymbol(sym PerfSymbol) error {
 		binary.LittleEndian.PutUint64(recHdr[16:24], uint64(sym.Addr))
 		binary.LittleEndian.PutUint64(recHdr[24:32], uint64(len(sym.DebugLines)))
 		buf = append(buf, recHdr[:]...)
-		for _, dl := range sym.DebugLines {
+		for i, dl := range sym.DebugLines {
 			var entry [16]byte
 			binary.LittleEndian.PutUint64(entry[0:8], uint64(dl.Addr))
 			binary.LittleEndian.PutUint32(entry[8:12], uint32(dl.Line))
 			binary.LittleEndian.PutUint32(entry[12:16], 0) // discrim
 			buf = append(buf, entry[:]...)
-			buf = append(buf, dl.File...)
+			buf = append(buf, sanitizedFiles[i]...)
 			buf = append(buf, 0)
 		}
 		if _, err := w.bw.Write(buf); err != nil {
@@ -161,7 +181,11 @@ func (w *PerfJitDumpWriter) WriteSymbol(sym PerfSymbol) error {
 	// Per Linux perf jitdump spec, JIT_CODE_LOAD.code_size MUST match the
 	// trailing machine-code payload byte count so total_size is self-consistent.
 	codeSize := uint64(len(sym.Code))
-	totalSize := uint32(jitDumpCodeLoadHdr) + uint32(len(nameBytes)) + 1 + uint32(len(sym.Code))
+	totalSize64 := uint64(jitDumpCodeLoadHdr) + uint64(len(nameBytes)) + 1 + codeSize
+	if totalSize64 > uint64(^uint32(0)) {
+		return fmt.Errorf("runtime: jitdump code load record exceeds uint32 size")
+	}
+	totalSize := uint32(totalSize64)
 	buf := make([]byte, 0, totalSize)
 	var rec [jitDumpCodeLoadHdr]byte
 	pid := uint32(os.Getpid())
@@ -180,6 +204,9 @@ func (w *PerfJitDumpWriter) WriteSymbol(sym PerfSymbol) error {
 	buf = append(buf, sym.Code...)
 	if _, err := w.bw.Write(buf); err != nil {
 		return fmt.Errorf("runtime: write jitdump code load: %w", err)
+	}
+	if err := w.bw.Flush(); err != nil {
+		return fmt.Errorf("runtime: flush jitdump code load: %w", err)
 	}
 	return nil
 }
@@ -226,9 +253,36 @@ func AppendPerfMap(path string, symbols []PerfSymbol) error {
 		if sym.Size == 0 || sym.Name == "" {
 			continue
 		}
-		if _, err := fmt.Fprintf(bw, "%x %x %s\n", uint64(sym.Addr), sym.Size, sym.Name); err != nil {
+		name := sanitizePerfMapName(sym.Name)
+		if name == "" {
+			continue
+		}
+		if _, err := fmt.Fprintf(bw, "%x %x %s\n", uint64(sym.Addr), sym.Size, name); err != nil {
 			return err
 		}
 	}
 	return bw.Flush()
+}
+
+func sanitizePerfMapName(name string) string {
+	clean := true
+	for i := 0; i < len(name); i++ {
+		if name[i] == '\n' || name[i] == '\r' || name[i] == 0 {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return name
+	}
+	buf := make([]byte, 0, len(name))
+	for i := 0; i < len(name); i++ {
+		switch name[i] {
+		case '\n', '\r', 0:
+			buf = append(buf, ' ')
+		default:
+			buf = append(buf, name[i])
+		}
+	}
+	return string(buf)
 }

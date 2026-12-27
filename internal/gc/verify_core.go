@@ -136,7 +136,14 @@ func (s *Store) VerifyHeap(phase string) {
 			if off < cage.BlockHeaderSize || off >= cage.ChunkSize || (off&(cage.GranuleSize-1)) != 0 {
 				panic(fmt.Sprintf("gcverify [%s]: ref %#x has misaligned offset %#x in block %d (%s)", phase, ref, off, chunkIdx, context))
 			}
-			if kind != cage.ChunkNursery && !blk.HasAllocBit(off) {
+			if kind == cage.ChunkNursery {
+				if blk == s.curNursery && addr >= s.Ctx.AllocPtr {
+					panic(fmt.Sprintf("gcverify [%s]: dangling ref %#x in unwound/unallocated active ptr nursery block %d [%#x..%#x) (%s)", phase, ref, chunkIdx, cage.BlockPayloadStart(blk), s.Ctx.AllocPtr, context))
+				}
+				if blk == s.curNurseryNoPtr && addr >= s.Ctx.NoPtrAllocPtr {
+					panic(fmt.Sprintf("gcverify [%s]: dangling ref %#x in unwound/unallocated active noPtr nursery block %d [%#x..%#x) (%s)", phase, ref, chunkIdx, cage.BlockPayloadStart(blk), s.Ctx.NoPtrAllocPtr, context))
+				}
+			} else if !blk.HasAllocBit(off) {
 				panic(fmt.Sprintf("gcverify [%s]: reachable ref %#x missing AllocBit in block %d off=%#x (%s)", phase, ref, chunkIdx, off, context))
 			}
 		case cage.ChunkLOSHead:
@@ -240,6 +247,25 @@ func (s *Store) verifyBeforeFinalPause() {
 				if !blk.HasMarkBit(off) {
 					panic(fmt.Sprintf("gcverify [before Final Pause]: reachable pre-existing object %#x (block %d off %#x cycle %d < %d) is UNMARKED (%s)",
 						ref, blk.ChunkIdx, off, cage.EntryAllocCycle(e), s.currentCycle, ctx))
+				}
+				hdr := *(*uint32)(cage.Ptr(addr))
+				desc := s.Engine.Registry.Lookup(types.HeaderTypeID(hdr))
+				if desc != nil {
+					var length uint32
+					if desc.IsArray() {
+						length = *(*uint32)(cage.Ptr(addr + types.ArrayLengthOffset))
+					}
+					size := uintptr(desc.ObjectSize(length))
+					if size > 0 {
+						firstLine := uint32((off - cage.BlockHeaderSize) >> cage.LineShift)
+						lastLine := uint32((off + size - 1 - cage.BlockHeaderSize) >> cage.LineShift)
+						for l := firstLine; l <= lastLine && l < cage.LinesPerBlock; l++ {
+							if !blk.IsLineMarked(l) {
+								panic(fmt.Sprintf("gcverify [before Final Pause]: reachable pre-existing object %#x (block %d off %#x size %d) missing LineMark on line %d (%s)",
+									ref, blk.ChunkIdx, off, size, l, ctx))
+							}
+						}
+					}
 				}
 			case cage.ChunkLOSHead:
 				los := c.LookupLOSHead(addr)

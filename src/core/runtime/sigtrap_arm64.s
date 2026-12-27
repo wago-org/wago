@@ -40,12 +40,13 @@ scan:
 
 	MOVD	16(R10), R9             // region.linMem (fault-address base)
 	MOVD	24(R10), R14            // region.ownerLinMem (active primary)
+	CBZ	R14, next
 	MOVD	392(R15), R26           // saved X26 (arm64 primary linMem)
+	CBZ	R26, next
 	CMP	R14, R26
 	BEQ	matched
 	CMN	$1, R14                 // GuardSharedOwner (^uintptr(0))?
 	BNE	next
-	CBZ	R26, next
 	MOVD	400(R15), R14           // saved X27 (cached shared memory base)
 	CMP	R14, R9
 	BNE	next

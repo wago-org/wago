@@ -39,12 +39,13 @@ scan:
 	BHS	next
 	MOVD	16(R23), R9             // region.linMem (fault-address base)
 	MOVD	216(R22), R1            // CONTEXT.X[26] primary linMem
+	CBZ	R1, next
 	MOVD	24(R23), R2             // region.ownerLinMem
+	CBZ	R2, next
 	CMP	R1, R2
 	BEQ	matched
 	CMN	$1, R2                  // GuardSharedOwner (^uintptr(0))?
 	BNE	next
-	CBZ	R1, next
 	MOVD	224(R22), R2            // CONTEXT.X[27] cached shared memory base
 	CMP	R2, R9
 	BNE	next
@@ -58,10 +59,21 @@ matched:
 	AND	$-65536, R1
 	ADD	R9, R1                  // allocation-aligned page
 	MOVD	256(R22), R2            // saved SP
-	SUB	$16, R2
-	MOVD	R1, 0(R2)
-	MOVD	264(R22), R1            // faulting PC
-	MOVD	R1, 8(R2)
+	SUB	$928, R2                // 16B header + 912B ARM64_NT_CONTEXT (16B aligned)
+	MOVD	R1, 0(R2)               // page to commit
+	MOVD	R22, R3                 // src = CONTEXT
+	ADD	$16, R2, R4             // dst = &savedContext
+	MOVD	$57, R5                 // 57 * 16 = 912 bytes
+copyctx:
+	LDP.P	16(R3), (R6, R7)
+	STP.P	(R6, R7), 16(R4)
+	SUB	$1, R5
+	CBNZ	R5, copyctx
+	// Clear CONTEXT_DEBUG_REGISTERS (0x8) so RtlRestoreContext restores
+	// integer, control, and FP/SIMD state cleanly without touching debug regs.
+	MOVWU	16(R2), R1
+	AND	$-9, R1
+	MOVW	R1, 16(R2)
 	MOVD	R2, 256(R22)
 	MOVD	$·guardCommitPage(SB), R1
 	MOVD	R1, 264(R22)
@@ -122,84 +134,29 @@ done:
 	ADD	$64, RSP
 	RET
 
-// Entry SP points at {page, retryPC}. Preserve all allocator-visible volatile
-// GP/vector state around VirtualAlloc, then branch back to the faulting PC. X17
-// is the backend's dedicated logical-PC scratch and carries the retry target;
-// X16 must be restored because memory lowering uses it as an address scratch.
+// Entry SP points at {page, pad, saved ARM64_NT_CONTEXT}. Commit the 64 KiB
+// page via VirtualAlloc, then tail-call RtlRestoreContext so every register
+// (including X16, X17, X30, V0..V31, NZCV, SP, and faulting PC) is restored
+// verbatim without clobbering any live guest register.
 TEXT ·guardCommitPage(SB), NOSPLIT|NOFRAME, $0-0
-	SUB	$672, RSP
-	STP	(R0, R1), 0(RSP)
-	STP	(R2, R3), 16(RSP)
-	STP	(R4, R5), 32(RSP)
-	STP	(R6, R7), 48(RSP)
-	STP	(R8, R9), 64(RSP)
-	STP	(R10, R11), 80(RSP)
-	STP	(R12, R13), 96(RSP)
-	STP	(R14, R15), 112(RSP)
-	STP	(R16, R17), 128(RSP)
-	FSTPQ	(F0, F1), 144(RSP)
-	FSTPQ	(F2, F3), 176(RSP)
-	FSTPQ	(F4, F5), 208(RSP)
-	FSTPQ	(F6, F7), 240(RSP)
-	FSTPQ	(F8, F9), 272(RSP)
-	FSTPQ	(F10, F11), 304(RSP)
-	FSTPQ	(F12, F13), 336(RSP)
-	FSTPQ	(F14, F15), 368(RSP)
-	FSTPQ	(F16, F17), 400(RSP)
-	FSTPQ	(F18, F19), 432(RSP)
-	FSTPQ	(F20, F21), 464(RSP)
-	FSTPQ	(F22, F23), 496(RSP)
-	FSTPQ	(F24, F25), 528(RSP)
-	FSTPQ	(F26, F27), 560(RSP)
-	FSTPQ	(F28, F29), 592(RSP)
-	FSTPQ	(F30, F31), 624(RSP)
-	MRS	NZCV, R17
-	MOVD	R17, 656(RSP)
-	MOVD	R30, 664(RSP)          // interrupted leaf return address
-	MOVD	672(RSP), R0           // allocation-aligned page from VEH frame
+	MOVD	0(RSP), R0              // allocation-aligned page from VEH frame
 	MOVD	$65536, R1
-	MOVD	$0x1000, R2            // MEM_COMMIT
-	MOVD	$4, R3                 // PAGE_READWRITE
+	MOVD	$0x1000, R2             // MEM_COMMIT
+	MOVD	$4, R3                  // PAGE_READWRITE
 	MOVD	·guardVirtualAllocPC(SB), R16
 	BL	(R16)
 	CBZ	R0, commitfailed
-	FLDPQ	144(RSP), (F0, F1)
-	FLDPQ	176(RSP), (F2, F3)
-	FLDPQ	208(RSP), (F4, F5)
-	FLDPQ	240(RSP), (F6, F7)
-	FLDPQ	272(RSP), (F8, F9)
-	FLDPQ	304(RSP), (F10, F11)
-	FLDPQ	336(RSP), (F12, F13)
-	FLDPQ	368(RSP), (F14, F15)
-	FLDPQ	400(RSP), (F16, F17)
-	FLDPQ	432(RSP), (F18, F19)
-	FLDPQ	464(RSP), (F20, F21)
-	FLDPQ	496(RSP), (F22, F23)
-	FLDPQ	528(RSP), (F24, F25)
-	FLDPQ	560(RSP), (F26, F27)
-	FLDPQ	592(RSP), (F28, F29)
-	FLDPQ	624(RSP), (F30, F31)
-	MOVD	656(RSP), R17
-	MSR	R17, NZCV
-	LDP	0(RSP), (R0, R1)
-	LDP	16(RSP), (R2, R3)
-	LDP	32(RSP), (R4, R5)
-	LDP	48(RSP), (R6, R7)
-	LDP	64(RSP), (R8, R9)
-	LDP	80(RSP), (R10, R11)
-	LDP	96(RSP), (R12, R13)
-	LDP	112(RSP), (R14, R15)
-	MOVD	128(RSP), R16          // restore the memory-lowering scratch
-	MOVD	664(RSP), R30          // VirtualAlloc overwrites LR
-	MOVD	680(RSP), R17          // retry PC in the dedicated logical-PC scratch
-	ADD	$688, RSP
-	B	(R17)
+	ADD	$16, RSP, R0            // ContextRecord = &savedContext
+	MOVD	$0, R1                  // ExceptionRecord = NULL
+	MOVD	·guardRtlRestoreContextPC(SB), R16
+	B	(R16)
 commitfailed:
+	MOVD	232(RSP), R26           // restore saved primary linMem (16 + CONTEXT.X[26])
 	MOVD	-104(R26), R1
 	CBZ	R1, commitsearch
-	MOVW	$4, R2                 // TrapLinMemCouldNotExtend
+	MOVW	$4, R2                  // TrapLinMemCouldNotExtend
 	MOVW	R2, (R1)
-	MOVD	R26, R9                // landing pad requires primary linMem in X9
+	MOVD	R26, R9                 // landing pad requires primary linMem in X9
 	B	·nativeTrapExitHandlerJump(SB)
 commitsearch:
 	BRK	$0

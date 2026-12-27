@@ -379,10 +379,12 @@ rsegvCopyXMM:
 	DECQ	CX
 	JNZ	rsegvCopyXMM
 
-	CMPL	212(R11), $0
-	JE	rsegvPublish
 	CMPL	464(R9), $0x46505853
 	JNE	rsegvPublish
+	ORQ	$2, 512(R9)             // xstate_hdr.xfeatures |= XFEATURE_MASK_SSE
+
+	CMPL	212(R11), $0
+	JE	rsegvPublish
 	ORQ	$4, 512(R9)
 	LEAQ	480(R11), R10
 	LEAQ	576(R9), R8

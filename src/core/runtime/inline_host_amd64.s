@@ -87,6 +87,9 @@ TEXT ·inlineHostEnterForeign(SB), NOSPLIT|NOFRAME, $0-0
 	STMXCSR 56(R10)
 	MOVL $0x1f80, 60(R10)
 	LDMXCSR 60(R10)
+	MOVQ DX, 16(R10)              // preserve caller trap cell across nested callbacks
+	MOVQ -const_offStackFence(SI), R9
+	MOVQ R9, 24(R10)              // preserve caller stack fence across nested callbacks
 	LEAQ -8(R10), AX
 	MOVQ AX, -const_offTrapStackReentry(SI)
 	MOVQ R10, SP
@@ -111,6 +114,10 @@ TEXT ·inlineHostResumeForeign(SB), NOSPLIT|NOFRAME, $0-0
 	MOVQ const_hcSavedRBX(R9), R11
 	LEAQ -8(R10), AX
 	MOVQ AX, -const_offTrapStackReentry(R11)
+	MOVQ 16(R10), AX
+	MOVQ AX, -const_inlineHostTrapCellOffset(R11)
+	MOVQ 24(R10), AX
+	MOVQ AX, -const_offStackFence(R11)
 	MOVQ const_hcSavedRBX(R9), BX
 	MOVQ const_hcSavedRBP(R9), BP
 	MOVQ const_hcSavedR12(R9), R12
