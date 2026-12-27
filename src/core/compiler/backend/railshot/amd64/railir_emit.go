@@ -7106,6 +7106,8 @@ func tryCompileRailIR(
 			ir.computeRPO()
 			ir.rebuildPredsAndPrunePhis()
 			ir.mergeSinglePredBlocks()
+			ir.foldDominatedBranches()
+			ir.mergeSinglePredBlocks()
 			ir.foldUnrolledConstants()
 			if ir.opFlags&irFlagMem != 0 {
 				ir.forwardDominatedLoads()
@@ -7354,6 +7356,8 @@ func tryCompileRailIR(
 			postDirty = true
 		}
 		if ir.splitColdTrapOrBranches() {
+			ir.foldDominatedBranches()
+			ir.mergeSinglePredBlocks()
 			postDirty = true
 		}
 		if ir.runLocalCSE() {
