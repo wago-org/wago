@@ -808,8 +808,15 @@ func (p supportPass) checkMemType(mem wasm.MemType, ctx string) error {
 	if mem.Limits.Addr64 && !p.feat.Memory64 {
 		return p.unsupported("memory", "memory64 (memory64 disabled)", ctx)
 	}
+	if mem.HasPageSize && !p.feat.CustomPageSizes {
+		return p.unsupported("memory", "custom page size (custom-page-sizes disabled)", ctx)
+	}
 	maxPages := uint64(65536)
-	if mem.Limits.Addr64 {
+	if mem.EffectivePageSizeLog2() == 0 {
+		// 1-byte custom page size: 32-bit address space spans up to 2^32-1 pages
+		// within the 4 GiB executable reservation ceiling.
+		maxPages = uint64(^uint32(0))
+	} else if mem.Limits.Addr64 {
 		// Temporary implementation limit: the executable reservation still uses
 		// the bounded 32-bit page cache. TODO(runtime-resource-model): replace it
 		// with platform-qualified sparse Memory64 reservation and growth accounting.
@@ -1155,15 +1162,7 @@ func (p supportPass) validatedFuncAccepted(localIndex int, fn *wasm.Func) bool {
 	}
 	flags := facts.Flags
 	if flags&wasm.ValidatedFuncNeedsDetailedAdmission != 0 {
-		// Fast path: when all Core 3 GC products are enabled and the function has
-		// no EH/Threads/TailCall/SIMD instructions (only validated GC/ref/core ops),
-		// every 0xfb instruction in the validated body is already admitted.
-		gcAllSupported := p.feat.GCStructProducts && p.feat.GCArrayProducts && p.feat.GCI31Products &&
-			p.feat.ReferenceTypes && p.feat.TypedFunctionReferences &&
-			flags&(wasm.ValidatedFuncUsesExceptionHandling|wasm.ValidatedFuncUsesThreads|wasm.ValidatedFuncHasTailCall|wasm.ValidatedFuncUsesSIMD) == 0
-		if !gcAllSupported {
-			return false
-		}
+		return false
 	}
 	if flags&wasm.ValidatedFuncUsesSignExtension != 0 && !p.feat.SignExtension ||
 		flags&wasm.ValidatedFuncUsesBulkMemory != 0 && !p.feat.BulkMemory ||
@@ -1583,6 +1582,14 @@ func (p supportPass) instrByte(r *wasm.Reader, op byte, context string, instr in
 		if !p.feat.Threads {
 			return false, p.unsupported("instruction", imm.Kind.String()+" (threads disabled)", ctx())
 		}
+		if imm.HasMemIndex && !p.feat.MultiMemory {
+			return false, p.unsupported("memory", fmt.Sprintf("explicit index %d", imm.MemIndex), ctx())
+		}
+		if imm.TouchesMemory {
+			if mt, ok := p.m.MemoryType(imm.MemIndex); ok && mt.Limits.Addr64 {
+				return false, p.unsupported("memory64 instruction", imm.Kind.String()+" outside staged scalar/SIMD family", ctx())
+			}
+		}
 		return false, nil
 	case 0xfc:
 		return false, p.fcInstrByte(r, ctx)
@@ -1767,7 +1774,7 @@ func (p supportPass) fcInstrByte(r *wasm.Reader, context func() string) error {
 }
 
 func isRefTypeLeadByte(b byte) bool {
-	return b == 0x63 || b == 0x64 || b == 0x6f || b == 0x70 || b == 0x6e || b == 0x6d || b == 0x6c || b == 0x6b || b == 0x6a || b == 0x69 || b == 0x71 || b == 0x72 || b == 0x73 || b == 0x74
+	return b == 0x63 || b == 0x64 || b == 0x68 || b == 0x6f || b == 0x70 || b == 0x6e || b == 0x6d || b == 0x6c || b == 0x6b || b == 0x6a || b == 0x69 || b == 0x71 || b == 0x72 || b == 0x73 || b == 0x74 || b == 0x75
 }
 
 func (p supportPass) constExpr(e wasm.Expr, context string) error {
@@ -1982,7 +1989,8 @@ func (p supportPass) instr(in wasm.Instruction, context string) error {
 		switch in.Kind {
 		case wasm.InstrMemorySize, wasm.InstrMemoryGrow:
 		default:
-			if in.MemArg().Mem != nil && !stagedMemory64ScalarInstruction(in.Kind) && !stagedMemory64SIMDInstruction(in.Kind) {
+			if (in.MemArg().Mem != nil || (wasm.IsCoreAtomicInstructionKind(in.Kind) && in.Kind != wasm.InstrAtomicFence)) &&
+				!stagedMemory64ScalarInstruction(in.Kind) && !stagedMemory64SIMDInstruction(in.Kind) {
 				return p.unsupported("memory64 instruction", in.Kind.String()+" outside staged scalar/SIMD family", context)
 			}
 		}
@@ -1991,7 +1999,14 @@ func (p supportPass) instr(in wasm.Instruction, context string) error {
 		return err
 	}
 	switch in.Kind {
-	case wasm.InstrBlock, wasm.InstrLoop, wasm.InstrTryTable:
+	case wasm.InstrBlock, wasm.InstrLoop:
+		return p.expr(in.Body(), context+" body")
+	case wasm.InstrTryTable:
+		for _, c := range in.Catches() {
+			if (c.Kind == wasm.CatchRef || c.Kind == wasm.CatchAllRef) && !p.feat.ExceptionReferences {
+				return p.unsupported("exception handling instruction", "exception-reference catch (exception references disabled)", context)
+			}
+		}
 		return p.expr(in.Body(), context+" body")
 	case wasm.InstrIf:
 		if err := p.expr(wasm.Expr{Instrs: in.Then()}, context+" then"); err != nil {
@@ -2137,7 +2152,7 @@ func (p supportPass) instructionKind(k wasm.InstrKind, context string) error {
 		}
 		return nil
 	case wasm.InstrRefTest:
-		if !p.feat.GCI31Products && !p.feat.GCTypeSubtypingProducts {
+		if !p.feat.GCStructProducts && !p.feat.GCI31Products && !p.feat.GCTypeSubtypingProducts {
 			return p.unsupported("reference instruction", k.String()+" (gc disabled)", context)
 		}
 		return nil
@@ -2207,7 +2222,7 @@ func (p supportPass) instructionKind(k wasm.InstrKind, context string) error {
 		}
 		if p.feat.GCArrayProducts {
 			switch k {
-			case wasm.InstrArrayNew, wasm.InstrArrayNewDefault, wasm.InstrArrayNewFixed, wasm.InstrArrayNewData, wasm.InstrArrayNewElem, wasm.InstrArrayGet, wasm.InstrArrayGetS, wasm.InstrArrayGetU, wasm.InstrArraySet, wasm.InstrArrayLen, wasm.InstrArrayInitData, wasm.InstrArrayInitElem:
+			case wasm.InstrArrayNew, wasm.InstrArrayNewDefault, wasm.InstrArrayNewFixed, wasm.InstrArrayNewData, wasm.InstrArrayNewElem, wasm.InstrArrayGet, wasm.InstrArrayGetS, wasm.InstrArrayGetU, wasm.InstrArraySet, wasm.InstrArrayLen, wasm.InstrArrayFill, wasm.InstrArrayCopy, wasm.InstrArrayInitData, wasm.InstrArrayInitElem:
 				return nil
 			}
 		}
@@ -2567,6 +2582,38 @@ func exprBytesRequireSIMDWithClassifier(body []byte, classifier wasm.ModuleInstr
 				}
 			}
 			continue
+		case 0x1f:
+			if uses, ok := blockTypeBytesRequireSIMD(&r); !ok {
+				return false
+			} else if uses {
+				return true
+			}
+			n, err := r.U32()
+			if err != nil {
+				return false
+			}
+			for i := uint32(0); i < n; i++ {
+				kind, err := r.Byte()
+				if err != nil {
+					return false
+				}
+				switch kind {
+				case 0, 1:
+					if _, err := r.U32(); err != nil {
+						return false
+					}
+					if _, err := r.U32(); err != nil {
+						return false
+					}
+				case 2, 3:
+					if _, err := r.U32(); err != nil {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			continue
 		}
 		if err := classifier.SkipImmediate(&r, op); err != nil {
 			return false
@@ -2606,6 +2653,14 @@ func instrsRequireSIMD(instrs []wasm.Instruction) bool {
 		in := &instrs[i]
 		if wasm.IsSIMDValidationInstructionKind(in.Kind) {
 			return true
+		}
+		if bt := in.BlockType(); bt.Kind == wasm.BlockVal && bt.Val == wasm.V128 {
+			return true
+		}
+		for _, vt := range in.ValTypes() {
+			if vt == wasm.V128 {
+				return true
+			}
 		}
 		body := in.Body()
 		if (len(body.BodyBytes) != 0 || len(body.Instrs) != 0) && exprRequiresSIMD(body) {

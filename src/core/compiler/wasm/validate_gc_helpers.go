@@ -409,6 +409,13 @@ func (v *moduleValidator) compTypeSubtype(sub CompType, subGroup int, sup CompTy
 		return true
 	case CompArray:
 		return fieldSubtype(sub.Array, subGroup, sup.Array, supGroup)
+	case CompCont:
+		subFlat, subOK := v.flatTypeIdxInRecGroup(sub.ContFuncTypeIdx(), subGroup)
+		supFlat, supOK := v.flatTypeIdxInRecGroup(sup.ContFuncTypeIdx(), supGroup)
+		if !subOK || !supOK {
+			return false
+		}
+		return v.typeIdxSuperSubtype(TypeIdx{Index: uint32(subFlat)}, TypeIdx{Index: uint32(supFlat)})
 	default:
 		return false
 	}
@@ -463,6 +470,10 @@ func (v *moduleValidator) resolveCompTypeRecIndexes(ct CompType, recGroup int) C
 		}
 	case CompArray:
 		ct.Array = v.resolveFieldTypeRecIndexes(ct.Array, recGroup)
+	case CompCont:
+		idx := v.resolveTypeIdxRecIndex(ct.ContFuncTypeIdx(), recGroup)
+		ct.ContFunc = idx.Index
+		ct.ContFuncRec = idx.Rec
 	}
 	return ct
 }
@@ -571,6 +582,7 @@ const (
 	refTestFamilyExtern
 	refTestFamilyExn
 	refTestFamilyString
+	refTestFamilyCont
 )
 
 // refTestCompatible implements the cast-hierarchy match used by ref.test.
@@ -599,6 +611,8 @@ func (v *moduleValidator) refTestHeapFamily(h HeapType) (refTestFamily, bool) {
 			return refTestFamilyExn, true
 		case HeapString:
 			return refTestFamilyString, true
+		case HeapNoCont, HeapCont:
+			return refTestFamilyCont, true
 		default:
 			return 0, false
 		}
@@ -625,6 +639,8 @@ func (v *moduleValidator) refTestHeapFamily(h HeapType) (refTestFamily, bool) {
 		return refTestFamilyData, true
 	case CompFunc:
 		return refTestFamilyFunc, true
+	case CompCont:
+		return refTestFamilyCont, true
 	default:
 		return 0, false
 	}
@@ -637,7 +653,7 @@ func (v *moduleValidator) descriptorCompatible(a, b RefType) bool {
 	if a.Exact() && b.Exact() && a.Heap().Kind() == HeapTypeIndex && b.Heap().Kind() == HeapTypeIndex {
 		return v.typeIdxEquivalent(a.Heap().Type(), b.Heap().Type())
 	}
-	return v.refSubtype(a, b) || v.refSubtype(b, a)
+	return v.refSubtype(a.WithNullable(false), b.WithNullable(true)) || v.refSubtype(b.WithNullable(false), a.WithNullable(true))
 }
 
 func (v *moduleValidator) heapSubtype(a, b HeapType) bool {
@@ -814,6 +830,14 @@ func (v *moduleValidator) typeIdxEquivalentWithState(a, b TypeIdx, state map[mod
 				}
 			case CompArray:
 				ok = eqField(x.Array, y.Array, xGroup, yGroup)
+			case CompCont:
+				if x.ContFuncRec != y.ContFuncRec {
+					ok = false
+				} else {
+					xi, xok := v.flatTypeIdxInRecGroup(x.ContFuncTypeIdx(), xGroup)
+					yi, yok := v.flatTypeIdxInRecGroup(y.ContFuncTypeIdx(), yGroup)
+					ok = xok && yok && eqType(xi, yi)
+				}
 			default:
 				ok = false
 			}

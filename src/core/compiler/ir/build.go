@@ -699,6 +699,10 @@ func (b *Builder) lowerBrTable() error {
 		b.fn.Edges = b.fn.Edges[:edgeStart]
 		return err
 	}
+	concrete := len(b.stack) - b.ctrlH[len(b.ctrlH)-1]
+	if concrete < 0 {
+		concrete = 0
+	}
 	args, err := b.popValues(dl.types)
 	if err != nil {
 		b.fn.Edges = b.fn.Edges[:edgeStart]
@@ -711,12 +715,27 @@ func (b *Builder) lowerBrTable() error {
 			b.fn.Edges = b.fn.Edges[:edgeStart]
 			return err
 		}
-		if !sameTypes(l.types, dl.types) {
-			b.fn.Edges = b.fn.Edges[:edgeStart]
-			return fmt.Errorf("br_table label type mismatch")
-		}
 		if b.reachable {
+			if !sameTypes(l.types, dl.types) {
+				b.fn.Edges = b.fn.Edges[:edgeStart]
+				return fmt.Errorf("br_table label type mismatch")
+			}
 			b.fn.Edges[edgeStart+int(i)] = b.edgeForLabel(l, args)
+		} else {
+			if len(l.types) != len(dl.types) {
+				b.fn.Edges = b.fn.Edges[:edgeStart]
+				return fmt.Errorf("br_table label type mismatch")
+			}
+			start := len(dl.types) - concrete
+			if start < 0 {
+				start = 0
+			}
+			for j := start; j < len(dl.types); j++ {
+				if got := typeOf(b.fn, args[j]); got != (wasm.ValType{}) && !wasm.EqualValType(got, l.types[j]) {
+					b.fn.Edges = b.fn.Edges[:edgeStart]
+					return fmt.Errorf("br_table label type mismatch")
+				}
+			}
 		}
 	}
 	if b.reachable {
@@ -1579,7 +1598,7 @@ func (b *Builder) popTyped(t wasm.ValType) (ValueID, error) {
 	}
 	v := b.stack[len(b.stack)-1]
 	b.stack = b.stack[:len(b.stack)-1]
-	if got := typeOf(b.fn, v); got != t && got != (wasm.ValType{}) {
+	if got := typeOf(b.fn, v); !wasm.EqualValType(got, t) && got != (wasm.ValType{}) {
 		return InvalidValue, fmt.Errorf("type mismatch: got %s want %s", got, t)
 	}
 	return v, nil
@@ -1769,7 +1788,7 @@ func sameTypes(a, b []wasm.ValType) bool {
 		return false
 	}
 	for i := range a {
-		if a[i] != b[i] {
+		if !wasm.EqualValType(a[i], b[i]) {
 			return false
 		}
 	}

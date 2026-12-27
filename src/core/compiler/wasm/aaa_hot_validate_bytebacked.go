@@ -512,6 +512,22 @@ func (v *funcValidator) stepDirectCallImmediate(r *reader, opcode byte) (InstrKi
 	if err := v.popAll(ft.Params); err != nil {
 		return InstrInvalid, err
 	}
+	if facts := v.analysisFacts(); facts != nil {
+		for _, p := range ft.Params {
+			if p.Kind() == ValVec {
+				facts.Flags |= ValidatedFuncUsesSIMD
+				break
+			}
+		}
+		if facts.Flags&ValidatedFuncUsesSIMD == 0 {
+			for _, res := range ft.Results {
+				if res.Kind() == ValVec {
+					facts.Flags |= ValidatedFuncUsesSIMD
+					break
+				}
+			}
+		}
+	}
 	if buildfeatures.TailCall != 0 && opcode == 0x12 {
 		if !v.matchValTypes(ft.Results, v.ctrls[0].out) {
 			return InstrInvalid, v.verr(ErrTypeMismatch, "return_call")

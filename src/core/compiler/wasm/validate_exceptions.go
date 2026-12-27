@@ -12,6 +12,9 @@ func (v *funcValidator) stepThrow(in Instruction) error {
 	if !ok {
 		return v.verr(ErrUnknownTag, "throw")
 	}
+	if len(ft.Results) != 0 {
+		return v.verr(ErrTypeMismatch, "throw tag must have empty results")
+	}
 	if err := v.popAll(ft.Params); err != nil {
 		return err
 	}
@@ -54,6 +57,9 @@ func (v *funcValidator) validateCatchPayload(c Catch) error {
 		ft, ok := v.tagFuncType(uint32(c.Tag))
 		if !ok {
 			return v.verr(ErrUnknownTag, "catch")
+		}
+		if len(ft.Results) != 0 {
+			return v.verr(ErrTypeMismatch, "catch tag must have empty results")
 		}
 		params = ft.Params
 	}

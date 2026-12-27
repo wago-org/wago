@@ -42,93 +42,100 @@ func decodeExternTypeKind(r *reader, kind ExternKind) (ExternType, error) {
 	}
 }
 
-func decodeImports(r *reader) ([]Import, bool, error) {
+func decodeImports(r *reader) ([]Import, []ExternType, bool, error) {
 	n, err := r.u32()
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if err := reserveDecodedSlice[Import](r, n); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	capHint := boundedVecCap(n, r.left())
 	imports := make([]Import, 0, capHint)
+	var emptyCompactTypes []ExternType
 	compact := false
 	// The section vector counts encoded groups, not expanded imports.
 	for group := uint32(0); group < n; group++ {
 		mod, err := r.name()
 		if err != nil {
-			return nil, compact, err
+			return nil, nil, compact, err
 		}
 		name, err := r.name()
 		if err != nil {
-			return nil, compact, err
+			return nil, nil, compact, err
 		}
 		kindByte, err := r.byte()
 		if err != nil {
-			return nil, compact, err
+			return nil, nil, compact, err
 		}
 		if name != "" || (kindByte != 0x7e && kindByte != 0x7f) {
 			et, err := decodeExternTypeKind(r, ExternKind(kindByte))
 			if err != nil {
-				return nil, compact, err
+				return nil, nil, compact, err
 			}
 			imports = append(imports, Import{Module: mod, Name: name, Type: et})
 			continue
 		}
 
 		if buildfeatures.CompactImports == 0 {
-			return nil, compact, disabledInstruction("compact-imports", r.off()-1)
+			return nil, nil, compact, disabledInstruction("compact-imports", r.off()-1)
 		}
 		compact = true
-		imports, err = decodeCompactImportGroup(r, imports, mod, kindByte)
+		imports, emptyCompactTypes, err = decodeCompactImportGroup(r, imports, emptyCompactTypes, mod, kindByte)
 		if err != nil {
-			return nil, compact, err
+			return nil, nil, compact, err
 		}
 	}
-	return imports, compact, nil
+	return imports, emptyCompactTypes, compact, nil
 }
 
-func decodeCompactImportGroup(r *reader, imports []Import, mod string, kindByte byte) ([]Import, error) {
+func decodeCompactImportGroup(r *reader, imports []Import, emptyCompactTypes []ExternType, mod string, kindByte byte) ([]Import, []ExternType, error) {
 	var sharedType ExternType
 	if kindByte == 0x7e {
 		k, err := r.byte()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		sharedType, err = decodeExternTypeKind(r, ExternKind(k))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	count, err := r.u32()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if count == 0 {
+		if kindByte == 0x7e {
+			emptyCompactTypes = append(emptyCompactTypes, sharedType)
+		}
+		return imports, emptyCompactTypes, nil
 	}
 	// Every item has at least a one-byte name length. Bound malformed
 	// counts by input bytes, and charge expansion before allocating metadata.
 	if uint64(count) > uint64(r.left()) {
-		return nil, &DecodeError{Code: ErrIndexOutOfBounds, Offset: r.off()}
+		return nil, nil, &DecodeError{Code: ErrIndexOutOfBounds, Offset: r.off()}
 	}
 	if err := reserveDecodedSlice[Import](r, count); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for i := uint32(0); i < count; i++ {
 		field, err := r.name()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		et := sharedType
 		if kindByte == 0x7f {
 			k, err := r.byte()
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			et, err = decodeExternTypeKind(r, ExternKind(k))
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		imports = append(imports, Import{Module: mod, Name: field, Type: et})
 	}
-	return imports, nil
+	return imports, emptyCompactTypes, nil
 }

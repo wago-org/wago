@@ -279,8 +279,18 @@ func classifyFEBytes(r *reader, imm *InstructionImmediate, widths memargWidths) 
 		if imm.Index, err = r.u32(); err != nil {
 			return err
 		}
-		imm.Index2, err = r.u32()
-		return err
+		if imm.Index2, err = r.u32(); err != nil {
+			return err
+		}
+		switch sub {
+		case 0x5c:
+			imm.Kind = InstrStructAtomicGet
+		case 0x5d:
+			imm.Kind = InstrStructAtomicGetS
+		case 0x5e:
+			imm.Kind = InstrStructAtomicGetU
+		}
+		return nil
 	}
 	if k, ok := lookupPrefixKind(feMem[:], sub); ok {
 		imm.Kind = k

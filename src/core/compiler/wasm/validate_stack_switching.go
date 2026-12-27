@@ -54,12 +54,12 @@ func (v *funcValidator) stackValSubtype(a, b ValType) bool {
 	return false
 }
 
-func (v *funcValidator) contTypeFromIdx(idx uint32) (*CompType, *CompType, error) {
-	ct, ok := v.compTypeFromTypeIdx(TypeIdx{Index: idx})
+func (v *funcValidator) contTypeFromIdx(idx TypeIdx) (*CompType, *CompType, error) {
+	ct, ok := v.compTypeFromTypeIdx(idx)
 	if !ok || ct.Kind != CompCont {
 		return nil, nil, v.verr(ErrTypeMismatch, "expected continuation type")
 	}
-	ft := v.funcTypeFromTypeIdx(TypeIdx{Index: ct.ContFunc})
+	ft := v.funcTypeFromTypeIdx(ct.ContFuncTypeIdx())
 	if ft == nil {
 		return nil, nil, v.verr(ErrUnknownType, "continuation function type")
 	}
@@ -72,22 +72,22 @@ func (v *funcValidator) stepStackSwitching(in *Instruction) error {
 	}
 	switch in.Kind {
 	case InstrContNew:
-		ct, _, err := v.contTypeFromIdx(in.Index)
+		ct, _, err := v.contTypeFromIdx(TypeIdx{Index: in.Index})
 		if err != nil {
 			return err
 		}
-		if err := v.popExpect(RefVal(Ref(true, IndexedHeap(TypeIdx{Index: ct.ContFunc}), false))); err != nil {
+		if err := v.popExpect(RefVal(Ref(true, IndexedHeap(ct.ContFuncTypeIdx()), false))); err != nil {
 			return err
 		}
 		v.push(RefVal(Ref(false, IndexedHeap(TypeIdx{Index: in.Index}), false)))
 		return nil
 
 	case InstrContBind:
-		_, ft1, err := v.contTypeFromIdx(in.Index)
+		_, ft1, err := v.contTypeFromIdx(TypeIdx{Index: in.Index})
 		if err != nil {
 			return err
 		}
-		_, ft2, err := v.contTypeFromIdx(in.Index2)
+		_, ft2, err := v.contTypeFromIdx(TypeIdx{Index: in.Index2})
 		if err != nil {
 			return err
 		}
@@ -126,7 +126,7 @@ func (v *funcValidator) stepStackSwitching(in *Instruction) error {
 		return nil
 
 	case InstrResume:
-		_, ft, err := v.contTypeFromIdx(in.Index)
+		_, ft, err := v.contTypeFromIdx(TypeIdx{Index: in.Index})
 		if err != nil {
 			return err
 		}
@@ -143,7 +143,7 @@ func (v *funcValidator) stepStackSwitching(in *Instruction) error {
 		return nil
 
 	case InstrResumeThrow:
-		_, ft, err := v.contTypeFromIdx(in.Index)
+		_, ft, err := v.contTypeFromIdx(TypeIdx{Index: in.Index})
 		if err != nil {
 			return err
 		}
@@ -167,7 +167,7 @@ func (v *funcValidator) stepStackSwitching(in *Instruction) error {
 		return nil
 
 	case InstrResumeThrowRef:
-		_, ft, err := v.contTypeFromIdx(in.Index)
+		_, ft, err := v.contTypeFromIdx(TypeIdx{Index: in.Index})
 		if err != nil {
 			return err
 		}
@@ -184,7 +184,7 @@ func (v *funcValidator) stepStackSwitching(in *Instruction) error {
 		return nil
 
 	case InstrSwitch:
-		_, targetFT, err := v.contTypeFromIdx(in.Index)
+		_, targetFT, err := v.contTypeFromIdx(TypeIdx{Index: in.Index})
 		if err != nil {
 			return err
 		}
@@ -202,9 +202,25 @@ func (v *funcValidator) stepStackSwitching(in *Instruction) error {
 		if lastParam.Kind() != ValRef || lastParam.Ref().Heap().Kind() != HeapTypeIndex {
 			return v.verr(ErrTypeMismatch, "switch target last param must be continuation ref")
 		}
-		_, curContFT, err := v.contTypeFromIdx(lastParam.Ref().Heap().Type().Index)
+		_, curContFT, err := v.contTypeFromIdx(lastParam.Ref().Heap().Type())
 		if err != nil {
 			return err
+		}
+		if len(targetFT.Results) != len(tagFT.Results) {
+			return v.verr(ErrTypeMismatch, "switch target result count mismatch")
+		}
+		for i := range targetFT.Results {
+			if !v.stackValSubtype(targetFT.Results[i], tagFT.Results[i]) {
+				return v.verr(ErrTypeMismatch, "switch target result mismatch")
+			}
+		}
+		if len(curContFT.Results) != len(tagFT.Results) {
+			return v.verr(ErrTypeMismatch, "switch return continuation result count mismatch")
+		}
+		for i := range tagFT.Results {
+			if !v.stackValSubtype(tagFT.Results[i], curContFT.Results[i]) {
+				return v.verr(ErrTypeMismatch, "switch return continuation result mismatch")
+			}
 		}
 		if err := v.popExpect(RefVal(Ref(true, IndexedHeap(TypeIdx{Index: in.Index}), false))); err != nil {
 			return err
@@ -235,7 +251,7 @@ func (v *funcValidator) validateOnClauses(clauses []OnClause, contResults []ValT
 				return v.verr(ErrTypeMismatch, "on switch tag result count mismatch")
 			}
 			for i := range contResults {
-				if !v.stackValSubtype(contResults[i], tagFT.Results[i]) {
+				if !v.stackValSubtype(contResults[i], tagFT.Results[i]) || !v.stackValSubtype(tagFT.Results[i], contResults[i]) {
 					return v.verr(ErrTypeMismatch, "on switch tag result mismatch")
 				}
 			}
@@ -256,7 +272,7 @@ func (v *funcValidator) validateOnClauses(clauses []OnClause, contResults []ValT
 			if contParam.Kind() != ValRef || contParam.Ref().Heap().Kind() != HeapTypeIndex {
 				return v.verr(ErrTypeMismatch, "on clause label final type must be continuation ref")
 			}
-			_, kFT, err := v.contTypeFromIdx(contParam.Ref().Heap().Type().Index)
+			_, kFT, err := v.contTypeFromIdx(contParam.Ref().Heap().Type())
 			if err != nil {
 				return err
 			}

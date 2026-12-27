@@ -503,6 +503,13 @@ func (m *Module) writeStructuralFuncTypeGraph(typeIdx uint32, mix func(byte), gr
 				if !writeField(&encoded, st.Comp.Array, group) {
 					return nil, false
 				}
+			case CompCont:
+				if buildfeatures.StackSwitching == 0 {
+					return nil, false
+				}
+				if !writeRef(&encoded, st.Comp.ContFuncTypeIdx(), group) {
+					return nil, false
+				}
 			default:
 				return nil, false
 			}
@@ -828,6 +835,11 @@ func (m *Module) writeStructuralIndexedFuncTypeExpanded(typeIdx uint32, mix func
 			}
 		case CompArray:
 			if !writeField(st.Comp.Array, recGroup) {
+				return false
+			}
+		case CompCont:
+			idx, ok := flatIndex(st.Comp.ContFuncTypeIdx(), recGroup)
+			if !ok || !writeType(idx) {
 				return false
 			}
 		default:

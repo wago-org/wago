@@ -72,18 +72,22 @@ func (p supportPass) supportedGCReference(rt wasm.RefType) bool {
 }
 
 func (p supportPass) supportedStructuralTypeRef(rt wasm.RefType) bool {
-	if buildfeatures.GC == 0 {
+	if buildfeatures.GC == 0 || rt.Exact() || p.m == nil {
 		return false
 	}
 	heap := rt.Heap()
-	if (!p.feat.StructuralTypeProducts && !p.feat.GCTypeSubtypingProducts && !p.feat.GCStructProducts && !p.feat.GCArrayProducts) || heap.Kind() != wasm.HeapTypeIndex {
+	if heap.Kind() != wasm.HeapTypeIndex || heap.Type().Rec {
+		return false
+	}
+	if !p.feat.StructuralTypeProducts && !p.feat.GCTypeSubtypingProducts && !p.feat.GCStructProducts && !p.feat.GCArrayProducts {
 		return false
 	}
 	index := heap.Type().Index
 	for gi := range p.m.Types {
 		if index < uint32(len(p.m.Types[gi].SubTypes)) {
 			kind := p.m.Types[gi].SubTypes[index].Comp.Kind
-			return kind == wasm.CompStruct || kind == wasm.CompArray
+			return kind == wasm.CompStruct && (p.feat.StructuralTypeProducts || p.feat.GCTypeSubtypingProducts || p.feat.GCStructProducts) ||
+				kind == wasm.CompArray && (p.feat.StructuralTypeProducts || p.feat.GCTypeSubtypingProducts || p.feat.GCArrayProducts)
 		}
 		index -= uint32(len(p.m.Types[gi].SubTypes))
 	}

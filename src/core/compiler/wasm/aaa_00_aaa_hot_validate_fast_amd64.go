@@ -47,14 +47,14 @@ func encodeFastScalarSig(ft *CompType) uint64 {
 	var sig uint64 = (1 << 8) | uint64(len(ft.Params))
 	for j, p := range ft.Params {
 		pe := scalarLocalEffect(p)
-		if pe == effectNone {
+		if pe == effectNone || pe == effectV128 {
 			return 0
 		}
 		sig |= uint64(pe) << (9 + 3*uint(j))
 	}
 	if len(ft.Results) == 1 {
 		re := scalarLocalEffect(ft.Results[0])
-		if re == effectNone {
+		if re == effectNone || re == effectV128 {
 			return 0
 		}
 		sig |= uint64(re) << 5
@@ -80,7 +80,7 @@ func (v *moduleValidator) prepareFastValidateTables(t *fastValidateModuleTables)
 		for i := range v.m.Globals {
 			eff := scalarLocalEffect(v.m.Globals[i].Type.Type)
 			var entry uint8
-			if eff != effectNone {
+			if eff != effectNone && eff != effectV128 {
 				entry = uint8(eff)
 				if v.m.Globals[i].Type.Mutable {
 					entry |= 8

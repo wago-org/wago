@@ -62,11 +62,12 @@ func decodeSection(m *Module, r *reader, id byte) error {
 		markRecursiveTypeIndexes(v)
 		m.Types = v
 	case secImport:
-		v, compact, err := decodeImports(r)
+		v, emptyCompact, compact, err := decodeImports(r)
 		if err != nil {
 			return err
 		}
 		m.Imports = v
+		m.emptyCompactImportTypes = emptyCompact
 		m.UsesCompactImports = compact
 	case secFunction:
 		v, err := readVec(r, func(r *reader) (TypeIdx, error) { return decodeTypeIdx(r) })

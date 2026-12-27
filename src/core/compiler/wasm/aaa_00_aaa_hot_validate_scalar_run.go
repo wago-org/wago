@@ -203,6 +203,9 @@ run:
 			if effect == effectNone {
 				break run
 			}
+			if effect == effectV128 {
+				flags |= ValidatedFuncUsesSIMD
+			}
 			sbuf[uint8(sp)] = effect
 			sp++
 			position += 2
@@ -218,6 +221,9 @@ run:
 			if effect == effectNone || sp <= relHeight || sbuf[uint8(sp-1)] != effect {
 				break run
 			}
+			if effect == effectV128 {
+				flags |= ValidatedFuncUsesSIMD
+			}
 			sp--
 			position += 2
 		case scalarClsLocalTee:
@@ -231,6 +237,9 @@ run:
 			effect := locals[idx]
 			if effect == effectNone || sp <= relHeight || sbuf[uint8(sp-1)] != effect {
 				break run
+			}
+			if effect == effectV128 {
+				flags |= ValidatedFuncUsesSIMD
 			}
 			position += 2
 		case scalarClsConstI32:
@@ -522,6 +531,9 @@ run:
 				}
 				sp--
 			}
+			if eff == effectV128 {
+				flags |= ValidatedFuncUsesSIMD
+			}
 			flags |= ValidatedFuncTouchesGlobal
 			position += 2
 		case scalarClsCall:
@@ -558,10 +570,14 @@ run:
 				break run
 			}
 			pBase := sp - np
+			callSIMD := false
 			for i, p := range ft.Params {
 				pe := scalarLocalEffect(p)
 				if pe == effectNone || sbuf[uint8(pBase+i)] != pe {
 					break run
+				}
+				if pe == effectV128 {
+					callSIMD = true
 				}
 			}
 			if nr == 1 {
@@ -569,20 +585,30 @@ run:
 				if re == effectNone {
 					break run
 				}
+				if re == effectV128 {
+					callSIMD = true
+				}
 				sbuf[uint8(pBase)] = re
 				sp = pBase + 1
 			} else if nr == 0 {
 				sp = pBase
 			} else {
 				for _, res := range ft.Results {
-					if scalarLocalEffect(res) == effectNone {
+					re := scalarLocalEffect(res)
+					if re == effectNone {
 						break run
+					}
+					if re == effectV128 {
+						callSIMD = true
 					}
 				}
 				for i, res := range ft.Results {
 					sbuf[uint8(pBase+i)] = scalarLocalEffect(res)
 				}
 				sp = pBase + nr
+			}
+			if callSIMD {
+				flags |= ValidatedFuncUsesSIMD
 			}
 			flags |= ValidatedFuncHasDirectCall | ValidatedFuncMayCollect
 			position = nextPos

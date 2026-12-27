@@ -374,8 +374,16 @@ func lowerGCValType(v wasm.ValType, resolver gcTypeResolver) (gc.StorageKind, er
 			if err != nil {
 				return 0, fmt.Errorf("invalid referenced type index %d", heap.Type().Index)
 			}
-			if uint(idx) < uint(len(resolver.flat)) && resolver.flat[idx].Source.Comp.Kind == wasm.CompFunc {
+			if uint(idx) >= uint(len(resolver.flat)) {
+				return 0, fmt.Errorf("referenced type index %d out of range", idx)
+			}
+			switch resolver.flat[idx].Source.Comp.Kind {
+			case wasm.CompFunc:
 				opaque = gc.StorageFuncRef
+			case wasm.CompStruct, wasm.CompArray:
+				// GC-category references use compact collector handles.
+			default:
+				return 0, fmt.Errorf("unsupported referenced composite kind %d", resolver.flat[idx].Source.Comp.Kind)
 			}
 		case wasm.HeapDefType:
 			// Resolved definitions have no abstract heap code; classify their
@@ -384,8 +392,13 @@ func lowerGCValType(v wasm.ValType, resolver gcTypeResolver) (gc.StorageKind, er
 			if !valid {
 				return 0, fmt.Errorf("invalid defined heap type")
 			}
-			if kind == wasm.CompFunc {
+			switch kind {
+			case wasm.CompFunc:
 				opaque = gc.StorageFuncRef
+			case wasm.CompStruct, wasm.CompArray:
+				// GC-category references use compact collector handles.
+			default:
+				return 0, fmt.Errorf("unsupported defined composite kind %d", kind)
 			}
 		case wasm.HeapAbs:
 			switch heap.Abs() {
@@ -400,7 +413,13 @@ func lowerGCValType(v wasm.ValType, resolver gcTypeResolver) (gc.StorageKind, er
 				// Only owned exception values are compact collector handles.
 				// Native catch-frame pointers have neither this layout nor the
 				// lifetime required by struct fields and array elements.
+			case wasm.HeapAny, wasm.HeapEq, wasm.HeapI31, wasm.HeapStruct, wasm.HeapArray, wasm.HeapNone:
+				// GC-category references use compact collector handles.
+			default:
+				return 0, fmt.Errorf("unsupported abstract heap type 0x%02x", byte(heap.Abs()))
 			}
+		default:
+			return 0, fmt.Errorf("unsupported heap kind %d", heap.Kind())
 		}
 		if opaque != 0 {
 			if rt.Nullable() {
