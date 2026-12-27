@@ -4060,7 +4060,8 @@ func (f *Func) reduceLoopMulIVs(
 	// Pattern 1: invBase + ((iv + invOff) << s2)          -> ptr_phi += (step << s2)
 	// Pattern 2: invBase + ((invOff + (iv << s1)) << s2)  -> ptr_phi += (step << (s1+s2))
 	// 100% bit-exact in modular 32/64-bit arithmetic (zero overflow assumption!).
-	if hasInnerLoop || len(hdr.Phis) >= 11 || len(f.Nodes) >= MaxNodes-24 {
+	// On AMD64, hardware SIB handles scaled indexed addressing with fewer live GP registers.
+	if f.target().Arch == ArchAMD64 || hasInnerLoop || len(hdr.Phis) >= 11 || len(f.Nodes) >= MaxNodes-24 {
 		return
 	}
 	type addrCand struct {

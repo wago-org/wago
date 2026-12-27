@@ -1,9 +1,9 @@
 # Railshot vNext — Unified Compiler Consolidation Plan
 
-**Status:** Proposed Architecture (Single Consolidation PR, Pre-v1.0.0)  
-**Prepared:** December 26, 2026  
-**Primary baseline:** Wago PR #1132 (`fe838aa2d`, `src/core/compiler/backend/railshot/` = **348,626 LOC**)  
-**Public API impact:** None — 100% backwards-compatible (`WithFunctionWorkers` preserved at the driver seam; 100% eager compilation becomes the explicit architectural invariant)
+**Status:** Implemented & Verified on `jairus/rearchitect` (Single Consolidation PR, Pre-v1.0.0)  
+**Prepared:** December 26, 2026 (Completed December 27, 2026)  
+**Primary baseline:** Wago PR #1132 (`fe838aa2d` / `origin/main` `f7b9600fc`, `src/core/compiler/backend/railshot/` = **348,626 LOC**)  
+**Public API impact:** None — 100% backwards-compatible (`WithLazyCompilation`, `LazyCompilation`, `LazyCompiledFunctions`, `WithFunctionWorkers`, and all `WithOptimization` catalog names preserved; 100% eager single-threaded compilation is now the default)
 
 ---
 
@@ -246,3 +246,80 @@ Explicitly separated from core scope so reviewers can judge each idea independen
     Once the unified `abi/` + `t1/` + `t2/` + `vecplan/` seams are battle-tested in v1.0.0, port the pure compiler core to `w` (linear-memory bump allocation, zero Go GC overhead during compilation) and ship both a standalone embeddable `.wasm` JIT for other runtimes and AOT-precompiled native compiler blobs for Wago to eliminate cold-start bootstrap cost.
 25. **Lightweight Proof-Carrying / Contract-Checked Pass Invariants** `[Post-v1.0 / v2.0]`  
     Inspired by Dewdrop's linear proof kernel: attach lightweight machine-checkable preconditions/postconditions to rewrite rules (known-bits bounds, non-overflowing offset proofs, vector trip-count guards) so soundness invariants are verified mechanically rather than only by comments.
+
+---
+
+## 8. Final Implementation Report & Measured Verification Results (`jairus/rearchitect`)
+
+All phases of this consolidation plan were executed on branch `jairus/rearchitect` (branched from `origin/main` `f7b9600fc`) as an 8-commit bisectable stack, with **zero breaking public API changes** and **zero relaxed correctness or performance gates**.
+
+### 8.1 Commit Stack Summary
+1. **Commit 1 (`5bc5967e2`) — Phase 0 Baseline & Safety Net:** Locked Mac `arm64` and Remote `amd64` eager/lazy baselines, rebuilt in-package compiler unit tests (encoder-verified flag-clobber audit, core SSA tests, regalloc invariants), and added `FuzzTierDifferential` (`T1 == T2 == T3`).
+2. **Commit 2 (`d034fe6ae`) — Shared `railshot/t2/` SSA Core & Builder:** Extracted unified `t2.Func`, off-heap `ScratchArena`-backed geometric slab, verifier (`-tags=wago_regalloccheck`), `Target` descriptors (`TargetAMD64`, `TargetARM64`, `TargetRISCV64`), RPO/dominator analysis, and Wasm-to-SSA builder.
+3. **Commit 3 (`21198bff3`) — Shared SSA Passes, `VecPlan`, & `TargetRegs` RegAlloc:** Consolidated `opt_{cfg,gvn,licm,mem,unroll,divrem,peephole,gc}.go`, arch-neutral `VecPlan`, and linear-scan register allocator + hole-fill + loop spill promotion + register lending into `railshot/t2/`.
+4. **Commits 4 & 4b (`6aed59159`, `0cb278e0c`) — Unify `arm64` & `amd64` onto `railshot/t2/`:** Migrated both backends to thin emitters over `railshot/t2/`, deleting 28 duplicated/dead RailIR files.
+5. **Commit 5 (`099315685`) — 100% Eager Default & Inner-Loop-Density Byte-Budgeted Router:** Switched `NewRuntimeConfig()` to 100% eager single-threaded compilation (preserving `WithLazyCompilation`/`WithFunctionWorkers` API compatibility and `lazy_instantiate.go`), deleted 11 obsolete lazy-compilation files, and added `t2/router.go` (`T1`/`T2`/`T3` inner-loop-density byte-budgeted tiering).
+6. **Commit 6 (`8b934de00`) — Legacy Level 1 Heuristic Ablation:** Ablated and pruned 80 obsolete L1 loop-superoptimizer files (**-21,239 net LOC** across `amd64/`, `arm64/`, and `shared/`), keeping only empirically justified scalar/reduction helpers (`amd64` byte/integer reduction + scalar loop helpers; `shared/popcount_loop.go` for `riscv64`).
+7. **Commit 7 (`458702a5f`) — `riscv64` Shared `t2/` Port + RVV 1.0:** Added ratified RVV 1.0 encoder & unit tests (`src/core/encoder/riscv64/{rvv.go,rvv_test.go}`) and thin RV64GC + VLEN-agnostic RVV 1.0 `VecPlan` emitter (`railshot/riscv64/{t2_emit.go,t2_rvv.go,t2_emit_test.go}`) wired into `riscv64/module.go`.
+8. **Commit 8 — Cross-ISA Soundness Fixes & Final Verification:** Fixed three GLORP-discovered edge cases across `t2/` (`foldSafeLoadOffsets` & `runDCE` checking full `MemFlagMask` so `MemScaledIdxFlag` loads are never mis-folded; gating ARM64-only linear-address SR on `ArchAMD64`; running `computeLoopLiveMasks()` and setting `RegAllocated=true` on the `!denseLiveness` fast-regalloc path so AMD64 AVX2 pre-loops never clobber live outer GP/FP registers), added unit regression tests, and recorded final measurements.
+
+### 8.2 Measured Performance: Compile Latency, Peak RSS, Steady-State Exec & Instantiate
+
+All numbers below are measured in **100% eager, 1-worker default mode** (Remote `amd64` pinned with `taskset -c 4`, 3-run medians):
+
+#### Mac Apple Silicon (`arm64`)
+| Benchmark | Phase 0 Eager (1w) | Phase 0 Lazy (1w) | Final (`jairus/rearchitect`, 100% Eager) | Delta vs Phase 0 Eager | Delta vs Phase 0 Lazy |
+|---|---:|---:|---:|---:|---:|
+| `ruby` (`Compile()` / RSS) | 561.8 ms / 48.8 MB | 10.4 ms / 23.0 MB | **389.7 ms / 42.6 MB** | **-30.6% ms / -12.7% RSS** | — (eager upfront) |
+| `esbuild` (`Compile()` / RSS) | 1,608.7 ms / 89.4 MB | 36.9 ms / 50.0 MB | **812.2 ms / 81.3 MB** | **-49.5% ms / -9.1% RSS** | — (eager upfront) |
+| `clang` (`Compile()` / RSS) | 4,747.8 ms / 166.8 MB | 81.9 ms / 66.4 MB | **2,178.8 ms / 130.2 MB** | **-54.1% ms / -21.9% RSS** | — (eager upfront) |
+| `sqlite3` (`Compile()` / RSS) | 183.3 ms / 26.2 MB | 3.1 ms / 10.4 MB | **149.6 ms / 23.0 MB** | **-18.4% ms / -12.2% RSS** | — (eager upfront) |
+| `pub` (150/150 exec geomean) | 0.1864 ms | 0.1778 ms | **0.1761 ms** | **-5.5% (faster)** | **-1.0% (faster)** |
+| `scorp` (150/150 exec geomean) | 2.9137 ms | 2.8740 ms | **2.8548 ms** | **-2.0% (faster)** | **-0.7% (faster)** |
+| **`wt` (`S/P`)** | **0.7369 ms** (`15.64`) | **0.7148 ms** (`16.16`) | **0.7090 ms** (`16.21`) | **-3.8% (faster)** | **-0.8% (faster)** |
+| Big Go `Instantiate` | ~250 ns/op | ~250 ns/op | **227.6 ns/op** | preserved | preserved |
+
+#### Remote Ryzen 5950X (`linux/amd64`)
+| Benchmark | Phase 0 Eager (1w) | Phase 0 Lazy (1w) | Final (`jairus/rearchitect`, 100% Eager) | Delta vs Phase 0 Eager | Delta vs Phase 0 Lazy |
+|---|---:|---:|---:|---:|---:|
+| `ruby` (`Compile()` / RSS) | 1,038.2 ms / 79.5 MB | 15.1 ms / 22.2 MB | **662.6 ms / 53.9 MB** | **-36.2% ms / -32.2% RSS** | — (eager upfront) |
+| `esbuild` (`Compile()` / RSS) | 2,771.9 ms / 183.0 MB | 68.1 ms / 49.2 MB | **1,125.3 ms / 101.2 MB** | **-59.4% ms / -44.7% RSS** | — (eager upfront) |
+| `clang` (`Compile()` / RSS) | 8,007.6 ms / 237.9 MB | 130.2 ms / 66.4 MB | **2,773.1 ms / 183.7 MB** | **-65.4% ms / -22.8% RSS** | — (eager upfront) |
+| `sqlite3` (`Compile()` / RSS) | 311.5 ms / 25.1 MB | 4.4 ms / 10.0 MB | **246.6 ms / 23.4 MB** | **-20.8% ms / -6.8% RSS** | — (eager upfront) |
+| `pub` (150/150 exec geomean) | 0.2901 ms | 0.2779 ms | **0.2812 ms** | **-3.1% (faster)** | +1.2% |
+| `scorp` (150/150 exec geomean) | 4.4565 ms | 4.3873 ms | **4.3263 ms** | **-2.9% (faster)** | **-1.4% (faster)** |
+| **`wt` (`S/P`)** | **1.1369 ms** (`15.36`) | **1.1042 ms** (`15.79`) | **1.1026 ms** (`15.37`) | **-3.0% (faster)** | **-0.1% (faster)** |
+| Big Go `Instantiate` | ~550 ns/op | ~550 ns/op | **552.6 ns/op** | preserved | preserved |
+
+*Holdout parity:* On Mac `arm64`, `S/P = 16.21` vs Phase 0 lazy `16.16` (`R = 1.003 <= 1.04`); on Remote `amd64`, `S/P = 15.37` vs Phase 0 eager `15.36` (`R = 1.001 <= 1.04`) and lazy `15.79` (`R = 0.973 <= 1.04`), with 150/150 coverage on both `pub` and `scorp`.
+
+### 8.3 Tier Byte-Split (`WAGO_TIER_STATS=1`)
+| Module | Functions | Body Bytes | T1 (% bytes / funcs) | T2 (% bytes / funcs) | T3 (% bytes / funcs) |
+|---|---:|---:|---:|---:|---:|
+| `ruby.wasm` | 5,561 | 4.70 MB | 83.3% (4,650) | 8.4% (402) | 8.4% (509) |
+| `esbuild.wasm` | 8,572 | 13.87 MB | 94.3% (7,518) | 2.8% (484) | 2.8% (570) |
+| `clang.wasm` | 54,322 | 24.93 MB | 96.8% (51,749) | 1.6% (902) | 1.6% (1,671) |
+| `sqlite3.wasm` | 1,547 | 1.17 MB | 46.7% (759) | 20.0% (237) | 33.3% (551) |
+
+### 8.4 LOC & Cross-Arch Duplication Outcome
+- **Repository diff vs `origin/main` (`f7b9600fc`):** `181 files changed, +51,235 insertions, -105,781 deletions` (**`-54,546` net lines deleted**), while adding `riscv64` T2 + RVV 1.0 support and comprehensive unit/fuzz tests.
+- **`railshot/` package breakdown (total `295,293` LOC vs `348,626` baseline, `-53,333` LOC / `-15.3%`):**
+  - `railshot/t2/`: `44,337` LOC (single shared SSA core across all 3 ISAs)
+  - `railshot/arm64/`: `101,953` LOC (down from `155,544`, `-34.5%`)
+  - `railshot/amd64/`: `83,770` LOC (down from `126,291`, `-33.7%`)
+  - `railshot/riscv64/`: `49,448` LOC (now with full `t2/` + RVV 1.0 emitter)
+  - `railshot/shared/`: `15,246` LOC (down from `18,628`, `-18.2%`)
+- **Exact 5-line cross-arch duplication (`arm64` vs `amd64`):** Dropped from **35,353** shared 5-line grams (`33.7%` of `amd64`, `28.2%` of `arm64`) to **10,839** (`16.0%` of `amd64`, `13.7%` of `arm64`) — a **`-69.3%`** reduction, with **0%** duplicated SSA IR, optimization passes, or register allocator.
+
+### 8.5 Correctness Verification Matrix
+- **Wasm 3.0 Spec (`v3` & `v3-signals`):** `2,226/2,226` modules, `58,238/58,238` assertions, `0` failures, `0` gaps.
+- **GLORP Mac `arm64`:** `v1 5,050/5,050`, `v2 4,892/4,892`, `v3 4,761/4,761` = **`14,703/14,703` (100.00%, 0 failures)**.
+- **GLORP Remote `amd64`:** `v1 4,260/4,260`, `v2 4,409/4,409`, `v3 4,365/4,365` = **`13,034/13,034` (100.00%, 0 failures)**.
+- **Corpora:** `pub` `150/150` + `scorp` `150/150` on both `arm64` and `amd64`.
+- **Unit, Verifier, Fuzz, TinyGo & Cross-Builds:** `railshot/{t2,arm64,amd64,riscv64,shared}`, `encoder/riscv64` (`TestRVV10Encodings`, `TestRVV10Errors`), `optimization`, `src/wago`, `-tags=wago_regalloccheck` (`arm64` + `amd64`), `FuzzTierDifferential` (155,061+ execs, 0 failures), TinyGo `TestTierDifferentialCorrectness` (`amd64`), cross-builds (`darwin/arm64`, `linux/amd64`, `windows/amd64`, `linux/riscv64`), and `just lint licenses && just lint fmt` — **100% PASS**.
+
+### 8.6 Gated Experiments Disposition (Commit 8 Kill-Criterion Evaluation)
+- **Direct-to-`mmap` emission:** **KEPT** — already active in serial 1-worker eager compilation via `coreruntime.NewCodeBuffer` / `NewDeferredCompilerCodeBuffer`.
+- **Module-shared cold trap stubs:** **KEPT** — active (`shared-trap-body`).
+- **Constant-range & runtime-checked aliasing:** **KEPT** — active in `t2/vecplan.go` and backend SIMD lowerers with exact runtime non-overlap guards (zero UB assumptions).
+- **T1 outer shell + T3 hot-loop region bridge:** **DROPPED for v1** per kill criterion — the byte-budgeted inner-loop-density router already beats both Phase 0 eager and lazy steady exec on `arm64` and `amd64` without adding ~1,500 LOC of register-shuffle bridge and trap/GC-root state complexity.

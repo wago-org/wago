@@ -68,7 +68,7 @@ func (f *Func) runDCE() {
 				// Linear-memory loads may trap OOB; keep them live unless provably in-bounds
 				// (constant guest address + load size <= memMinBytes).
 				neverTraps := false
-				if f.MemMinBytes > 0 && (nd.Sub&MemConstBaseFlag) == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < n {
+				if f.MemMinBytes > 0 && (nd.Sub&MemFlagMask) == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < n {
 					aNd := &f.Nodes[nd.Arg0]
 					if aNd.Op == OpConstI32 {
 						effAddr := uint64(uint32(aNd.Imm64)) + uint64(nd.Imm32)

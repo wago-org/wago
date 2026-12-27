@@ -214,3 +214,90 @@ func TestOptimizeRealCorpusAllTargetsVerify(t *testing.T) {
 		t.Logf("target=%s: built, optimized, regalloc'd & strictly verified %d sqlite3 functions!", tgt.Arch, optimized)
 	}
 }
+
+func TestFoldSafeLoadOffsetsPreservesScaledIndex(t *testing.T) {
+	// Regression test: foldSafeLoadOffsets must NOT fold `i + K` into `off` on
+	// a MemScaledIdxFlag load (where Arg0 is multiplied by 1<<scale at runtime).
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 1
+	f.ResultType = MtI32
+	// v0 = param0 (i), v1 = const 1, v2 = i + 1, v3 = load[scaled](base=0, idx=v2, scale=2, off=8)
+	// Effective address is 0 + ((i + 1) << 2) + 8 = (i << 2) + 12 (NOT (i << 2) + 9!).
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Imm64: 1, HomeSlot: NoSlot},
+		{Op: OpI32Add, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 1, HomeSlot: NoSlot},
+		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 2, Arg1: NoVal, Arg2: NoVal, Sub: MemI32 | MemScaledIdxFlag, Imm32: 8, Imm64: 2, HomeSlot: NoSlot},
+	}
+	f.Blocks = []Block{{
+		ID:       0,
+		Nodes:    []uint16{0, 1, 2, 3},
+		Term:     TermReturn,
+		TermCond: 3,
+		Succ0:    NoBlock,
+		Succ1:    NoBlock,
+	}}
+	f.OpFlags = FlagMem
+	f.ComputeRPO()
+
+	f.foldSafeLoadOffsets()
+
+	ld := &f.Nodes[3]
+	if ld.Arg0 != 2 || ld.Imm32 != 8 {
+		t.Fatalf("foldSafeLoadOffsets corrupted scaled load: got Arg0=v%d Imm32=%d, want Arg0=v2 Imm32=8", ld.Arg0, ld.Imm32)
+	}
+}
+
+func TestFastRegAllocPopulatesLoopLiveMasksAMD64(t *testing.T) {
+	// Regression test: fastMode (!denseLiveness) regalloc on AMD64 must still
+	// compute LoopLiveGP/LoopLiveFP and set RegAllocated=true so AVX2 SIMD
+	// pre-loops never clobber live outer registers.
+	t2r := []byte{0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f}
+	// for (i = 0; i < n; i++) sum += load(i<<2)
+	body := []byte{
+		0x01, 0x02, 0x7f, // local 2 = sum, local 3 = i
+		0x02, 0x40,
+		0x03, 0x40,
+		0x20, 0x03, 0x20, 0x00, 0x4f,
+		0x0d, 0x01,
+		0x20, 0x02,
+		0x20, 0x03, 0x41, 0x02, 0x74, 0x28, 0x02, 0x00,
+		0x6a, 0x21, 0x02,
+		0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03,
+		0x0c, 0x00,
+		0x0b, 0x0b,
+		0x20, 0x02, 0x20, 0x01, 0x6a,
+		0x0b,
+	}
+	raw := buildModuleWasm([][]byte{t2r}, [][]byte{{0x00}}, [][]byte{{0x00, 0x01}}, nil, [][]byte{body})
+	m, err := wasm.DecodeModule(raw)
+	if err != nil {
+		t.Fatalf("DecodeModule: %v", err)
+	}
+	fn, err := buildFuncForTest(t, &TargetAMD64, m, 0, true)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer ReleaseFunc(fn)
+	if err := fn.RunRegAlloc(0, 0, 0, nil, false, nil, true, true); err != nil {
+		t.Fatalf("RunRegAlloc(fastMode=true): %v", err)
+	}
+	if !fn.RegAllocated {
+		t.Fatalf("expected RegAllocated=true in fastMode")
+	}
+	foundHdr := false
+	for _, bid := range fn.RPO {
+		b := &fn.Blocks[bid]
+		if b.IsLoopHdr {
+			foundHdr = true
+			if b.LoopLiveGP == 0 {
+				t.Fatalf("loop header B%d has LoopLiveGP=0 in fastMode regalloc", bid)
+			}
+		}
+	}
+	if !foundHdr {
+		t.Fatalf("expected at least one loop header")
+	}
+}

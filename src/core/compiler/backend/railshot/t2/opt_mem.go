@@ -1745,7 +1745,7 @@ func (f *Func) foldSafeLoadOffsets() {
 				}
 				for i := segStart; i < segEnd; i++ {
 					nd := &f.Nodes[nodes[i]]
-					if nd.Dead || nd.Op != OpLoad || (nd.Sub&MemConstBaseFlag) != 0 || nd.Arg0 == NoVal {
+					if nd.Dead || nd.Op != OpLoad || (nd.Sub&MemFlagMask) != 0 || nd.Arg0 == NoVal {
 						continue
 					}
 					off := uint64(nd.Imm32)
@@ -1755,7 +1755,7 @@ func (f *Func) foldSafeLoadOffsets() {
 				}
 				for i := segStart; i < segEnd; i++ {
 					nd := &f.Nodes[nodes[i]]
-					if nd.Dead || nd.Op != OpLoad || (nd.Sub&MemConstBaseFlag) != 0 || nd.Arg0 == NoVal || int(nd.Arg0) >= nNodes {
+					if nd.Dead || nd.Op != OpLoad || (nd.Sub&MemFlagMask) != 0 || nd.Arg0 == NoVal || int(nd.Arg0) >= nNodes {
 						continue
 					}
 					an := &f.Nodes[nd.Arg0]
@@ -2227,22 +2227,22 @@ func (f *Func) foldSafeScaledLoads(memBelow4GiB bool) bool {
 				}
 				if sn.Op == OpI32Shl && sn.Arg1 != NoVal && f.Nodes[sn.Arg1].Op == OpConstI32 {
 					sh := f.Nodes[sn.Arg1].Imm64 & 31
-					if ((isAMD64 && sh >= 1 && sh <= 3) || (!isAMD64 && sh == fixedShift && fixedShift > 0)) && sn.Arg0 != NoVal && !f.Nodes[sn.Arg0].Op.IsConst() {
+					if ((isAMD64 && sh >= 1 && sh <= 3) || (!isAMD64 && sh == fixedShift && fixedShift > 0)) && sn.Arg0 != NoVal && !f.Nodes[sn.Arg0].Op.IsConst() && (!isAMD64 || f.Nodes[sn.Arg0].Typ == MtI32) {
 						return sn.Arg0, sh, true
 					}
 				}
-				if sn.Op == OpI32WrapI64 && sn.Arg0 != NoVal && int(sn.Arg0) < nNodes {
+				if !isAMD64 && sn.Op == OpI32WrapI64 && sn.Arg0 != NoVal && int(sn.Arg0) < nNodes {
 					sh64 := &f.Nodes[sn.Arg0]
 					if !sh64.Dead && sh64.Op == OpI64Shl && sh64.Arg1 != NoVal && f.Nodes[sh64.Arg1].Op == OpConstI64 {
 						sh := sh64.Arg1
 						shAmt := f.Nodes[sh].Imm64 & 63
-						if ((isAMD64 && shAmt >= 1 && shAmt <= 3) || (!isAMD64 && shAmt == fixedShift && fixedShift > 0)) && sh64.Arg0 != NoVal && !f.Nodes[sh64.Arg0].Op.IsConst() {
+						if shAmt == fixedShift && fixedShift > 0 && sh64.Arg0 != NoVal && !f.Nodes[sh64.Arg0].Op.IsConst() {
 							return sh64.Arg0, shAmt, true
 						}
 					}
 				}
 				if (!isAMD64 && fixedShift == 0) || isAMD64 {
-					if !sn.Op.IsConst() && (!isAMD64 || sz == 1) {
+					if !sn.Op.IsConst() && (!isAMD64 || sn.Typ == MtI32) {
 						return v, 0, true
 					}
 				}

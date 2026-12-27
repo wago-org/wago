@@ -5563,57 +5563,40 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		}
 	}
 
-	if !denseLiveness {
-		var realCSGP, realCSFP RegMask
-		for i := range f.Nodes {
-			nd := &f.Nodes[i]
-			if nd.Dead || nd.PhysReg == RegNone || (i < len(f.Fused) && f.Fused[i]) {
-				continue
-			}
-			if (nd.Typ).IsFPBank() {
-				if calleeSavedFP.Has(nd.PhysReg) {
-					realCSFP = realCSFP.Add(nd.PhysReg)
+	if denseLiveness {
+		// Post-regalloc backedge/merge Phi-def coalescing: when a block b computes a
+		// value v feeding a Phi p in successor succ (e.g. `i_next = i + 1; b hdr`),
+		// linear scan assigns v != p.PhysReg because p is live across the loop. If
+		// p.PhysReg is dead after v in b and not needed by any other Phi/successor,
+		// retarget v.PhysReg = p.PhysReg directly to eliminate the edge MOV.
+		if len(f.Phis) > 0 {
+			f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, nil, nil)
+		}
+
+		// Post-regalloc block-local lifetime-hole register reuse: linear scan models
+		// flat [ivStart, ivEnd] spans without holes, so long-lived outer values can
+		// starve unrelated blocks/loops where they are not even live. Reclaim free
+		// hole registers inside every block with zero spills and zero reloads.
+		if f.NumSpillGP > 0 || f.NumSpillFP > 0 {
+			f.fillBlockHoleRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
+		}
+
+		// Post-regalloc loop-invariant spill promotion: if a globally spilled value
+		// (e.g. evicted by a call or high-pressure block elsewhere) is used inside a
+		// loop that has unused registers across the entire loop, hoist a single reload
+		// onto the loop entry edge(s) via a self-looping header Phi.
+		var lentBlkGP []RegMask
+		if f.HasAnyLoop && (f.NumSpillGP > 0 || f.NumSpillFP > 0) {
+			lentBlkGP = SlabMake[RegMask](f.TmpSlab, nBlocks)
+			lentBlkFP := SlabMake[RegMask](f.TmpSlab, nBlocks)
+			f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP)
+			if f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, false) {
+				if len(f.Phis) > 0 {
+					f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, lentBlkGP, lentBlkFP)
 				}
-			} else if calleeSavedGP.Has(nd.PhysReg) && !excludeGP.Has(nd.PhysReg) {
-				realCSGP = realCSGP.Add(nd.PhysReg)
 			}
+			f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, true)
 		}
-		f.UsedCSGP = realCSGP
-		f.UsedCSFP = realCSFP
-		return nil
-	}
-	// Post-regalloc backedge/merge Phi-def coalescing: when a block b computes a
-	// value v feeding a Phi p in successor succ (e.g. `i_next = i + 1; b hdr`),
-	// linear scan assigns v != p.PhysReg because p is live across the loop. If
-	// p.PhysReg is dead after v in b and not needed by any other Phi/successor,
-	// retarget v.PhysReg = p.PhysReg directly to eliminate the edge MOV.
-	if len(f.Phis) > 0 {
-		f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, nil, nil)
-	}
-
-	// Post-regalloc block-local lifetime-hole register reuse: linear scan models
-	// flat [ivStart, ivEnd] spans without holes, so long-lived outer values can
-	// starve unrelated blocks/loops where they are not even live. Reclaim free
-	// hole registers inside every block with zero spills and zero reloads.
-	if f.NumSpillGP > 0 || f.NumSpillFP > 0 {
-		f.fillBlockHoleRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
-	}
-
-	// Post-regalloc loop-invariant spill promotion: if a globally spilled value
-	// (e.g. evicted by a call or high-pressure block elsewhere) is used inside a
-	// loop that has unused registers across the entire loop, hoist a single reload
-	// onto the loop entry edge(s) via a self-looping header Phi.
-	var lentBlkGP []RegMask
-	if f.HasAnyLoop && (f.NumSpillGP > 0 || f.NumSpillFP > 0) {
-		lentBlkGP = SlabMake[RegMask](f.TmpSlab, nBlocks)
-		lentBlkFP := SlabMake[RegMask](f.TmpSlab, nBlocks)
-		f.promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP)
-		if f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, false) {
-			if len(f.Phis) > 0 {
-				f.coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, lentBlkGP, lentBlkFP)
-			}
-		}
-		f.lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, true)
 	}
 	// Recompute exact callee-saved register usage after evictions and coalescing
 	// so evicted/coalesced phantom registers are never saved/restored in prologues.

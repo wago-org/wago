@@ -138,8 +138,8 @@ func TestT2RV64VecPlanRVVFillEmission(t *testing.T) {
 		0x03, 0x40, // loop
 		0x20, 0x00, // local.get 0 (dst)
 		0x20, 0x03, // local.get 3 (i)
-		0x6a,             // i32.add
-		0x20, 0x01,       // local.get 1 (val)
+		0x6a,       // i32.add
+		0x20, 0x01, // local.get 1 (val)
 		0x3a, 0x00, 0x00, // i32.store8 align=0 offset=0
 		0x20, 0x03, // local.get 3 (i)
 		0x41, 0x01, // i32.const 1
