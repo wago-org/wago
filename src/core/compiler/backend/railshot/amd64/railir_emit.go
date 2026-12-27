@@ -991,7 +991,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 		if cn.Dead || cn.Block != bid || cn.Op != irLoad || cn.Imm32 > 0x7FFF_FFFF {
 			return false
 		}
-		fl := cn.Sub & irMemFlagMask
+		fl := (cn.Sub & irMemFlagMask) &^ irMemScaledIdxFlag
 		isCB := fl == irMemConstBaseFlag
 		if (cn.Sub&^irMemFlagMask) != wantSub || (fl != 0 && !isCB) {
 			return false
@@ -1388,7 +1388,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 				case irStore:
 					// Fuse memory read-modify-write: store(addr, alu(load(addr), rhs)) -> single RMW op!
 					stSub := nd.Sub &^ irMemFlagMask
-					stFl := nd.Sub & irMemFlagMask
+					stFl := (nd.Sub & irMemFlagMask) &^ irMemScaledIdxFlag
 					isCB := stFl == irMemConstBaseFlag
 					if (stSub == irMemI32 || stSub == irMemI64) && ((stFl&irMemConstBaseFlag) == 0 || (isCB && nd.Arg2 != railIRNoVal && int(nd.Arg2) < n)) && nd.Imm32 <= 0x7FFF_FFFF &&
 						nd.Arg1 != railIRNoVal && int(nd.Arg1) < n && !e.fused[nd.Arg1] && e.useCount[nd.Arg1] == 1 {
@@ -1421,7 +1421,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 								}
 								ln := &e.ir.Nodes[v]
 								return !ln.Dead && ln.Block == bid && ln.Op == irLoad &&
-									ln.Sub == nd.Sub && ln.Arg0 == nd.Arg0 && ln.Imm32 == nd.Imm32 && (!isCB || ln.Arg2 == nd.Arg2)
+									ln.Sub == nd.Sub && ln.MemScale() == nd.MemScale() && ln.Arg0 == nd.Arg0 && ln.Imm32 == nd.Imm32 && (!isCB || ln.Arg2 == nd.Arg2)
 							}
 							if isMatchingLoad(an.Arg0) {
 								ldID, rhsID = an.Arg0, an.Arg1
@@ -2126,13 +2126,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 					if w {
 						sz = 8
 					}
+					rBase := RBX
 					if fNd.Sub&irMemConstBaseFlag != 0 {
-						rBase := e.ir.Nodes[fNd.Arg2].PhysReg
-						scale := fNd.MemScale()
-						a.LoadIdxScaled(d, Reg(rBase), rAddr, scale, int32(fNd.Imm32), sz, false, w)
-					} else {
-						a.LoadIdx(d, RBX, rAddr, int32(fNd.Imm32), sz, false, w)
+						rBase = Reg(e.ir.Nodes[fNd.Arg2].PhysReg)
 					}
+					a.LoadIdxScaled(d, rBase, rAddr, fNd.MemScale(), int32(fNd.Imm32), sz, false, w)
 					imm := int32(otherNd.Imm64)
 					if imm == 1 {
 						a.Inc(d, w)
@@ -2161,13 +2159,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 						a.MovRegReg32(d, rOther)
 					}
 				}
+				rBase := RBX
 				if fNd.Sub&irMemConstBaseFlag != 0 {
-					rBase := e.ir.Nodes[fNd.Arg2].PhysReg
-					scale := fNd.MemScale()
-					a.AluIdxScaled(0x03, d, Reg(rBase), rAddr, scale, int32(fNd.Imm32), w)
-				} else {
-					a.AluIdx(0x03, d, RBX, rAddr, int32(fNd.Imm32), w)
+					rBase = Reg(e.ir.Nodes[fNd.Arg2].PhysReg)
 				}
+				a.AluIdxScaled(0x03, d, rBase, rAddr, fNd.MemScale(), int32(fNd.Imm32), w)
 				e.zfVal, e.zfWidth = nid, w
 				e.commitGP(nd, d)
 				return
@@ -2346,13 +2342,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 					a.MovRegReg32(d, rOther)
 				}
 			}
+			rBase := RBX
 			if fNd.Sub&irMemConstBaseFlag != 0 {
-				rBase := e.ir.Nodes[fNd.Arg2].PhysReg
-				scale := fNd.MemScale()
-				a.AluIdxScaled(0x2B, d, Reg(rBase), rAddr, scale, int32(fNd.Imm32), w)
-			} else {
-				a.AluIdx(0x2B, d, RBX, rAddr, int32(fNd.Imm32), w)
+				rBase = Reg(e.ir.Nodes[fNd.Arg2].PhysReg)
 			}
+			a.AluIdxScaled(0x2B, d, rBase, rAddr, fNd.MemScale(), int32(fNd.Imm32), w)
 			e.commitGP(nd, d)
 			return
 		}
@@ -2595,13 +2589,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 					a.MovRegReg32(d, rOther)
 				}
 			}
+			rBase := RBX
 			if fNd.Sub&irMemConstBaseFlag != 0 {
-				rBase := e.ir.Nodes[fNd.Arg2].PhysReg
-				scale := fNd.MemScale()
-				a.ImulIdxScaled(d, Reg(rBase), rAddr, scale, int32(fNd.Imm32), w)
-			} else {
-				a.ImulIdx(d, RBX, rAddr, int32(fNd.Imm32), w)
+				rBase = Reg(e.ir.Nodes[fNd.Arg2].PhysReg)
 			}
+			a.ImulIdxScaled(d, rBase, rAddr, fNd.MemScale(), int32(fNd.Imm32), w)
 			e.commitGP(nd, d)
 			return
 		}
@@ -2726,13 +2718,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 				if w {
 					sz = 8
 				}
+				rBase := RBX
 				if fNd.Sub&irMemConstBaseFlag != 0 {
-					rBase := e.ir.Nodes[fNd.Arg2].PhysReg
-					scale := fNd.MemScale()
-					a.LoadIdxScaled(d, Reg(rBase), rAddr, scale, int32(fNd.Imm32), sz, false, w)
-				} else {
-					a.LoadIdx(d, RBX, rAddr, int32(fNd.Imm32), sz, false, w)
+					rBase = Reg(e.ir.Nodes[fNd.Arg2].PhysReg)
 				}
+				a.LoadIdxScaled(d, rBase, rAddr, fNd.MemScale(), int32(fNd.Imm32), sz, false, w)
 				imm := int32(otherNd.Imm64)
 				if (nd.Op == irI32And || nd.Op == irI64And) && uint32(imm) == 0xFF && (!w || otherNd.Imm64 == 0xFF) {
 					a.Movzx8(d, d, false)
@@ -2759,13 +2749,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 					a.MovRegReg32(d, rOther)
 				}
 			}
+			rBase := RBX
 			if fNd.Sub&irMemConstBaseFlag != 0 {
-				rBase := e.ir.Nodes[fNd.Arg2].PhysReg
-				scale := fNd.MemScale()
-				a.AluIdxScaled(rmOp, d, Reg(rBase), rAddr, scale, int32(fNd.Imm32), w)
-			} else {
-				a.AluIdx(rmOp, d, RBX, rAddr, int32(fNd.Imm32), w)
+				rBase = Reg(e.ir.Nodes[fNd.Arg2].PhysReg)
 			}
+			a.AluIdxScaled(rmOp, d, rBase, rAddr, fNd.MemScale(), int32(fNd.Imm32), w)
 			e.commitGP(nd, d)
 			return
 		}
@@ -3122,13 +3110,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 				ln := &e.ir.Nodes[loadID]
 				rOther := e.loadFP(otherID, 0)
 				rAddr := e.loadGP(ln.Arg0, RAX)
+				rBase := RBX
 				if ln.Sub&irMemConstBaseFlag != 0 {
-					rBase := e.ir.Nodes[ln.Arg2].PhysReg
-					scale := ln.MemScale()
-					a.VFMemIdxScaled(sseOp, d, rOther, Reg(rBase), rAddr, scale, int32(ln.Imm32), f64)
-				} else {
-					a.VFMemIdx(sseOp, d, rOther, RBX, rAddr, int32(ln.Imm32), f64)
+					rBase = Reg(e.ir.Nodes[ln.Arg2].PhysReg)
 				}
+				a.VFMemIdxScaled(sseOp, d, rOther, rBase, rAddr, ln.MemScale(), int32(ln.Imm32), f64)
 			} else if bNd.Op.IsConst() && bNd.PhysReg == t2.RegNone && bNd.Imm64 != 0 {
 				r0 := e.loadFP(nd.Arg0, 0)
 				site := a.VFMemRipPlaceholder(sseOp, d, r0, f64)

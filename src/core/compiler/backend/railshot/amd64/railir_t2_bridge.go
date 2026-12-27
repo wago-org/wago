@@ -71,6 +71,7 @@ const (
 	irMemI32U          = t2.MemI32U
 	irMemHostBaseFlag  = t2.MemHostBaseFlag
 	irMemConstBaseFlag = t2.MemConstBaseFlag
+	irMemScaledIdxFlag = t2.MemScaledIdxFlag
 	irMemFlagMask      = t2.MemFlagMask
 	irFlagMem          = t2.FlagMem
 )

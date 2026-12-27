@@ -452,7 +452,7 @@ func matchSIMDConstFillLoop(f *irFunc, hdrID uint16) (simdConstFillPlan, bool) {
 
 	if nStores == 1 {
 		st := &f.Nodes[storeIDs[0]]
-		stFlags := st.Sub & irMemFlagMask
+		stFlags := (st.Sub & irMemFlagMask) &^ irMemScaledIdxFlag
 		stSub := st.Sub &^ irMemFlagMask
 		stScale := st.MemScale()
 		isConstBase := stFlags == irMemConstBaseFlag
@@ -576,7 +576,7 @@ func matchSIMDConstFillLoop(f *irFunc, hdrID uint16) (simdConstFillPlan, bool) {
 	var offs [32]uint32
 	for i := 0; i < nStores; i++ {
 		st := &f.Nodes[storeIDs[i]]
-		stFlags := st.Sub & irMemFlagMask
+		stFlags := (st.Sub & irMemFlagMask) &^ irMemScaledIdxFlag
 		if int64(irMemSizeBytes(st.Sub&^irMemFlagMask)) != elemSz {
 			return plan, false
 		}

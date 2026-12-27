@@ -226,7 +226,7 @@ func matchSIMDMapMemAddr(
 		}
 		return -1, railIRNoVal, 0, 0, false
 	}
-	if fl == 0 {
+	if fl == irMemScaledIdxFlag {
 		scale := nd.MemScale()
 		for k := 0; k < nIVs; k++ {
 			rawSt := ivs[k].step
@@ -240,7 +240,7 @@ func matchSIMDMapMemAddr(
 		}
 		return -1, railIRNoVal, 0, 0, false
 	}
-	if fl != irMemConstBaseFlag {
+	if fl&^irMemScaledIdxFlag != irMemConstBaseFlag {
 		return -1, railIRNoVal, 0, 0, false
 	}
 	if nd.Arg2 == railIRNoVal || int(nd.Arg2) >= len(f.Nodes) {
@@ -1021,7 +1021,7 @@ func matchSIMDMapLoop(f *irFunc, hdrID uint16, plan *simdMapPlan) bool {
 	}
 	for si := 0; si < nStores; si++ {
 		st := &f.Nodes[storeIDs[si]]
-		stFlags := st.Sub & irMemFlagMask
+		stFlags := (st.Sub & irMemFlagMask) &^ irMemScaledIdxFlag
 		stSub := st.Sub &^ irMemFlagMask
 		if (stFlags != 0 && stFlags != irMemConstBaseFlag) || st.Arg1 == railIRNoVal {
 			return false
@@ -2019,7 +2019,7 @@ func buildSIMDMapDAG(f *irFunc, e *irEmitter, hdrID uint16, plan *simdMapPlan, d
 			return cur
 		}
 		if nd.Op == irLoad {
-			fl := nd.Sub & irMemFlagMask
+			fl := (nd.Sub & irMemFlagMask) &^ irMemScaledIdxFlag
 			ldSub := nd.Sub &^ irMemFlagMask
 			ldElemSz, okSub := simdMapLoadElemSz(ldSub, wantMemSub)
 			if (fl != 0 && fl != irMemConstBaseFlag) || !okSub {
@@ -2468,7 +2468,7 @@ func buildSIMDMapDAG(f *irFunc, e *irEmitter, hdrID uint16, plan *simdMapPlan, d
 					return -1
 				}
 				ld := &f.Nodes[ldID]
-				ldFl := ld.Sub & irMemFlagMask
+				ldFl := (ld.Sub & irMemFlagMask) &^ irMemScaledIdxFlag
 				ldSub := ld.Sub &^ irMemFlagMask
 				if ld.Dead || ld.Op != irLoad || ldSub != irMemI32 ||
 					(ldFl != 0 && ldFl != irMemConstBaseFlag) {

@@ -147,10 +147,10 @@ var TargetAMD64 = Target{
 		GPCalleeOrder: []Reg{12, 13, 14, 15},           // R12..R15
 		FPCallerOrder: []Reg{2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
 		FPCalleeOrder: []Reg{12, 13, 14, 15},
-		IntArgRegs:    []Reg{7, 6, 8, 9, 10, 11},
-		FPArgRegs:     []Reg{2, 3, 4, 5, 6, 7},
-		IntRetReg:     0, // RAX
-		FPRetReg:      0, // XMM0
+		IntArgRegs:    []Reg{0, 1, 2, 8, 9, 10, 11, 7}, // RAX, RCX, RDX, R8..R11, RDI
+		FPArgRegs:     []Reg{0, 1, 2, 3, 4, 5, 6, 7},   // XMM0..XMM7
+		IntRetReg:     0,                               // RAX
+		FPRetReg:      0,                               // XMM0
 		TwoAddr:       true,
 		StackAlign:    16,
 	},

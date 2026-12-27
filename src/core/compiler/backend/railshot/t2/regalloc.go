@@ -3477,14 +3477,13 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 				switch nd.Op {
 				case OpLoad:
 					// Direct arg0 OpHostBase and unscaled arg2 OpHostConstBase uses are rewritten by
-					// hasDemotedHostBase, but arg2 OpHostBase or scaled MemScaledIdxFlag loads
-					// cannot drop their base into emitMemBase with nd.Imm32 != 0.
-					if nd.Sub&MemConstBaseFlag != 0 && nd.Arg2 != NoVal && int(nd.Arg2) < nNodes && (f.Nodes[nd.Arg2].Op == OpHostBase || nd.Sub&MemScaledIdxFlag != 0) {
+					// hasDemotedHostBase, but arg2 OpHostBase or scaled loads cannot drop their base.
+					if nd.Sub&MemConstBaseFlag != 0 && nd.Arg2 != NoVal && int(nd.Arg2) < nNodes && (f.Nodes[nd.Arg2].Op == OpHostBase || nd.Sub&MemScaledIdxFlag != 0 || nd.MemScale() != 0) {
 						markNoDemote(nd.Arg2)
 					}
 				case OpStore:
 					markNoDemote(nd.Arg1)
-					if nd.Sub&MemConstBaseFlag != 0 && nd.Arg2 != NoVal && int(nd.Arg2) < nNodes && (f.Nodes[nd.Arg2].Op == OpHostBase || nd.Sub&MemScaledIdxFlag != 0) {
+					if nd.Sub&MemConstBaseFlag != 0 && nd.Arg2 != NoVal && int(nd.Arg2) < nNodes && (f.Nodes[nd.Arg2].Op == OpHostBase || nd.Sub&MemScaledIdxFlag != 0 || nd.MemScale() != 0) {
 						markNoDemote(nd.Arg2)
 					}
 				case OpCall, OpCallIndirect:
@@ -4736,6 +4735,9 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 			for k := uint16(0); k < p.InCount; k++ {
 				if v := f.PhiInputs[p.InStart+uint32(k)].Val; v != NoVal && int(v) < nNodes {
 					otherBlkUse[v] = true
+					if tgt.Arch != ArchARM64 {
+						noRemat[v] = true
+					}
 				}
 			}
 		}
@@ -4784,6 +4786,9 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 						bumpUsePos(u, useP, bid)
 						if u != NoVal && int(u) < nNodes {
 							otherBlkUse[u] = true
+							if tgt.Arch != ArchARM64 {
+								noRemat[u] = true
+							}
 							if hasConstLoadCand {
 								noLoadRemat[u] = true
 							}

@@ -402,7 +402,7 @@ func matchSIMDReduceDAGLoop(f *irFunc, hdrID uint16) (simdReduceDAGPlan, bool) {
 				continue
 			}
 			if nd.Op == irLoad {
-				ldFl := nd.Sub & irMemFlagMask
+				ldFl := (nd.Sub & irMemFlagMask) &^ irMemScaledIdxFlag
 				if nd.Typ != t2.MtI32 || (ldFl != 0 && ldFl != irMemConstBaseFlag) {
 					return plan, false
 				}

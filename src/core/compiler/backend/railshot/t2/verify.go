@@ -330,10 +330,34 @@ func (f *Func) Verify() error {
 				if err := checkAlloc(nid); err != nil {
 					return err
 				}
+				if f.Target != nil && f.Target.Arch != ArchARM64 && !f.Nodes[nid].Dead {
+					p := &f.Phis[f.Nodes[nid].Arg0]
+					for k := uint16(0); k < p.InCount; k++ {
+						inV := f.PhiInputs[p.InStart+uint32(k)].Val
+						if inV != NoVal && int(inV) < len(f.Nodes) {
+							inNd := &f.Nodes[inV]
+							if inNd.Remat && !inNd.Op.IsConst() && inNd.PhysReg == RegNone && inNd.HomeSlot == NoSlot {
+								return fmt.Errorf("t2.Verify: post-regalloc phi v%d input v%d (%s) is non-const Remat without PhysReg/HomeSlot on %s", nid, inV, inNd.Op, f.Target.Arch)
+							}
+						}
+					}
+				}
 			}
 			for _, nid := range b.Nodes {
 				if err := checkAlloc(nid); err != nil {
 					return err
+				}
+				nd := &f.Nodes[nid]
+				if f.Target != nil && f.Target.Arch != ArchARM64 && !nd.Dead && (nd.Op == OpCall || nd.Op == OpCallIndirect) {
+					for k := uint16(0); k < nd.Arg1; k++ {
+						av := f.ExtraArgs[nd.Arg0+k]
+						if av != NoVal && int(av) < len(f.Nodes) {
+							aNd := &f.Nodes[av]
+							if aNd.Remat && !aNd.Op.IsConst() && aNd.PhysReg == RegNone && aNd.HomeSlot == NoSlot {
+								return fmt.Errorf("t2.Verify: post-regalloc call v%d arg v%d (%s) is non-const Remat without PhysReg/HomeSlot on %s", nid, av, aNd.Op, f.Target.Arch)
+							}
+						}
+					}
 				}
 			}
 		}

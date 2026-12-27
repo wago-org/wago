@@ -1488,6 +1488,7 @@ func (f *Func) runLocalCSE() bool {
 		op    Op
 		typ   MachineType
 		sub   uint8
+		scale uint8
 		imm32 uint32
 		a0    uint16
 		a1    uint16
@@ -1647,7 +1648,7 @@ func (f *Func) runLocalCSE() bool {
 		return 0xFFFFFFFF
 	}
 	hashCSE := func(k cseKey) uint32 {
-		h := uint32(k.op)*0x9e3779b1 ^ uint32(k.sub)*0x85ebca6b ^ uint32(k.typ)*0xc2b2ae35
+		h := uint32(k.op)*0x9e3779b1 ^ uint32(k.sub)*0x85ebca6b ^ uint32(k.typ)*0xc2b2ae35 ^ uint32(k.scale)*0x517cc1b7
 		h ^= k.imm32 * 0x27d4eb2d
 		h ^= (uint32(k.a0) | uint32(k.a1)<<16) * 0x165667b1
 		h ^= uint32(k.a2) * 0x9e3779b9
@@ -1813,7 +1814,7 @@ func (f *Func) runLocalCSE() bool {
 			if cseKind == 2 && a0 > a1 {
 				a0, a1 = a1, a0
 			}
-			k := cseKey{op: nd.Op, typ: nd.Typ, sub: nd.Sub, imm32: nd.Imm32, a0: a0, a1: a1, a2: a2}
+			k := cseKey{op: nd.Op, typ: nd.Typ, sub: nd.Sub, scale: nd.MemScale(), imm32: nd.Imm32, a0: a0, a1: a1, a2: a2}
 			idx := hashCSE(k) & seenMask
 			hit := false
 			var prev uint16
@@ -1981,6 +1982,7 @@ func (f *Func) runDomGVN() bool {
 		op    Op
 		typ   MachineType
 		sub   uint8
+		scale uint8
 		imm32 uint32
 		a0    uint16
 		a1    uint16
@@ -2064,7 +2066,7 @@ func (f *Func) runDomGVN() bool {
 	seenTbl := SlabMake[gvnSlot](f.TmpSlab, tblSz)
 	seenMask := uint32(tblSz - 1)
 	hashGVN := func(k gvnKey) uint32 {
-		h := uint32(k.op)*0x9e3779b1 ^ uint32(k.sub)*0x85ebca6b ^ uint32(k.typ)*0xc2b2ae35
+		h := uint32(k.op)*0x9e3779b1 ^ uint32(k.sub)*0x85ebca6b ^ uint32(k.typ)*0xc2b2ae35 ^ uint32(k.scale)*0x517cc1b7
 		h ^= k.imm32 * 0x27d4eb2d
 		h ^= (uint32(k.a0) | uint32(k.a1)<<16) * 0x165667b1
 		h ^= uint32(k.a2) * 0x9e3779b9
@@ -2167,7 +2169,7 @@ func (f *Func) runDomGVN() bool {
 			if comm && a0 > a1 {
 				a0, a1 = a1, a0
 			}
-			k := gvnKey{op: nd.Op, typ: nd.Typ, sub: nd.Sub, imm32: nd.Imm32, a0: a0, a1: a1, a2: a2}
+			k := gvnKey{op: nd.Op, typ: nd.Typ, sub: nd.Sub, scale: nd.MemScale(), imm32: nd.Imm32, a0: a0, a1: a1, a2: a2}
 			slot := hashGVN(k) & seenMask
 			var prev gvnVal
 			hit := false

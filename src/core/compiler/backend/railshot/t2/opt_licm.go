@@ -2831,7 +2831,13 @@ func (f *Func) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, ca
 			}
 			minBaseUses, maxBaseHoist := 2, 4
 			minConstUses, maxConstHoist := 1, 4
-			if loopHasCall {
+			if f.target().AddrModes.HasRegRegDisp {
+				// Targets with native [base + idx + disp32] (AMD64) encode
+				// [RBX + addr + disp32] in one instruction and add nd.Imm32 on
+				// top of Arg2 for MemConstBaseFlag; skip ARM64/RV64 host-base hoisting.
+				minBaseUses, maxBaseHoist = 999, 0
+				minConstUses, maxConstHoist = 999, 0
+			} else if loopHasCall {
 				if hasSubHB || liveGPPhis > 6 {
 					minBaseUses, maxBaseHoist = 999, 0
 				} else {
@@ -3087,8 +3093,8 @@ func (f *Func) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, ca
 		f.runDCE()
 	}
 
-	// Intra-block host-base materialization for interleaved non-invariant pointers.
-	if !fastTier && f.OpFlags&FlagMem != 0 {
+	// Intra-block host-base materialization for targets without [base + idx + disp32].
+	if !fastTier && f.OpFlags&FlagMem != 0 && !f.target().AddrModes.HasRegRegDisp {
 		f.promoteBlockHostBases(guardMode)
 	}
 
@@ -3165,7 +3171,7 @@ func (f *Func) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, ca
 				for _, nid := range b.Nodes {
 					nd := &f.Nodes[nid]
 					fl := nd.Sub & MemFlagMask
-					if nd.Dead || (nd.Op != OpLoad && nd.Op != OpStore) || (fl != 0 && fl != MemConstBaseFlag) || (!isAMD64 && fl == 0 && nd.Imm32 != 0) {
+					if nd.Dead || (nd.Op != OpLoad && nd.Op != OpStore) || (fl != 0 && fl != MemConstBaseFlag) || (!isAMD64 && fl == 0 && nd.Imm32 != 0) || (isAMD64 && nd.Imm32 > 0x7FFF_FFFF) {
 						continue
 					}
 					if isAMD64 && nd.MemScale() != 0 {

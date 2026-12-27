@@ -670,6 +670,11 @@ func (n *Node) MemFlags() uint8 { return n.Sub & MemFlagMask }
 func (n *Node) MemScale() uint8 { return (n.Flags & FlagScaleMask) >> FlagScaleShift }
 func (n *Node) SetMemScale(shift uint8) {
 	n.Flags = (n.Flags &^ FlagScaleMask) | ((shift << FlagScaleShift) & FlagScaleMask)
+	if shift != 0 {
+		n.Sub |= MemScaledIdxFlag
+	} else {
+		n.Sub &^= MemScaledIdxFlag
+	}
 }
 func (n *Node) NeedOF() bool  { return (n.Flags & FlagAluNeedOF) != 0 }
 func (n *Node) SetNeedOF()    { n.Flags |= FlagAluNeedOF }

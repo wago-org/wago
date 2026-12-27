@@ -292,14 +292,14 @@ func matchSIMDCopyLoop(f *irFunc, hdrID uint16) (simdCopyPlan, bool) {
 		}
 		usedLoad |= 1 << uint(li)
 		ld := &f.Nodes[loadIDs[li]]
-		ldFlags := ld.Sub & irMemFlagMask
+		ldFlags := (ld.Sub & irMemFlagMask) &^ irMemScaledIdxFlag
 		ldSub := ld.Sub &^ irMemFlagMask
 		ldScale := ld.MemScale()
 		ldConstBase := ldFlags == irMemConstBaseFlag
 		if ldFlags != 0 && !ldConstBase {
 			return plan, false
 		}
-		stFlags := st.Sub & irMemFlagMask
+		stFlags := (st.Sub & irMemFlagMask) &^ irMemScaledIdxFlag
 		stSub := st.Sub &^ irMemFlagMask
 		stScale := st.MemScale()
 		stConstBase := stFlags == irMemConstBaseFlag
