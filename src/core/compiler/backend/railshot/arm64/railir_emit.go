@@ -1633,8 +1633,13 @@ func (e *irEmitter) computeUsesAndFusions() {
 					op := e.ir.nodes[v].op
 					return op.isCompare() || op == irI32And || op == irI32Or || op == irI32Eqz || op == irI64Eqz
 				}
-				fusedCmp := mn.op != irSelect && (fusedCmpArg(mn.arg0) || fusedCmpArg(mn.arg1) || fusedCmpArg(mn.arg2))
-				if mn.op.isCompare() || fusedCmp || !irOpPreservesFlags(mn.op, e.f.guardMode) ||
+				fusedCmp := mn.op != irSelect && (fusedCmpArg(mn.arg0) || fusedCmpArg(mn.arg1) || fusedCmpArg(mn.arg2) ||
+					((mn.op == irI32Sub || mn.op == irI64Sub) &&
+						mn.arg0 != railIRNoVal && mn.arg1 != railIRNoVal &&
+						int(mn.arg0) < n && int(mn.arg1) < n &&
+						e.fused[mn.arg0] && e.fused[mn.arg1]))
+				aluSetsFlags := (mn.op == irI32Add || mn.op == irI64Add || mn.op == irI32Sub || mn.op == irI64Sub) && mn.sub&irAluNeedOF != 0
+				if mn.op.isCompare() || fusedCmp || aluSetsFlags || !irOpPreservesFlags(mn.op, e.f.guardMode) ||
 					(mn.op == irGCV6StructSet && mn.sub&irMemRefBarrierFlag != 0) {
 					ok = false
 					break
@@ -2899,6 +2904,7 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 		return a64.CondNE
 	case irI32Eqz:
 		if prevBoolValid && prevBoolNode == nd.arg0 {
+			e.flagsBoolValid = true
 			return prevBoolCond ^ 1
 		}
 		if int(nd.arg0) < len(e.fused) && e.fused[nd.arg0] && e.ir.nodes[nd.arg0].op == irSelect {
