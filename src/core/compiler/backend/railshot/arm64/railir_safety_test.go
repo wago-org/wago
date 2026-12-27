@@ -172,16 +172,16 @@ func TestARM64OpPreservesFlagsAudit(t *testing.T) {
 func TestARM64FlagsOnlyInvalidatedAcrossFusedABS(t *testing.T) {
 	ir := &irFunc{
 		nodes: []irNode{
-			{op: irParam, typ: mtI32, block: 0, physReg: X2, homeSlot: railIRNoSlot},                              // 0: a
-			{op: irParam, typ: mtI32, block: 0, physReg: X3, homeSlot: railIRNoSlot},                              // 1: b
-			{op: irParam, typ: mtI32, block: 0, physReg: X4, homeSlot: railIRNoSlot},                              // 2: x
+			{op: irParam, typ: mtI32, block: 0, physReg: X2, homeSlot: railIRNoSlot},                                 // 0: a
+			{op: irParam, typ: mtI32, block: 0, physReg: X3, homeSlot: railIRNoSlot},                                 // 1: b
+			{op: irParam, typ: mtI32, block: 0, physReg: X4, homeSlot: railIRNoSlot},                                 // 2: x
 			{op: irConstI32, typ: mtI32, block: 0, imm64: 31, remat: true, physReg: regNone, homeSlot: railIRNoSlot}, // 3: 31
-			{op: irI32LtS, typ: mtI32, block: 0, arg0: 0, arg1: 1, physReg: X5, homeSlot: railIRNoSlot},           // 4: cmp = a < b
-			{op: irSelect, typ: mtI32, block: 0, arg0: 0, arg1: 1, arg2: 4, physReg: X6, homeSlot: railIRNoSlot},  // 5: sel1
-			{op: irI32ShrS, typ: mtI32, block: 0, arg0: 2, arg1: 3, physReg: X7, homeSlot: railIRNoSlot},          // 6: x >> 31
-			{op: irI32Xor, typ: mtI32, block: 0, arg0: 2, arg1: 6, physReg: X8, homeSlot: railIRNoSlot},           // 7: x ^ (x >> 31)
-			{op: irI32Sub, typ: mtI32, block: 0, arg0: 7, arg1: 6, physReg: X9, homeSlot: railIRNoSlot},           // 8: abs(x)
-			{op: irSelect, typ: mtI32, block: 0, arg0: 8, arg1: 5, arg2: 4, physReg: X10, homeSlot: railIRNoSlot}, // 9: sel2 using cmp!
+			{op: irI32LtS, typ: mtI32, block: 0, arg0: 0, arg1: 1, physReg: X5, homeSlot: railIRNoSlot},              // 4: cmp = a < b
+			{op: irSelect, typ: mtI32, block: 0, arg0: 0, arg1: 1, arg2: 4, physReg: X6, homeSlot: railIRNoSlot},     // 5: sel1
+			{op: irI32ShrS, typ: mtI32, block: 0, arg0: 2, arg1: 3, physReg: X7, homeSlot: railIRNoSlot},             // 6: x >> 31
+			{op: irI32Xor, typ: mtI32, block: 0, arg0: 2, arg1: 6, physReg: X8, homeSlot: railIRNoSlot},              // 7: x ^ (x >> 31)
+			{op: irI32Sub, typ: mtI32, block: 0, arg0: 7, arg1: 6, physReg: X9, homeSlot: railIRNoSlot},              // 8: abs(x)
+			{op: irSelect, typ: mtI32, block: 0, arg0: 8, arg1: 5, arg2: 4, physReg: X10, homeSlot: railIRNoSlot},    // 9: sel2 using cmp!
 		},
 		blocks: []irBlock{
 			{
@@ -216,12 +216,12 @@ func TestARM64CorePassesInvariants(t *testing.T) {
 	f := acquireIRFunc()
 	defer releaseIRFunc(f)
 	f.nodes = []irNode{
-		{op: irParam, typ: mtI32, block: 0, imm32: 0},                   // 0: p0
-		{op: irConstI32, typ: mtI32, block: 0, imm64: 7},                // 1: 7
-		{op: irI32Add, typ: mtI32, block: 0, arg0: 0, arg1: 1},          // 2: p0 + 7
-		{op: irI32Add, typ: mtI32, block: 0, arg0: 0, arg1: 1},          // 3: duplicate p0 + 7 (CSE target)
-		{op: irI32Add, typ: mtI32, block: 0, arg0: 2, arg1: 3},          // 4: (p0+7) + (p0+7)
-		{op: irI32Mul, typ: mtI32, block: 0, arg0: 0, arg1: 1},          // 5: dead mul (DCE target)
+		{op: irParam, typ: mtI32, block: 0, imm32: 0},          // 0: p0
+		{op: irConstI32, typ: mtI32, block: 0, imm64: 7},       // 1: 7
+		{op: irI32Add, typ: mtI32, block: 0, arg0: 0, arg1: 1}, // 2: p0 + 7
+		{op: irI32Add, typ: mtI32, block: 0, arg0: 0, arg1: 1}, // 3: duplicate p0 + 7 (CSE target)
+		{op: irI32Add, typ: mtI32, block: 0, arg0: 2, arg1: 3}, // 4: (p0+7) + (p0+7)
+		{op: irI32Mul, typ: mtI32, block: 0, arg0: 0, arg1: 1}, // 5: dead mul (DCE target)
 	}
 	f.blocks = []irBlock{
 		{
