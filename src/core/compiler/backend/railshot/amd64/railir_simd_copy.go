@@ -18,8 +18,8 @@ import (
 // typed array copy) eligible for a 32B/iter AVX2 YMovdquLoadDisp+StoreDisp
 // (or 16B/iter SSE2 MovdquLoadDisp+StoreDisp) pre-loop.
 type simdCopyPlan struct {
-	bodyID    uint16
-	twoBlock  bool
+	bodyID   uint16
+	twoBlock bool
 	// Pointer-stepping mode (hasSeparatePtrs == true):
 	//   srcPhi += elemSz, dstPhi += elemSz, optional cntPhi -= 1 (or limNode on src/dst).
 	// Single-index mode (hasSeparatePtrs == false):
@@ -35,7 +35,7 @@ type simdCopyPlan struct {
 	cmpOp           irOp   // normalized continue condition: irI32LtU, irI32LtS, irI32Ne
 	limNode         uint16 // loop-invariant limit node, or railIRNoVal for countdown != 0
 	isCountDn       bool
-	outOfOrder      bool   // true if multi-store copy writes offsets out of ascending order
+	outOfOrder      bool // true if multi-store copy writes offsets out of ascending order
 	elemSz          int64
 	srcBaseNode     uint16
 	srcHostBase     uint16

@@ -630,7 +630,7 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 			} else {
 				a.MovRegReg32(RAX, limitReg)
 			}
-			a.AluRR(0x29, RAX, RDX, false) // SUB EAX, EDX
+			a.AluRR(0x29, RAX, RDX, false)    // SUB EAX, EDX
 			addSkip(a.JccPlaceholder(condBE)) // limit <=u jNext
 			if hasCntPhi {
 				// RAX = diff >= 1; nIter = diff / cntStep leaves >= 1 scalar tail iter.
@@ -1447,655 +1447,655 @@ func (e *irEmitter) tryEmitSIMDArrayPreLoop(bid uint16) int {
 		}
 
 		if okPair {
-				type dagKind uint8
-				const (
-					dagConst dagKind = iota
-					dagInvFP
-					dagLoad
-					dagAdd
-					dagSub
-					dagMul
-					dagDiv
-					dagNeg
-				)
-				type dagNode struct {
-					kind       dagKind
-					nid        uint16
-					arg0       int8
-					arg1       int8
-					groupIdx   int8
-					imm64      uint64
-					invReg     Reg
-					loadAddOff uint32
-					loadMemOff uint32
-					loadOff    uint32
-					uses       int16
-				}
-				type baseGroup struct {
-					phiReg    Reg
-					invBase   Reg
-					invSlot   int16
-					refAddOff uint32
-					minRelAdd int64
-					maxRelAdd int64
-					minAddOff uint32
-					addSpan   uint32
-					minEAOff  uint64
-					eaSpan    uint32
-					ptrReg    Reg
-				}
-				var nodes [64]dagNode
-				nNodes := 0
-				var groups [8]baseGroup
-				for o := 0; o < nOut; o++ {
-					groups[o] = baseGroup{phiReg: dstA[o].phiReg, invBase: dstA[o].invBase, invSlot: dstA[o].invSlot, refAddOff: dstA[o].addOff}
-				}
-				nGroups := nOut
-				dagOK := true
-				hasNeg := false
-				var matchedLoads loadSet
+			type dagKind uint8
+			const (
+				dagConst dagKind = iota
+				dagInvFP
+				dagLoad
+				dagAdd
+				dagSub
+				dagMul
+				dagDiv
+				dagNeg
+			)
+			type dagNode struct {
+				kind       dagKind
+				nid        uint16
+				arg0       int8
+				arg1       int8
+				groupIdx   int8
+				imm64      uint64
+				invReg     Reg
+				loadAddOff uint32
+				loadMemOff uint32
+				loadOff    uint32
+				uses       int16
+			}
+			type baseGroup struct {
+				phiReg    Reg
+				invBase   Reg
+				invSlot   int16
+				refAddOff uint32
+				minRelAdd int64
+				maxRelAdd int64
+				minAddOff uint32
+				addSpan   uint32
+				minEAOff  uint64
+				eaSpan    uint32
+				ptrReg    Reg
+			}
+			var nodes [64]dagNode
+			nNodes := 0
+			var groups [8]baseGroup
+			for o := 0; o < nOut; o++ {
+				groups[o] = baseGroup{phiReg: dstA[o].phiReg, invBase: dstA[o].invBase, invSlot: dstA[o].invSlot, refAddOff: dstA[o].addOff}
+			}
+			nGroups := nOut
+			dagOK := true
+			hasNeg := false
+			var matchedLoads loadSet
 
-				findOrAddGroup := func(la linAddr) (int8, bool) {
-					for o := 0; o < nOut; o++ {
-						if la.phiReg == dstA[o].phiReg && la.invBase == dstA[o].invBase && la.invSlot == dstA[o].invSlot {
-							if la == dstA[o] {
-								return int8(o), true
-							}
-							return -1, false
+			findOrAddGroup := func(la linAddr) (int8, bool) {
+				for o := 0; o < nOut; o++ {
+					if la.phiReg == dstA[o].phiReg && la.invBase == dstA[o].invBase && la.invSlot == dstA[o].invSlot {
+						if la == dstA[o] {
+							return int8(o), true
 						}
-					}
-					for g := nOut; g < nGroups; g++ {
-						if groups[g].phiReg == la.phiReg && groups[g].invBase == la.invBase && groups[g].invSlot == la.invSlot {
-							rel := int64(int32(la.addOff - groups[g].refAddOff))
-							if rel < groups[g].minRelAdd {
-								groups[g].minRelAdd = rel
-							}
-							if rel > groups[g].maxRelAdd {
-								groups[g].maxRelAdd = rel
-							}
-							return int8(g), true
-						}
-					}
-					if nGroups >= len(groups) {
 						return -1, false
 					}
-					g := nGroups
-					groups[g] = baseGroup{phiReg: la.phiReg, invBase: la.invBase, invSlot: la.invSlot, refAddOff: la.addOff}
-					nGroups++
-					return int8(g), true
 				}
-
-				var buildDAG func(nid uint16, depth int) int8
-				buildDAG = func(nid uint16, depth int) int8 {
-					if !dagOK || depth > 24 || nid == railIRNoVal || int(nid) >= len(e.ir.nodes) {
-						dagOK = false
-						return -1
+				for g := nOut; g < nGroups; g++ {
+					if groups[g].phiReg == la.phiReg && groups[g].invBase == la.invBase && groups[g].invSlot == la.invSlot {
+						rel := int64(int32(la.addOff - groups[g].refAddOff))
+						if rel < groups[g].minRelAdd {
+							groups[g].minRelAdd = rel
+						}
+						if rel > groups[g].maxRelAdd {
+							groups[g].maxRelAdd = rel
+						}
+						return int8(g), true
 					}
+				}
+				if nGroups >= len(groups) {
+					return -1, false
+				}
+				g := nGroups
+				groups[g] = baseGroup{phiReg: la.phiReg, invBase: la.invBase, invSlot: la.invSlot, refAddOff: la.addOff}
+				nGroups++
+				return int8(g), true
+			}
+
+			var buildDAG func(nid uint16, depth int) int8
+			buildDAG = func(nid uint16, depth int) int8 {
+				if !dagOK || depth > 24 || nid == railIRNoVal || int(nid) >= len(e.ir.nodes) {
+					dagOK = false
+					return -1
+				}
+				for i := 0; i < nNodes; i++ {
+					if nodes[i].nid == nid {
+						return int8(i)
+					}
+				}
+				nd := &e.ir.nodes[nid]
+				if nd.dead || nd.typ != wantTyp {
+					dagOK = false
+					return -1
+				}
+				if nd.op == wantConst {
 					for i := 0; i < nNodes; i++ {
-						if nodes[i].nid == nid {
+						if nodes[i].kind == dagConst && nodes[i].imm64 == nd.imm64 {
 							return int8(i)
 						}
 					}
-					nd := &e.ir.nodes[nid]
-					if nd.dead || nd.typ != wantTyp {
-						dagOK = false
-						return -1
-					}
-					if nd.op == wantConst {
-						for i := 0; i < nNodes; i++ {
-							if nodes[i].kind == dagConst && nodes[i].imm64 == nd.imm64 {
-								return int8(i)
-							}
-						}
-						if nNodes >= len(nodes) {
-							dagOK = false
-							return -1
-						}
-						idx := nNodes
-						nodes[idx] = dagNode{kind: dagConst, nid: nid, imm64: nd.imm64}
-						nNodes++
-						return int8(idx)
-					}
-					if nd.block != bid {
-						if nd.physReg == regNone {
-							dagOK = false
-							return -1
-						}
-						for i := 0; i < nNodes; i++ {
-							if nodes[i].kind == dagInvFP && nodes[i].invReg == nd.physReg {
-								return int8(i)
-							}
-						}
-						if nNodes >= len(nodes) {
-							dagOK = false
-							return -1
-						}
-						idx := nNodes
-						nodes[idx] = dagNode{kind: dagInvFP, nid: nid, invReg: nd.physReg}
-						nNodes++
-						return int8(idx)
-					}
-					if nd.op == irLoad {
-						if (nd.sub&^irMemFlagMask) != wantMem || !memFlagsOK(nd.sub) {
-							dagOK = false
-							return -1
-						}
-						la, okL := matchAddr(nd.arg0, nd.imm32)
-						if !okL || !addLoadID(&matchedLoads, nid) {
-							dagOK = false
-							return -1
-						}
-						gIdx, okG := findOrAddGroup(la)
-						if !okG {
-							dagOK = false
-							return -1
-						}
-						for i := 0; i < nNodes; i++ {
-							if nodes[i].kind == dagLoad && nodes[i].groupIdx == gIdx &&
-								nodes[i].loadAddOff == la.addOff && nodes[i].loadMemOff == la.memOff {
-								return int8(i)
-							}
-						}
-						if nNodes >= len(nodes) {
-							dagOK = false
-							return -1
-						}
-						idx := nNodes
-						nodes[idx] = dagNode{
-							kind:       dagLoad,
-							nid:        nid,
-							groupIdx:   gIdx,
-							loadAddOff: la.addOff,
-							loadMemOff: la.memOff,
-						}
-						nNodes++
-						return int8(idx)
-					}
-					var k dagKind
-					if isF64 {
-						switch nd.op {
-						case irF64Add:
-							k = dagAdd
-						case irF64Sub:
-							k = dagSub
-						case irF64Mul:
-							k = dagMul
-						case irF64Div:
-							k = dagDiv
-						case irF64Neg:
-							k = dagNeg
-							hasNeg = true
-						default:
-							dagOK = false
-							return -1
-						}
-					} else {
-						switch nd.op {
-						case irF32Add:
-							k = dagAdd
-						case irF32Sub:
-							k = dagSub
-						case irF32Mul:
-							k = dagMul
-						case irF32Div:
-							k = dagDiv
-						case irF32Neg:
-							k = dagNeg
-							hasNeg = true
-						default:
-							dagOK = false
-							return -1
-						}
-					}
-					a0 := buildDAG(nd.arg0, depth+1)
-					a1 := int8(-1)
-					if k != dagNeg {
-						a1 = buildDAG(nd.arg1, depth+1)
-					}
-					if !dagOK || nNodes >= len(nodes) {
+					if nNodes >= len(nodes) {
 						dagOK = false
 						return -1
 					}
 					idx := nNodes
-					nodes[idx] = dagNode{kind: k, nid: nid, arg0: a0, arg1: a1}
+					nodes[idx] = dagNode{kind: dagConst, nid: nid, imm64: nd.imm64}
 					nNodes++
 					return int8(idx)
 				}
-
-				var rootIdx [2]int8
-				rootIdx[0] = buildDAG(laneVals[0][0], 0)
-				if dagOK && nOut == 2 {
-					rootIdx[1] = buildDAG(laneVals[1][0], 0)
-				}
-				if dagOK && lanes > 1 {
-					var markLaneLoads func(nid uint16, depth int)
-					markLaneLoads = func(nid uint16, depth int) {
-						if !dagOK || depth > 24 || nid == railIRNoVal || int(nid) >= len(e.ir.nodes) {
-							return
-						}
-						nd := &e.ir.nodes[nid]
-						if nd.block != bid || nd.op.isConst() {
-							return
-						}
-						if nd.op == irLoad {
-							if !addLoadID(&matchedLoads, nid) {
-								dagOK = false
-							}
-							return
-						}
-						markLaneLoads(nd.arg0, depth+1)
-						if nd.op != irF64Neg && nd.op != irF32Neg {
-							markLaneLoads(nd.arg1, depth+1)
+				if nd.block != bid {
+					if nd.physReg == regNone {
+						dagOK = false
+						return -1
+					}
+					for i := 0; i < nNodes; i++ {
+						if nodes[i].kind == dagInvFP && nodes[i].invReg == nd.physReg {
+							return int8(i)
 						}
 					}
-					for o := 0; o < nOut && dagOK; o++ {
-						for lane := 1; lane < lanes && dagOK; lane++ {
-							if laneVals[o][lane] != railIRNoVal {
-								markLaneLoads(laneVals[o][lane], 0)
-							}
+					if nNodes >= len(nodes) {
+						dagOK = false
+						return -1
+					}
+					idx := nNodes
+					nodes[idx] = dagNode{kind: dagInvFP, nid: nid, invReg: nd.physReg}
+					nNodes++
+					return int8(idx)
+				}
+				if nd.op == irLoad {
+					if (nd.sub&^irMemFlagMask) != wantMem || !memFlagsOK(nd.sub) {
+						dagOK = false
+						return -1
+					}
+					la, okL := matchAddr(nd.arg0, nd.imm32)
+					if !okL || !addLoadID(&matchedLoads, nid) {
+						dagOK = false
+						return -1
+					}
+					gIdx, okG := findOrAddGroup(la)
+					if !okG {
+						dagOK = false
+						return -1
+					}
+					for i := 0; i < nNodes; i++ {
+						if nodes[i].kind == dagLoad && nodes[i].groupIdx == gIdx &&
+							nodes[i].loadAddOff == la.addOff && nodes[i].loadMemOff == la.memOff {
+							return int8(i)
 						}
 					}
+					if nNodes >= len(nodes) {
+						dagOK = false
+						return -1
+					}
+					idx := nNodes
+					nodes[idx] = dagNode{
+						kind:       dagLoad,
+						nid:        nid,
+						groupIdx:   gIdx,
+						loadAddOff: la.addOff,
+						loadMemOff: la.memOff,
+					}
+					nNodes++
+					return int8(idx)
 				}
-				rootsOK := rootIdx[0] >= 0 && (nOut == 1 || rootIdx[1] >= 0)
-				if !dagOK || !rootsOK || nNodes < 2 || matchedLoads.n != totalLoads {
+				var k dagKind
+				if isF64 {
+					switch nd.op {
+					case irF64Add:
+						k = dagAdd
+					case irF64Sub:
+						k = dagSub
+					case irF64Mul:
+						k = dagMul
+					case irF64Div:
+						k = dagDiv
+					case irF64Neg:
+						k = dagNeg
+						hasNeg = true
+					default:
+						dagOK = false
+						return -1
+					}
+				} else {
+					switch nd.op {
+					case irF32Add:
+						k = dagAdd
+					case irF32Sub:
+						k = dagSub
+					case irF32Mul:
+						k = dagMul
+					case irF32Div:
+						k = dagDiv
+					case irF32Neg:
+						k = dagNeg
+						hasNeg = true
+					default:
+						dagOK = false
+						return -1
+					}
+				}
+				a0 := buildDAG(nd.arg0, depth+1)
+				a1 := int8(-1)
+				if k != dagNeg {
+					a1 = buildDAG(nd.arg1, depth+1)
+				}
+				if !dagOK || nNodes >= len(nodes) {
 					dagOK = false
+					return -1
 				}
-				for g := nOut; dagOK && g < nGroups; g++ {
-					addSpan := uint64(groups[g].maxRelAdd - groups[g].minRelAdd)
-					if addSpan > 1<<20 {
-						dagOK = false
-						break
-					}
-					minAdd := uint32(int64(groups[g].refAddOff) + groups[g].minRelAdd)
-					groups[g].minAddOff = minAdd
-					groups[g].addSpan = uint32(addSpan)
-					first := true
-					var minEA, maxEA uint64
-					for i := 0; i < nNodes; i++ {
-						if nodes[i].kind != dagLoad || int(nodes[i].groupIdx) != g {
-							continue
-						}
-						eo := uint64(uint32(nodes[i].loadAddOff-minAdd)) + uint64(nodes[i].loadMemOff)
-						if first || eo < minEA {
-							minEA = eo
-						}
-						if first || eo > maxEA {
-							maxEA = eo
-						}
-						first = false
-					}
-					if first || maxEA-minEA > 1<<20 || minEA > 0xFFFF_FFFF {
-						dagOK = false
-						break
-					}
-					groups[g].minEAOff = minEA
-					groups[g].eaSpan = uint32(maxEA - minEA)
-					for i := 0; i < nNodes; i++ {
-						if nodes[i].kind != dagLoad || int(nodes[i].groupIdx) != g {
-							continue
-						}
-						eo := uint64(uint32(nodes[i].loadAddOff-minAdd)) + uint64(nodes[i].loadMemOff)
-						nodes[i].loadOff = uint32(eo - minEA)
-					}
-				}
+				idx := nNodes
+				nodes[idx] = dagNode{kind: k, nid: nid, arg0: a0, arg1: a1}
+				nNodes++
+				return int8(idx)
+			}
 
-				if dagOK {
-					for i := 0; i < nNodes; i++ {
-						if nodes[i].kind >= dagAdd {
-							nodes[nodes[i].arg0].uses++
-							if nodes[i].arg1 >= 0 {
-								nodes[nodes[i].arg1].uses++
-							}
-						}
+			var rootIdx [2]int8
+			rootIdx[0] = buildDAG(laneVals[0][0], 0)
+			if dagOK && nOut == 2 {
+				rootIdx[1] = buildDAG(laneVals[1][0], 0)
+			}
+			if dagOK && lanes > 1 {
+				var markLaneLoads func(nid uint16, depth int)
+				markLaneLoads = func(nid uint16, depth int) {
+					if !dagOK || depth > 24 || nid == railIRNoVal || int(nid) >= len(e.ir.nodes) {
+						return
 					}
-					for o := 0; o < nOut; o++ {
-						nodes[rootIdx[o]].uses++
+					nd := &e.ir.nodes[nid]
+					if nd.block != bid || nd.op.isConst() {
+						return
 					}
-
-					// Dry-run XMM allocation for 2-address SSE2 ops (dst = op(dst, src)).
-					var nodeVReg [64]Reg
-					var negMaskReg Reg = regNone
-					pool := freeXMM[:nFreeXMM]
-					popV := func() (Reg, bool) {
-						if len(pool) == 0 {
-							return regNone, false
-						}
-						r := pool[len(pool)-1]
-						pool = pool[:len(pool)-1]
-						return r, true
-					}
-					pushV := func(r Reg) {
-						pool = append(pool, r)
-					}
-					if hasNeg {
-						r, ok := popV()
-						if !ok {
+					if nd.op == irLoad {
+						if !addLoadID(&matchedLoads, nid) {
 							dagOK = false
 						}
-						negMaskReg = r
+						return
 					}
-					for i := 0; dagOK && i < nNodes; i++ {
-						if nodes[i].kind == dagConst || nodes[i].kind == dagInvFP {
-							r, ok := popV()
-							if !ok {
-								dagOK = false
-								break
-							}
-							nodeVReg[i] = r
-						}
+					markLaneLoads(nd.arg0, depth+1)
+					if nd.op != irF64Neg && nd.op != irF32Neg {
+						markLaneLoads(nd.arg1, depth+1)
 					}
-					var remUses [64]int16
-					for i := 0; i < nNodes; i++ {
-						remUses[i] = nodes[i].uses
-					}
-					for i := 0; dagOK && i < nNodes; i++ {
-						k := nodes[i].kind
-						if k == dagConst || k == dagInvFP {
-							continue
-						}
-						if k == dagLoad {
-							r, ok := popV()
-							if !ok {
-								dagOK = false
-								break
-							}
-							nodeVReg[i] = r
-							continue
-						}
-						a0 := nodes[i].arg0
-						a1 := nodes[i].arg1
-						reused := Reg(regNone)
-						freedA1 := Reg(regNone)
-						remUses[a0]--
-						if remUses[a0] == 0 && nodes[a0].kind != dagConst && nodes[a0].kind != dagInvFP {
-							reused = nodeVReg[a0]
-						}
-						if a1 >= 0 {
-							remUses[a1]--
-							if remUses[a1] == 0 && nodes[a1].kind != dagConst && nodes[a1].kind != dagInvFP {
-								// For non-commutative sub/div, never reuse a1 as dst (emitter copies a0 into dst
-								// before reading a1). Delay pushing freed a1 until after popV() selects dst.
-								if reused == regNone && (k == dagAdd || k == dagMul) {
-									reused = nodeVReg[a1]
-								} else if nodeVReg[a1] != reused {
-									freedA1 = nodeVReg[a1]
-								}
-							}
-						}
-						if reused != regNone {
-							nodeVReg[i] = reused
-						} else {
-							r, ok := popV()
-							if !ok {
-								dagOK = false
-								break
-							}
-							nodeVReg[i] = r
-						}
-						if freedA1 != regNone {
-							pushV(freedA1)
-						}
-					}
-
-					if dagOK {
-						// Assign ptrRegs to groups. If a group has a unique register-resident invBase
-						// not used by any other group (or baseLiveGP), it can safely reuse that invBase
-						// register as its own ptrReg (saved/restored via borrowed) because emitComputeAddr32
-						// reads invBase and writes dst in one LEA instruction.
-						var extraLive uint32
-						var invUseCnt [16]int
-						for g := 0; g < nGroups; g++ {
-							if groups[g].invBase != regNone {
-								invUseCnt[groups[g].invBase]++
-								extraLive |= 1 << uint(groups[g].invBase)
-							}
-							if groups[g].phiReg != regNone {
-								extraLive |= 1 << uint(groups[g].phiReg)
-							}
-						}
-						var borrowed [8]Reg
-						nBorrowed := 0
-						var needIdx [8]int
-						nNeed := 0
-						if e.simdSaveOff >= 0 {
-							for g := 0; g < nGroups; g++ {
-								ib := groups[g].invBase
-								if ib != regNone && invUseCnt[ib] == 1 && (baseLiveGP&(1<<uint(ib))) == 0 {
-									groups[g].ptrReg = ib
-									borrowed[nBorrowed] = ib
-									nBorrowed++
-								} else {
-									needIdx[nNeed] = g
-									nNeed++
-								}
-							}
-						} else {
-							for g := 0; g < nGroups; g++ {
-								needIdx[nNeed] = g
-								nNeed++
-							}
-						}
-						gpRegs, b2, nb2, okGP := borrowGP(nNeed, extraLive)
-						if !okGP || nBorrowed+nb2 > len(borrowed) {
-							dagOK = false
-						}
-						if dagOK {
-							for i := 0; i < nb2; i++ {
-								borrowed[nBorrowed] = b2[i]
-								nBorrowed++
-							}
-							for i := 0; i < nNeed; i++ {
-								g := needIdx[i]
-								groups[g].ptrReg = gpRegs[i]
-								if !isBorrowedReg(gpRegs[i], borrowed, nBorrowed) {
-									e.ir.simdClobGP = e.ir.simdClobGP.add(gpRegs[i])
-								}
-							}
-							for i := 0; i < nNodes; i++ {
-								e.ir.simdClobFP = e.ir.simdClobFP.add(nodeVReg[i])
-							}
-							if negMaskReg != regNone {
-								e.ir.simdClobFP = e.ir.simdClobFP.add(negMaskReg)
-							}
-
-							a := e.f.a
-							useAVX2 := e.f.cpuHas(shared.AMD64AVX2)
-							vecAlign := int32(16)
-							if useAVX2 {
-								vecAlign = 32
-							}
-							skipRem := emitRemAndVecBytes(a, vecAlign) // RAX = vecBytes
-							for i := 0; i < nBorrowed; i++ {
-								a.StoreRsp64(e.simdSaveOff+int32(8*i), borrowed[i])
-							}
-							var skips []int
-
-							// Guard all output groups first, then every source group, checking 64-bit disjointness
-							// of every output group against every other group.
-							for o := 0; o < nOut; o++ {
-								skips = append(skips, emitMemRangeGuard(a, dstA[o], 0, 0, groups[o].ptrReg)...)
-							}
-							emitDisjoint := func(dstPtr, otherPtr Reg, otherSpan uint32) {
-								a.MovReg64(RDX, otherPtr)
-								if otherSpan != 0 {
-									a.AluRI(0, RDX, int32(otherSpan), true)
-								}
-								a.Add64(RDX, RAX)
-								a.Cmp64(RDX, dstPtr)
-								ok1 := a.JccPlaceholder(condBE)
-								a.MovReg64(RDX, dstPtr)
-								a.Add64(RDX, RAX)
-								a.Cmp64(RDX, otherPtr)
-								ok2 := a.JccPlaceholder(condBE)
-								skips = append(skips, a.JmpPlaceholder())
-								doneG := a.Len()
-								a.PatchRel32(ok1, doneG)
-								a.PatchRel32(ok2, doneG)
-							}
-							if nOut == 2 {
-								emitDisjoint(groups[0].ptrReg, groups[1].ptrReg, 0)
-							}
-							for g := nOut; g < nGroups; g++ {
-								gBase := linAddr{
-									phiReg:  groups[g].phiReg,
-									invBase: groups[g].invBase,
-									invSlot: groups[g].invSlot,
-									addOff:  groups[g].minAddOff,
-									memOff:  uint32(groups[g].minEAOff),
-								}
-								eaSpan := groups[g].eaSpan
-								pReg := groups[g].ptrReg
-								skips = append(skips, emitMemRangeGuard(a, gBase, groups[g].addSpan, eaSpan, pReg)...)
-								for o := 0; o < nOut; o++ {
-									emitDisjoint(groups[o].ptrReg, pReg, eaSpan)
-								}
-							}
-
-							// Splat invariant float leaves and optional neg sign-bit mask.
-							// Do all 128-bit SSE2 loads/UNPCKLPD BEFORE any 256-bit VEX ops to avoid AVX-SSE stalls.
-							if hasNeg {
-								if isF64 {
-									e.loadImmFP(negMaskReg, 0x8000_0000_0000_0000, true)
-								} else {
-									e.loadImmFP(negMaskReg, 0x8000_0000_8000_0000, true)
-								}
-								a.SseRR(0x66, 0x14, negMaskReg, negMaskReg, false) // UNPCKLPD
-							}
-							for i := 0; i < nNodes; i++ {
-								if nodes[i].kind == dagConst {
-									if isF64 {
-										e.loadImmFP(nodeVReg[i], nodes[i].imm64, true)
-									} else {
-										u32 := uint64(uint32(nodes[i].imm64))
-										e.loadImmFP(nodeVReg[i], u32|(u32<<32), true)
-									}
-									a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
-								} else if nodes[i].kind == dagInvFP {
-									a.FMov(nodeVReg[i], nodes[i].invReg, isF64)
-									if !isF64 {
-										a.SseRR(0x00, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPS
-									}
-									a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
-								}
-							}
-							if useAVX2 {
-								if hasNeg {
-									a.YInsertF128(negMaskReg, negMaskReg, negMaskReg, 1)
-								}
-								for i := 0; i < nNodes; i++ {
-									if nodes[i].kind == dagConst || nodes[i].kind == dagInvFP {
-										a.YInsertF128(nodeVReg[i], nodeVReg[i], nodeVReg[i], 1)
-									}
-								}
-							}
-
-							// Convert group offsets to host pointers and advance Phis.
-							for g := 0; g < nGroups; g++ {
-								a.AluRR(0x01, groups[g].ptrReg, RBX, true)
-							}
-							advanceAllStepPhis(a, RAX)
-
-							// Emit 256-bit AVX2 (f64x4/f32x8) or 128-bit SSE2 (f64x2/f32x4) DAG vector loop!
-							loopTop := a.Len()
-							if useAVX2 {
-								for i := 0; i < nNodes; i++ {
-									n := &nodes[i]
-									vd := nodeVReg[i]
-									switch n.kind {
-									case dagLoad:
-										g := int(n.groupIdx)
-										disp := int32(n.loadOff)
-										a.YMovdquLoadDisp(vd, groups[g].ptrReg, disp)
-									case dagAdd:
-										a.YFPackedAdd(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
-									case dagMul:
-										a.YFPackedMul(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
-									case dagSub:
-										a.YFPackedSub(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
-									case dagDiv:
-										a.YFPackedDiv(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
-									case dagNeg:
-										a.YPxor(vd, nodeVReg[n.arg0], negMaskReg)
-									}
-								}
-								for o := 0; o < nOut; o++ {
-									a.YMovdquStoreDisp(groups[o].ptrReg, 0, nodeVReg[rootIdx[o]])
-								}
-								for g := 0; g < nGroups; g++ {
-									a.AluRI(0, groups[g].ptrReg, 32, true)
-								}
-								a.AluRI(5, RAX, 32, false)
-								brLoop := a.JccPlaceholder(condNE)
-								a.PatchRel32(brLoop, loopTop)
-								a.VZeroUpper()
-							} else {
-								ssePfx := byte(0x66)
-								if !isF64 {
-									ssePfx = 0x00
-								}
-								for i := 0; i < nNodes; i++ {
-									n := &nodes[i]
-									vd := nodeVReg[i]
-									switch n.kind {
-									case dagLoad:
-										g := int(n.groupIdx)
-										disp := int32(n.loadOff)
-										a.MovdquLoadDisp(vd, groups[g].ptrReg, disp)
-									case dagAdd, dagMul:
-										op := byte(0x58) // ADDPD / ADDPS
-										if n.kind == dagMul {
-											op = 0x59 // MULPD / MULPS
-										}
-										r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
-										if vd == r0 {
-											a.SseRR(ssePfx, op, vd, r1, false)
-										} else if vd == r1 {
-											a.SseRR(ssePfx, op, vd, r0, false)
-										} else {
-											a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
-											a.SseRR(ssePfx, op, vd, r1, false)
-										}
-									case dagSub, dagDiv:
-										op := byte(0x5C) // SUBPD / SUBPS
-										if n.kind == dagDiv {
-											op = 0x5E // DIVPD / DIVPS
-										}
-										r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
-										if vd != r0 {
-											a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
-										}
-										a.SseRR(ssePfx, op, vd, r1, false)
-									case dagNeg:
-										r0 := nodeVReg[n.arg0]
-										if vd != r0 {
-											a.SseRR(0x66, 0x6F, vd, r0, false)
-										}
-										a.SseRR(ssePfx, 0x57, vd, negMaskReg, false) // XORPD / XORPS
-									}
-								}
-								for o := 0; o < nOut; o++ {
-									a.MovdquStoreDisp(groups[o].ptrReg, 0, nodeVReg[rootIdx[o]])
-								}
-								for g := 0; g < nGroups; g++ {
-									a.AluRI(0, groups[g].ptrReg, 16, true)
-								}
-								a.AluRI(5, RAX, 16, false)
-								brLoop := a.JccPlaceholder(condNE)
-								a.PatchRel32(brLoop, loopTop)
-							}
-
-							restoreOff := a.Len()
-							patchSkips(a, skips, restoreOff)
-							for i := 0; i < nBorrowed; i++ {
-								a.LoadRsp64(borrowed[i], e.simdSaveOff+int32(8*i))
-							}
-							scalarOff := a.Len()
-							a.PatchRel32(skipRem, scalarOff)
-							return scalarOff
+				}
+				for o := 0; o < nOut && dagOK; o++ {
+					for lane := 1; lane < lanes && dagOK; lane++ {
+						if laneVals[o][lane] != railIRNoVal {
+							markLaneLoads(laneVals[o][lane], 0)
 						}
 					}
 				}
 			}
+			rootsOK := rootIdx[0] >= 0 && (nOut == 1 || rootIdx[1] >= 0)
+			if !dagOK || !rootsOK || nNodes < 2 || matchedLoads.n != totalLoads {
+				dagOK = false
+			}
+			for g := nOut; dagOK && g < nGroups; g++ {
+				addSpan := uint64(groups[g].maxRelAdd - groups[g].minRelAdd)
+				if addSpan > 1<<20 {
+					dagOK = false
+					break
+				}
+				minAdd := uint32(int64(groups[g].refAddOff) + groups[g].minRelAdd)
+				groups[g].minAddOff = minAdd
+				groups[g].addSpan = uint32(addSpan)
+				first := true
+				var minEA, maxEA uint64
+				for i := 0; i < nNodes; i++ {
+					if nodes[i].kind != dagLoad || int(nodes[i].groupIdx) != g {
+						continue
+					}
+					eo := uint64(uint32(nodes[i].loadAddOff-minAdd)) + uint64(nodes[i].loadMemOff)
+					if first || eo < minEA {
+						minEA = eo
+					}
+					if first || eo > maxEA {
+						maxEA = eo
+					}
+					first = false
+				}
+				if first || maxEA-minEA > 1<<20 || minEA > 0xFFFF_FFFF {
+					dagOK = false
+					break
+				}
+				groups[g].minEAOff = minEA
+				groups[g].eaSpan = uint32(maxEA - minEA)
+				for i := 0; i < nNodes; i++ {
+					if nodes[i].kind != dagLoad || int(nodes[i].groupIdx) != g {
+						continue
+					}
+					eo := uint64(uint32(nodes[i].loadAddOff-minAdd)) + uint64(nodes[i].loadMemOff)
+					nodes[i].loadOff = uint32(eo - minEA)
+				}
+			}
+
+			if dagOK {
+				for i := 0; i < nNodes; i++ {
+					if nodes[i].kind >= dagAdd {
+						nodes[nodes[i].arg0].uses++
+						if nodes[i].arg1 >= 0 {
+							nodes[nodes[i].arg1].uses++
+						}
+					}
+				}
+				for o := 0; o < nOut; o++ {
+					nodes[rootIdx[o]].uses++
+				}
+
+				// Dry-run XMM allocation for 2-address SSE2 ops (dst = op(dst, src)).
+				var nodeVReg [64]Reg
+				var negMaskReg Reg = regNone
+				pool := freeXMM[:nFreeXMM]
+				popV := func() (Reg, bool) {
+					if len(pool) == 0 {
+						return regNone, false
+					}
+					r := pool[len(pool)-1]
+					pool = pool[:len(pool)-1]
+					return r, true
+				}
+				pushV := func(r Reg) {
+					pool = append(pool, r)
+				}
+				if hasNeg {
+					r, ok := popV()
+					if !ok {
+						dagOK = false
+					}
+					negMaskReg = r
+				}
+				for i := 0; dagOK && i < nNodes; i++ {
+					if nodes[i].kind == dagConst || nodes[i].kind == dagInvFP {
+						r, ok := popV()
+						if !ok {
+							dagOK = false
+							break
+						}
+						nodeVReg[i] = r
+					}
+				}
+				var remUses [64]int16
+				for i := 0; i < nNodes; i++ {
+					remUses[i] = nodes[i].uses
+				}
+				for i := 0; dagOK && i < nNodes; i++ {
+					k := nodes[i].kind
+					if k == dagConst || k == dagInvFP {
+						continue
+					}
+					if k == dagLoad {
+						r, ok := popV()
+						if !ok {
+							dagOK = false
+							break
+						}
+						nodeVReg[i] = r
+						continue
+					}
+					a0 := nodes[i].arg0
+					a1 := nodes[i].arg1
+					reused := Reg(regNone)
+					freedA1 := Reg(regNone)
+					remUses[a0]--
+					if remUses[a0] == 0 && nodes[a0].kind != dagConst && nodes[a0].kind != dagInvFP {
+						reused = nodeVReg[a0]
+					}
+					if a1 >= 0 {
+						remUses[a1]--
+						if remUses[a1] == 0 && nodes[a1].kind != dagConst && nodes[a1].kind != dagInvFP {
+							// For non-commutative sub/div, never reuse a1 as dst (emitter copies a0 into dst
+							// before reading a1). Delay pushing freed a1 until after popV() selects dst.
+							if reused == regNone && (k == dagAdd || k == dagMul) {
+								reused = nodeVReg[a1]
+							} else if nodeVReg[a1] != reused {
+								freedA1 = nodeVReg[a1]
+							}
+						}
+					}
+					if reused != regNone {
+						nodeVReg[i] = reused
+					} else {
+						r, ok := popV()
+						if !ok {
+							dagOK = false
+							break
+						}
+						nodeVReg[i] = r
+					}
+					if freedA1 != regNone {
+						pushV(freedA1)
+					}
+				}
+
+				if dagOK {
+					// Assign ptrRegs to groups. If a group has a unique register-resident invBase
+					// not used by any other group (or baseLiveGP), it can safely reuse that invBase
+					// register as its own ptrReg (saved/restored via borrowed) because emitComputeAddr32
+					// reads invBase and writes dst in one LEA instruction.
+					var extraLive uint32
+					var invUseCnt [16]int
+					for g := 0; g < nGroups; g++ {
+						if groups[g].invBase != regNone {
+							invUseCnt[groups[g].invBase]++
+							extraLive |= 1 << uint(groups[g].invBase)
+						}
+						if groups[g].phiReg != regNone {
+							extraLive |= 1 << uint(groups[g].phiReg)
+						}
+					}
+					var borrowed [8]Reg
+					nBorrowed := 0
+					var needIdx [8]int
+					nNeed := 0
+					if e.simdSaveOff >= 0 {
+						for g := 0; g < nGroups; g++ {
+							ib := groups[g].invBase
+							if ib != regNone && invUseCnt[ib] == 1 && (baseLiveGP&(1<<uint(ib))) == 0 {
+								groups[g].ptrReg = ib
+								borrowed[nBorrowed] = ib
+								nBorrowed++
+							} else {
+								needIdx[nNeed] = g
+								nNeed++
+							}
+						}
+					} else {
+						for g := 0; g < nGroups; g++ {
+							needIdx[nNeed] = g
+							nNeed++
+						}
+					}
+					gpRegs, b2, nb2, okGP := borrowGP(nNeed, extraLive)
+					if !okGP || nBorrowed+nb2 > len(borrowed) {
+						dagOK = false
+					}
+					if dagOK {
+						for i := 0; i < nb2; i++ {
+							borrowed[nBorrowed] = b2[i]
+							nBorrowed++
+						}
+						for i := 0; i < nNeed; i++ {
+							g := needIdx[i]
+							groups[g].ptrReg = gpRegs[i]
+							if !isBorrowedReg(gpRegs[i], borrowed, nBorrowed) {
+								e.ir.simdClobGP = e.ir.simdClobGP.add(gpRegs[i])
+							}
+						}
+						for i := 0; i < nNodes; i++ {
+							e.ir.simdClobFP = e.ir.simdClobFP.add(nodeVReg[i])
+						}
+						if negMaskReg != regNone {
+							e.ir.simdClobFP = e.ir.simdClobFP.add(negMaskReg)
+						}
+
+						a := e.f.a
+						useAVX2 := e.f.cpuHas(shared.AMD64AVX2)
+						vecAlign := int32(16)
+						if useAVX2 {
+							vecAlign = 32
+						}
+						skipRem := emitRemAndVecBytes(a, vecAlign) // RAX = vecBytes
+						for i := 0; i < nBorrowed; i++ {
+							a.StoreRsp64(e.simdSaveOff+int32(8*i), borrowed[i])
+						}
+						var skips []int
+
+						// Guard all output groups first, then every source group, checking 64-bit disjointness
+						// of every output group against every other group.
+						for o := 0; o < nOut; o++ {
+							skips = append(skips, emitMemRangeGuard(a, dstA[o], 0, 0, groups[o].ptrReg)...)
+						}
+						emitDisjoint := func(dstPtr, otherPtr Reg, otherSpan uint32) {
+							a.MovReg64(RDX, otherPtr)
+							if otherSpan != 0 {
+								a.AluRI(0, RDX, int32(otherSpan), true)
+							}
+							a.Add64(RDX, RAX)
+							a.Cmp64(RDX, dstPtr)
+							ok1 := a.JccPlaceholder(condBE)
+							a.MovReg64(RDX, dstPtr)
+							a.Add64(RDX, RAX)
+							a.Cmp64(RDX, otherPtr)
+							ok2 := a.JccPlaceholder(condBE)
+							skips = append(skips, a.JmpPlaceholder())
+							doneG := a.Len()
+							a.PatchRel32(ok1, doneG)
+							a.PatchRel32(ok2, doneG)
+						}
+						if nOut == 2 {
+							emitDisjoint(groups[0].ptrReg, groups[1].ptrReg, 0)
+						}
+						for g := nOut; g < nGroups; g++ {
+							gBase := linAddr{
+								phiReg:  groups[g].phiReg,
+								invBase: groups[g].invBase,
+								invSlot: groups[g].invSlot,
+								addOff:  groups[g].minAddOff,
+								memOff:  uint32(groups[g].minEAOff),
+							}
+							eaSpan := groups[g].eaSpan
+							pReg := groups[g].ptrReg
+							skips = append(skips, emitMemRangeGuard(a, gBase, groups[g].addSpan, eaSpan, pReg)...)
+							for o := 0; o < nOut; o++ {
+								emitDisjoint(groups[o].ptrReg, pReg, eaSpan)
+							}
+						}
+
+						// Splat invariant float leaves and optional neg sign-bit mask.
+						// Do all 128-bit SSE2 loads/UNPCKLPD BEFORE any 256-bit VEX ops to avoid AVX-SSE stalls.
+						if hasNeg {
+							if isF64 {
+								e.loadImmFP(negMaskReg, 0x8000_0000_0000_0000, true)
+							} else {
+								e.loadImmFP(negMaskReg, 0x8000_0000_8000_0000, true)
+							}
+							a.SseRR(0x66, 0x14, negMaskReg, negMaskReg, false) // UNPCKLPD
+						}
+						for i := 0; i < nNodes; i++ {
+							if nodes[i].kind == dagConst {
+								if isF64 {
+									e.loadImmFP(nodeVReg[i], nodes[i].imm64, true)
+								} else {
+									u32 := uint64(uint32(nodes[i].imm64))
+									e.loadImmFP(nodeVReg[i], u32|(u32<<32), true)
+								}
+								a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
+							} else if nodes[i].kind == dagInvFP {
+								a.FMov(nodeVReg[i], nodes[i].invReg, isF64)
+								if !isF64 {
+									a.SseRR(0x00, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPS
+								}
+								a.SseRR(0x66, 0x14, nodeVReg[i], nodeVReg[i], false) // UNPCKLPD
+							}
+						}
+						if useAVX2 {
+							if hasNeg {
+								a.YInsertF128(negMaskReg, negMaskReg, negMaskReg, 1)
+							}
+							for i := 0; i < nNodes; i++ {
+								if nodes[i].kind == dagConst || nodes[i].kind == dagInvFP {
+									a.YInsertF128(nodeVReg[i], nodeVReg[i], nodeVReg[i], 1)
+								}
+							}
+						}
+
+						// Convert group offsets to host pointers and advance Phis.
+						for g := 0; g < nGroups; g++ {
+							a.AluRR(0x01, groups[g].ptrReg, RBX, true)
+						}
+						advanceAllStepPhis(a, RAX)
+
+						// Emit 256-bit AVX2 (f64x4/f32x8) or 128-bit SSE2 (f64x2/f32x4) DAG vector loop!
+						loopTop := a.Len()
+						if useAVX2 {
+							for i := 0; i < nNodes; i++ {
+								n := &nodes[i]
+								vd := nodeVReg[i]
+								switch n.kind {
+								case dagLoad:
+									g := int(n.groupIdx)
+									disp := int32(n.loadOff)
+									a.YMovdquLoadDisp(vd, groups[g].ptrReg, disp)
+								case dagAdd:
+									a.YFPackedAdd(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
+								case dagMul:
+									a.YFPackedMul(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
+								case dagSub:
+									a.YFPackedSub(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
+								case dagDiv:
+									a.YFPackedDiv(vd, nodeVReg[n.arg0], nodeVReg[n.arg1], isF64)
+								case dagNeg:
+									a.YPxor(vd, nodeVReg[n.arg0], negMaskReg)
+								}
+							}
+							for o := 0; o < nOut; o++ {
+								a.YMovdquStoreDisp(groups[o].ptrReg, 0, nodeVReg[rootIdx[o]])
+							}
+							for g := 0; g < nGroups; g++ {
+								a.AluRI(0, groups[g].ptrReg, 32, true)
+							}
+							a.AluRI(5, RAX, 32, false)
+							brLoop := a.JccPlaceholder(condNE)
+							a.PatchRel32(brLoop, loopTop)
+							a.VZeroUpper()
+						} else {
+							ssePfx := byte(0x66)
+							if !isF64 {
+								ssePfx = 0x00
+							}
+							for i := 0; i < nNodes; i++ {
+								n := &nodes[i]
+								vd := nodeVReg[i]
+								switch n.kind {
+								case dagLoad:
+									g := int(n.groupIdx)
+									disp := int32(n.loadOff)
+									a.MovdquLoadDisp(vd, groups[g].ptrReg, disp)
+								case dagAdd, dagMul:
+									op := byte(0x58) // ADDPD / ADDPS
+									if n.kind == dagMul {
+										op = 0x59 // MULPD / MULPS
+									}
+									r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
+									if vd == r0 {
+										a.SseRR(ssePfx, op, vd, r1, false)
+									} else if vd == r1 {
+										a.SseRR(ssePfx, op, vd, r0, false)
+									} else {
+										a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
+										a.SseRR(ssePfx, op, vd, r1, false)
+									}
+								case dagSub, dagDiv:
+									op := byte(0x5C) // SUBPD / SUBPS
+									if n.kind == dagDiv {
+										op = 0x5E // DIVPD / DIVPS
+									}
+									r0, r1 := nodeVReg[n.arg0], nodeVReg[n.arg1]
+									if vd != r0 {
+										a.SseRR(0x66, 0x6F, vd, r0, false) // MOVDQA vd, r0
+									}
+									a.SseRR(ssePfx, op, vd, r1, false)
+								case dagNeg:
+									r0 := nodeVReg[n.arg0]
+									if vd != r0 {
+										a.SseRR(0x66, 0x6F, vd, r0, false)
+									}
+									a.SseRR(ssePfx, 0x57, vd, negMaskReg, false) // XORPD / XORPS
+								}
+							}
+							for o := 0; o < nOut; o++ {
+								a.MovdquStoreDisp(groups[o].ptrReg, 0, nodeVReg[rootIdx[o]])
+							}
+							for g := 0; g < nGroups; g++ {
+								a.AluRI(0, groups[g].ptrReg, 16, true)
+							}
+							a.AluRI(5, RAX, 16, false)
+							brLoop := a.JccPlaceholder(condNE)
+							a.PatchRel32(brLoop, loopTop)
+						}
+
+						restoreOff := a.Len()
+						patchSkips(a, skips, restoreOff)
+						for i := 0; i < nBorrowed; i++ {
+							a.LoadRsp64(borrowed[i], e.simdSaveOff+int32(8*i))
+						}
+						scalarOff := a.Len()
+						a.PatchRel32(skipRem, scalarOff)
+						return scalarOff
+					}
+				}
+			}
+		}
 	}
 
 	return -1

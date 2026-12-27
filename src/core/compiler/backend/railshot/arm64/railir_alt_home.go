@@ -770,7 +770,7 @@ func (f *irFunc) assignAltSpillHomes(
 							gpWrites[r] = append(gpWrites[r], gpWriteSite{pos: nd.pos, weight: 1000, inLoop: true})
 						}
 					}
-				case irMemCopy, irMemFill, irMemScanI32:
+				case irMemCopy, irMemFill:
 					for _, r := range [...]Reg{X0, X1, X2, X3} {
 						gpWrites[r] = append(gpWrites[r], gpWriteSite{pos: nd.pos, weight: 1000, inLoop: true})
 					}

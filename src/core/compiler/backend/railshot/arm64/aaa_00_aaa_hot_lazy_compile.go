@@ -53,7 +53,7 @@ type LazyCompiler struct {
 	usedARM64Features atomic.Uint32
 
 	// Mutex-guarded compilation, reachability, and batch-analysis state.
-	mu                  sync.Mutex
+	mu                   sync.Mutex
 	modGlobals           []moduleGlobalPin
 	privateGlobalOwner   []int32
 	globalInitOnlyWriter []int32
@@ -61,30 +61,30 @@ type LazyCompiler struct {
 	startReachable       []bool
 	startFuncIdx         int
 	modGlobalsReady      bool
-	compact             compactLazyCode
-	entry               []int
-	internalEntry       []int
-	hostAdapters        []bool
-	hostAdaptersReady   bool
-	calleeHints         []funcHints
-	calleeHintsReady    []bool
-	calleeClobbers      []calleeClobberSummary
-	funcWave            []uint32
-	nextBatchWave       uint32
-	tableTargetsQueued  bool
-	classifierReady     bool
-	classifier          wasm.ModuleInstructionClassifier
-	moduleTypesReady    bool
-	moduleTypes         moduleTypeCache
-	gcHelperUses        uint64
-	atomicHelperUses    uint8
-	directPrepared      []uint64
-	directPreparedLight []uint64
-	directPreparedBound []uint64
-	boundedSafe         []uint64
-	boundedWork         []uint16
-	boundedDepth        []uint8
-	closed              bool
+	compact              compactLazyCode
+	entry                []int
+	internalEntry        []int
+	hostAdapters         []bool
+	hostAdaptersReady    bool
+	calleeHints          []funcHints
+	calleeHintsReady     []bool
+	calleeClobbers       []calleeClobberSummary
+	funcWave             []uint32
+	nextBatchWave        uint32
+	tableTargetsQueued   bool
+	classifierReady      bool
+	classifier           wasm.ModuleInstructionClassifier
+	moduleTypesReady     bool
+	moduleTypes          moduleTypeCache
+	gcHelperUses         uint64
+	atomicHelperUses     uint8
+	directPrepared       []uint64
+	directPreparedLight  []uint64
+	directPreparedBound  []uint64
+	boundedSafe          []uint64
+	boundedWork          []uint16
+	boundedDepth         []uint8
+	closed               bool
 }
 
 var lazyScratchPool struct {
@@ -777,9 +777,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 		sc.calleeSavedFP = 0
 		sc.calleeClobbers = nil
 		sc.globalInitOnlyWriter = nil
-	sc.startGlobalConsts = nil
-	sc.startReachable = nil
-	sc.startFuncIdx = -1
+		sc.startGlobalConsts = nil
+		sc.startReachable = nil
+		sc.startFuncIdx = -1
 		sc.lazyCompile = false
 		sc.skipRailIR = false
 		if sc.railIR != nil {

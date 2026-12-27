@@ -943,7 +943,7 @@ func (f *irFunc) foldConstSelectChainToLUT() bool {
 				f.nodes = append(f.nodes, irNode{
 					op: irI32Sub, typ: mtI32,
 					arg0: key, arg1: cMinID, arg2: railIRNoVal,
-					block: bid,
+					block:   bid,
 					physReg: regNone, homeSlot: railIRNoSlot,
 				})
 				// Insert cMinID and subID right before nid in b.nodes.

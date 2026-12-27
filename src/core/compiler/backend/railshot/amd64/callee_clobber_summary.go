@@ -468,7 +468,7 @@ func computeAMD64RailIRClobbers(ir *irFunc, calleeSavedGP, calleeSavedFP regMask
 			fp |= regMask(1<<0 | 1<<1)
 		}
 		switch nd.op {
-		case irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32:
+		case irMemCopy, irMemFill:
 			fp |= regMask(1<<0 | 1<<1)
 		case irF32Eq, irF32Ne, irF32Lt, irF32Gt, irF32Le, irF32Ge,
 			irF64Eq, irF64Ne, irF64Lt, irF64Gt, irF64Le, irF64Ge,

@@ -17,22 +17,22 @@ import (
 // top-tested contiguous memory fill loop (memset / array fill) eligible for
 // a 64B/iter AVX2 YMovdquStoreDisp (or 32B/iter SSE2 MovdquStoreDisp) pre-loop.
 type simdConstFillPlan struct {
-	bodyID     uint16
-	twoBlock   bool
-	idxPhiID   uint16
-	idxNextID  uint16
-	ptrPhiID   uint16 // optional 2nd stepping Phi (dst += elemSz) when idxPhiID is countdown (n -= 1)
-	ptrNextID  uint16
-	step       int64  // +1, +2, +4, +8, +16, +32, or -1 (countdown)
-	cmpOp      irOp   // normalized continue condition: irI32LtU, irI32LtS, irI32Ne
-	limNode    uint16 // loop-invariant limit node, or railIRNoVal for countdown != 0
-	isCountDn  bool
-	elemSz     int64
-	iterBytes  int64  // total contiguous bytes written per scalar iteration (elemSz * nStores)
-	hostBase   uint16 // optional loop-invariant irHostBase / irHostConstBase
-	baseNode   uint16 // optional loop-invariant base GP node
-	baseConst  uint32 // constant bias added to address
-	valNode    uint16 // constant or loop-invariant value node
+	bodyID    uint16
+	twoBlock  bool
+	idxPhiID  uint16
+	idxNextID uint16
+	ptrPhiID  uint16 // optional 2nd stepping Phi (dst += elemSz) when idxPhiID is countdown (n -= 1)
+	ptrNextID uint16
+	step      int64  // +1, +2, +4, +8, +16, +32, or -1 (countdown)
+	cmpOp     irOp   // normalized continue condition: irI32LtU, irI32LtS, irI32Ne
+	limNode   uint16 // loop-invariant limit node, or railIRNoVal for countdown != 0
+	isCountDn bool
+	elemSz    int64
+	iterBytes int64  // total contiguous bytes written per scalar iteration (elemSz * nStores)
+	hostBase  uint16 // optional loop-invariant irHostBase / irHostConstBase
+	baseNode  uint16 // optional loop-invariant base GP node
+	baseConst uint32 // constant bias added to address
+	valNode   uint16 // constant or loop-invariant value node
 }
 
 func (f *irFunc) matchSIMDConstFillAddr(addrNode, targetID, hdrID, bodyID uint16, elemSz, absStep int64, storeOff uint32) (baseNode uint16, baseConst uint32, ok bool) {
@@ -455,7 +455,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		stSub := st.sub &^ irMemFlagMask
 		stScale := (st.sub & irMemScaleMask) >> irMemScaleShift
 		isConstBase := (stFlags &^ irMemScaleMask) == irMemConstBaseFlag
-		if ((stFlags &^ irMemScaleMask) != 0 && !isConstBase) || st.arg1 == railIRNoVal {
+		if ((stFlags&^irMemScaleMask) != 0 && !isConstBase) || st.arg1 == railIRNoVal {
 			return plan, false
 		}
 		elemSz := int64(irMemSizeBytes(stSub))

@@ -495,11 +495,11 @@ func (f *irFunc) unswitchOneLoop(allowClone bool) (bool, bool) {
 			dispDepth = origHdrLoopDepth - 1
 		}
 		f.blocks = append(f.blocks, irBlock{
-			id:            dispBID,
+			id:        dispBID,
 			loopDepth: dispDepth,
 			termCond:  origSwCond,
-			succ0:         railIRNoBlock,
-			succ1:         railIRNoBlock,
+			succ0:     railIRNoBlock,
+			succ1:     railIRNoBlock,
 		})
 		epb := &f.blocks[extPred]
 		if epb.succ0 == hdrID {
@@ -552,13 +552,13 @@ func (f *irFunc) unswitchOneLoop(allowClone bool) (bool, bool) {
 					isHdr = false
 				}
 				f.blocks = append(f.blocks, irBlock{
-					id:            newB,
+					id:        newB,
 					loopDepth: ld,
 					isLoopHdr: isHdr,
 					term:      orig.term,
-					termCond:      orig.termCond,
-					succ0:         orig.succ0,
-					succ1:         orig.succ1,
+					termCond:  orig.termCond,
+					succ0:     orig.succ0,
+					succ1:     orig.succ1,
 				})
 			}
 			hdrClones[c] = blkMap[hdrID]

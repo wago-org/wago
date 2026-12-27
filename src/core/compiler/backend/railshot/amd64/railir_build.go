@@ -94,51 +94,51 @@ type irGlobalCacheEntry struct {
 }
 
 type irBuilder struct {
-	fn             *irFunc
-	m              *wasm.Module
-	funcIdx        int
-	classifier     wasm.ModuleInstructionClassifier
-	inlineTargets  inlineTargetTable
-	allowInline    bool
-	inHotCaller    bool
-	lazyCompile    bool
+	fn                   *irFunc
+	m                    *wasm.Module
+	funcIdx              int
+	classifier           wasm.ModuleInstructionClassifier
+	inlineTargets        inlineTargetTable
+	allowInline          bool
+	inHotCaller          bool
+	lazyCompile          bool
 	calleeClobbers       []irCalleeClobber
 	globalInitOnlyWriter []int32
 	startGlobalConsts    []shared.StartGlobalConst
 	startReachable       []bool
 	startFuncIdx         int
 	immutableTable       immutableTableHint
-	importedFuncs  int
-	localTypes     []machineType
-	curBlk         uint16
-	curDefs        []uint16
-	valStack       []uint16
-	ctrl           []irCtrlFrame
-	loopDepth      uint8
-	unreachable    bool
-	memEpoch       uint32
-	globalEpoch    uint32
-	inlineDepth    int
-	inlineNodes    int
-	inliningStack  [8]int // local func indices currently being inlined (prevents recursion)
-	gvn            [1024]irGVNEntry
-	gvnUndo        []irGVNUndo
-	defPool        []uint16 // flat backing pool for frame def snapshots
-	memCache       [8]irMemCacheEntry
-	memCacheBlk    uint16
-	memCacheLen    uint8
-	globalCache    [16]irGlobalCacheEntry
-	globalCacheBlk uint16
-	globalCacheLen uint8
-	ifCacheStack   [8]irCacheSnap
-	ifCacheDepth   int
-	inlineCache        []int8 // 0=unknown, -1=no, 1=leaf, 2=1-call (reused per module)
-	partialInlineCache map[int]guardedFastPathMatch
-	typeKeyCache       []uint64        // cached StructuralTypeKeyChecked(typeIdx) per module
-	typeKeyState       []uint8         // 0=unknown, 1=valid, 2=invalid
-	monoTableBuilt     bool            // true once monoByTypeKey is populated for b.m
-	monoTableValid     bool            // false if table elements could not be statically scanned
-	monoByTypeKey      map[uint64]int32 // canon typeKey -> unique local funcIdx, or -1 if polymorphic
+	importedFuncs        int
+	localTypes           []machineType
+	curBlk               uint16
+	curDefs              []uint16
+	valStack             []uint16
+	ctrl                 []irCtrlFrame
+	loopDepth            uint8
+	unreachable          bool
+	memEpoch             uint32
+	globalEpoch          uint32
+	inlineDepth          int
+	inlineNodes          int
+	inliningStack        [8]int // local func indices currently being inlined (prevents recursion)
+	gvn                  [1024]irGVNEntry
+	gvnUndo              []irGVNUndo
+	defPool              []uint16 // flat backing pool for frame def snapshots
+	memCache             [8]irMemCacheEntry
+	memCacheBlk          uint16
+	memCacheLen          uint8
+	globalCache          [16]irGlobalCacheEntry
+	globalCacheBlk       uint16
+	globalCacheLen       uint8
+	ifCacheStack         [8]irCacheSnap
+	ifCacheDepth         int
+	inlineCache          []int8 // 0=unknown, -1=no, 1=leaf, 2=1-call (reused per module)
+	partialInlineCache   map[int]guardedFastPathMatch
+	typeKeyCache         []uint64         // cached StructuralTypeKeyChecked(typeIdx) per module
+	typeKeyState         []uint8          // 0=unknown, 1=valid, 2=invalid
+	monoTableBuilt       bool             // true once monoByTypeKey is populated for b.m
+	monoTableValid       bool             // false if table elements could not be statically scanned
+	monoByTypeKey        map[uint64]int32 // canon typeKey -> unique local funcIdx, or -1 if polymorphic
 }
 
 func (b *irBuilder) cachedTypeKey(typeIdx uint32) (uint64, bool) {

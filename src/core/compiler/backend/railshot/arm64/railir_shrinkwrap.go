@@ -136,7 +136,7 @@ func (e *irEmitter) planFastPathShrinkWrap(hasRefBarrier bool) *fastShrinkWrapPl
 			return false
 		}
 		switch nd.op {
-		case irCall, irCallIndirect, irMemGrow, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32, irUnreachable,
+		case irCall, irCallIndirect, irMemGrow, irMemCopy, irMemFill, irUnreachable,
 			irGCV6Decode, irGCV6AsNonNull, irGCV6ArrayLen, irGCV6BoundsCheck,
 			irGCV6StructGet, irGCV6StructSet, irGCV6ArrayLoad, irGCV6ElemAddr,
 			irGCV6RefTest, irGCV6RefCast, irGCV6TypeHeader,

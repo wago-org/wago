@@ -30,7 +30,7 @@ type neonConstFillPlan struct {
 	isCountDn   bool
 	usesNextIdx bool // true when store address uses idxNext (e.g. countdown cnt = cnt-1; store(base + cnt))
 	elemSz      int64
-	iterBytes   int64  // bytes filled per scalar iteration (elemSz for 1-store, nStores*elemSz for multi-store)
+	iterBytes   int64 // bytes filled per scalar iteration (elemSz for 1-store, nStores*elemSz for multi-store)
 	storeFlags  uint8
 	hostBase    uint16 // optional loop-invariant irHostBase node (when storeFlags has irMemConstBaseFlag)
 	baseNode    uint16 // optional loop-invariant base GP node (railIRNoVal if none)

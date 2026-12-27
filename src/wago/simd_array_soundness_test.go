@@ -513,8 +513,8 @@ func TestSIMDArrayPreLoopSoundnessRegressions(t *testing.T) {
 	t.Run("HeaderIndirectedArrayLoopSoundness", func(t *testing.T) {
 		// params: (hdr i32, n i32, val i32), local 3: i i32
 		var b bytes.Buffer
-		b.Write([]byte{0x02, 0x40}) // block
-		b.Write([]byte{0x03, 0x40}) // loop
+		b.Write([]byte{0x02, 0x40})                         // block
+		b.Write([]byte{0x03, 0x40})                         // loop
 		b.Write([]byte{0x20, 3, 0x20, 1, 0x4e, 0x0d, 0x01}) // if i >=s n break
 		// mem[i32.load(hdr+4) + (i << 2)] = val
 		b.Write([]byte{0x20, 0})

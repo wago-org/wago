@@ -170,7 +170,6 @@ type irEmitter struct {
 	outTables         []irOutTable
 	constLUTPatches   []irConstLUTPatch
 	coldStubs         []irColdEdgeStub
-	slpSlowStubs      []irSLPSlowStub
 	gpMoves0          []irParMove
 	fpMoves0          []irParMove
 	useCount          []uint16
@@ -946,7 +945,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 		}
 		if an.remat {
 			if an.op == irLoad {
-				return m.op == irStore || m.op == irMemCopy || m.op == irMemFill || m.op == irMemVecAddI32 || m.op == irMemGrow
+				return m.op == irStore || m.op == irMemCopy || m.op == irMemFill || m.op == irMemGrow
 			}
 			return an.arg0 != railIRNoVal && clobbersArg(m, an.arg0)
 		}
@@ -2467,7 +2466,6 @@ func (e *irEmitter) emitNode(nid uint16) {
 			a.AluRR(0x29, d, r1, w)
 		}
 		e.commitGP(nd, d)
-
 
 	case irI32Umulh, irI64Umulh:
 		w := nd.op == irI64Umulh
@@ -4081,12 +4079,6 @@ func (e *irEmitter) emitNode(nid uint16) {
 
 	case irMemFill:
 		e.emitMemFill(nd)
-
-	case irMemScanI32:
-		e.emitMemScanI32(nid)
-
-	case irMemVecAddI32:
-		e.emitMemVecAddI32(nid)
 
 	case irCall:
 		e.emitCall(nid, nd)
@@ -5944,7 +5936,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 						okSW = false
 					}
 					hasCall = true
-				case irCallIndirect, irMemGrow, irMemCopy, irMemFill, irMemScanI32, irMemVecAddI32:
+				case irCallIndirect, irMemGrow, irMemCopy, irMemFill:
 					okSW = false
 				}
 			}
@@ -6389,8 +6381,6 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 				b.loopScalarOff = scalarOff
 			} else if scalarOff := e.tryEmitSIMDCopyPreLoop(bid); scalarOff >= 0 {
 				b.loopScalarOff = scalarOff
-			} else if scalarOff := e.tryEmitSIMDReducePreLoop(bid); scalarOff >= 0 {
-				b.loopScalarOff = scalarOff
 			} else if scalarOff := e.tryEmitSIMDReduceDAGPreLoop(bid); scalarOff >= 0 {
 				b.loopScalarOff = scalarOff
 			} else if scalarOff := e.tryEmitSIMDMapPreLoop(bid); scalarOff >= 0 {
@@ -6494,26 +6484,6 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 						}
 						break
 					}
-				}
-			}
-			if nd.op == irLoad && nd.sub == irMemI8U && len(b.nodes)-ni >= 16 {
-				if endNi, ok := e.tryEmitStraightLineSAD16(b, ni); ok {
-					e.xmm1Mask = 0
-					ni = endNi
-					continue
-				}
-			}
-			if ir.opFlags&irFlagFloat != 0 && ir.opFlags&irFlagMem != 0 && len(b.nodes)-ni >= 12 &&
-				((nd.op == irLoad && nd.sub == irMemF32) || nd.op == irI32Add || nd.op == irF32Mul) {
-				if endNi, ok := e.tryEmitStraightLineF32AXPY4(b, ni); ok {
-					e.xmm1Mask = 0
-					ni = endNi
-					continue
-				}
-				if endNi, ok := e.tryEmitStraightLineF32Dot4(b, ni); ok {
-					e.xmm1Mask = 0
-					ni = endNi
-					continue
 				}
 			}
 			e.emitNode(nid)
@@ -6657,43 +6627,6 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		st.off = a.Len()
 		e.emitEdgeMoves(st.pred, st.succ)
 		st.branch = a.JmpPlaceholder()
-	}
-
-	// 7c. Out-of-line scalar fallback stubs for straight-line f32 SLP fast paths.
-	for i := range e.slpSlowStubs {
-		st := &e.slpSlowStubs[i]
-		slowOff := a.Len()
-		for j := 0; j < st.nSlow; j++ {
-			a.PatchRel32(st.slowPatches[j], slowOff)
-		}
-		e.skipSpillStore = false
-		e.raxVal = railIRNoVal
-		e.rdxVal = railIRNoVal
-		e.xmm0Val = railIRNoVal
-		e.xmm1Val = railIRNoVal
-		e.xmm1Mask = 0
-		e.zfVal, e.zfSignValid = railIRNoVal, false
-		e.cmpFlagVal = railIRNoVal
-		sb := &ir.blocks[st.blockID]
-		for ni := st.startNi; ni <= st.endNi; ni++ {
-			nid := sb.nodes[ni]
-			nd := &ir.nodes[nid]
-			if nd.dead || nd.remat || e.fused[nid] || nd.op == irParam || nd.op == irPhi || nd.op == irNop {
-				continue
-			}
-			e.curEmitNode = nid
-			e.emitNode(nid)
-		}
-		e.curEmitNode = railIRNoVal
-		e.raxVal = railIRNoVal
-		e.rdxVal = railIRNoVal
-		e.xmm0Val = railIRNoVal
-		e.xmm1Val = railIRNoVal
-		e.xmm1Mask = 0
-		e.zfVal, e.zfSignValid = railIRNoVal, false
-		e.cmpFlagVal = railIRNoVal
-		retJmp := a.JmpPlaceholder()
-		a.PatchRel32(retJmp, st.resumeOff)
 	}
 
 	// 8. Patch all branches and br_table entries.
@@ -7099,10 +7032,9 @@ func tryCompileRailIR(
 			ir.runDCE()
 			dceDirty = ir.runLocalCSE()
 		}
-		if ir.threadConstBranchEdges(true) || ir.threadConstAndOrBranchEdges() {
+		if ir.threadConstBranchEdges(true) {
 			idomValid = false
 			ir.threadConstBranchEdges(true)
-			ir.threadConstAndOrBranchEdges()
 			ir.computeRPO()
 			ir.rebuildPredsAndPrunePhis()
 			ir.mergeSinglePredBlocks()
@@ -7125,8 +7057,6 @@ func tryCompileRailIR(
 		}
 	}
 	if ir.opFlags&irFlagDivRem != 0 {
-		ir.peepholePow2RemZeroTest()
-		ir.peepholeSignedMulOverflowCheck()
 		ir.foldDivRemPairs()
 		dceDirty = true
 	}
@@ -7145,42 +7075,6 @@ func tryCompileRailIR(
 		}
 		ir.scheduleTermCondEarly()
 	} else if ir.hasAnyLoop {
-		if features.Has(shared.AMD64POPCNT) && ir.opFlags&irFlagBitwise != 0 {
-			p1 := ir.recognizePopcountLoops()
-			p2 := ir.recognizeBitParityLoops()
-			if p1 || p2 {
-				idomValid = false
-				ir.computeRPO()
-				ir.rebuildPredsAndPrunePhis()
-				ir.mergeSinglePredBlocks()
-				if ir.ifConvertDiamonds(allowCondStore) {
-					ir.opFlags |= irFlagSelect
-					ir.mergeSinglePredBlocks()
-				}
-				ir.runDCE()
-				dceDirty = false
-			}
-		}
-		if ir.opFlags&irFlagBitwise != 0 && ir.recognizeLowbitLoops() {
-			idomValid = false
-			ir.mergeSinglePredBlocks()
-			ir.runDCE()
-			dceDirty = false
-		}
-		if ir.foldCompoundLoopBounds() {
-			ir.runDCE()
-			dceDirty = false
-		}
-		if ir.convertCmpChainToSwitch() {
-			ir.opFlags |= irFlagBrTable
-			idomValid = false
-			if ir.foldConstBrTableToLUT() {
-				ir.computeRPO()
-				ir.mergeSinglePredBlocks()
-			}
-			ir.runDCE()
-			dceDirty = false
-		}
 		if ir.rotateTopTestedLoops(idomValid) {
 			idomValid = false
 			if ir.foldConstCmpSelectAndBranches() {
@@ -7191,19 +7085,6 @@ func tryCompileRailIR(
 			}
 			ir.runDCE()
 			dceDirty = false
-		}
-		if ir.opFlags&irFlagMem != 0 && ir.hoistLoopMemRoundTrips() {
-			ir.runDCE()
-			dceDirty = false
-		}
-		if ir.hoistPureLoopBoundsChecks(idomValid) {
-			ir.opFlags |= irFlagSelect
-			idomValid = false
-			ir.mergeSinglePredBlocks()
-			if ir.rotateTopTestedLoops(false) {
-				ir.runDCE()
-				dceDirty = false
-			}
 		}
 		memBelow4GiB := false
 		if mt, ok := m.MemoryType(0); ok && guardMode && mt.MaxByteLimitBelow4GiB() {
@@ -7220,9 +7101,6 @@ func tryCompileRailIR(
 			ir.lowerLoopConstDivRem()
 			dceDirty = true
 		}
-		if ir.opFlags&irFlagMem != 0 && ir.opFlags&irFlagSelect != 0 && ir.forwardLoopPhiArrayLoads(memMinBytes) {
-			dceDirty = true
-		}
 		if ir.opFlags&irFlagMem != 0 {
 			ir.foldKnownBoundOffsets()
 			dceDirty = true
@@ -7232,10 +7110,9 @@ func tryCompileRailIR(
 			dceDirty = false
 		}
 		ir.markConstRemat()
-		promotedDiamond, hoistedConstLoad := ir.runLICM(guardMode, memMinBytes, idomValid, calleeClobbers, false)
+		promotedDiamond, _ := ir.runLICM(guardMode, memMinBytes, idomValid, calleeClobbers, false)
 		if ir.opFlags&irFlagMem != 0 && ir.hoistAliasedLoopInvariantDAG(memMinBytes) {
 			idomValid = false
-			hoistedConstLoad = true
 		}
 		if ir.unswitchInvariantLoops() {
 			idomValid = false
@@ -7247,16 +7124,6 @@ func tryCompileRailIR(
 		}
 		if ir.opFlags&irFlagMem != 0 && ir.promotePartialRedundantLoads(false) {
 			ir.runDCE()
-		}
-		if hoistedConstLoad {
-			if ir.hoistPureLoopBoundsChecks(false) {
-				ir.opFlags |= irFlagSelect
-				idomValid = false
-				ir.mergeSinglePredBlocks()
-				if ir.rotateTopTestedLoops(false) {
-					ir.runDCE()
-				}
-			}
 		}
 		if promotedDiamond {
 			if ir.ifConvertDiamonds(allowCondStore) {
@@ -7273,13 +7140,6 @@ func tryCompileRailIR(
 			if ir.peepholeKnownNonNeg() {
 				ir.runDCE()
 			}
-		}
-		if ir.threadConstAndOrBranchEdges() {
-			ir.computeRPO()
-			ir.rebuildPredsAndPrunePhis()
-			ir.mergeSinglePredBlocks()
-			ir.foldUnrolledConstants()
-			ir.runDCE()
 		}
 		if ir.foldConstantBoolLoopPhis() || (promotedDiamond && ir.foldUnrolledConstants()) {
 			ir.foldUnrolledConstants()
@@ -7334,9 +7194,6 @@ func tryCompileRailIR(
 				ir.runDCE()
 			}
 		}
-		if ir.opFlags&irFlagBitwise != 0 && ir.unrollPredicatedBitScanLoops([]int{2, 4}) {
-			ir.runDCE()
-		}
 		if ir.unrollSmallInnerLoops(4) {
 			ir.runDCE()
 		}
@@ -7347,10 +7204,6 @@ func tryCompileRailIR(
 		if ir.opFlags&irFlagMem != 0 {
 			ir.foldKnownBoundOffsets()
 			postDirty = true
-		}
-		// ir.dupTinyLoopLatches()
-		if ir.opFlags&irFlagSelect != 0 && ir.opFlags&irFlagFloat != 0 {
-			ir.sinkExpensiveSelectsToBranch()
 		}
 		if ir.dedupConstants() {
 			postDirty = true
@@ -7368,9 +7221,6 @@ func tryCompileRailIR(
 			if ir.opFlags&irFlagMem != 0 {
 				ir.forwardDominatedLoads()
 			}
-		}
-		if ir.opFlags&irFlagFloat != 0 && ir.foldFPNaNOrCompares() {
-			postDirty = true
 		}
 		if postDirty {
 			ir.runDCE()
@@ -7497,25 +7347,9 @@ func tryCompileRailIR(
 		}
 	}
 	if !fastTier {
-		changedScan := false
-		if ir.opFlags&irFlagSelect != 0 {
-			changedScan = ir.reversePriorityEncoderSelects()
-		}
-		if guardMode && features.Has(shared.AMD64AVX2) {
-			if ir.opFlags&irFlagSelect != 0 && ir.opFlags&irFlagMem != 0 && ir.lowerContiguousMemSelectScans() {
-				changedScan = true
-			}
-			if ir.opFlags&irFlagMem != 0 && ir.lowerContiguousMemVecAdds() {
-				changedScan = true
-			}
-		}
-		if changedScan {
-			ir.runDCE()
-		}
 		if ir.opFlags&irFlagSelect != 0 {
 			ir.clusterCondSelects()
 		}
-		ir.collapseEmptyPhiJoinBlocks()
 		ir.splitLoopExitBackedgeVals()
 	}
 	ir.markConstRemat()

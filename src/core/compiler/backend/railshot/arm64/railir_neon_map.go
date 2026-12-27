@@ -2076,7 +2076,7 @@ func (e *irEmitter) tryEmitNeonMapPreLoop(bid uint16) int {
 					if op.kind != nmOpConst && op.kind != nmOpInv {
 						continue
 					}
-					sc := useCnt[i]*2
+					sc := useCnt[i] * 2
 					if op.kind == nmOpConst {
 						sc++
 					}

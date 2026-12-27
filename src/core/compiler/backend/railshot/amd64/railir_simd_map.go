@@ -113,10 +113,10 @@ type simdMapPlan struct {
 	storeElemSz [4]int64
 	nTrapGuards int
 	trapGuards  [4]simdMapTrapGuard
-	dstIV     [4]int8
-	dstBase    [4]uint16
-	dstAddC    [4]uint32
-	dstMemOff  [4]uint32
+	dstIV       [4]int8
+	dstBase     [4]uint16
+	dstAddC     [4]uint32
+	dstMemOff   [4]uint32
 	nAccs       int
 	accPhiIDs   [2]uint16 // optional fused mtI32 sum-reduction Phis
 	accDeltaIDs [2]uint16 // delta expressions added to accPhiIDs each iteration
@@ -1630,8 +1630,7 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		return id
 	}
 	var getDryBlkPred func(bi int) int8
-	var getDryEdgePred func(predBid, dstBid uint16) int8
-	getDryEdgePred = func(predBid, dstBid uint16) int8 {
+	getDryEdgePred := func(predBid, dstBid uint16) int8 {
 		pi := blkIdxOf(predBid)
 		if pi < 0 {
 			return -1
@@ -2412,21 +2411,21 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 	}
 
 	plan = simdMapPlan{
-		bodyID:     bodyID,
-		condBlk:    condBlk,
-		nLoopBlks:  nLoopBlks,
-		loopBlks:   loopBlks,
-		twoBlock:   twoBlock,
-		preIncCond: preIncCond,
-		ivs:        ivs,
-		nIVs:      nIVs,
-		condIV:    condIV,
-		rampMask:  rampMask,
-		cmpOp:     op,
-		limNode:   limNode,
-		elemTyp:   elemTyp,
-		elemSz:    elemSz,
-		preUnroll: preUnroll,
+		bodyID:      bodyID,
+		condBlk:     condBlk,
+		nLoopBlks:   nLoopBlks,
+		loopBlks:    loopBlks,
+		twoBlock:    twoBlock,
+		preIncCond:  preIncCond,
+		ivs:         ivs,
+		nIVs:        nIVs,
+		condIV:      condIV,
+		rampMask:    rampMask,
+		cmpOp:       op,
+		limNode:     limNode,
+		elemTyp:     elemTyp,
+		elemSz:      elemSz,
+		preUnroll:   preUnroll,
 		nStores:     nStores,
 		storeIDs:    storeIDs,
 		storeMemSub: storeMemSub,
@@ -2434,9 +2433,9 @@ func (f *irFunc) matchSIMDMapLoop(hdrID uint16) (simdMapPlan, bool) {
 		nTrapGuards: nTrapGuards,
 		trapGuards:  trapGuards,
 		dstIV:       dstIV,
-		dstBase:    dstBase,
-		dstAddC:    dstAddC,
-		dstMemOff:  dstMemOff,
+		dstBase:     dstBase,
+		dstAddC:     dstAddC,
+		dstMemOff:   dstMemOff,
 		nAccs:       nAccs,
 		accPhiIDs:   accPhiIDs,
 		accDeltaIDs: accDeltaIDs,
@@ -2677,8 +2676,7 @@ func (e *irEmitter) tryEmitSIMDMapPreLoop(hdrID uint16) int {
 	var buildAsInt func(nid uint16) int8
 	var buildAsMask func(nid uint16) int8
 	var getBlkPred func(bi int) int8
-	var getEdgePred func(predBid, dstBid uint16) int8
-	getEdgePred = func(predBid, dstBid uint16) int8 {
+	getEdgePred := func(predBid, dstBid uint16) int8 {
 		pi := blkIdxOf(predBid)
 		if pi < 0 {
 			return -1

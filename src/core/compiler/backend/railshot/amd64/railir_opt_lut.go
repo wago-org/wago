@@ -921,7 +921,7 @@ func (f *irFunc) foldConstSelectChainToLUT() bool {
 				f.nodes = append(f.nodes, irNode{
 					op: irI32Sub, typ: mtI32,
 					arg0: key, arg1: cMinID, arg2: railIRNoVal,
-					block: bid,
+					block:   bid,
 					physReg: regNone, homeSlot: railIRNoSlot,
 				})
 				b.nodes = append(b.nodes, 0, 0)

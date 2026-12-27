@@ -460,7 +460,7 @@ func (f *irFunc) matchNeonIndexedCopyLoop(hdrID uint16) (neonIndexedCopyPlan, bo
 	for i := 0; i < nStores; i++ {
 		p := pairs[i]
 		rel := p.sOff - minSOff
-		if (p.dOff - minDOff) != rel || rel < 0 || uint32(rel)+p.sz > step {
+		if (p.dOff-minDOff) != rel || rel < 0 || uint32(rel)+p.sz > step {
 			return plan, false
 		}
 		if rel < prevRel {

@@ -128,8 +128,8 @@ type LazyCompiler struct {
 	usedAMD64Features atomic.Uint32
 	requiresBMI2      atomic.Bool
 
-	mu                  sync.Mutex
-	compact             compactLazyCode
+	mu                   sync.Mutex
+	compact              compactLazyCode
 	modGlobals           []moduleGlobalPin
 	privateGlobalOwner   []int32
 	globalInitOnlyWriter []int32
@@ -137,25 +137,25 @@ type LazyCompiler struct {
 	startReachable       []bool
 	startFuncIdx         int
 	modGlobalsReady      bool
-	entry               []int
-	internalEntry       []int
-	hostAdapters        []bool
-	hostAdaptersReady   bool
-	calleeHints         []funcHints
-	calleeHintsReady    []bool
-	calleeClobbers      []irCalleeClobber
-	funcWave            []uint32
-	nextBatchWave       uint32
-	directPreparedBound []uint64
-	boundedSafe         []uint64
-	boundedWork         []uint16
-	boundedDepth        []uint8
-	tableTargetsQueued  bool
-	classifierReady     bool
-	classifier          wasm.ModuleInstructionClassifier
-	moduleTypesReady    bool
-	moduleTypes         moduleTypeCache
-	closed              bool
+	entry                []int
+	internalEntry        []int
+	hostAdapters         []bool
+	hostAdaptersReady    bool
+	calleeHints          []funcHints
+	calleeHintsReady     []bool
+	calleeClobbers       []irCalleeClobber
+	funcWave             []uint32
+	nextBatchWave        uint32
+	directPreparedBound  []uint64
+	boundedSafe          []uint64
+	boundedWork          []uint16
+	boundedDepth         []uint8
+	tableTargetsQueued   bool
+	classifierReady      bool
+	classifier           wasm.ModuleInstructionClassifier
+	moduleTypesReady     bool
+	moduleTypes          moduleTypeCache
+	closed               bool
 }
 
 var lazyScratchPool struct {
@@ -840,9 +840,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 		sc.skipRailIR = false
 		sc.calleeClobbers = nil
 		sc.globalInitOnlyWriter = nil
-	sc.startGlobalConsts = nil
-	sc.startReachable = nil
-	sc.startFuncIdx = -1
+		sc.startGlobalConsts = nil
+		sc.startReachable = nil
+		sc.startFuncIdx = -1
 		sc.lastRailIRClobber = irCalleeClobber{}
 	}()
 
