@@ -598,11 +598,6 @@ func (e *irEmitter) loadGP(v uint16, scratch Reg) Reg {
 			e.scratchGPVal[slot] = v
 			return scratch
 		}
-		if e.x16HostBaseVal == v {
-			e.f.a.MovReg64(scratch, X16)
-			e.scratchGPVal[slot] = v
-			return scratch
-		}
 	} else if scratch == X16 {
 		if e.x16HostBaseVal == v {
 			return X16
@@ -691,11 +686,6 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 			return scratch
 		}
 		if e.scratchFPVal[otherSlot] == v {
-			// scratch == 15 is always the second or sole FP operand, so returning
-			// V1 directly never conflicts with a subsequent loadFP(..., 1).
-			if scratch == 15 {
-				return otherReg
-			}
 			if nd.typ == mtV128 {
 				e.f.a.NeonMov16b(scratch, otherReg)
 			} else {
@@ -803,8 +793,6 @@ func (e *irEmitter) commitGP(nd *irNode, r Reg) {
 				e.scratchGPVal[0] = e.curEmitNode
 			} else if r == X17 {
 				e.scratchGPVal[1] = e.curEmitNode
-			} else if r == X16 {
-				e.x16HostBaseVal = e.curEmitNode
 			}
 			return
 		}
@@ -816,8 +804,6 @@ func (e *irEmitter) commitGP(nd *irNode, r Reg) {
 				e.scratchGPVal[0] = e.curEmitNode
 			} else if r == X17 {
 				e.scratchGPVal[1] = e.curEmitNode
-			} else if r == X16 {
-				e.x16HostBaseVal = e.curEmitNode
 			}
 		}
 	}
@@ -1228,8 +1214,19 @@ func (e *irEmitter) computeUsesAndFusions() {
 	// 4) mul -> Add/Sub (ARM64 MADD / MSUB)
 	// Because producer is the immediately preceding emitted node in the same block,
 	// its operands are guaranteed live and untouched at the consumer.
+	hasFusedInput := func(v uint16) bool {
+		if v == railIRNoVal || int(v) >= n {
+			return false
+		}
+		vn := &e.ir.nodes[v]
+		if vn.op == irCall || vn.op == irCallIndirect {
+			return false
+		}
+		return (vn.arg0 != railIRNoVal && int(vn.arg0) < n && e.fused[vn.arg0]) ||
+			(vn.arg1 != railIRNoVal && int(vn.arg1) < n && e.fused[vn.arg1])
+	}
 	isConstShift := func(v uint16, is64 bool) bool {
-		if v == railIRNoVal || e.useCount[v] != 1 {
+		if v == railIRNoVal || e.useCount[v] != 1 || hasFusedInput(v) {
 			return false
 		}
 		sn := &e.ir.nodes[v]
@@ -8018,7 +8015,7 @@ func (e *irEmitter) tryEmitLoadPairLookahead(b *irBlock, ni int, nid uint16) boo
 		}
 		un := &e.ir.nodes[id]
 		if un.physReg != regNone {
-			if un.typ.isFloat() {
+			if irIsFPBank(un.typ) {
 				interFP = interFP.add(un.physReg)
 			} else {
 				interGP = interGP.add(un.physReg)
@@ -8046,7 +8043,7 @@ func (e *irEmitter) tryEmitLoadPairLookahead(b *irBlock, ni int, nid uint16) boo
 		}
 		if cn.op == irLoad && !e.fused[cid] && !e.isSkipped(cid) && !cn.remat && cn.sub == n1.sub && cn.arg0 == n1.arg0 && cn.physReg != regNone && cn.physReg != n1.physReg {
 			busy := false
-			if cn.typ.isFloat() {
+			if irIsFPBank(cn.typ) {
 				busy = interFP.has(cn.physReg)
 			} else {
 				busy = interGP.has(cn.physReg)
@@ -8063,7 +8060,7 @@ func (e *irEmitter) tryEmitLoadPairLookahead(b *irBlock, ni int, nid uint16) boo
 		if !cn.op.isPure() {
 			return false
 		}
-		if !cn.remat && baseReg != regNone && cn.physReg == baseReg && !cn.typ.isFloat() {
+		if !cn.remat && baseReg != regNone && cn.physReg == baseReg && !irIsFPBank(cn.typ) {
 			return false
 		}
 		markNodeReg(cid)
@@ -9198,7 +9195,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	maxWrapperArgs := 0
 	hasWrapperCall := false
 	hasRefBarrier := false
-	if ir.hasAnyCall || ir.hasGCAlloc {
+	if ir.hasAnyCall || ir.hasGCAlloc || f.gcDisableLegacyHandleCast {
 		for _, bid := range ir.rpo {
 			for _, nid := range ir.blocks[bid].nodes {
 				nd := &ir.nodes[nid]

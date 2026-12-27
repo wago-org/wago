@@ -1786,15 +1786,20 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 		hdrRPO := rpoIdx[hdrID]
 		endRPO := hdrRPO
 		hasBack := false
+		reducible := true
 		for _, p := range hdr.preds {
 			if rpoIdx[p] >= hdrRPO {
 				hasBack = true
+				if !dominates(hdrID, p) {
+					reducible = false
+					break
+				}
 				if rpoIdx[p] > endRPO {
 					endRPO = rpoIdx[p]
 				}
 			}
 		}
-		if !hasBack {
+		if !hasBack || !reducible {
 			continue
 		}
 		if hdr.loopEndBlk != railIRNoBlock && int(hdr.loopEndBlk) < len(rpoIdx) && rpoIdx[hdr.loopEndBlk] > endRPO {
@@ -1831,14 +1836,21 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 				inLoopList = append(inLoopList, p)
 			}
 		}
-		for qi := 1; qi < len(inLoopList); qi++ {
+		for qi := 1; qi < len(inLoopList) && reducible; qi++ {
 			cur := inLoopList[qi]
 			for _, p := range f.blocks[cur].preds {
 				if rpoIdx[p] >= 0 && !inLoop[p] {
+					if !dominates(hdrID, p) {
+						reducible = false
+						break
+					}
 					inLoop[p] = true
 					inLoopList = append(inLoopList, p)
 				}
 			}
+		}
+		if !reducible {
+			continue
 		}
 		// Check if loop body has any store, call, or global.set.
 		type loopStoreInfo struct {
@@ -2037,14 +2049,39 @@ func (f *irFunc) runLICM(guardMode bool, memMinBytes uint64, idomValid bool, cal
 			if v == railIRNoVal {
 				return true
 			}
-			if f.nodes[v].op.isConst() && f.nodes[v].remat {
+			defBlk := f.nodes[v].block
+			if defBlk != hdrID && dominates(defBlk, preID) {
 				return true
 			}
-			defBlk := f.nodes[v].block
-			return defBlk != hdrID && dominates(defBlk, preID)
+			return f.nodes[v].op.isConst() && f.nodes[v].remat && len(f.nodes) < railIRMaxNodes-8
 		}
 
-		appendToPreheader := func(nid uint16) {
+		var appendToPreheader func(nid uint16)
+		appendToPreheader = func(nid uint16) {
+			// Ensure any remat-constant operand whose defining block does not
+			// dominate preID is cloned into preID before nid. Otherwise, if
+			// regalloc later un-remats the constant (e.g. large i64/f32/f64),
+			// preID would read its register before the inner loop block defines it.
+			ndCopy := f.nodes[nid]
+			remapped := false
+			f.remapNodeArgs(&ndCopy, func(v uint16) uint16 {
+				if v == railIRNoVal || int(v) >= len(f.nodes) {
+					return v
+				}
+				cn := f.nodes[v]
+				if cn.op.isConst() && cn.block != preID && !dominates(cn.block, preID) && len(f.nodes) < railIRMaxNodes-1 {
+					newID := uint16(len(f.nodes))
+					cn.block = preID
+					f.nodes = append(f.nodes, cn)
+					appendToPreheader(newID)
+					remapped = true
+					return newID
+				}
+				return v
+			})
+			if remapped {
+				f.nodes[nid] = ndCopy
+			}
 			pb := &f.blocks[preID]
 			if pb.term == irTermBranch && pb.termCond != railIRNoVal && len(pb.nodes) > 0 && pb.nodes[len(pb.nodes)-1] == pb.termCond {
 				nd := &f.nodes[nid]
@@ -10299,7 +10336,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			hdrRPO := rpoIdx[bid]
 			for _, hPhi := range hb.phis {
 				hNd := &f.nodes[hPhi]
-				if hNd.dead || hNd.remat || hNd.physReg == regNone || hNd.typ.isFloat() != isFloat || seenH[hPhi] {
+				if hNd.dead || hNd.remat || hNd.physReg == regNone || hNd.typ.isFloat() != isFloat || holeShared[hPhi] || seenH[hPhi] {
 					continue
 				}
 				hPd := &f.phis[hNd.arg0]

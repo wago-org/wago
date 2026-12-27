@@ -2144,6 +2144,41 @@ func computeGlobalInitOnlyWriters(m *wasm.Module, nGlobals int, allHints []funcH
 				}
 			}
 		}
+		if !nonFuncElems {
+			exprHasRefFunc := func(e wasm.Expr) bool {
+				if bytes.IndexByte(e.BodyBytes, 0xd2) >= 0 {
+					return true
+				}
+				for _, in := range e.Instrs {
+					if in.Kind == wasm.InstrRefFunc {
+						return true
+					}
+				}
+				return false
+			}
+			for i := range m.Globals {
+				if exprHasRefFunc(m.Globals[i].Init) {
+					nonFuncElems = true
+					break
+				}
+			}
+			if !nonFuncElems {
+				for i := range m.Tables {
+					if m.Tables[i].Init != nil && exprHasRefFunc(*m.Tables[i].Init) {
+						nonFuncElems = true
+						break
+					}
+				}
+			}
+			if !nonFuncElems {
+				for i := range m.Code {
+					if exprHasRefFunc(m.Code[i].Body) || bytes.IndexByte(m.Code[i].BodyBytes, 0xd2) >= 0 {
+						nonFuncElems = true
+						break
+					}
+				}
+			}
+		}
 	}
 	anyUseful := false
 	for g := 0; g < nGlobals; g++ {

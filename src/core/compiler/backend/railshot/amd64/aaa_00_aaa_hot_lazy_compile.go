@@ -1614,6 +1614,33 @@ func computeReadOnlyMutableGlobalsLazyAMD64(m *wasm.Module, compact *compactLazy
 				}
 			}
 			if startOK {
+				exprHasRefFunc := func(e wasm.Expr) bool {
+					if bytes.IndexByte(e.BodyBytes, 0xd2) >= 0 {
+						return true
+					}
+					for _, in := range e.Instrs {
+						if in.Kind == wasm.InstrRefFunc {
+							return true
+						}
+					}
+					return false
+				}
+				for i := range m.Globals {
+					if exprHasRefFunc(m.Globals[i].Init) {
+						startOK = false
+						break
+					}
+				}
+				if startOK {
+					for i := range m.Tables {
+						if m.Tables[i].Init != nil && exprHasRefFunc(*m.Tables[i].Init) {
+							startOK = false
+							break
+						}
+					}
+				}
+			}
+			if startOK {
 				startLocal = sl
 			}
 		}

@@ -8612,15 +8612,20 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 		hdrRPO := rpoIdx[hdrID]
 		endRPO := hdrRPO
 		hasBack := false
+		reducible := true
 		for _, p := range hdr.preds {
 			if rpoIdx[p] >= hdrRPO {
 				hasBack = true
+				if !dominates(hdrID, p) {
+					reducible = false
+					break
+				}
 				if rpoIdx[p] > endRPO {
 					endRPO = rpoIdx[p]
 				}
 			}
 		}
-		if !hasBack {
+		if !hasBack || !reducible {
 			continue
 		}
 		if hdr.loopEndBlk != railIRNoBlock && int(hdr.loopEndBlk) < len(rpoIdx) && rpoIdx[hdr.loopEndBlk] > endRPO {
@@ -8655,15 +8660,19 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 				natBlks = append(natBlks, p)
 			}
 		}
-		for qi := 1; qi < len(natBlks); qi++ {
+		for qi := 1; qi < len(natBlks) && reducible; qi++ {
 			for _, p := range f.blocks[natBlks[qi]].preds {
 				if rpoIdx[p] >= 0 && natEpoch[p] != curNatEpoch {
+					if !dominates(hdrID, p) {
+						reducible = false
+						break
+					}
 					natEpoch[p] = curNatEpoch
 					natBlks = append(natBlks, p)
 				}
 			}
 		}
-		if fastTier && len(natBlks) > 128 {
+		if !reducible || (fastTier && len(natBlks) > 128) {
 			continue
 		}
 
@@ -8845,14 +8854,39 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 			if v == railIRNoVal {
 				return true
 			}
-			if f.nodes[v].op.isConst() && f.nodes[v].remat {
+			defBlk := f.nodes[v].block
+			if defBlk != hdrID && dominates(defBlk, preID) {
 				return true
 			}
-			defBlk := f.nodes[v].block
-			return defBlk != hdrID && dominates(defBlk, preID)
+			return f.nodes[v].op.isConst() && f.nodes[v].remat && len(f.nodes) < railIRMaxNodes-8
 		}
 
-		appendToPreheader := func(nid uint16) {
+		var appendToPreheader func(nid uint16)
+		appendToPreheader = func(nid uint16) {
+			// Ensure any remat-constant operand whose defining block does not
+			// dominate preID is cloned into preID before nid. Otherwise, if
+			// regalloc later un-remats the constant (e.g. large i64/f32/f64),
+			// preID would read its register before the inner loop block defines it.
+			ndCopy := f.nodes[nid]
+			remapped := false
+			f.remapNodeArgs(&ndCopy, func(v uint16) uint16 {
+				if v == railIRNoVal || int(v) >= len(f.nodes) {
+					return v
+				}
+				cn := f.nodes[v]
+				if cn.op.isConst() && cn.block != preID && !dominates(cn.block, preID) && len(f.nodes) < railIRMaxNodes-1 {
+					newID := uint16(len(f.nodes))
+					cn.block = preID
+					f.nodes = append(f.nodes, cn)
+					appendToPreheader(newID)
+					remapped = true
+					return newID
+				}
+				return v
+			})
+			if remapped {
+				f.nodes[nid] = ndCopy
+			}
 			pb := &f.blocks[preID]
 			if pb.term == irTermBranch && pb.termCond != railIRNoVal && len(pb.nodes) > 0 && pb.nodes[len(pb.nodes)-1] == pb.termCond {
 				nd := &f.nodes[nid]
@@ -8898,16 +8932,18 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 					if len(f.nodes)+4 >= int(railIRNoVal) {
 						break
 					}
+					sArg0, sArg1, sArg2 := sel.arg0, sel.arg1, sel.arg2
 					d0 := uint16(len(f.nodes))
-					f.nodes = append(f.nodes, irNode{op: irGCV6Decode, typ: mtI64, arg0: sel.arg0, arg1: railIRNoVal, arg2: railIRNoVal, block: preID})
+					f.nodes = append(f.nodes, irNode{op: irGCV6Decode, typ: mtI64, arg0: sArg0, arg1: railIRNoVal, arg2: railIRNoVal, block: preID})
 					appendToPreheader(d0)
 					d1 := uint16(len(f.nodes))
-					f.nodes = append(f.nodes, irNode{op: irGCV6Decode, typ: mtI64, arg0: sel.arg1, arg1: railIRNoVal, arg2: railIRNoVal, block: preID})
+					f.nodes = append(f.nodes, irNode{op: irGCV6Decode, typ: mtI64, arg0: sArg1, arg1: railIRNoVal, arg2: railIRNoVal, block: preID})
 					appendToPreheader(d1)
+					nd = &f.nodes[nid]
 					nd.op = irSelect
 					nd.arg0 = d0
 					nd.arg1 = d1
-					nd.arg2 = sel.arg2
+					nd.arg2 = sArg2
 				}
 			}
 			findImmutableAllocField := func(addrID uint16, off uint32, memKind uint8) uint16 {
@@ -8952,33 +8988,36 @@ func (f *irFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint64, 
 					if len(f.nodes)+4 >= int(railIRNoVal) {
 						break
 					}
-					mk := nd.sub &^ irMemFlagMask
-					g0 := findImmutableAllocField(sel.arg0, nd.imm32, mk)
+					sArg0, sArg1, sArg2 := sel.arg0, sel.arg1, sel.arg2
+					ndTyp, ndSub, ndImm32, ndIsGCRef, ndRefKind := nd.typ, nd.sub, nd.imm32, nd.isGCRef, nd.refKind
+					mk := ndSub &^ irMemFlagMask
+					g0 := findImmutableAllocField(sArg0, ndImm32, mk)
 					if g0 == railIRNoVal {
 						g0 = uint16(len(f.nodes))
 						f.nodes = append(f.nodes, irNode{
-							op: irGCV6StructGet, typ: nd.typ, sub: nd.sub,
-							arg0: sel.arg0, arg1: railIRNoVal, arg2: railIRNoVal,
-							imm32: nd.imm32, block: preID, isGCRef: nd.isGCRef, refKind: nd.refKind,
+							op: irGCV6StructGet, typ: ndTyp, sub: ndSub,
+							arg0: sArg0, arg1: railIRNoVal, arg2: railIRNoVal,
+							imm32: ndImm32, block: preID, isGCRef: ndIsGCRef, refKind: ndRefKind,
 						})
 						appendToPreheader(g0)
 					}
-					g1 := findImmutableAllocField(sel.arg1, nd.imm32, mk)
+					g1 := findImmutableAllocField(sArg1, ndImm32, mk)
 					if g1 == railIRNoVal {
 						g1 = uint16(len(f.nodes))
 						f.nodes = append(f.nodes, irNode{
-							op: irGCV6StructGet, typ: nd.typ, sub: nd.sub,
-							arg0: sel.arg1, arg1: railIRNoVal, arg2: railIRNoVal,
-							imm32: nd.imm32, block: preID, isGCRef: nd.isGCRef, refKind: nd.refKind,
+							op: irGCV6StructGet, typ: ndTyp, sub: ndSub,
+							arg0: sArg1, arg1: railIRNoVal, arg2: railIRNoVal,
+							imm32: ndImm32, block: preID, isGCRef: ndIsGCRef, refKind: ndRefKind,
 						})
 						appendToPreheader(g1)
 					}
+					nd = &f.nodes[nid]
 					nd.op = irSelect
 					nd.sub = 0
 					nd.imm32 = 0
 					nd.arg0 = g0
 					nd.arg1 = g1
-					nd.arg2 = sel.arg2
+					nd.arg2 = sArg2
 				}
 			}
 			// Simplify irI64Eq(irSelect(fn0, fn1, cond), fn0/fn1) when fn0 != fn1 are
@@ -19202,7 +19241,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			hdrRPO := rpoIdx[bid]
 			for _, hPhi := range hb.phis {
 				hNd := &f.nodes[hPhi]
-				if hNd.dead || hNd.remat || hNd.physReg == regNone || irIsFPBank(hNd.typ) != isFloat || seenH[hPhi] {
+				if hNd.dead || hNd.remat || hNd.physReg == regNone || irIsFPBank(hNd.typ) != isFloat || holeShared[hPhi] || seenH[hPhi] {
 					continue
 				}
 				hPd := &f.phis[hNd.arg0]
