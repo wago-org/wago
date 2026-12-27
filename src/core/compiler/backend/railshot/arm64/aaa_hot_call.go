@@ -396,13 +396,13 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 					locIdx := int(br.st.aux)
 					if locIdx != resHint && locIdx < len(f.locals) && !(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) {
 						preserved := f.calleeSavedABI && f.isCalleeSavedLocalIndex(locIdx)
-						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
+						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].Valid {
 							d := f.locals[locIdx]
 							if d.reg != regNone {
 								if d.isFloat {
-									preserved = !f.calleeClobbers[localIdx].fp.has(d.reg)
+									preserved = !regMask(f.calleeClobbers[localIdx].FP).has(d.reg)
 								} else {
-									preserved = !(f.calleeClobbers[localIdx].gp.union(argResGP)).has(d.reg)
+									preserved = !(regMask(f.calleeClobbers[localIdx].GP).union(argResGP)).has(d.reg)
 								}
 							}
 						}
@@ -426,13 +426,13 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	// resolve all aliases. Lazy reload on the next read — WARP's STACK_REG model.
 	if !preservesPins {
 		f.discardDeadTerminalCallLocals()
-		if localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
+		if localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].Valid {
 			// Wave-0 exact callee clobber summary: spill/invalidate only the
 			// physical GP and FP registers actually written by this leaf callee
 			// or by argument staging / return values.
 			f.publishCalleeSavedLocalsForEH()
-			gpClobbers := f.calleeClobbers[localIdx].gp.union(argResGP)
-			fpClobbers := f.calleeClobbers[localIdx].fp
+			gpClobbers := regMask(f.calleeClobbers[localIdx].GP).union(argResGP)
+			fpClobbers := regMask(f.calleeClobbers[localIdx].FP)
 			if f.calleeSavedABI {
 				gpClobbers &^= f.calleeSavedGPMask
 				fpClobbers &^= f.calleeSavedFPMask

@@ -1323,5 +1323,93 @@ func (f *Func) promoteLoopStructFields() {
 	}
 }
 
-// appendPhiInputAlloc appends (pred, val) to phi phiIdx, relocating phiInputs
-// into a fresh slice when the phi's current capacity is full.
+// EnsureIdomForGC computes RPO-based immediate dominators (stored as block IDs
+// in f.RAIdom) for O(depth) DominatesBlock queries during GC safepoint emission.
+func (f *Func) EnsureIdomForGC() {
+	nBlocks := len(f.Blocks)
+	if nBlocks == 0 || len(f.RPO) == 0 {
+		return
+	}
+	if cap(f.RARPOIdx) < nBlocks {
+		f.RARPOIdx = SlabMake[int](f.Slab, nBlocks)
+	} else {
+		f.RARPOIdx = f.RARPOIdx[:nBlocks]
+	}
+	rpoIdx := f.RARPOIdx
+	for i := range rpoIdx {
+		rpoIdx[i] = -1
+	}
+	for i, bid := range f.RPO {
+		rpoIdx[bid] = i
+	}
+	if cap(f.RAIdom) < nBlocks {
+		f.RAIdom = SlabMake[int](f.Slab, nBlocks)
+	} else {
+		f.RAIdom = f.RAIdom[:nBlocks]
+	}
+	idom := f.RAIdom
+	for i := range idom {
+		idom[i] = -1
+	}
+	idom[f.RPO[0]] = 0
+	intersect := func(b1, b2 int) int {
+		for b1 != b2 {
+			for b1 > b2 {
+				b1 = idom[f.RPO[b1]]
+			}
+			for b2 > b1 {
+				b2 = idom[f.RPO[b2]]
+			}
+		}
+		return b1
+	}
+	changed := true
+	for changed {
+		changed = false
+		for _, bid := range f.RPO[1:] {
+			newIdom := -1
+			for _, p := range f.Blocks[bid].Preds {
+				pi := rpoIdx[p]
+				if pi >= 0 && idom[p] >= 0 {
+					if newIdom < 0 {
+						newIdom = pi
+					} else {
+						newIdom = intersect(pi, newIdom)
+					}
+				}
+			}
+			if newIdom >= 0 && idom[bid] != newIdom {
+				idom[bid] = newIdom
+				changed = true
+			}
+		}
+	}
+	idom[f.RPO[0]] = int(f.RPO[0])
+	for _, bid := range f.RPO[1:] {
+		if pRPO := idom[bid]; pRPO >= 0 {
+			idom[bid] = int(f.RPO[pRPO])
+		}
+	}
+}
+
+// DominatesBlock reports whether block dom dominates blk using f.RAIdom.
+func (f *Func) DominatesBlock(dom, blk uint16) bool {
+	if dom == blk {
+		return true
+	}
+	if int(blk) >= len(f.RAIdom) {
+		return false
+	}
+	cur := int(blk)
+	for cur >= 0 {
+		if cur == int(dom) {
+			return true
+		}
+		next := f.RAIdom[cur]
+		if next == cur || next < 0 {
+			return false
+		}
+		cur = next
+	}
+	return false
+}

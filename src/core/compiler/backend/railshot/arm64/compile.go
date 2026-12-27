@@ -1566,7 +1566,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			runWave(grp, record, uint32(w))
 			if record {
 				for _, idx := range grp {
-					if waveClobberOut[idx].valid {
+					if waveClobberOut[idx].Valid {
 						calleeClobbers[idx] = waveClobberOut[idx]
 					}
 				}

@@ -1170,7 +1170,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 						functionScratch = retainStreamedFunctionScratch(sc.asm, fnCode)
 					}
 					for _, idx := range waveGroups[w] {
-						if waveClobberOut[idx].valid {
+						if waveClobberOut[idx].Valid {
 							calleeClobbers[idx] = waveClobberOut[idx]
 						}
 					}

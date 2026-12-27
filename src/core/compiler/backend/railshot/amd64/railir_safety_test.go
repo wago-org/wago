@@ -10,6 +10,7 @@
 package amd64
 
 import (
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	"testing"
 
 	enc "github.com/wago-org/wago/src/core/encoder/amd64"
@@ -44,30 +45,30 @@ func TestAMD64NodePreservesFlagsAudit(t *testing.T) {
 		nd   irNode
 		args []irNode
 	}
-	gp0 := irNode{op: irParam, typ: mtI32, physReg: R8, homeSlot: railIRNoSlot}
-	gp64 := irNode{op: irParam, typ: mtI64, physReg: R9, homeSlot: railIRNoSlot}
-	c5_32 := irNode{op: irConstI32, typ: mtI32, imm64: 5, remat: true, physReg: regNone, homeSlot: railIRNoSlot}
-	c5_64 := irNode{op: irConstI64, typ: mtI64, imm64: 5, remat: true, physReg: regNone, homeSlot: railIRNoSlot}
+	gp0 := irNode{Op: irParam, Typ: t2.MachineType(mtI32), PhysReg: t2.Reg(R8), HomeSlot: railIRNoSlot}
+	gp64 := irNode{Op: irParam, Typ: t2.MachineType(mtI64), PhysReg: t2.Reg(R9), HomeSlot: railIRNoSlot}
+	c5_32 := irNode{Op: irConstI32, Typ: t2.MachineType(mtI32), Imm64: 5, Remat: true, PhysReg: t2.Reg(regNone), HomeSlot: railIRNoSlot}
+	c5_64 := irNode{Op: irConstI64, Typ: t2.MachineType(mtI64), Imm64: 5, Remat: true, PhysReg: t2.Reg(regNone), HomeSlot: railIRNoSlot}
 
 	probes := []probe{
-		{"irCopy_i32", irNode{op: irCopy, typ: mtI32, arg0: 0, physReg: R10, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irCopy_i64", irNode{op: irCopy, typ: mtI64, arg0: 0, physReg: R10, homeSlot: railIRNoSlot}, []irNode{gp64}},
-		{"irLoad_i32_guard", irNode{op: irLoad, typ: mtI32, sub: irMemI32, arg0: 0, imm32: 16, physReg: R10, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irI32Add_imm_LEA", irNode{op: irI32Add, typ: mtI32, arg0: 0, arg1: 1, physReg: R10, homeSlot: railIRNoSlot}, []irNode{gp0, c5_32}},
-		{"irI64Add_imm_LEA", irNode{op: irI64Add, typ: mtI64, arg0: 0, arg1: 1, physReg: R10, homeSlot: railIRNoSlot}, []irNode{gp64, c5_64}},
+		{"irCopy_i32", irNode{Op: irCopy, Typ: t2.MachineType(mtI32), Arg0: 0, PhysReg: t2.Reg(R10), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irCopy_i64", irNode{Op: irCopy, Typ: t2.MachineType(mtI64), Arg0: 0, PhysReg: t2.Reg(R10), HomeSlot: railIRNoSlot}, []irNode{gp64}},
+		{"irLoad_i32_guard", irNode{Op: irLoad, Typ: t2.MachineType(mtI32), Sub: irMemI32, Arg0: 0, Imm32: 16, PhysReg: t2.Reg(R10), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irI32Add_imm_LEA", irNode{Op: irI32Add, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(R10), HomeSlot: railIRNoSlot}, []irNode{gp0, c5_32}},
+		{"irI64Add_imm_LEA", irNode{Op: irI64Add, Typ: t2.MachineType(mtI64), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(R10), HomeSlot: railIRNoSlot}, []irNode{gp64, c5_64}},
 	}
 
 	for _, tc := range probes {
 		nodes := make([]irNode, 0, len(tc.args)+1)
 		nodes = append(nodes, tc.args...)
 		targetID := uint16(len(nodes))
-		tc.nd.block = 0
+		tc.nd.Block = 0
 		nodes = append(nodes, tc.nd)
 
 		ir := &irFunc{
-			nodes:  nodes,
-			blocks: []irBlock{{id: 0, nodes: []uint16{targetID}, term: irTermReturn, termCond: railIRNoVal, succ0: railIRNoBlock, succ1: railIRNoBlock}},
-			rpo:    []uint16{0},
+			Nodes:  nodes,
+			Blocks: []irBlock{{ID: 0, Nodes: []uint16{targetID}, Term: irTermReturn, TermCond: railIRNoVal, Succ0: railIRNoBlock, Succ1: railIRNoBlock}},
+			RPO:    []uint16{0},
 		}
 		var asm enc.Asm
 		host := &fn{a: &asm, guardMode: true}
@@ -106,44 +107,45 @@ func TestAMD64NodePreservesFlagsAudit(t *testing.T) {
 func TestAMD64CorePassesInvariants(t *testing.T) {
 	f := acquireIRFunc()
 	defer releaseIRFunc(f)
-	f.nodes = []irNode{
-		{op: irParam, typ: mtI32, block: 0, imm32: 0},          // 0: p0
-		{op: irConstI32, typ: mtI32, block: 0, imm64: 11},      // 1: 11
-		{op: irI32Add, typ: mtI32, block: 0, arg0: 0, arg1: 1}, // 2: p0 + 11
-		{op: irI32Add, typ: mtI32, block: 0, arg0: 0, arg1: 1}, // 3: dup p0 + 11
-		{op: irI32Add, typ: mtI32, block: 0, arg0: 2, arg1: 3}, // 4: (p0+11) + (p0+11)
-		{op: irI32Mul, typ: mtI32, block: 0, arg0: 0, arg1: 1}, // 5: dead mul
+	f.Nodes = []irNode{
+		{Op: irParam, Typ: t2.MachineType(mtI32), Block: 0, Imm32: 0},          // 0: p0
+		{Op: irConstI32, Typ: t2.MachineType(mtI32), Block: 0, Imm64: 11},      // 1: 11
+		{Op: irI32Add, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 0, Arg1: 1}, // 2: p0 + 11
+		{Op: irI32Add, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 0, Arg1: 1}, // 3: dup p0 + 11
+		{Op: irI32Add, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 2, Arg1: 3}, // 4: (p0+11) + (p0+11)
+		{Op: irI32Mul, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 0, Arg1: 1}, // 5: dead mul
 	}
-	f.blocks = []irBlock{
+	f.Blocks = []irBlock{
 		{
-			id:       0,
-			nodes:    []uint16{0, 1, 2, 3, 4, 5},
-			term:     irTermReturn,
-			termCond: 4,
-			succ0:    railIRNoBlock,
-			succ1:    railIRNoBlock,
+			ID:       0,
+			Nodes:    []uint16{0, 1, 2, 3, 4, 5},
+			Term:     irTermReturn,
+			TermCond: 4,
+			Succ0:    railIRNoBlock,
+			Succ1:    railIRNoBlock,
 		},
 	}
-	f.nParams = 1
-	f.resultType = mtI32
-	f.computeRPO()
-	if len(f.rpo) != 1 || f.rpo[0] != 0 {
-		t.Fatalf("unexpected RPO: %v", f.rpo)
+	f.NParams = 1
+	f.ResultType = t2.MachineType(mtI32)
+	f.ComputeRPO()
+	if len(f.RPO) != 1 || f.RPO[0] != 0 {
+		t.Fatalf("unexpected RPO: %v", f.RPO)
 	}
-	if !f.runLocalCSE() {
+	if !f.RunLocalCSE() {
 		t.Fatal("expected runLocalCSE to eliminate duplicate add")
 	}
-	f.runDCE()
-	if !f.nodes[5].dead {
+	f.RunDCE()
+	if !f.Nodes[5].Dead {
 		t.Fatal("expected dead mul node 5 to be eliminated by DCE")
 	}
-	if f.nodes[4].arg0 != 2 || f.nodes[4].arg1 != 2 {
-		t.Fatalf("expected CSE to rewrite node 4 args to (2, 2), got (%d, %d)", f.nodes[4].arg0, f.nodes[4].arg1)
+	if f.Nodes[4].Arg0 != 2 || f.Nodes[4].Arg1 != 2 {
+		t.Fatalf("expected CSE to rewrite node 4 args to (2, 2), got (%d, %d)", f.Nodes[4].Arg0, f.Nodes[4].Arg1)
 	}
-	if err := f.runRegAlloc(0, 0, 0, nil, false, false, false, true, false); err != nil {
+	f.Target = &t2.TargetAMD64
+	if err := f.RunRegAlloc(0, 0, 0, nil, false, nil, true, false); err != nil {
 		t.Fatalf("runRegAlloc failed: %v", err)
 	}
-	if f.nodes[4].physReg == regNone {
+	if f.Nodes[4].PhysReg == t2.RegNone {
 		t.Fatal("expected live return value node 4 to receive a physical register")
 	}
 }

@@ -10,6 +10,7 @@
 package arm64
 
 import (
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
 
@@ -17,50 +18,50 @@ import (
 // bit-exact 128-bit NEON elementwise array pattern (i32x4 min-plus, f64x2 AXPY,
 // or f64x2 linear stencil), so unrollSmallInnerLoops preserves its 1-block form
 // for tryEmitNeonArrayPreLoop instead of splitting it into multi-block scalar code.
-func (f *irFunc) isNeonArrayVectorizable(hdrID uint16) bool {
-	b := &f.blocks[hdrID]
-	if !b.isLoopHdr || b.term != irTermBranch || len(b.preds) != 2 || b.termCond == railIRNoVal {
+func isNeonArrayVectorizable(f *irFunc, hdrID uint16) bool {
+	b := &f.Blocks[hdrID]
+	if !b.IsLoopHdr || b.Term != irTermBranch || len(b.Preds) != 2 || b.TermCond == railIRNoVal {
 		return false
 	}
-	if (b.succ0 == hdrID) == (b.succ1 == hdrID) {
+	if (b.Succ0 == hdrID) == (b.Succ1 == hdrID) {
 		return false
 	}
-	if len(b.nodes) < 6 || len(b.nodes) > 128 {
+	if len(b.Nodes) < 6 || len(b.Nodes) > 128 {
 		return false
 	}
 	// Check all live Phis are mtI32 stepping by the same constant step in {4, 8, 16}.
 	var step uint32
 	nStep := 0
-	for _, pnid := range b.phis {
-		pnd := &f.nodes[pnid]
-		if pnd.dead {
+	for _, pnid := range b.Phis {
+		pnd := &f.Nodes[pnid]
+		if pnd.Dead {
 			continue
 		}
-		pd := &f.phis[pnd.arg0]
-		if pd.inCount != 2 {
+		pd := &f.Phis[pnd.Arg0]
+		if pd.InCount != 2 {
 			return false
 		}
 		var bv uint16 = railIRNoVal
-		for k := uint16(0); k < pd.inCount; k++ {
-			if f.phiInputs[pd.inStart+uint32(k)].pred == hdrID {
-				bv = f.phiInputs[pd.inStart+uint32(k)].val
+		for k := uint16(0); k < pd.InCount; k++ {
+			if f.PhiInputs[pd.InStart+uint32(k)].Pred == hdrID {
+				bv = f.PhiInputs[pd.InStart+uint32(k)].Val
 			}
 		}
 		if bv == pnid {
 			continue // self-looping invariant phi
 		}
-		if pnd.typ != mtI32 || bv == railIRNoVal {
+		if pnd.Typ != t2.MtI32 || bv == railIRNoVal {
 			return false
 		}
-		bn := &f.nodes[bv]
-		if bn.dead || bn.op != irI32Add {
+		bn := &f.Nodes[bv]
+		if bn.Dead || bn.Op != irI32Add {
 			return false
 		}
 		var st uint32
-		if bn.arg0 == pnid && f.nodes[bn.arg1].op == irConstI32 {
-			st = uint32(f.nodes[bn.arg1].imm64)
-		} else if bn.arg1 == pnid && f.nodes[bn.arg0].op == irConstI32 {
-			st = uint32(f.nodes[bn.arg0].imm64)
+		if bn.Arg0 == pnid && f.Nodes[bn.Arg1].Op == irConstI32 {
+			st = uint32(f.Nodes[bn.Arg1].Imm64)
+		} else if bn.Arg1 == pnid && f.Nodes[bn.Arg0].Op == irConstI32 {
+			st = uint32(f.Nodes[bn.Arg0].Imm64)
 		} else {
 			return false
 		}
@@ -84,17 +85,17 @@ func (f *irFunc) isNeonArrayVectorizable(hdrID uint16) bool {
 	var storeSub uint8
 	hasF64Op := false
 	hasSelect := false
-	for _, nid := range b.nodes {
-		nd := &f.nodes[nid]
-		if nd.dead || nd.op.isConst() || nd.op == irNop {
+	for _, nid := range b.Nodes {
+		nd := &f.Nodes[nid]
+		if nd.Dead || nd.Op.IsConst() || nd.Op == irNop {
 			continue
 		}
-		switch nd.op {
+		switch nd.Op {
 		case irStore:
-			if (nd.sub & irMemFlagMask) != 0 {
+			if (nd.Sub & irMemFlagMask) != 0 {
 				return false
 			}
-			sub := nd.sub &^ irMemFlagMask
+			sub := nd.Sub &^ irMemFlagMask
 			if sub != irMemI32 && sub != irMemF64 {
 				return false
 			}
@@ -105,10 +106,10 @@ func (f *irFunc) isNeonArrayVectorizable(hdrID uint16) bool {
 			}
 			nStores++
 		case irLoad:
-			if (nd.sub & irMemFlagMask) != 0 {
+			if (nd.Sub & irMemFlagMask) != 0 {
 				return false
 			}
-			sub := nd.sub &^ irMemFlagMask
+			sub := nd.Sub &^ irMemFlagMask
 			if sub != irMemI32 && sub != irMemF64 {
 				return false
 			}
@@ -138,16 +139,16 @@ func (f *irFunc) isNeonArrayVectorizable(hdrID uint16) bool {
 //  2. f64x2 AXPY    : dst[j] = dst[j] +/- scale * src[j]       (1x/2x unrolled)
 //  3. f64x2 stencil : dst[j] = scale * sum_k(src[j + off_k])   (2..6 taps)
 func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
-	b := &e.ir.blocks[bid]
-	if !b.isLoopHdr || b.term != irTermBranch || len(b.preds) != 2 || b.termCond == railIRNoVal {
+	b := &e.ir.Blocks[bid]
+	if !b.IsLoopHdr || b.Term != irTermBranch || len(b.Preds) != 2 || b.TermCond == railIRNoVal {
 		return -1
 	}
-	backTrue := b.succ0 == bid
-	backFalse := b.succ1 == bid
+	backTrue := b.Succ0 == bid
+	backFalse := b.Succ1 == bid
 	if backTrue == backFalse {
 		return -1
 	}
-	if len(b.nodes) < 6 || len(b.nodes) > 128 {
+	if len(b.Nodes) < 6 || len(b.Nodes) > 128 {
 		return -1
 	}
 	gpM, fpM := e.collectEdgeMoves(bid, bid)
@@ -164,40 +165,40 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	var stepPhis [4]stepPhi
 	nStep := 0
 	var step uint32
-	for _, pnid := range b.phis {
-		pnd := &e.ir.nodes[pnid]
-		if pnd.dead {
+	for _, pnid := range b.Phis {
+		pnd := &e.ir.Nodes[pnid]
+		if pnd.Dead {
 			continue
 		}
-		pd := &e.ir.phis[pnd.arg0]
-		if pd.inCount != 2 {
+		pd := &e.ir.Phis[pnd.Arg0]
+		if pd.InCount != 2 {
 			return -1
 		}
 		var bv uint16 = railIRNoVal
-		for k := uint16(0); k < pd.inCount; k++ {
-			if e.ir.phiInputs[pd.inStart+uint32(k)].pred == bid {
-				bv = e.ir.phiInputs[pd.inStart+uint32(k)].val
+		for k := uint16(0); k < pd.InCount; k++ {
+			if e.ir.PhiInputs[pd.InStart+uint32(k)].Pred == bid {
+				bv = e.ir.PhiInputs[pd.InStart+uint32(k)].Val
 			}
 		}
 		if bv == pnid {
 			continue // self-looping invariant phi
 		}
-		if nStep >= len(stepPhis) || pnd.typ != mtI32 || pnd.physReg == regNone || bv == railIRNoVal {
+		if nStep >= len(stepPhis) || pnd.Typ != t2.MtI32 || pnd.PhysReg == t2.RegNone || bv == railIRNoVal {
 			return -1
 		}
-		r := pnd.physReg
-		if r == X1 || r == X16 || r == X17 {
+		r := pnd.PhysReg
+		if Reg(r) == X1 || Reg(r) == X16 || Reg(r) == X17 {
 			return -1
 		}
-		bn := &e.ir.nodes[bv]
-		if bn.dead || bn.op != irI32Add {
+		bn := &e.ir.Nodes[bv]
+		if bn.Dead || bn.Op != irI32Add {
 			return -1
 		}
 		var st uint32
-		if bn.arg0 == pnid && e.ir.nodes[bn.arg1].op == irConstI32 {
-			st = uint32(e.ir.nodes[bn.arg1].imm64)
-		} else if bn.arg1 == pnid && e.ir.nodes[bn.arg0].op == irConstI32 {
-			st = uint32(e.ir.nodes[bn.arg0].imm64)
+		if bn.Arg0 == pnid && e.ir.Nodes[bn.Arg1].Op == irConstI32 {
+			st = uint32(e.ir.Nodes[bn.Arg1].Imm64)
+		} else if bn.Arg1 == pnid && e.ir.Nodes[bn.Arg0].Op == irConstI32 {
+			st = uint32(e.ir.Nodes[bn.Arg0].Imm64)
 		} else {
 			return -1
 		}
@@ -209,7 +210,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		} else if step != st {
 			return -1
 		}
-		stepPhis[nStep] = stepPhi{id: pnid, nextID: bv, reg: r}
+		stepPhis[nStep] = stepPhi{id: pnid, nextID: bv, reg: Reg(r)}
 		nStep++
 	}
 	if nStep == 0 {
@@ -221,8 +222,8 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	var limitConst uint32
 	limitReg := regNone
 	hasLimitConst := false
-	condNd := &e.ir.nodes[b.termCond]
-	if condNd.dead {
+	condNd := &e.ir.Nodes[b.TermCond]
+	if condNd.Dead {
 		return -1
 	}
 	findStepPhiByNext := func(nid uint16) Reg {
@@ -234,46 +235,46 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		return regNone
 	}
 	isSafeInvGP := func(v uint16) (Reg, bool) {
-		if v == railIRNoVal || int(v) >= len(e.ir.nodes) {
+		if v == railIRNoVal || int(v) >= len(e.ir.Nodes) {
 			return regNone, false
 		}
-		vn := &e.ir.nodes[v]
-		if vn.dead || vn.block == bid || vn.physReg == regNone || irIsFPBank(vn.typ) {
+		vn := &e.ir.Nodes[v]
+		if vn.Dead || vn.Block == bid || vn.PhysReg == t2.RegNone || irIsFPBank(vn.Typ) {
 			return regNone, false
 		}
-		r := vn.physReg
-		if r == X1 || r == X16 || r == X17 {
+		r := vn.PhysReg
+		if Reg(r) == X1 || Reg(r) == X16 || Reg(r) == X17 {
 			return regNone, false
 		}
 		for i := 0; i < nStep; i++ {
-			if stepPhis[i].reg == r {
+			if stepPhis[i].reg == Reg(r) {
 				return regNone, false
 			}
 		}
-		return r, true
+		return Reg(r), true
 	}
 
 	condIsLtU := false
 	switch {
-	case backTrue && findStepPhiByNext(b.termCond) != regNone:
-		jReg = findStepPhiByNext(b.termCond)
+	case backTrue && findStepPhiByNext(b.TermCond) != regNone:
+		jReg = findStepPhiByNext(b.TermCond)
 		hasLimitConst, limitConst = true, 0
-	case condNd.op == irI32Eqz && backFalse && findStepPhiByNext(condNd.arg0) != regNone:
-		jReg = findStepPhiByNext(condNd.arg0)
+	case condNd.Op == irI32Eqz && backFalse && findStepPhiByNext(condNd.Arg0) != regNone:
+		jReg = findStepPhiByNext(condNd.Arg0)
 		hasLimitConst, limitConst = true, 0
-	case (condNd.op == irI32Ne && backTrue) || (condNd.op == irI32Eq && backFalse) || (condNd.op == irI32LtU && backTrue):
-		condIsLtU = condNd.op == irI32LtU && backTrue
-		jReg = findStepPhiByNext(condNd.arg0)
+	case (condNd.Op == irI32Ne && backTrue) || (condNd.Op == irI32Eq && backFalse) || (condNd.Op == irI32LtU && backTrue):
+		condIsLtU = condNd.Op == irI32LtU && backTrue
+		jReg = findStepPhiByNext(condNd.Arg0)
 		if jReg == regNone {
 			return -1
 		}
-		ln := &e.ir.nodes[condNd.arg1]
-		if ln.op == irConstI32 {
-			hasLimitConst, limitConst = true, uint32(ln.imm64)
+		ln := &e.ir.Nodes[condNd.Arg1]
+		if ln.Op == irConstI32 {
+			hasLimitConst, limitConst = true, uint32(ln.Imm64)
 			if condIsLtU && limitConst == 0 {
 				return -1
 			}
-		} else if r, ok := isSafeInvGP(condNd.arg1); ok {
+		} else if r, ok := isSafeInvGP(condNd.Arg1); ok {
 			limitReg = r
 		} else {
 			return -1
@@ -286,12 +287,12 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	var stores [4]uint16
 	nStores := 0
 	totalLoads := 0
-	for _, nid := range b.nodes {
-		nd := &e.ir.nodes[nid]
-		if nd.dead || nd.op.isConst() || nd.op == irNop {
+	for _, nid := range b.Nodes {
+		nd := &e.ir.Nodes[nid]
+		if nd.Dead || nd.Op.IsConst() || nd.Op == irNop {
 			continue
 		}
-		if nd.op == irStore {
+		if nd.Op == irStore {
 			if nStores >= len(stores) {
 				return -1
 			}
@@ -299,11 +300,11 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 			nStores++
 			continue
 		}
-		if nd.op == irLoad {
+		if nd.Op == irLoad {
 			totalLoads++
 			continue
 		}
-		if !nd.op.isPure() {
+		if !nd.Op.IsPure() {
 			return -1
 		}
 	}
@@ -361,22 +362,22 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	}
 	var matchAdd func(v uint16, addOff uint32, depth int) (Reg, Reg, uint32, bool)
 	matchAdd = func(v uint16, addOff uint32, depth int) (Reg, Reg, uint32, bool) {
-		if depth > 4 || v == railIRNoVal || int(v) >= len(e.ir.nodes) {
+		if depth > 4 || v == railIRNoVal || int(v) >= len(e.ir.Nodes) {
 			return regNone, regNone, 0, false
 		}
 		if pr := findStepPhiReg(v); pr != regNone {
 			return pr, regNone, addOff, true
 		}
-		vn := &e.ir.nodes[v]
-		if vn.dead || vn.op != irI32Add {
+		vn := &e.ir.Nodes[v]
+		if vn.Dead || vn.Op != irI32Add {
 			return regNone, regNone, 0, false
 		}
-		a0, a1 := vn.arg0, vn.arg1
-		if e.ir.nodes[a1].op == irConstI32 {
-			return matchAdd(a0, addOff+uint32(e.ir.nodes[a1].imm64), depth+1)
+		a0, a1 := vn.Arg0, vn.Arg1
+		if e.ir.Nodes[a1].Op == irConstI32 {
+			return matchAdd(a0, addOff+uint32(e.ir.Nodes[a1].Imm64), depth+1)
 		}
-		if e.ir.nodes[a0].op == irConstI32 {
-			return matchAdd(a1, addOff+uint32(e.ir.nodes[a0].imm64), depth+1)
+		if e.ir.Nodes[a0].Op == irConstI32 {
+			return matchAdd(a1, addOff+uint32(e.ir.Nodes[a0].Imm64), depth+1)
 		}
 		if pr := findStepPhiReg(a0); pr != regNone {
 			if ib, ok := isSafeInvGP(a1); ok {
@@ -610,35 +611,35 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	findFreeCallerVRegs := func() (regs [4]Reg, n int) {
 		var usedFP uint32
 		markFP := func(nid uint16) {
-			if int(nid) >= len(e.ir.nodes) {
+			if int(nid) >= len(e.ir.Nodes) {
 				return
 			}
-			nd := &e.ir.nodes[nid]
-			if nd.dead {
+			nd := &e.ir.Nodes[nid]
+			if nd.Dead {
 				return
 			}
-			if nd.physReg != regNone && irIsFPBank(nd.typ) {
-				usedFP |= 1 << uint(nd.physReg)
+			if nd.PhysReg != t2.RegNone && irIsFPBank(nd.Typ) {
+				usedFP |= 1 << uint(nd.PhysReg)
 			}
-			if int(nid) < len(e.ir.altHomes) {
-				ah := e.ir.altHomes[nid]
-				if ah.kind != irAltNone && ah.kind != irAltHi32 {
-					usedFP |= 1 << uint(ah.reg)
+			if int(nid) < len(e.ir.AltHomes) {
+				ah := e.ir.AltHomes[nid]
+				if ah.Kind != irAltNone && ah.Kind != irAltHi32 {
+					usedFP |= 1 << uint(ah.Reg)
 				}
 			}
 		}
-		for idx := range e.ir.intervals {
-			iv := &e.ir.intervals[idx]
-			if iv.start <= b.endPos && iv.end >= b.startPos {
-				markFP(iv.val)
+		for idx := range e.ir.Intervals {
+			iv := &e.ir.Intervals[idx]
+			if iv.Start <= b.EndPos && iv.End >= b.StartPos {
+				markFP(iv.Val)
 			}
 		}
-		for i := range e.ir.nodes {
-			nd := &e.ir.nodes[i]
-			if nd.dead || nd.op.isConst() {
+		for i := range e.ir.Nodes {
+			nd := &e.ir.Nodes[i]
+			if nd.Dead || nd.Op.IsConst() {
 				continue
 			}
-			if nd.block == bid || nd.pos == 0 {
+			if nd.Block == bid || nd.Pos == 0 {
 				markFP(uint16(i))
 			}
 		}
@@ -670,34 +671,34 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		var matchedLoads loadSet
 		matchMinPlusStore := func(stID uint16) (minPlusLane, bool) {
 			var res minPlusLane
-			st := &e.ir.nodes[stID]
-			if (st.sub&^irMemFlagMask) != irMemI32 || (st.sub&irMemFlagMask) != 0 {
+			st := &e.ir.Nodes[stID]
+			if (st.Sub&^irMemFlagMask) != irMemI32 || (st.Sub&irMemFlagMask) != 0 {
 				return res, false
 			}
-			da, ok := matchAddr(st.arg0, st.imm32)
+			da, ok := matchAddr(st.Arg0, st.Imm32)
 			if !ok {
 				return res, false
 			}
 			res.dstA = da
-			sel := &e.ir.nodes[st.arg1]
-			if sel.dead || sel.op != irSelect || sel.typ != mtI32 {
+			sel := &e.ir.Nodes[st.Arg1]
+			if sel.Dead || sel.Op != irSelect || sel.Typ != t2.MtI32 {
 				return res, false
 			}
-			cmpNd := &e.ir.nodes[sel.arg2]
-			if cmpNd.dead {
+			cmpNd := &e.ir.Nodes[sel.Arg2]
+			if cmpNd.Dead {
 				return res, false
 			}
 			var vA, vB uint16
-			switch cmpNd.op {
+			switch cmpNd.Op {
 			case irI32GtS, irI32GeS:
-				if cmpNd.arg0 == sel.arg1 && cmpNd.arg1 == sel.arg0 {
-					vA, vB = sel.arg0, sel.arg1
+				if cmpNd.Arg0 == sel.Arg1 && cmpNd.Arg1 == sel.Arg0 {
+					vA, vB = sel.Arg0, sel.Arg1
 				} else {
 					return res, false
 				}
 			case irI32LtS, irI32LeS:
-				if cmpNd.arg0 == sel.arg0 && cmpNd.arg1 == sel.arg1 {
-					vA, vB = sel.arg0, sel.arg1
+				if cmpNd.Arg0 == sel.Arg0 && cmpNd.Arg1 == sel.Arg1 {
+					vA, vB = sel.Arg0, sel.Arg1
 				} else {
 					return res, false
 				}
@@ -705,11 +706,11 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				return res, false
 			}
 			isDstLoad := func(vid uint16) bool {
-				ln := &e.ir.nodes[vid]
-				if ln.dead || ln.op != irLoad || (ln.sub&^irMemFlagMask) != irMemI32 || (ln.sub&irMemFlagMask) != 0 {
+				ln := &e.ir.Nodes[vid]
+				if ln.Dead || ln.Op != irLoad || (ln.Sub&^irMemFlagMask) != irMemI32 || (ln.Sub&irMemFlagMask) != 0 {
 					return false
 				}
-				la, ok2 := matchAddr(ln.arg0, ln.imm32)
+				la, ok2 := matchAddr(ln.Arg0, ln.Imm32)
 				return ok2 && la == res.dstA
 			}
 			var dstLdID, addID uint16
@@ -723,16 +724,16 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 			if !addLoadID(&matchedLoads, dstLdID) {
 				return res, false
 			}
-			addNd := &e.ir.nodes[addID]
-			if addNd.dead || addNd.op != irI32Add {
+			addNd := &e.ir.Nodes[addID]
+			if addNd.Dead || addNd.Op != irI32Add {
 				return res, false
 			}
 			trySrcAndScalar := func(sCand, kCand uint16) bool {
-				sn := &e.ir.nodes[sCand]
-				if sn.dead || sn.op != irLoad || (sn.sub&^irMemFlagMask) != irMemI32 || (sn.sub&irMemFlagMask) != 0 {
+				sn := &e.ir.Nodes[sCand]
+				if sn.Dead || sn.Op != irLoad || (sn.Sub&^irMemFlagMask) != irMemI32 || (sn.Sub&irMemFlagMask) != 0 {
 					return false
 				}
-				sa, okS := matchAddr(sn.arg0, sn.imm32)
+				sa, okS := matchAddr(sn.Arg0, sn.Imm32)
 				if !okS {
 					return false
 				}
@@ -745,9 +746,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					res.scalarFromLoad = false
 					return true
 				}
-				kn := &e.ir.nodes[kCand]
-				if !kn.dead && kn.op == irLoad && (kn.sub&^irMemFlagMask) == irMemI32 && (kn.sub&irMemFlagMask) == 0 && kn.imm32 == 0 {
-					if lr, okL := isSafeInvGP(kn.arg0); okL {
+				kn := &e.ir.Nodes[kCand]
+				if !kn.Dead && kn.Op == irLoad && (kn.Sub&^irMemFlagMask) == irMemI32 && (kn.Sub&irMemFlagMask) == 0 && kn.Imm32 == 0 {
+					if lr, okL := isSafeInvGP(kn.Arg0); okL {
 						if !addLoadID(&matchedLoads, sCand) || !addLoadID(&matchedLoads, kCand) {
 							return false
 						}
@@ -758,7 +759,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				}
 				return false
 			}
-			if !trySrcAndScalar(addNd.arg0, addNd.arg1) && !trySrcAndScalar(addNd.arg1, addNd.arg0) {
+			if !trySrcAndScalar(addNd.Arg0, addNd.Arg1) && !trySrcAndScalar(addNd.Arg1, addNd.Arg0) {
 				return res, false
 			}
 			return res, true
@@ -950,67 +951,67 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		var matchedLoads loadSet
 		matchAxpyStore := func(stID uint16) (axpyLane, bool) {
 			var res axpyLane
-			st := &e.ir.nodes[stID]
-			if (st.sub&^irMemFlagMask) != irMemF64 || (st.sub&irMemFlagMask) != 0 {
+			st := &e.ir.Nodes[stID]
+			if (st.Sub&^irMemFlagMask) != irMemF64 || (st.Sub&irMemFlagMask) != 0 {
 				return res, false
 			}
-			da, ok := matchAddr(st.arg0, st.imm32)
+			da, ok := matchAddr(st.Arg0, st.Imm32)
 			if !ok {
 				return res, false
 			}
 			res.dstA = da
-			acc := &e.ir.nodes[st.arg1]
-			if acc.dead || (acc.op != irF64Add && acc.op != irF64Sub) {
+			acc := &e.ir.Nodes[st.Arg1]
+			if acc.Dead || (acc.Op != irF64Add && acc.Op != irF64Sub) {
 				return res, false
 			}
-			res.isSub = acc.op == irF64Sub
+			res.isSub = acc.Op == irF64Sub
 			isDstLoad := func(vid uint16) bool {
-				ln := &e.ir.nodes[vid]
-				if ln.dead || ln.op != irLoad || (ln.sub&^irMemFlagMask) != irMemF64 || (ln.sub&irMemFlagMask) != 0 {
+				ln := &e.ir.Nodes[vid]
+				if ln.Dead || ln.Op != irLoad || (ln.Sub&^irMemFlagMask) != irMemF64 || (ln.Sub&irMemFlagMask) != 0 {
 					return false
 				}
-				la, ok2 := matchAddr(ln.arg0, ln.imm32)
+				la, ok2 := matchAddr(ln.Arg0, ln.Imm32)
 				return ok2 && la == res.dstA
 			}
 			var dstLdID, mulID uint16
-			if isDstLoad(acc.arg0) {
-				dstLdID, mulID = acc.arg0, acc.arg1
-			} else if !res.isSub && isDstLoad(acc.arg1) {
-				dstLdID, mulID = acc.arg1, acc.arg0
+			if isDstLoad(acc.Arg0) {
+				dstLdID, mulID = acc.Arg0, acc.Arg1
+			} else if !res.isSub && isDstLoad(acc.Arg1) {
+				dstLdID, mulID = acc.Arg1, acc.Arg0
 			} else {
 				return res, false
 			}
 			if !addLoadID(&matchedLoads, dstLdID) {
 				return res, false
 			}
-			mulNd := &e.ir.nodes[mulID]
-			if mulNd.dead || mulNd.op != irF64Mul {
+			mulNd := &e.ir.Nodes[mulID]
+			if mulNd.Dead || mulNd.Op != irF64Mul {
 				return res, false
 			}
 			trySrcAndScale := func(sCand, kCand uint16) bool {
-				sn := &e.ir.nodes[sCand]
-				if sn.dead || sn.op != irLoad || (sn.sub&^irMemFlagMask) != irMemF64 || (sn.sub&irMemFlagMask) != 0 {
+				sn := &e.ir.Nodes[sCand]
+				if sn.Dead || sn.Op != irLoad || (sn.Sub&^irMemFlagMask) != irMemF64 || (sn.Sub&irMemFlagMask) != 0 {
 					return false
 				}
-				sa, okS := matchAddr(sn.arg0, sn.imm32)
+				sa, okS := matchAddr(sn.Arg0, sn.Imm32)
 				if !okS {
 					return false
 				}
 				res.srcA = sa
-				kn := &e.ir.nodes[kCand]
-				if kn.dead {
+				kn := &e.ir.Nodes[kCand]
+				if kn.Dead {
 					return false
 				}
-				if kn.block != bid && kn.physReg != regNone && irIsFPBank(kn.typ) && kn.physReg != 1 && kn.physReg != 15 && kn.physReg != 31 {
+				if kn.Block != bid && kn.PhysReg != t2.RegNone && irIsFPBank(kn.Typ) && kn.PhysReg != 1 && kn.PhysReg != 15 && kn.PhysReg != 31 {
 					if !addLoadID(&matchedLoads, sCand) {
 						return false
 					}
-					res.scaleFReg = kn.physReg
+					res.scaleFReg = Reg(kn.PhysReg)
 					res.scaleFromLoad = false
 					return true
 				}
-				if kn.op == irLoad && (kn.sub&^irMemFlagMask) == irMemF64 && (kn.sub&irMemFlagMask) == 0 && kn.imm32 == 0 {
-					if lr, okL := isSafeInvGP(kn.arg0); okL {
+				if kn.Op == irLoad && (kn.Sub&^irMemFlagMask) == irMemF64 && (kn.Sub&irMemFlagMask) == 0 && kn.Imm32 == 0 {
+					if lr, okL := isSafeInvGP(kn.Arg0); okL {
 						if !addLoadID(&matchedLoads, sCand) || !addLoadID(&matchedLoads, kCand) {
 							return false
 						}
@@ -1020,31 +1021,31 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 						return true
 					}
 				}
-				if kn.op == irF64Mul {
+				if kn.Op == irF64Mul {
 					checkLM := func(lID, cID uint16) bool {
-						ln := &e.ir.nodes[lID]
-						cn := &e.ir.nodes[cID]
-						if !ln.dead && ln.op == irLoad && (ln.sub&^irMemFlagMask) == irMemF64 && (ln.sub&irMemFlagMask) == 0 && ln.imm32 == 0 && cn.op == irConstF64 {
-							if lr, okL := isSafeInvGP(ln.arg0); okL {
+						ln := &e.ir.Nodes[lID]
+						cn := &e.ir.Nodes[cID]
+						if !ln.Dead && ln.Op == irLoad && (ln.Sub&^irMemFlagMask) == irMemF64 && (ln.Sub&irMemFlagMask) == 0 && ln.Imm32 == 0 && cn.Op == irConstF64 {
+							if lr, okL := isSafeInvGP(ln.Arg0); okL {
 								if !addLoadID(&matchedLoads, sCand) || !addLoadID(&matchedLoads, lID) {
 									return false
 								}
 								res.scaleLoadAddr = lr
 								res.scaleFromLoad = true
 								res.hasScaleMulConst = true
-								res.scaleMulBits = cn.imm64
+								res.scaleMulBits = cn.Imm64
 								return true
 							}
 						}
 						return false
 					}
-					if checkLM(kn.arg0, kn.arg1) || checkLM(kn.arg1, kn.arg0) {
+					if checkLM(kn.Arg0, kn.Arg1) || checkLM(kn.Arg1, kn.Arg0) {
 						return true
 					}
 				}
 				return false
 			}
-			if !trySrcAndScale(mulNd.arg0, mulNd.arg1) && !trySrcAndScale(mulNd.arg1, mulNd.arg0) {
+			if !trySrcAndScale(mulNd.Arg0, mulNd.Arg1) && !trySrcAndScale(mulNd.Arg1, mulNd.Arg0) {
 				return res, false
 			}
 			return res, true
@@ -1188,17 +1189,17 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	// Pattern 3: f64x2 Linear Stencil (jacobi-2d/1d): dst[j] = scale * sum_k(src[j + off_k])
 	// =========================================================================
 	if nStores == 1 && step == 8 {
-		st := &e.ir.nodes[stores[0]]
-		if (st.sub&^irMemFlagMask) == irMemF64 && (st.sub&irMemFlagMask) == 0 {
-			if dstA, okD := matchAddr(st.arg0, st.imm32); okD {
-				valNd := &e.ir.nodes[st.arg1]
-				if !valNd.dead && valNd.op == irF64Mul {
+		st := &e.ir.Nodes[stores[0]]
+		if (st.Sub&^irMemFlagMask) == irMemF64 && (st.Sub&irMemFlagMask) == 0 {
+			if dstA, okD := matchAddr(st.Arg0, st.Imm32); okD {
+				valNd := &e.ir.Nodes[st.Arg1]
+				if !valNd.Dead && valNd.Op == irF64Mul {
 					var sumID uint16 = railIRNoVal
 					var scaleBits uint64
-					if e.ir.nodes[valNd.arg1].op == irConstF64 {
-						sumID, scaleBits = valNd.arg0, e.ir.nodes[valNd.arg1].imm64
-					} else if e.ir.nodes[valNd.arg0].op == irConstF64 {
-						sumID, scaleBits = valNd.arg1, e.ir.nodes[valNd.arg0].imm64
+					if e.ir.Nodes[valNd.Arg1].Op == irConstF64 {
+						sumID, scaleBits = valNd.Arg0, e.ir.Nodes[valNd.Arg1].Imm64
+					} else if e.ir.Nodes[valNd.Arg0].Op == irConstF64 {
+						sumID, scaleBits = valNd.Arg1, e.ir.Nodes[valNd.Arg0].Imm64
 					}
 					if sumID != railIRNoVal {
 						var tapAddrs [6]linAddr
@@ -1213,18 +1214,18 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 								okChain = false
 								return
 							}
-							vn := &e.ir.nodes[v]
-							if vn.dead {
+							vn := &e.ir.Nodes[v]
+							if vn.Dead {
 								okChain = false
 								return
 							}
-							if vn.op == irF64Add {
-								collect(vn.arg0)
-								collect(vn.arg1)
+							if vn.Op == irF64Add {
+								collect(vn.Arg0)
+								collect(vn.Arg1)
 								return
 							}
-							if vn.op == irLoad && (vn.sub&^irMemFlagMask) == irMemF64 && (vn.sub&irMemFlagMask) == 0 {
-								sa, okS := matchAddr(vn.arg0, vn.imm32)
+							if vn.Op == irLoad && (vn.Sub&^irMemFlagMask) == irMemF64 && (vn.Sub&irMemFlagMask) == 0 {
+								sa, okS := matchAddr(vn.Arg0, vn.Imm32)
 								if !okS || !addLoadID(&matchedLoads, v) {
 									okChain = false
 									return
@@ -1404,19 +1405,19 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 	//   jacobi-1d (2x unrolled 3-tap stencil), syrk scale, etc.
 	// =========================================================================
 	if (nStores == 1 && step == 8) || (nStores == 2 && step == 16) {
-		st0 := &e.ir.nodes[stores[0]]
-		if (st0.sub&^irMemFlagMask) == irMemF64 && (st0.sub&irMemFlagMask) == 0 {
-			dstA, okDst := matchAddr(st0.arg0, st0.imm32)
-			val0 := st0.arg1
+		st0 := &e.ir.Nodes[stores[0]]
+		if (st0.Sub&^irMemFlagMask) == irMemF64 && (st0.Sub&irMemFlagMask) == 0 {
+			dstA, okDst := matchAddr(st0.Arg0, st0.Imm32)
+			val0 := st0.Arg1
 			val1 := uint16(railIRNoVal)
 			okPair := okDst
 			if okPair && nStores == 2 {
-				st1 := &e.ir.nodes[stores[1]]
-				if (st1.sub&^irMemFlagMask) != irMemF64 || (st1.sub&irMemFlagMask) != 0 {
+				st1 := &e.ir.Nodes[stores[1]]
+				if (st1.Sub&^irMemFlagMask) != irMemF64 || (st1.Sub&irMemFlagMask) != 0 {
 					okPair = false
 				} else {
-					dstA1, okDst1 := matchAddr(st1.arg0, st1.imm32)
-					val1 = st1.arg1
+					dstA1, okDst1 := matchAddr(st1.Arg0, st1.Imm32)
+					val1 = st1.Arg1
 					if !okDst1 {
 						okPair = false
 					} else if linAddrShiftedBy(dstA, dstA1, 8) {
@@ -1433,38 +1434,38 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							if depth > 24 || aID == railIRNoVal || bID == railIRNoVal {
 								return false
 							}
-							an, bn := &e.ir.nodes[aID], &e.ir.nodes[bID]
-							if an.dead || bn.dead {
+							an, bn := &e.ir.Nodes[aID], &e.ir.Nodes[bID]
+							if an.Dead || bn.Dead {
 								return false
 							}
 							if aID == bID {
 								// Identical node is only valid if loop-invariant or const.
-								return an.block != bid || an.op == irConstF64
+								return an.Block != bid || an.Op == irConstF64
 							}
-							if an.op == irConstF64 && bn.op == irConstF64 {
-								return an.imm64 == bn.imm64
+							if an.Op == irConstF64 && bn.Op == irConstF64 {
+								return an.Imm64 == bn.Imm64
 							}
-							if an.op != bn.op {
+							if an.Op != bn.Op {
 								return false
 							}
-							switch an.op {
+							switch an.Op {
 							case irLoad:
-								if (an.sub&^irMemFlagMask) != irMemF64 || (an.sub&irMemFlagMask) != 0 ||
-									(bn.sub&^irMemFlagMask) != irMemF64 || (bn.sub&irMemFlagMask) != 0 {
+								if (an.Sub&^irMemFlagMask) != irMemF64 || (an.Sub&irMemFlagMask) != 0 ||
+									(bn.Sub&^irMemFlagMask) != irMemF64 || (bn.Sub&irMemFlagMask) != 0 {
 									return false
 								}
-								la, okA := matchAddr(an.arg0, an.imm32)
-								lb, okB := matchAddr(bn.arg0, bn.imm32)
+								la, okA := matchAddr(an.Arg0, an.Imm32)
+								lb, okB := matchAddr(bn.Arg0, bn.Imm32)
 								return okA && okB && linAddrShiftedBy(la, lb, 8)
 							case irF64Neg:
-								return isShifted(an.arg0, bn.arg0, depth+1)
+								return isShifted(an.Arg0, bn.Arg0, depth+1)
 							case irF64Sub, irF64Div:
-								return isShifted(an.arg0, bn.arg0, depth+1) && isShifted(an.arg1, bn.arg1, depth+1)
+								return isShifted(an.Arg0, bn.Arg0, depth+1) && isShifted(an.Arg1, bn.Arg1, depth+1)
 							case irF64Add, irF64Mul:
-								if isShifted(an.arg0, bn.arg0, depth+1) && isShifted(an.arg1, bn.arg1, depth+1) {
+								if isShifted(an.Arg0, bn.Arg0, depth+1) && isShifted(an.Arg1, bn.Arg1, depth+1) {
 									return true
 								}
-								return isShifted(an.arg0, bn.arg1, depth+1) && isShifted(an.arg1, bn.arg0, depth+1)
+								return isShifted(an.Arg0, bn.Arg1, depth+1) && isShifted(an.Arg1, bn.Arg0, depth+1)
 							default:
 								return false
 							}
@@ -1550,7 +1551,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 
 				var buildDAG func(nid uint16, depth int) int8
 				buildDAG = func(nid uint16, depth int) int8 {
-					if !dagOK || depth > 24 || nid == railIRNoVal || int(nid) >= len(e.ir.nodes) {
+					if !dagOK || depth > 24 || nid == railIRNoVal || int(nid) >= len(e.ir.Nodes) {
 						dagOK = false
 						return -1
 					}
@@ -1560,14 +1561,14 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							return int8(i)
 						}
 					}
-					nd := &e.ir.nodes[nid]
-					if nd.dead || nd.typ != mtF64 {
+					nd := &e.ir.Nodes[nid]
+					if nd.Dead || nd.Typ != t2.MtF64 {
 						dagOK = false
 						return -1
 					}
-					if nd.op == irConstF64 {
+					if nd.Op == irConstF64 {
 						for i := 0; i < nNodes; i++ {
-							if nodes[i].kind == dagConst && nodes[i].imm64 == nd.imm64 {
+							if nodes[i].kind == dagConst && nodes[i].imm64 == nd.Imm64 {
 								return int8(i)
 							}
 						}
@@ -1576,17 +1577,17 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							return -1
 						}
 						idx := nNodes
-						nodes[idx] = dagNode{kind: dagConst, nid: nid, imm64: nd.imm64}
+						nodes[idx] = dagNode{kind: dagConst, nid: nid, imm64: nd.Imm64}
 						nNodes++
 						return int8(idx)
 					}
-					if nd.block != bid {
-						if nd.physReg == regNone {
+					if nd.Block != bid {
+						if nd.PhysReg == t2.RegNone {
 							dagOK = false
 							return -1
 						}
 						for i := 0; i < nNodes; i++ {
-							if nodes[i].kind == dagInvFP && nodes[i].invReg == nd.physReg {
+							if nodes[i].kind == dagInvFP && nodes[i].invReg == Reg(nd.PhysReg) {
 								return int8(i)
 							}
 						}
@@ -1595,16 +1596,16 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							return -1
 						}
 						idx := nNodes
-						nodes[idx] = dagNode{kind: dagInvFP, nid: nid, invReg: nd.physReg}
+						nodes[idx] = dagNode{kind: dagInvFP, nid: nid, invReg: Reg(nd.PhysReg)}
 						nNodes++
 						return int8(idx)
 					}
-					if nd.op == irLoad {
-						if (nd.sub&^irMemFlagMask) != irMemF64 || (nd.sub&irMemFlagMask) != 0 {
+					if nd.Op == irLoad {
+						if (nd.Sub&^irMemFlagMask) != irMemF64 || (nd.Sub&irMemFlagMask) != 0 {
 							dagOK = false
 							return -1
 						}
-						la, okL := matchAddr(nd.arg0, nd.imm32)
+						la, okL := matchAddr(nd.Arg0, nd.Imm32)
 						if !okL || !addLoadID(&matchedLoads, nid) {
 							dagOK = false
 							return -1
@@ -1636,7 +1637,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 						return int8(idx)
 					}
 					var k dagKind
-					switch nd.op {
+					switch nd.Op {
 					case irF64Add:
 						k = dagAdd
 					case irF64Sub:
@@ -1651,10 +1652,10 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 						dagOK = false
 						return -1
 					}
-					a0 := buildDAG(nd.arg0, depth+1)
+					a0 := buildDAG(nd.Arg0, depth+1)
 					a1 := int8(-1)
 					if k != dagNeg {
-						a1 = buildDAG(nd.arg1, depth+1)
+						a1 = buildDAG(nd.Arg1, depth+1)
 					}
 					if !dagOK || nNodes >= len(nodes) {
 						dagOK = false
@@ -1670,22 +1671,22 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				if dagOK && nStores == 2 && val1 != railIRNoVal {
 					var markVal1Loads func(nid uint16, depth int)
 					markVal1Loads = func(nid uint16, depth int) {
-						if !dagOK || depth > 24 || nid == railIRNoVal || int(nid) >= len(e.ir.nodes) {
+						if !dagOK || depth > 24 || nid == railIRNoVal || int(nid) >= len(e.ir.Nodes) {
 							return
 						}
-						nd := &e.ir.nodes[nid]
-						if nd.block != bid || nd.op.isConst() {
+						nd := &e.ir.Nodes[nid]
+						if nd.Block != bid || nd.Op.IsConst() {
 							return
 						}
-						if nd.op == irLoad {
+						if nd.Op == irLoad {
 							if !addLoadID(&matchedLoads, nid) {
 								dagOK = false
 							}
 							return
 						}
-						markVal1Loads(nd.arg0, depth+1)
-						if nd.op != irF64Neg {
-							markVal1Loads(nd.arg1, depth+1)
+						markVal1Loads(nd.Arg0, depth+1)
+						if nd.Op != irF64Neg {
+							markVal1Loads(nd.Arg1, depth+1)
 						}
 					}
 					markVal1Loads(val1, 0)
@@ -1749,41 +1750,41 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					// Collect free caller-saved V-regs and GP-regs not live during loop block bid.
 					var usedFP, usedGP uint32
 					markBusy := func(nid uint16) {
-						if int(nid) >= len(e.ir.nodes) {
+						if int(nid) >= len(e.ir.Nodes) {
 							return
 						}
-						nd := &e.ir.nodes[nid]
-						if nd.dead {
+						nd := &e.ir.Nodes[nid]
+						if nd.Dead {
 							return
 						}
-						if nd.physReg != regNone {
-							if irIsFPBank(nd.typ) {
-								usedFP |= 1 << uint(nd.physReg)
+						if nd.PhysReg != t2.RegNone {
+							if irIsFPBank(nd.Typ) {
+								usedFP |= 1 << uint(nd.PhysReg)
 							} else {
-								usedGP |= 1 << uint(nd.physReg)
+								usedGP |= 1 << uint(nd.PhysReg)
 							}
 						}
-						if int(nid) < len(e.ir.altHomes) {
-							ah := e.ir.altHomes[nid]
-							if ah.kind == irAltHi32 {
-								usedGP |= 1 << uint(ah.reg)
-							} else if ah.kind != irAltNone {
-								usedFP |= 1 << uint(ah.reg)
+						if int(nid) < len(e.ir.AltHomes) {
+							ah := e.ir.AltHomes[nid]
+							if ah.Kind == irAltHi32 {
+								usedGP |= 1 << uint(ah.Reg)
+							} else if ah.Kind != irAltNone {
+								usedFP |= 1 << uint(ah.Reg)
 							}
 						}
 					}
-					for idx := range e.ir.intervals {
-						iv := &e.ir.intervals[idx]
-						if iv.start <= b.endPos && iv.end >= b.startPos {
-							markBusy(iv.val)
+					for idx := range e.ir.Intervals {
+						iv := &e.ir.Intervals[idx]
+						if iv.Start <= b.EndPos && iv.End >= b.StartPos {
+							markBusy(iv.Val)
 						}
 					}
-					for i := range e.ir.nodes {
-						nd := &e.ir.nodes[i]
-						if nd.dead || nd.op.isConst() {
+					for i := range e.ir.Nodes {
+						nd := &e.ir.Nodes[i]
+						if nd.Dead || nd.Op.IsConst() {
 							continue
 						}
-						if nd.block == bid || nd.pos == 0 {
+						if nd.Block == bid || nd.Pos == 0 {
 							markBusy(uint16(i))
 						}
 					}

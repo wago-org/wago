@@ -11,6 +11,7 @@ package amd64
 
 import (
 	"bytes"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -179,12 +180,12 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 							hasIntra = true
 							continue
 						}
-						if !initClobbers[tgt].globalsValid {
+						if !initClobbers[tgt].GlobalsValid {
 							ok = false
 							break
 						}
-						wg |= initClobbers[tgt].writtenGlobals
-						wh = wh || initClobbers[tgt].writesHighGlobal
+						wg |= initClobbers[tgt].WrittenGlobals
+						wh = wh || initClobbers[tgt].WritesHighGlobal
 					}
 					if ok {
 						wgArr[i], whArr[i], okArr[i] = wg, wh, true
@@ -226,9 +227,9 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 				}
 				for _, i := range wl {
 					if okArr[i] {
-						initClobbers[i].writtenGlobals = wgArr[i]
-						initClobbers[i].writesHighGlobal = whArr[i]
-						initClobbers[i].globalsValid = true
+						initClobbers[i].WrittenGlobals = wgArr[i]
+						initClobbers[i].WritesHighGlobal = whArr[i]
+						initClobbers[i].GlobalsValid = true
 					}
 				}
 			}
@@ -342,12 +343,12 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 					hasIntra = true
 					continue
 				}
-				if !initClobbers[tgt].globalsValid {
+				if !initClobbers[tgt].GlobalsValid {
 					ok = false
 					break
 				}
-				wg |= initClobbers[tgt].writtenGlobals
-				if initClobbers[tgt].writesHighGlobal {
+				wg |= initClobbers[tgt].WrittenGlobals
+				if initClobbers[tgt].WritesHighGlobal {
 					wh = true
 				}
 			}
@@ -397,9 +398,9 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 		}
 		for _, i := range wl {
 			if okArr[i] {
-				initClobbers[i].writtenGlobals = wgArr[i]
-				initClobbers[i].writesHighGlobal = whArr[i]
-				initClobbers[i].globalsValid = true
+				initClobbers[i].WrittenGlobals = wgArr[i]
+				initClobbers[i].WritesHighGlobal = whArr[i]
+				initClobbers[i].GlobalsValid = true
 			}
 		}
 	}
@@ -442,32 +443,32 @@ func computeAMD64RailIRClobbers(ir *irFunc, calleeSavedGP, calleeSavedFP regMask
 	if !guardMode {
 		gp = gp.add(R15)
 	}
-	fp = ir.simdClobFP
-	gp |= ir.simdClobGP
-	for i := range ir.altHomes {
-		ah := ir.altHomes[i]
-		if ah.kind == irAltHi32 {
-			gp = gp.add(ah.reg)
-		} else if ah.kind != irAltNone {
-			fp = fp.add(ah.reg)
+	fp = regMask(ir.SIMDClobFP)
+	gp |= regMask(ir.SIMDClobGP)
+	for i := range ir.AltHomes {
+		ah := ir.AltHomes[i]
+		if ah.Kind == irAltHi32 {
+			gp = gp.add(Reg(ah.Reg))
+		} else if ah.Kind != irAltNone {
+			fp = fp.add(Reg(ah.Reg))
 		}
 	}
-	for i := range ir.nodes {
-		nd := &ir.nodes[i]
-		if nd.dead {
+	for i := range ir.Nodes {
+		nd := &ir.Nodes[i]
+		if nd.Dead {
 			continue
 		}
-		if nd.physReg != regNone {
-			if nd.typ.isFloat() {
-				fp = fp.add(nd.physReg)
+		if Reg(nd.PhysReg) != regNone {
+			if nd.Typ.IsFloat() {
+				fp = fp.add(Reg(nd.PhysReg))
 			} else {
-				gp = gp.add(nd.physReg)
+				gp = gp.add(Reg(nd.PhysReg))
 			}
 		}
-		if nd.typ.isFloat() {
+		if nd.Typ.IsFloat() {
 			fp |= regMask(1<<0 | 1<<1)
 		}
-		switch nd.op {
+		switch nd.Op {
 		case irMemCopy, irMemFill:
 			fp |= regMask(1<<0 | 1<<1)
 		case irF32Eq, irF32Ne, irF32Lt, irF32Gt, irF32Le, irF32Ge,
@@ -480,8 +481,8 @@ func computeAMD64RailIRClobbers(ir *irFunc, calleeSavedGP, calleeSavedFP regMask
 			fp |= regMask(1<<0 | 1<<1)
 		case irCall:
 			nGP, nFP := 0, 0
-			for ai := uint16(0); ai < nd.arg1; ai++ {
-				if ir.nodes[ir.extraArgs[nd.arg0+ai]].typ.isFloat() {
+			for ai := uint16(0); ai < nd.Arg1; ai++ {
+				if ir.Nodes[ir.ExtraArgs[nd.Arg0+ai]].Typ.IsFloat() {
 					if nFP < len(fpArgRegs) {
 						fp = fp.add(fpArgRegs[nFP])
 					}
@@ -493,8 +494,8 @@ func computeAMD64RailIRClobbers(ir *irFunc, calleeSavedGP, calleeSavedFP regMask
 					nGP++
 				}
 			}
-			if nd.typ != mtNone {
-				if nd.typ.isFloat() {
+			if machineType(nd.Typ) != mtNone {
+				if nd.Typ.IsFloat() {
 					fp = fp.add(fpArgRegs[0])
 				} else {
 					gp = gp.add(intArgRegs[0])
@@ -517,43 +518,43 @@ func recordAMD64ClobberSummaryInto(i int, rl []callReloc, h funcHints, hasImport
 	if hasImportCall || h.flags.has(hintModuleEH|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall() {
 		return
 	}
-	if !railIRClobber.valid {
+	if !railIRClobber.Valid {
 		// Preserve any pre-computed static summary (e.g. pure int leaf or writtenGlobals) if present.
-		if readFrom[i].valid || readFrom[i].globalsValid {
+		if readFrom[i].Valid || readFrom[i].GlobalsValid {
 			writeTo[i] = readFrom[i]
 		}
 		return
 	}
-	cgp, cfp := railIRClobber.gp, railIRClobber.fp
-	wg := readFrom[i].writtenGlobals
-	wh := readFrom[i].writesHighGlobal
-	gValid := readFrom[i].globalsValid
+	cgp, cfp := railIRClobber.GP, railIRClobber.FP
+	wg := readFrom[i].WrittenGlobals
+	wh := readFrom[i].WritesHighGlobal
+	gValid := readFrom[i].GlobalsValid
 	for _, r := range rl {
 		if r.gcStub != 0 || !r.internal {
-			if readFrom[i].globalsValid {
-				writeTo[i].writtenGlobals = readFrom[i].writtenGlobals
-				writeTo[i].writesHighGlobal = readFrom[i].writesHighGlobal
-				writeTo[i].globalsValid = true
+			if readFrom[i].GlobalsValid {
+				writeTo[i].WrittenGlobals = readFrom[i].WrittenGlobals
+				writeTo[i].WritesHighGlobal = readFrom[i].WritesHighGlobal
+				writeTo[i].GlobalsValid = true
 			}
 			return
 		}
 		tgt := int(r.target)
-		if tgt < 0 || tgt >= len(readFrom) || funcWave[tgt] >= myWave || !readFrom[tgt].valid {
-			if readFrom[i].globalsValid {
-				writeTo[i].writtenGlobals = readFrom[i].writtenGlobals
-				writeTo[i].writesHighGlobal = readFrom[i].writesHighGlobal
-				writeTo[i].globalsValid = true
+		if tgt < 0 || tgt >= len(readFrom) || funcWave[tgt] >= myWave || !readFrom[tgt].Valid {
+			if readFrom[i].GlobalsValid {
+				writeTo[i].WrittenGlobals = readFrom[i].WrittenGlobals
+				writeTo[i].WritesHighGlobal = readFrom[i].WritesHighGlobal
+				writeTo[i].GlobalsValid = true
 			}
 			return
 		}
-		cgp |= readFrom[tgt].gp
-		cfp |= readFrom[tgt].fp
+		cgp |= readFrom[tgt].GP
+		cfp |= readFrom[tgt].FP
 		if !gValid {
 			continue
 		}
-		if readFrom[tgt].globalsValid {
-			wg |= readFrom[tgt].writtenGlobals
-			if readFrom[tgt].writesHighGlobal {
+		if readFrom[tgt].GlobalsValid {
+			wg |= readFrom[tgt].WrittenGlobals
+			if readFrom[tgt].WritesHighGlobal {
 				wh = true
 			}
 		} else {
@@ -561,15 +562,15 @@ func recordAMD64ClobberSummaryInto(i int, rl []callReloc, h funcHints, hasImport
 		}
 	}
 	if calleeSavedGP != 0 {
-		cgp &^= calleeSavedGP
-		cfp &^= calleeSavedFP
+		cgp &^= t2.RegMask(calleeSavedGP)
+		cfp &^= t2.RegMask(calleeSavedFP)
 	}
 	writeTo[i] = irCalleeClobber{
-		gp:               cgp,
-		fp:               cfp,
-		writtenGlobals:   wg,
-		valid:            true,
-		globalsValid:     gValid,
-		writesHighGlobal: wh,
+		GP:               t2.RegMask(cgp),
+		FP:               t2.RegMask(cfp),
+		WrittenGlobals:   wg,
+		Valid:            true,
+		GlobalsValid:     gValid,
+		WritesHighGlobal: wh,
 	}
 }

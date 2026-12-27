@@ -39,8 +39,36 @@ type OptimizeConfig struct {
 // Optimize executes the unified Tier 2 (Fast) or Tier 3 (Full) optimization
 // pipeline followed by TargetRegs-parameterized linear-scan register allocation.
 func (f *Func) Optimize(cfg *OptimizeConfig) error {
+	raFast, err := f.OptimizeIR(cfg)
+	if err != nil {
+		return err
+	}
+	if err := f.runRegAlloc(
+		cfg.CalleeSavedGP,
+		cfg.CalleeSavedFP,
+		cfg.ExcludeGP,
+		cfg.CalleeClobbers,
+		cfg.CalleeSavedABI,
+		cfg.ROModGlobals,
+		cfg.GuardMode,
+		raFast,
+	); err != nil {
+		return err
+	}
+	if cfg.VerifyPasses {
+		if err := f.Verify(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// OptimizeIR executes all SSA optimization passes, branch unwrapping,
+// constant remat marking, and pre-regalloc fusion marking, returning whether
+// fast-tier register allocation should be used.
+func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	if cfg == nil {
-		return ErrFallback
+		return false, ErrFallback
 	}
 	tgt := f.target()
 	m := cfg.Module
@@ -48,17 +76,14 @@ func (f *Func) Optimize(cfg *OptimizeConfig) error {
 		if !cfg.VerifyPasses {
 			return nil
 		}
-		if err := f.Verify(); err != nil {
-			return err
-		}
-		return nil
+		return f.Verify()
 	}
 
 	if len(f.RPO) == 0 {
 		f.ComputeRPO()
 	}
 	if err := verify("post-build"); err != nil {
-		return err
+		return false, err
 	}
 
 	fastTier := cfg.FastTier && !cfg.ForceAll
@@ -136,7 +161,7 @@ func (f *Func) Optimize(cfg *OptimizeConfig) error {
 	f.elimRedundantZeroExt()
 	f.runDCE()
 	if err := verify("post-peephole"); err != nil {
-		return err
+		return false, err
 	}
 
 	dceDirty := false
@@ -242,7 +267,7 @@ func (f *Func) Optimize(cfg *OptimizeConfig) error {
 		}
 	}
 	if err := verify("post-cfg"); err != nil {
-		return err
+		return false, err
 	}
 
 	memBelow4GiB := false
@@ -336,7 +361,7 @@ func (f *Func) Optimize(cfg *OptimizeConfig) error {
 		}
 		f.sinkColdExitPureNodes()
 		if err := verify("post-licm"); err != nil {
-			return err
+			return false, err
 		}
 
 		// Attach VecPlans once before unrolling so vectorizable loops are preserved
@@ -463,29 +488,17 @@ func (f *Func) Optimize(cfg *OptimizeConfig) error {
 		}
 	}
 	if err := verify("pre-regalloc"); err != nil {
-		return err
+		return false, err
 	}
 
 	f.markConstRemat()
 	f.markPreRegAllocFusions()
 	raFast := fastTier && !(f.HasAnyLoop && nCode < 32 && len(f.RPO) <= 512 && len(f.Nodes) <= 6144)
-	if err := f.runRegAlloc(
-		cfg.CalleeSavedGP,
-		cfg.CalleeSavedFP,
-		cfg.ExcludeGP,
-		cfg.CalleeClobbers,
-		cfg.CalleeSavedABI,
-		cfg.ROModGlobals,
-		cfg.GuardMode,
-		raFast,
-	); err != nil {
-		return err
-	}
-	if err := verify("post-regalloc"); err != nil {
-		return err
-	}
-	return nil
+	return raFast, nil
 }
+
+// ComputeLoopLiveMasks exports loop-live register mask computation for tests.
+func (f *Func) ComputeLoopLiveMasks() { f.computeLoopLiveMasks() }
 
 // MarkPreRegAllocFusions exports the pre-regalloc instruction fusion marker
 // for unit tests and backend safety audits.
@@ -493,6 +506,22 @@ func (f *Func) MarkPreRegAllocFusions() { f.markPreRegAllocFusions() }
 
 // RunDCE exports dead-code elimination for unit tests.
 func (f *Func) RunDCE() { f.runDCE() }
+
+// RunLocalCSE exports local CSE for unit tests.
+func (f *Func) RunLocalCSE() bool { return f.runLocalCSE() }
+
+// FoldDominatedBranches exports dominated-branch folding for unit tests.
+func (f *Func) FoldDominatedBranches() bool { return f.foldDominatedBranches() }
+
+// ThreadConstBranchEdges exports constant-branch edge threading for unit tests.
+func (f *Func) ThreadConstBranchEdges(allowShortCircuit bool) bool {
+	return f.threadConstBranchEdges(allowShortCircuit)
+}
+
+// RunLICM exports loop-invariant code motion for unit tests.
+func (f *Func) RunLICM(guardMode, memBelow4GiB bool, memMinBytes uint64, calleeClobbers []CalleeClobber, idomValid, v6ReadOnly, fastTier bool) (bool, bool) {
+	return f.runLICM(guardMode, memBelow4GiB, memMinBytes, calleeClobbers, idomValid, v6ReadOnly, fastTier)
+}
 
 // RunRegAlloc exports register allocation for unit tests.
 func (f *Func) RunRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, calleeClobbers []CalleeClobber, calleeSavedABI bool, roModGlobals map[uint32]Reg, guardMode, fastTier bool) error {

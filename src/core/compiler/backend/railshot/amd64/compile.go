@@ -2495,10 +2495,10 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			calleeClobbers = make([]irCalleeClobber, n)
 		}
 		for i := range initClobbers {
-			if initClobbers[i].globalsValid && !calleeClobbers[i].globalsValid {
-				calleeClobbers[i].writtenGlobals = initClobbers[i].writtenGlobals
-				calleeClobbers[i].writesHighGlobal = initClobbers[i].writesHighGlobal
-				calleeClobbers[i].globalsValid = true
+			if initClobbers[i].GlobalsValid && !calleeClobbers[i].GlobalsValid {
+				calleeClobbers[i].WrittenGlobals = initClobbers[i].WrittenGlobals
+				calleeClobbers[i].WritesHighGlobal = initClobbers[i].WritesHighGlobal
+				calleeClobbers[i].GlobalsValid = true
 			}
 		}
 	}
@@ -2685,7 +2685,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 			runWave(grp, record, uint32(w))
 			if record {
 				for _, idx := range grp {
-					if waveClobberOut[idx].valid {
+					if waveClobberOut[idx].Valid {
 						calleeClobbers[idx] = waveClobberOut[idx]
 					}
 				}

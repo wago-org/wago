@@ -14,6 +14,7 @@ import (
 	"math/bits"
 	"os"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
@@ -139,9 +140,9 @@ func buildAMD64CalleeClobbers(m *wasm.Module, allHints []funcHints, calleeSavedG
 				if out == nil {
 					out = make([]irCalleeClobber, n)
 				}
-				out[i].writtenGlobals = wg
-				out[i].writesHighGlobal = wh
-				out[i].globalsValid = true
+				out[i].WrittenGlobals = wg
+				out[i].WritesHighGlobal = wh
+				out[i].GlobalsValid = true
 			}
 		}
 		if h.flags.has(hintHasCall|hintModuleEH|hintHasSIMD|hintUsesBulkMem|hintHasFloatConst|hintHasLoop|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall() {
@@ -180,9 +181,9 @@ func buildAMD64CalleeClobbers(m *wasm.Module, allHints []funcHints, calleeSavedG
 		if out == nil {
 			out = make([]irCalleeClobber, n)
 		}
-		out[i].gp = allCallerGP
-		out[i].fp = 0
-		out[i].valid = true
+		out[i].GP = t2.RegMask(allCallerGP)
+		out[i].FP = 0
+		out[i].Valid = true
 	}
 	return out
 }

@@ -15,6 +15,7 @@ import (
 	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -56,14 +57,7 @@ var waveClobberSummaryEnabled = os.Getenv("WAGO_ARM64_NO_WAVE_CLOBBERS") != "1"
 // calleeClobberSummary records the exact conservative GP and FP register masks
 // written by a completed Wave-0 leaf function. Callers in Wave 1+ consume this
 // read-only summary deterministically (regardless of worker goroutine count).
-type calleeClobberSummary struct {
-	gp               regMask
-	fp               regMask
-	writtenGlobals   uint64
-	valid            bool
-	globalsValid     bool
-	writesHighGlobal bool
-}
+type calleeClobberSummary = t2.CalleeClobber
 
 // isWave0Leaf reports whether function i belongs to Wave 0 (pure leaf with no
 // calls, tail transfers, or EH) and therefore can be compiled before Wave-1+
@@ -225,12 +219,12 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 							hasIntra = true
 							continue
 						}
-						if !initClobbers[tgt].globalsValid {
+						if !initClobbers[tgt].GlobalsValid {
 							ok = false
 							break
 						}
-						wg |= initClobbers[tgt].writtenGlobals
-						wh = wh || initClobbers[tgt].writesHighGlobal
+						wg |= initClobbers[tgt].WrittenGlobals
+						wh = wh || initClobbers[tgt].WritesHighGlobal
 					}
 					if ok {
 						wgArr[i], whArr[i], okArr[i] = wg, wh, true
@@ -272,9 +266,9 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 				}
 				for _, i := range wl {
 					if okArr[i] {
-						initClobbers[i].writtenGlobals = wgArr[i]
-						initClobbers[i].writesHighGlobal = whArr[i]
-						initClobbers[i].globalsValid = true
+						initClobbers[i].WrittenGlobals = wgArr[i]
+						initClobbers[i].WritesHighGlobal = whArr[i]
+						initClobbers[i].GlobalsValid = true
 					}
 				}
 			}
@@ -285,7 +279,7 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 		for _, i := range w0 {
 			body := m.Code[i].BodyBytes
 			if len(body) == 0 || bytes.IndexByte(body, 0x24) < 0 {
-				initClobbers[i].globalsValid = true
+				initClobbers[i].GlobalsValid = true
 				continue
 			}
 			if !classifierInit {
@@ -294,9 +288,9 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 			}
 			wg, wh, ok := scanLeafWrittenGlobals(body, &classifier)
 			if ok {
-				initClobbers[i].writtenGlobals = wg
-				initClobbers[i].writesHighGlobal = wh
-				initClobbers[i].globalsValid = true
+				initClobbers[i].WrittenGlobals = wg
+				initClobbers[i].WritesHighGlobal = wh
+				initClobbers[i].GlobalsValid = true
 			}
 		}
 		return [][]int{w0, w1}, funcWave, initClobbers
@@ -407,12 +401,12 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 					hasIntra = true
 					continue
 				}
-				if !initClobbers[tgt].globalsValid {
+				if !initClobbers[tgt].GlobalsValid {
 					ok = false
 					break
 				}
-				wg |= initClobbers[tgt].writtenGlobals
-				if initClobbers[tgt].writesHighGlobal {
+				wg |= initClobbers[tgt].WrittenGlobals
+				if initClobbers[tgt].WritesHighGlobal {
 					wh = true
 				}
 			}
@@ -462,9 +456,9 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 		}
 		for _, i := range wl {
 			if okArr[i] {
-				initClobbers[i].writtenGlobals = wgArr[i]
-				initClobbers[i].writesHighGlobal = whArr[i]
-				initClobbers[i].globalsValid = true
+				initClobbers[i].WrittenGlobals = wgArr[i]
+				initClobbers[i].WritesHighGlobal = whArr[i]
+				initClobbers[i].GlobalsValid = true
 			}
 		}
 	}
@@ -521,16 +515,16 @@ func recordClobberSummaryInto(i int, fnCode []byte, internalOff int, rl []callRe
 			return
 		}
 		tgt := int(r.target)
-		if tgt < 0 || tgt >= len(readFrom) || funcWave[tgt] >= myWave || !readFrom[tgt].valid {
+		if tgt < 0 || tgt >= len(readFrom) || funcWave[tgt] >= myWave || !readFrom[tgt].Valid {
 			return
 		}
-		cgp |= readFrom[tgt].gp
-		cfp |= readFrom[tgt].fp
+		cgp |= regMask(readFrom[tgt].GP)
+		cfp |= regMask(readFrom[tgt].FP)
 	}
 	cur := readFrom[i]
-	cur.gp = cgp
-	cur.fp = cfp
-	cur.valid = true
+	cur.GP = t2.RegMask(cgp)
+	cur.FP = t2.RegMask(cfp)
+	cur.Valid = true
 	writeTo[i] = cur
 }
 

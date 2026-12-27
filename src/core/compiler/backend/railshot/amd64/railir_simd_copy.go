@@ -11,6 +11,7 @@ package amd64
 
 import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 )
 
 // simdCopyPlan describes a recognized 1-block bottom-tested or 2-block
@@ -51,34 +52,34 @@ type simdCopyPlan struct {
 // and limit has fewer iterations than minTrips (so a SIMD pre-loop would always
 // bail to the scalar loop at runtime and needlessly block unrollCountedLoops).
 func isSIMDConstTripsTooSmall(f *irFunc, phiID, backPred uint16, step int64, cmpOp irOp, limNode uint16, twoBlock bool, minTrips int64) bool {
-	if phiID == railIRNoVal || int(phiID) >= len(f.nodes) || step == 0 {
+	if phiID == railIRNoVal || int(phiID) >= len(f.Nodes) || step == 0 {
 		return false
 	}
 	var limC uint32
 	if limNode == railIRNoVal {
 		limC = 0
-	} else if int(limNode) >= len(f.nodes) || f.nodes[limNode].op != irConstI32 {
+	} else if int(limNode) >= len(f.Nodes) || f.Nodes[limNode].Op != irConstI32 {
 		return false
 	} else {
-		limC = uint32(f.nodes[limNode].imm64)
+		limC = uint32(f.Nodes[limNode].Imm64)
 	}
-	phiNd := &f.nodes[phiID]
-	if phiNd.op != irPhi {
+	phiNd := &f.Nodes[phiID]
+	if phiNd.Op != irPhi {
 		return false
 	}
-	pd := &f.phis[phiNd.arg0]
+	pd := &f.Phis[phiNd.Arg0]
 	initID := uint16(railIRNoVal)
-	for k := uint16(0); k < pd.inCount; k++ {
-		inp := f.phiInputs[pd.inStart+uint32(k)]
-		if inp.pred != backPred {
-			initID = inp.val
+	for k := uint16(0); k < pd.InCount; k++ {
+		inp := f.PhiInputs[pd.InStart+uint32(k)]
+		if inp.Pred != backPred {
+			initID = inp.Val
 			break
 		}
 	}
-	if initID == railIRNoVal || int(initID) >= len(f.nodes) || f.nodes[initID].op != irConstI32 {
+	if initID == railIRNoVal || int(initID) >= len(f.Nodes) || f.Nodes[initID].Op != irConstI32 {
 		return false
 	}
-	initC := uint32(f.nodes[initID].imm64)
+	initC := uint32(f.Nodes[initID].Imm64)
 	if !twoBlock {
 		minTrips++
 	}
@@ -110,10 +111,10 @@ func isSIMDConstTripsTooSmall(f *irFunc, phiID, backPred uint16, step int64, cmp
 	return diff <= 0 || (diff+st-1)/st < minTrips
 }
 
-func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
+func matchSIMDCopyLoop(f *irFunc, hdrID uint16) (simdCopyPlan, bool) {
 	var plan simdCopyPlan
-	hdr := &f.blocks[hdrID]
-	if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 || hdr.termCond == railIRNoVal {
+	hdr := &f.Blocks[hdrID]
+	if !hdr.IsLoopHdr || hdr.Term != irTermBranch || len(hdr.Preds) != 2 || hdr.TermCond == railIRNoVal {
 		return plan, false
 	}
 
@@ -122,37 +123,37 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	var backPred uint16
 	var backTrue, backFalse bool
 
-	if (hdr.succ0 == hdrID) != (hdr.succ1 == hdrID) {
+	if (hdr.Succ0 == hdrID) != (hdr.Succ1 == hdrID) {
 		bodyID = hdrID
 		twoBlock = false
 		backPred = hdrID
-		backTrue = hdr.succ0 == hdrID
-		backFalse = hdr.succ1 == hdrID
+		backTrue = hdr.Succ0 == hdrID
+		backFalse = hdr.Succ1 == hdrID
 	} else {
 		cand := railIRNoBlock
-		if hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID {
-			b0 := &f.blocks[hdr.succ0]
-			if b0.term == irTermJump && b0.succ0 == hdrID && len(b0.preds) == 1 && b0.preds[0] == hdrID && len(b0.phis) == 0 {
-				cand = hdr.succ0
+		if hdr.Succ0 != railIRNoBlock && hdr.Succ0 != hdrID {
+			b0 := &f.Blocks[hdr.Succ0]
+			if b0.Term == irTermJump && b0.Succ0 == hdrID && len(b0.Preds) == 1 && b0.Preds[0] == hdrID && len(b0.Phis) == 0 {
+				cand = hdr.Succ0
 				backTrue = true
 			}
 		}
-		if cand == railIRNoBlock && hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID {
-			b1 := &f.blocks[hdr.succ1]
-			if b1.term == irTermJump && b1.succ0 == hdrID && len(b1.preds) == 1 && b1.preds[0] == hdrID && len(b1.phis) == 0 {
-				cand = hdr.succ1
+		if cand == railIRNoBlock && hdr.Succ1 != railIRNoBlock && hdr.Succ1 != hdrID {
+			b1 := &f.Blocks[hdr.Succ1]
+			if b1.Term == irTermJump && b1.Succ0 == hdrID && len(b1.Preds) == 1 && b1.Preds[0] == hdrID && len(b1.Phis) == 0 {
+				cand = hdr.Succ1
 				backFalse = true
 			}
 		}
 		if cand == railIRNoBlock {
 			return plan, false
 		}
-		for _, nid := range hdr.nodes {
-			nd := &f.nodes[nid]
-			if nd.dead || nd.op.isConst() || nd.op == irNop {
+		for _, nid := range hdr.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op.IsConst() || nd.Op == irNop {
 				continue
 			}
-			if !nd.op.isPure() {
+			if !nd.Op.IsPure() {
 				return plan, false
 			}
 		}
@@ -161,8 +162,8 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		backPred = bodyID
 	}
 
-	body := &f.blocks[bodyID]
-	if len(body.nodes) < 2 || len(body.nodes) > 96 {
+	body := &f.Blocks[bodyID]
+	if len(body.Nodes) < 2 || len(body.Nodes) > 96 {
 		return plan, false
 	}
 
@@ -175,55 +176,55 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	}
 	var stepPhis [3]stepPhiInfo
 	nStep := 0
-	for _, pnid := range hdr.phis {
-		pnd := &f.nodes[pnid]
-		if pnd.dead {
+	for _, pnid := range hdr.Phis {
+		pnd := &f.Nodes[pnid]
+		if pnd.Dead {
 			continue
 		}
-		pd := &f.phis[pnd.arg0]
-		if pd.inCount != 2 {
+		pd := &f.Phis[pnd.Arg0]
+		if pd.InCount != 2 {
 			return plan, false
 		}
 		bv := uint16(railIRNoVal)
-		for k := uint16(0); k < pd.inCount; k++ {
-			if f.phiInputs[pd.inStart+uint32(k)].pred == backPred {
-				bv = f.phiInputs[pd.inStart+uint32(k)].val
+		for k := uint16(0); k < pd.InCount; k++ {
+			if f.PhiInputs[pd.InStart+uint32(k)].Pred == backPred {
+				bv = f.PhiInputs[pd.InStart+uint32(k)].Val
 			}
 		}
 		if bv == pnid {
 			continue
 		}
-		if nStep >= 3 || pnd.typ != mtI32 || bv == railIRNoVal || int(bv) >= len(f.nodes) {
+		if nStep >= 3 || pnd.Typ != t2.MtI32 || bv == railIRNoVal || int(bv) >= len(f.Nodes) {
 			return plan, false
 		}
-		nextNd := &f.nodes[bv]
-		if nextNd.dead || nextNd.block != bodyID {
+		nextNd := &f.Nodes[bv]
+		if nextNd.Dead || nextNd.Block != bodyID {
 			return plan, false
 		}
 		st := int64(0)
 		var stNode uint16 = railIRNoVal
-		switch nextNd.op {
+		switch nextNd.Op {
 		case irI32Add:
-			if nextNd.arg0 == pnid && f.nodes[nextNd.arg1].op == irConstI32 {
-				st = int64(int32(f.nodes[nextNd.arg1].imm64))
-			} else if nextNd.arg1 == pnid && f.nodes[nextNd.arg0].op == irConstI32 {
-				st = int64(int32(f.nodes[nextNd.arg0].imm64))
-			} else if nextNd.arg0 == pnid && nextNd.arg1 != railIRNoVal {
-				on := &f.nodes[nextNd.arg1]
-				if !on.dead && on.typ == mtI32 && on.block != hdrID && on.block != bodyID {
+			if nextNd.Arg0 == pnid && f.Nodes[nextNd.Arg1].Op == irConstI32 {
+				st = int64(int32(f.Nodes[nextNd.Arg1].Imm64))
+			} else if nextNd.Arg1 == pnid && f.Nodes[nextNd.Arg0].Op == irConstI32 {
+				st = int64(int32(f.Nodes[nextNd.Arg0].Imm64))
+			} else if nextNd.Arg0 == pnid && nextNd.Arg1 != railIRNoVal {
+				on := &f.Nodes[nextNd.Arg1]
+				if !on.Dead && on.Typ == t2.MtI32 && on.Block != hdrID && on.Block != bodyID {
 					st = 1
-					stNode = nextNd.arg1
+					stNode = nextNd.Arg1
 				}
-			} else if nextNd.arg1 == pnid && nextNd.arg0 != railIRNoVal {
-				on := &f.nodes[nextNd.arg0]
-				if !on.dead && on.typ == mtI32 && on.block != hdrID && on.block != bodyID {
+			} else if nextNd.Arg1 == pnid && nextNd.Arg0 != railIRNoVal {
+				on := &f.Nodes[nextNd.Arg0]
+				if !on.Dead && on.Typ == t2.MtI32 && on.Block != hdrID && on.Block != bodyID {
 					st = 1
-					stNode = nextNd.arg0
+					stNode = nextNd.Arg0
 				}
 			}
 		case irI32Sub:
-			if nextNd.arg0 == pnid && f.nodes[nextNd.arg1].op == irConstI32 {
-				st = -int64(int32(f.nodes[nextNd.arg1].imm64))
+			if nextNd.Arg0 == pnid && f.Nodes[nextNd.Arg1].Op == irConstI32 {
+				st = -int64(int32(f.Nodes[nextNd.Arg1].Imm64))
 			}
 		}
 		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != 32 && st != 64 && st != -1 {
@@ -240,12 +241,12 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	var loadIDs [8]uint16
 	var storeIDs [8]uint16
 	nLoads, nStores := 0, 0
-	for _, nid := range body.nodes {
-		nd := &f.nodes[nid]
-		if nd.dead || nd.op.isConst() || nd.op == irNop {
+	for _, nid := range body.Nodes {
+		nd := &f.Nodes[nid]
+		if nd.Dead || nd.Op.IsConst() || nd.Op == irNop {
 			continue
 		}
-		switch nd.op {
+		switch nd.Op {
 		case irLoad:
 			if nLoads >= 8 {
 				return plan, false
@@ -278,10 +279,10 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	var usedLoad uint8
 	var unitSz int64
 	for si := 0; si < nStores; si++ {
-		st := &f.nodes[storeIDs[si]]
+		st := &f.Nodes[storeIDs[si]]
 		li := -1
 		for k := 0; k < nLoads; k++ {
-			if loadIDs[k] == st.arg1 && (usedLoad&(1<<uint(k))) == 0 {
+			if loadIDs[k] == st.Arg1 && (usedLoad&(1<<uint(k))) == 0 {
 				li = k
 				break
 			}
@@ -290,19 +291,19 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			return plan, false
 		}
 		usedLoad |= 1 << uint(li)
-		ld := &f.nodes[loadIDs[li]]
-		ldFlags := ld.sub & irMemFlagMask
-		ldSub := ld.sub &^ irMemFlagMask
-		ldScale := (ld.sub & irMemScaleMask) >> irMemScaleShift
-		ldConstBase := (ldFlags &^ irMemScaleMask) == irMemConstBaseFlag
-		if (ldFlags&^irMemScaleMask) != 0 && !ldConstBase {
+		ld := &f.Nodes[loadIDs[li]]
+		ldFlags := ld.Sub & irMemFlagMask
+		ldSub := ld.Sub &^ irMemFlagMask
+		ldScale := ld.MemScale()
+		ldConstBase := ldFlags == irMemConstBaseFlag
+		if ldFlags != 0 && !ldConstBase {
 			return plan, false
 		}
-		stFlags := st.sub & irMemFlagMask
-		stSub := st.sub &^ irMemFlagMask
-		stScale := (st.sub & irMemScaleMask) >> irMemScaleShift
-		stConstBase := (stFlags &^ irMemScaleMask) == irMemConstBaseFlag
-		if (stFlags&^irMemScaleMask) != 0 && !stConstBase {
+		stFlags := st.Sub & irMemFlagMask
+		stSub := st.Sub &^ irMemFlagMask
+		stScale := st.MemScale()
+		stConstBase := stFlags == irMemConstBaseFlag
+		if stFlags != 0 && !stConstBase {
 			return plan, false
 		}
 		sz := int64(irMemSizeBytes(stSub))
@@ -327,8 +328,8 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	}
 
 	// Match loop continue condition against one of the stepping Phis.
-	condNd := &f.nodes[hdr.termCond]
-	if condNd.dead {
+	condNd := &f.Nodes[hdr.TermCond]
+	if condNd.Dead {
 		return plan, false
 	}
 	matchCond := func(sp stepPhiInfo) (cmpOp irOp, limNode uint16, isCountDn bool, ok bool) {
@@ -337,29 +338,29 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 			condTestVal = sp.phiID
 		}
 		if sp.step == -1 {
-			if backTrue && hdr.termCond == condTestVal {
+			if backTrue && hdr.TermCond == condTestVal {
 				return irI32Ne, railIRNoVal, true, true
 			}
-			if backFalse && condNd.op == irI32Eqz && condNd.arg0 == condTestVal {
+			if backFalse && condNd.Op == irI32Eqz && condNd.Arg0 == condTestVal {
 				return irI32Ne, railIRNoVal, true, true
 			}
-			op := condNd.op
+			op := condNd.Op
 			if backFalse {
 				op = invertIntCmpOp(op)
 			}
 			var other uint16 = railIRNoVal
-			if condNd.arg0 == condTestVal {
-				other = condNd.arg1
-			} else if condNd.arg1 == condTestVal {
-				other = condNd.arg0
+			if condNd.Arg0 == condTestVal {
+				other = condNd.Arg1
+			} else if condNd.Arg1 == condTestVal {
+				other = condNd.Arg0
 				op = swapIntCmpOp(op)
 			}
-			if other != railIRNoVal && f.nodes[other].op == irConstI32 && uint32(f.nodes[other].imm64) == 0 && (op == irI32Ne || op == irI32GtU) {
+			if other != railIRNoVal && f.Nodes[other].Op == irConstI32 && uint32(f.Nodes[other].Imm64) == 0 && (op == irI32Ne || op == irI32GtU) {
 				return irI32Ne, railIRNoVal, true, true
 			}
-			if op == irI32Ne && other != railIRNoVal && int(other) < len(f.nodes) {
-				on := &f.nodes[other]
-				if !on.dead && (on.op.isConst() || (on.block != hdrID && on.block != bodyID)) {
+			if op == irI32Ne && other != railIRNoVal && int(other) < len(f.Nodes) {
+				on := &f.Nodes[other]
+				if !on.Dead && (on.Op.IsConst() || (on.Block != hdrID && on.Block != bodyID)) {
 					return irI32Ne, other, false, true
 				}
 			}
@@ -367,31 +368,31 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 		}
 		// Positive count-to-zero: `br_if condNext` or `br_if (eqz condNext)`.
 		if sp.step > 0 {
-			if backTrue && hdr.termCond == condTestVal {
+			if backTrue && hdr.TermCond == condTestVal {
 				return irI32Ne, railIRNoVal, false, true
 			}
-			if backFalse && condNd.op == irI32Eqz && condNd.arg0 == condTestVal {
+			if backFalse && condNd.Op == irI32Eqz && condNd.Arg0 == condTestVal {
 				return irI32Ne, railIRNoVal, false, true
 			}
 		}
-		op := condNd.op
+		op := condNd.Op
 		if backFalse {
 			op = invertIntCmpOp(op)
 		}
 		var other uint16 = railIRNoVal
-		if condNd.arg0 == condTestVal {
-			other = condNd.arg1
-		} else if condNd.arg1 == condTestVal {
-			other = condNd.arg0
+		if condNd.Arg0 == condTestVal {
+			other = condNd.Arg1
+		} else if condNd.Arg1 == condTestVal {
+			other = condNd.Arg0
 			op = swapIntCmpOp(op)
 		} else {
 			return 0, railIRNoVal, false, false
 		}
-		if other == railIRNoVal || int(other) >= len(f.nodes) {
+		if other == railIRNoVal || int(other) >= len(f.Nodes) {
 			return 0, railIRNoVal, false, false
 		}
-		on := &f.nodes[other]
-		if on.dead || (!on.op.isConst() && (on.block == hdrID || on.block == bodyID)) {
+		on := &f.Nodes[other]
+		if on.Dead || (!on.Op.IsConst() && (on.Block == hdrID || on.Block == bodyID)) {
 			return 0, railIRNoVal, false, false
 		}
 		if op != irI32LtU && op != irI32LtS && op != irI32Ne {
@@ -417,29 +418,29 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 
 	matchMem := func(nd *irNode, isCB bool, scale uint8, targetID uint16, step int64) (baseNode, hostBase uint16, addC, memOff uint32, ok bool) {
 		if isCB {
-			if nd.arg0 != targetID || nd.arg2 == railIRNoVal || int(nd.arg2) >= len(f.nodes) {
+			if nd.Arg0 != targetID || nd.Arg2 == railIRNoVal || int(nd.Arg2) >= len(f.Nodes) {
 				return railIRNoVal, railIRNoVal, 0, 0, false
 			}
-			hb := &f.nodes[nd.arg2]
-			if hb.dead || hb.block == hdrID || hb.block == bodyID {
+			hb := &f.Nodes[nd.Arg2]
+			if hb.Dead || hb.Block == hdrID || hb.Block == bodyID {
 				return railIRNoVal, railIRNoVal, 0, 0, false
 			}
 			if step*(int64(1)<<scale) != elemSz {
 				return railIRNoVal, railIRNoVal, 0, 0, false
 			}
-			if hb.op == irHostConstBase {
-				return railIRNoVal, railIRNoVal, 0, hb.imm32, true
+			if hb.Op == irHostConstBase {
+				return railIRNoVal, railIRNoVal, 0, hb.Imm32, true
 			}
-			return railIRNoVal, nd.arg2, 0, nd.imm32, true
+			return railIRNoVal, nd.Arg2, 0, nd.Imm32, true
 		}
 		if scale != 0 {
-			if nd.arg0 == targetID && step*(int64(1)<<scale) == elemSz {
-				return railIRNoVal, railIRNoVal, 0, nd.imm32, true
+			if nd.Arg0 == targetID && step*(int64(1)<<scale) == elemSz {
+				return railIRNoVal, railIRNoVal, 0, nd.Imm32, true
 			}
 			return railIRNoVal, railIRNoVal, 0, 0, false
 		}
-		bn, ac, okA := f.matchSIMDConstFillAddr(nd.arg0, targetID, hdrID, bodyID, elemSz, step, 0)
-		return bn, railIRNoVal, ac, nd.imm32, okA
+		bn, ac, okA := matchSIMDConstFillAddr(f, nd.Arg0, targetID, hdrID, bodyID, elemSz, step, 0)
+		return bn, railIRNoVal, ac, nd.Imm32, okA
 	}
 
 	// Match all nStores pairs against (srcTarget, srcStep) and (dstTarget, dstStep)
@@ -722,8 +723,8 @@ func (f *irFunc) matchSIMDCopyLoop(hdrID uint16) (simdCopyPlan, bool) {
 	return plan, true
 }
 
-func (f *irFunc) isSIMDCopyLoop(hdrID uint16) bool {
-	_, ok := f.matchSIMDCopyLoop(hdrID)
+func isSIMDCopyLoop(f *irFunc, hdrID uint16) bool {
+	_, ok := matchSIMDCopyLoop(f, hdrID)
 	return ok
 }
 
@@ -732,13 +733,13 @@ func (f *irFunc) isSIMDCopyLoop(hdrID uint16) bool {
 // skipping the scalar loop completely. Requires zero edge moves on condBlk->exitBlk
 // and no outside uses of any loop-defined value except coalesced nextVals of okPhis.
 func (e *irEmitter) canSkipScalarTail(hdrID, condBlk uint16, loopBlks []uint16, okPhis []uint16) (uint16, bool) {
-	cb := &e.ir.blocks[condBlk]
-	if cb.term != irTermBranch || cb.succ0 == cb.succ1 {
+	cb := &e.ir.Blocks[condBlk]
+	if cb.Term != irTermBranch || cb.Succ0 == cb.Succ1 {
 		return railIRNoBlock, false
 	}
-	exitBlk := cb.succ1
+	exitBlk := cb.Succ1
 	if exitBlk == hdrID {
-		exitBlk = cb.succ0
+		exitBlk = cb.Succ0
 	}
 	if exitBlk == railIRNoBlock || exitBlk == hdrID {
 		return railIRNoBlock, false
@@ -753,30 +754,30 @@ func (e *irEmitter) canSkipScalarTail(hdrID, condBlk uint16, loopBlks []uint16, 
 	}
 	allowedNext := make([]uint16, 0, len(okPhis))
 	for _, phiID := range okPhis {
-		if phiID == railIRNoVal || int(phiID) >= len(e.ir.nodes) {
+		if phiID == railIRNoVal || int(phiID) >= len(e.ir.Nodes) {
 			continue
 		}
-		pnd := &e.ir.nodes[phiID]
-		if pnd.op != irPhi || pnd.physReg == regNone || pnd.homeSlot != railIRNoSlot {
+		pnd := &e.ir.Nodes[phiID]
+		if pnd.Op != irPhi || pnd.PhysReg == t2.RegNone || pnd.HomeSlot != railIRNoSlot {
 			continue
 		}
-		pd := &e.ir.phis[pnd.arg0]
-		for k := uint16(0); k < pd.inCount; k++ {
-			inp := e.ir.phiInputs[pd.inStart+uint32(k)]
-			if inp.pred == condBlk && inp.val != railIRNoVal && int(inp.val) < len(e.ir.nodes) {
-				nn := &e.ir.nodes[inp.val]
-				if nn.physReg == pnd.physReg && nn.homeSlot == railIRNoSlot {
-					allowedNext = append(allowedNext, inp.val)
+		pd := &e.ir.Phis[pnd.Arg0]
+		for k := uint16(0); k < pd.InCount; k++ {
+			inp := e.ir.PhiInputs[pd.InStart+uint32(k)]
+			if inp.Pred == condBlk && inp.Val != railIRNoVal && int(inp.Val) < len(e.ir.Nodes) {
+				nn := &e.ir.Nodes[inp.Val]
+				if nn.PhysReg == pnd.PhysReg && nn.HomeSlot == railIRNoSlot {
+					allowedNext = append(allowedNext, inp.Val)
 				}
 			}
 		}
 	}
 	isForbiddenLoopVal := func(v uint16) bool {
-		if v == railIRNoVal || int(v) >= len(e.ir.nodes) {
+		if v == railIRNoVal || int(v) >= len(e.ir.Nodes) {
 			return false
 		}
-		vn := &e.ir.nodes[v]
-		if vn.dead || vn.op.isConst() || !inLoop(vn.block) {
+		vn := &e.ir.Nodes[v]
+		if vn.Dead || vn.Op.IsConst() || !inLoop(vn.Block) {
 			return false
 		}
 		for _, okV := range allowedNext {
@@ -786,31 +787,31 @@ func (e *irEmitter) canSkipScalarTail(hdrID, condBlk uint16, loopBlks []uint16, 
 		}
 		return true
 	}
-	for _, bid := range e.ir.rpo {
+	for _, bid := range e.ir.RPO {
 		if inLoop(bid) {
 			continue
 		}
-		b := &e.ir.blocks[bid]
-		if isForbiddenLoopVal(b.termCond) {
+		b := &e.ir.Blocks[bid]
+		if isForbiddenLoopVal(b.TermCond) {
 			return railIRNoBlock, false
 		}
-		for _, pnid := range b.phis {
-			if e.ir.nodes[pnid].dead {
+		for _, pnid := range b.Phis {
+			if e.ir.Nodes[pnid].Dead {
 				continue
 			}
-			pd := &e.ir.phis[e.ir.nodes[pnid].arg0]
-			for k := uint16(0); k < pd.inCount; k++ {
-				if isForbiddenLoopVal(e.ir.phiInputs[pd.inStart+uint32(k)].val) {
+			pd := &e.ir.Phis[e.ir.Nodes[pnid].Arg0]
+			for k := uint16(0); k < pd.InCount; k++ {
+				if isForbiddenLoopVal(e.ir.PhiInputs[pd.InStart+uint32(k)].Val) {
 					return railIRNoBlock, false
 				}
 			}
 		}
-		for _, nid := range b.nodes {
-			nd := &e.ir.nodes[nid]
-			if nd.dead || nd.op.isConst() {
+		for _, nid := range b.Nodes {
+			nd := &e.ir.Nodes[nid]
+			if nd.Dead || nd.Op.IsConst() {
 				continue
 			}
-			args, nA, extra := e.ir.nodeArgs(nd)
+			args, nA, extra := e.ir.NodeArgs(nd)
 			for i := 0; i < nA; i++ {
 				if isForbiddenLoopVal(args[i]) {
 					return railIRNoBlock, false
@@ -852,22 +853,22 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	if !e.f.guardMode {
 		return -1
 	}
-	plan, ok := e.ir.matchSIMDCopyLoop(hdrID)
+	plan, ok := matchSIMDCopyLoop(e.ir, hdrID)
 	if !ok {
 		return -1
 	}
 	isBadReg := func(r Reg) bool {
 		return r == regNone || r == RAX || r == RCX || r == RDX || r == RSP || r == RBX
 	}
-	srcReg := e.ir.nodes[plan.srcPhiID].physReg
-	dstReg := e.ir.nodes[plan.dstPhiID].physReg
-	condReg := e.ir.nodes[plan.condPhiID].physReg
-	if isBadReg(srcReg) || isBadReg(dstReg) || isBadReg(condReg) {
+	srcReg := e.ir.Nodes[plan.srcPhiID].PhysReg
+	dstReg := e.ir.Nodes[plan.dstPhiID].PhysReg
+	condReg := e.ir.Nodes[plan.condPhiID].PhysReg
+	if isBadReg(Reg(srcReg)) || isBadReg(Reg(dstReg)) || isBadReg(Reg(condReg)) {
 		return -1
 	}
 	cntReg := regNone
 	if plan.cntPhiID != railIRNoVal {
-		cntReg = e.ir.nodes[plan.cntPhiID].physReg
+		cntReg = Reg(e.ir.Nodes[plan.cntPhiID].PhysReg)
 		if isBadReg(cntReg) {
 			return -1
 		}
@@ -885,19 +886,19 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			limIsConst = true
 			limConst = 0
 		} else {
-			ln := &e.ir.nodes[plan.limNode]
-			if ln.op.isConst() {
+			ln := &e.ir.Nodes[plan.limNode]
+			if ln.Op.IsConst() {
 				limIsConst = true
-				limConst = uint32(ln.imm64)
-			} else if ln.physReg == regNone && ln.homeSlot != railIRNoSlot {
-				limSpillOff = e.spillOff(ln.homeSlot)
+				limConst = uint32(ln.Imm64)
+			} else if ln.PhysReg == t2.RegNone && ln.HomeSlot != railIRNoSlot {
+				limSpillOff = e.spillOff(ln.HomeSlot)
 			} else {
 				// limReg is read in Step 1 before RCX is modified, and RCX is restored
 				// via Pop(RCX) before the canSkipTail check, so RCX is safe for limReg.
-				if ln.physReg == regNone || ln.physReg == RAX || ln.physReg == RDX || ln.physReg == RSP || ln.physReg == RBX || ln.physReg == condReg {
+				if ln.PhysReg == t2.RegNone || Reg(ln.PhysReg) == RAX || Reg(ln.PhysReg) == RDX || Reg(ln.PhysReg) == RSP || Reg(ln.PhysReg) == RBX || ln.PhysReg == condReg {
 					return -1
 				}
-				limReg = ln.physReg
+				limReg = Reg(ln.PhysReg)
 			}
 		}
 	}
@@ -906,39 +907,39 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		if nid == railIRNoVal {
 			return regNone, true
 		}
-		r := e.ir.nodes[nid].physReg
-		if isBadReg(r) {
+		r := e.ir.Nodes[nid].PhysReg
+		if isBadReg(Reg(r)) {
 			return regNone, false
 		}
-		return r, true
+		return Reg(r), true
 	}
 	resolveBaseReg := func(nid uint16, bc uint32) (Reg, int32, uint32, bool) {
 		if nid == railIRNoVal {
 			return regNone, -1, bc, true
 		}
-		nd := &e.ir.nodes[nid]
-		if nd.remat && nd.physReg == regNone {
-			if nd.op == irI32Add && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
-				if e.ir.nodes[nd.arg1].op == irConstI32 && !e.ir.nodes[nd.arg0].op.isConst() {
-					nid = nd.arg0
-					bc += uint32(e.ir.nodes[nd.arg1].imm64)
-				} else if e.ir.nodes[nd.arg0].op == irConstI32 && !e.ir.nodes[nd.arg1].op.isConst() {
-					nid = nd.arg1
-					bc += uint32(e.ir.nodes[nd.arg0].imm64)
+		nd := &e.ir.Nodes[nid]
+		if nd.Remat && nd.PhysReg == t2.RegNone {
+			if nd.Op == irI32Add && nd.Arg0 != railIRNoVal && nd.Arg1 != railIRNoVal {
+				if e.ir.Nodes[nd.Arg1].Op == irConstI32 && !e.ir.Nodes[nd.Arg0].Op.IsConst() {
+					nid = nd.Arg0
+					bc += uint32(e.ir.Nodes[nd.Arg1].Imm64)
+				} else if e.ir.Nodes[nd.Arg0].Op == irConstI32 && !e.ir.Nodes[nd.Arg1].Op.IsConst() {
+					nid = nd.Arg1
+					bc += uint32(e.ir.Nodes[nd.Arg0].Imm64)
 				}
-			} else if nd.op == irI32Sub && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal && e.ir.nodes[nd.arg1].op == irConstI32 && !e.ir.nodes[nd.arg0].op.isConst() {
-				nid = nd.arg0
-				bc -= uint32(e.ir.nodes[nd.arg1].imm64)
+			} else if nd.Op == irI32Sub && nd.Arg0 != railIRNoVal && nd.Arg1 != railIRNoVal && e.ir.Nodes[nd.Arg1].Op == irConstI32 && !e.ir.Nodes[nd.Arg0].Op.IsConst() {
+				nid = nd.Arg0
+				bc -= uint32(e.ir.Nodes[nd.Arg1].Imm64)
 			}
 		}
-		nd = &e.ir.nodes[nid]
-		if nd.physReg == regNone && nd.homeSlot != railIRNoSlot {
-			return regNone, e.spillOff(nd.homeSlot), bc, true
+		nd = &e.ir.Nodes[nid]
+		if nd.PhysReg == t2.RegNone && nd.HomeSlot != railIRNoSlot {
+			return regNone, e.spillOff(nd.HomeSlot), bc, true
 		}
-		if isBadReg(nd.physReg) {
+		if isBadReg(Reg(nd.PhysReg)) {
 			return regNone, -1, 0, false
 		}
-		return nd.physReg, -1, bc, true
+		return Reg(nd.PhysReg), -1, bc, true
 	}
 	srcBaseReg, srcBaseSpill, srcAddC, ok1 := resolveBaseReg(plan.srcBaseNode, plan.srcAddC)
 	srcHostReg, ok2 := getInvReg(plan.srcHostBase)
@@ -948,11 +949,11 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	stepReg := regNone
 	ok5 := true
 	if plan.stepNode != railIRNoVal {
-		r := e.ir.nodes[plan.stepNode].physReg
-		if r == regNone || r == RAX || r == RDX || r == RSP || r == RBX {
+		r := e.ir.Nodes[plan.stepNode].PhysReg
+		if Reg(r) == regNone || Reg(r) == RAX || Reg(r) == RDX || Reg(r) == RSP || Reg(r) == RBX {
 			ok5 = false
 		} else {
-			stepReg = r
+			stepReg = Reg(r)
 		}
 	}
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
@@ -1002,7 +1003,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		}
 	}
 	if plan.isCountDn {
-		a.MovRegReg32(RAX, condReg)
+		a.MovRegReg32(RAX, Reg(condReg))
 		if !plan.twoBlock && !canSkipTail {
 			a.AluRI(5, RAX, 1, false) // sub eax, 1
 			addBail(a.JccPlaceholder(condB))
@@ -1020,16 +1021,16 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			a.MovRegReg32(RAX, limReg)
 		}
 		if plan.cmpOp == irI32LtS {
-			a.TestSelf(condReg, false)
+			a.TestSelf(Reg(condReg), false)
 			addBail(a.JccPlaceholder(condL))
-			a.AluRR(0x39, RAX, condReg, false)
+			a.AluRR(0x39, RAX, Reg(condReg), false)
 			addBail(a.JccPlaceholder(condLE))
-			a.AluRR(0x29, RAX, condReg, false)
+			a.AluRR(0x29, RAX, Reg(condReg), false)
 		} else if plan.cmpOp == irI32Ne {
-			a.AluRR(0x29, RAX, condReg, false)
+			a.AluRR(0x29, RAX, Reg(condReg), false)
 			addBail(a.JccPlaceholder(condE))
 		} else {
-			a.AluRR(0x29, RAX, condReg, false)
+			a.AluRR(0x29, RAX, Reg(condReg), false)
 			addBail(a.JccPlaceholder(condBE))
 		}
 		if plan.step > 1 && plan.cmpOp == irI32Ne {
@@ -1133,8 +1134,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			a.AluRR(0x29, dstScratch, RAX, false)
 		}
 	}
-	computeAddr(RCX, srcReg, srcBaseReg, srcBaseSpill, plan.srcAddC, plan.srcMemOff)
-	computeAddr(RDX, dstReg, dstBaseReg, dstBaseSpill, plan.dstAddC, plan.dstMemOff)
+	computeAddr(RCX, Reg(srcReg), srcBaseReg, srcBaseSpill, plan.srcAddC, plan.srcMemOff)
+	computeAddr(RDX, Reg(dstReg), dstBaseReg, dstBaseSpill, plan.dstAddC, plan.dstMemOff)
 
 	// Step 4: Overlap guard.
 	// For out-of-order multi-store or elemSz > chunk copies, require full 64-bit
@@ -1184,8 +1185,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		}
 	}
 	if plan.hasSeparatePtrs {
-		a.AluRR(0x01, srcReg, RAX, false)
-		a.AluRR(0x01, dstReg, RAX, false)
+		a.AluRR(0x01, Reg(srcReg), RAX, false)
+		a.AluRR(0x01, Reg(dstReg), RAX, false)
 		if cntReg != regNone {
 			if plan.cntStep > 0 {
 				advancePosCnt()
@@ -1199,15 +1200,15 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			}
 		}
 	} else if plan.cntStep > 0 {
-		a.AluRR(0x01, srcReg, RAX, false)
+		a.AluRR(0x01, Reg(srcReg), RAX, false)
 		advancePosCnt()
 	} else {
 		if scaleShift == 0 {
-			a.AluRR(0x01, condReg, RAX, false)
+			a.AluRR(0x01, Reg(condReg), RAX, false)
 		} else {
 			a.Push(RAX)
 			a.ShiftImm(5, RAX, scaleShift, false)
-			a.AluRR(0x01, condReg, RAX, false)
+			a.AluRR(0x01, Reg(condReg), RAX, false)
 			a.Pop(RAX)
 		}
 	}
@@ -1236,8 +1237,8 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		// (100% overlap-safe even for arbitrary memmove overlap!).
 		a.AluRI(7, RAX, 16, false)
 		addBail(a.JccPlaceholder(condB))
-		computeAddr(RCX, srcReg, srcBaseReg, srcBaseSpill, plan.srcAddC, plan.srcMemOff)
-		computeAddr(RDX, dstReg, dstBaseReg, dstBaseSpill, plan.dstAddC, plan.dstMemOff)
+		computeAddr(RCX, Reg(srcReg), srcBaseReg, srcBaseSpill, plan.srcAddC, plan.srcMemOff)
+		computeAddr(RDX, Reg(dstReg), dstBaseReg, dstBaseSpill, plan.dstAddC, plan.dstMemOff)
 		// Forward overlap guard: bail to scalar if 0 <= dstAddr - srcAddr < chunk
 		// (forward byte-by-byte copy with 0 < dst - src < k repeats written bytes).
 		a.Push(RDX)
@@ -1248,13 +1249,13 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		a.Add64(RCX, RBX)
 		a.Add64(RDX, RBX)
 		if plan.hasSeparatePtrs {
-			a.AluRR(0x01, srcReg, RAX, false)
-			a.AluRR(0x01, dstReg, RAX, false)
+			a.AluRR(0x01, Reg(srcReg), RAX, false)
+			a.AluRR(0x01, Reg(dstReg), RAX, false)
 			if cntReg != regNone {
 				a.AluRR(0x29, cntReg, RAX, false)
 			}
 		} else {
-			a.AluRR(0x01, condReg, RAX, false)
+			a.AluRR(0x01, Reg(condReg), RAX, false)
 		}
 		a.AluRI(5, RAX, 16, false)
 		a.MovdquLoadDisp(0, RCX, 0)
@@ -1268,17 +1269,17 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 	if canSkipTail {
 		a.Pop(RCX)
 		if plan.isCountDn {
-			a.TestSelf(condReg, false)
+			a.TestSelf(Reg(condReg), false)
 		} else if limIsConst {
 			if limConst == 0 {
-				a.TestSelf(condReg, false)
+				a.TestSelf(Reg(condReg), false)
 			} else {
-				a.AluRI(7, condReg, int32(limConst), false)
+				a.AluRI(7, Reg(condReg), int32(limConst), false)
 			}
 		} else if limSpillOff >= 0 {
-			a.AluRM(0x3B, condReg, RSP, limSpillOff, false)
+			a.AluRM(0x3B, Reg(condReg), RSP, limSpillOff, false)
 		} else {
-			a.Cmp32(condReg, limReg)
+			a.Cmp32(Reg(condReg), limReg)
 		}
 		e.emitSkipScalarTailExit(hdrID, exitBlk)
 		jScalar := a.JmpPlaceholder()
@@ -1303,7 +1304,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			a.AluRI(7, stepReg, -1, false)
 			addBail(a.JccPlaceholder(condNE))
 		}
-		a.MovRegReg32(RAX, condReg)
+		a.MovRegReg32(RAX, Reg(condReg))
 		if limIsConst {
 			if limConst == 0 {
 				a.TestSelf(RAX, false)
@@ -1329,13 +1330,13 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		}
 		a.AluRI(4, RAX, -chunk, false) // kBytes = floor(rem / chunk) * chunk
 		// lowIdx = condReg - kBytes + 1; require condReg >= kBytes - 1 (no wrap).
-		a.MovRegReg32(RCX, condReg)
+		a.MovRegReg32(RCX, Reg(condReg))
 		a.AluRR(0x29, RCX, RAX, false)
 		a.AluRI(0, RCX, 1, false)
 		// Check condReg - (kBytes - 1) >= 0 unsigned: (kBytes - 1) <= condReg.
 		a.MovRegReg32(RDX, RAX)
 		a.AluRI(5, RDX, 1, false)
-		a.AluRR(0x39, condReg, RDX, false)
+		a.AluRR(0x39, Reg(condReg), RDX, false)
 		addBail(a.JccPlaceholder(condB))
 		// Compute srcLow = lowIdx + srcBase + srcAddC (+ srcMemOff), no 32-bit wrap over kBytes.
 		a.MovRegReg32(RDX, RCX) // save lowIdx in RDX
@@ -1386,7 +1387,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		// Convert to host pointers and advance condReg down by kBytes.
 		a.Add64(RCX, RBX)
 		a.Add64(RDX, RBX)
-		a.AluRR(0x29, condReg, RAX, false)
+		a.AluRR(0x29, Reg(condReg), RAX, false)
 		// Backward 32B/iter loop: RAX counts down kBytes-chunk .. 0.
 		a.Align16()
 		bwdInner := a.Len()
@@ -1409,12 +1410,12 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			// 16..31B backward overlapping SSE2 copy: load both 16B halves before storing either!
 			a.AluRI(7, RAX, 16, false)
 			addBail(a.JccPlaceholder(condB))
-			a.MovRegReg32(RCX, condReg)
+			a.MovRegReg32(RCX, Reg(condReg))
 			a.AluRR(0x29, RCX, RAX, false)
 			a.AluRI(0, RCX, 1, false)
 			a.MovRegReg32(RDX, RAX)
 			a.AluRI(5, RDX, 1, false)
-			a.AluRR(0x39, condReg, RDX, false)
+			a.AluRR(0x39, Reg(condReg), RDX, false)
 			addBail(a.JccPlaceholder(condB))
 			a.MovRegReg32(RDX, RCX)
 			if srcBaseReg != regNone {
@@ -1461,7 +1462,7 @@ func (e *irEmitter) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 			addBail(a.JccPlaceholder(condB))
 			a.Add64(RCX, RBX)
 			a.Add64(RDX, RBX)
-			a.AluRR(0x29, condReg, RAX, false)
+			a.AluRR(0x29, Reg(condReg), RAX, false)
 			a.AluRI(5, RAX, 16, false)
 			a.MovdquLoadDisp(0, RCX, 0)
 			a.Add64(RCX, RAX)

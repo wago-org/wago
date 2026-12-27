@@ -11,6 +11,7 @@ package amd64
 
 import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 )
 
 // simdConstFillPlan describes a recognized 1-block bottom-tested or 2-block
@@ -35,11 +36,11 @@ type simdConstFillPlan struct {
 	valNode   uint16 // constant or loop-invariant value node
 }
 
-func (f *irFunc) matchSIMDConstFillAddr(addrNode, targetID, hdrID, bodyID uint16, elemSz, absStep int64, storeOff uint32) (baseNode uint16, baseConst uint32, ok bool) {
-	return f.matchSIMDConstFillAddrPred(addrNode, targetID, func(bid uint16) bool { return bid == hdrID || bid == bodyID }, elemSz, absStep, storeOff)
+func matchSIMDConstFillAddr(f *irFunc, addrNode, targetID, hdrID, bodyID uint16, elemSz, absStep int64, storeOff uint32) (baseNode uint16, baseConst uint32, ok bool) {
+	return matchSIMDConstFillAddrPred(f, addrNode, targetID, func(bid uint16) bool { return bid == hdrID || bid == bodyID }, elemSz, absStep, storeOff)
 }
 
-func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop func(uint16) bool, elemSz, absStep int64, storeOff uint32) (baseNode uint16, baseConst uint32, ok bool) {
+func matchSIMDConstFillAddrPred(f *irFunc, addrNode, targetID uint16, inLoop func(uint16) bool, elemSz, absStep int64, storeOff uint32) (baseNode uint16, baseConst uint32, ok bool) {
 	wantScale := elemSz / absStep
 	if wantScale*absStep != elemSz || (wantScale != 1 && wantScale != 2 && wantScale != 4 && wantScale != 8) {
 		return railIRNoVal, 0, false
@@ -54,20 +55,20 @@ func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop fu
 		wantShift = 3
 	}
 	isInv := func(nid uint16) bool {
-		if nid == railIRNoVal || int(nid) >= len(f.nodes) {
+		if nid == railIRNoVal || int(nid) >= len(f.Nodes) {
 			return false
 		}
-		nd := &f.nodes[nid]
-		if nd.dead {
+		nd := &f.Nodes[nid]
+		if nd.Dead {
 			return false
 		}
-		if nd.op.isConst() || !inLoop(nd.block) {
+		if nd.Op.IsConst() || !inLoop(nd.Block) {
 			return true
 		}
-		if nd.op == irPhi && nd.block == f.nodes[targetID].block {
-			pd := &f.phis[nd.arg0]
-			if pd.inCount == 2 {
-				return f.phiInputs[pd.inStart].val == nid || f.phiInputs[pd.inStart+1].val == nid
+		if nd.Op == irPhi && nd.Block == f.Nodes[targetID].Block {
+			pd := &f.Phis[nd.Arg0]
+			if pd.InCount == 2 {
+				return f.PhiInputs[pd.InStart].Val == nid || f.PhiInputs[pd.InStart+1].Val == nid
 			}
 		}
 		return false
@@ -76,24 +77,24 @@ func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop fu
 		if wantScale == 1 {
 			return 0, nid == targetID
 		}
-		if nid == railIRNoVal || int(nid) >= len(f.nodes) {
+		if nid == railIRNoVal || int(nid) >= len(f.Nodes) {
 			return 0, false
 		}
-		nd := &f.nodes[nid]
-		if nd.dead {
+		nd := &f.Nodes[nid]
+		if nd.Dead {
 			return 0, false
 		}
 		var inner uint16 = railIRNoVal
-		if nd.op == irI32Shl && nd.arg1 != railIRNoVal {
-			rn := &f.nodes[nd.arg1]
-			if rn.op == irConstI32 && (uint32(rn.imm64)&31) == wantShift {
-				inner = nd.arg0
+		if nd.Op == irI32Shl && nd.Arg1 != railIRNoVal {
+			rn := &f.Nodes[nd.Arg1]
+			if rn.Op == irConstI32 && (uint32(rn.Imm64)&31) == wantShift {
+				inner = nd.Arg0
 			}
-		} else if nd.op == irI32Mul && nd.arg0 != railIRNoVal && nd.arg1 != railIRNoVal {
-			if f.nodes[nd.arg1].op == irConstI32 && uint32(f.nodes[nd.arg1].imm64) == uint32(wantScale) {
-				inner = nd.arg0
-			} else if f.nodes[nd.arg0].op == irConstI32 && uint32(f.nodes[nd.arg0].imm64) == uint32(wantScale) {
-				inner = nd.arg1
+		} else if nd.Op == irI32Mul && nd.Arg0 != railIRNoVal && nd.Arg1 != railIRNoVal {
+			if f.Nodes[nd.Arg1].Op == irConstI32 && uint32(f.Nodes[nd.Arg1].Imm64) == uint32(wantScale) {
+				inner = nd.Arg0
+			} else if f.Nodes[nd.Arg0].Op == irConstI32 && uint32(f.Nodes[nd.Arg0].Imm64) == uint32(wantScale) {
+				inner = nd.Arg1
 			}
 		}
 		if inner == railIRNoVal {
@@ -103,19 +104,19 @@ func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop fu
 			return 0, true
 		}
 		// Match ((targetID +/- const) << wantShift) == (targetID << wantShift) +/- (const << wantShift) (exact mod 2^32).
-		if int(inner) < len(f.nodes) {
-			in := &f.nodes[inner]
-			if !in.dead {
-				if in.op == irI32Add {
-					if in.arg0 == targetID && in.arg1 != railIRNoVal && f.nodes[in.arg1].op == irConstI32 {
-						return uint32(f.nodes[in.arg1].imm64) << wantShift, true
+		if int(inner) < len(f.Nodes) {
+			in := &f.Nodes[inner]
+			if !in.Dead {
+				if in.Op == irI32Add {
+					if in.Arg0 == targetID && in.Arg1 != railIRNoVal && f.Nodes[in.Arg1].Op == irConstI32 {
+						return uint32(f.Nodes[in.Arg1].Imm64) << wantShift, true
 					}
-					if in.arg1 == targetID && in.arg0 != railIRNoVal && f.nodes[in.arg0].op == irConstI32 {
-						return uint32(f.nodes[in.arg0].imm64) << wantShift, true
+					if in.Arg1 == targetID && in.Arg0 != railIRNoVal && f.Nodes[in.Arg0].Op == irConstI32 {
+						return uint32(f.Nodes[in.Arg0].Imm64) << wantShift, true
 					}
-				} else if in.op == irI32Sub {
-					if in.arg0 == targetID && in.arg1 != railIRNoVal && f.nodes[in.arg1].op == irConstI32 {
-						return -(uint32(f.nodes[in.arg1].imm64) << wantShift), true
+				} else if in.Op == irI32Sub {
+					if in.Arg0 == targetID && in.Arg1 != railIRNoVal && f.Nodes[in.Arg1].Op == irConstI32 {
+						return -(uint32(f.Nodes[in.Arg1].Imm64) << wantShift), true
 					}
 				}
 			}
@@ -130,19 +131,19 @@ func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop fu
 		if ec, okM := matchScaledIdx(cur); okM {
 			return baseNode, baseConst + ec, true
 		}
-		if cur == railIRNoVal || int(cur) >= len(f.nodes) {
+		if cur == railIRNoVal || int(cur) >= len(f.Nodes) {
 			return railIRNoVal, 0, false
 		}
-		nd := &f.nodes[cur]
-		if nd.dead {
+		nd := &f.Nodes[cur]
+		if nd.Dead {
 			return railIRNoVal, 0, false
 		}
-		switch nd.op {
+		switch nd.Op {
 		case irI32Add:
-			a, b := nd.arg0, nd.arg1
+			a, b := nd.Arg0, nd.Arg1
 			if isInv(b) {
-				if f.nodes[b].op == irConstI32 {
-					baseConst += uint32(f.nodes[b].imm64)
+				if f.Nodes[b].Op == irConstI32 {
+					baseConst += uint32(f.Nodes[b].Imm64)
 				} else if baseNode == railIRNoVal {
 					baseNode = b
 				} else {
@@ -152,8 +153,8 @@ func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop fu
 				continue
 			}
 			if isInv(a) {
-				if f.nodes[a].op == irConstI32 {
-					baseConst += uint32(f.nodes[a].imm64)
+				if f.Nodes[a].Op == irConstI32 {
+					baseConst += uint32(f.Nodes[a].Imm64)
 				} else if baseNode == railIRNoVal {
 					baseNode = a
 				} else {
@@ -164,9 +165,9 @@ func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop fu
 			}
 			return railIRNoVal, 0, false
 		case irI32Sub:
-			if nd.arg1 != railIRNoVal && f.nodes[nd.arg1].op == irConstI32 {
-				baseConst -= uint32(f.nodes[nd.arg1].imm64)
-				cur = nd.arg0
+			if nd.Arg1 != railIRNoVal && f.Nodes[nd.Arg1].Op == irConstI32 {
+				baseConst -= uint32(f.Nodes[nd.Arg1].Imm64)
+				cur = nd.Arg0
 				continue
 			}
 			return railIRNoVal, 0, false
@@ -180,10 +181,10 @@ func (f *irFunc) matchSIMDConstFillAddrPred(addrNode, targetID uint16, inLoop fu
 	return railIRNoVal, 0, false
 }
 
-func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) {
+func matchSIMDConstFillLoop(f *irFunc, hdrID uint16) (simdConstFillPlan, bool) {
 	var plan simdConstFillPlan
-	hdr := &f.blocks[hdrID]
-	if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 || hdr.termCond == railIRNoVal {
+	hdr := &f.Blocks[hdrID]
+	if !hdr.IsLoopHdr || hdr.Term != irTermBranch || len(hdr.Preds) != 2 || hdr.TermCond == railIRNoVal {
 		return plan, false
 	}
 
@@ -192,37 +193,37 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	var backPred uint16
 	var backTrue, backFalse bool
 
-	if (hdr.succ0 == hdrID) != (hdr.succ1 == hdrID) {
+	if (hdr.Succ0 == hdrID) != (hdr.Succ1 == hdrID) {
 		bodyID = hdrID
 		twoBlock = false
 		backPred = hdrID
-		backTrue = hdr.succ0 == hdrID
-		backFalse = hdr.succ1 == hdrID
+		backTrue = hdr.Succ0 == hdrID
+		backFalse = hdr.Succ1 == hdrID
 	} else {
 		cand := railIRNoBlock
-		if hdr.succ0 != railIRNoBlock && hdr.succ0 != hdrID {
-			b0 := &f.blocks[hdr.succ0]
-			if b0.term == irTermJump && b0.succ0 == hdrID && len(b0.preds) == 1 && b0.preds[0] == hdrID && len(b0.phis) == 0 {
-				cand = hdr.succ0
+		if hdr.Succ0 != railIRNoBlock && hdr.Succ0 != hdrID {
+			b0 := &f.Blocks[hdr.Succ0]
+			if b0.Term == irTermJump && b0.Succ0 == hdrID && len(b0.Preds) == 1 && b0.Preds[0] == hdrID && len(b0.Phis) == 0 {
+				cand = hdr.Succ0
 				backTrue = true
 			}
 		}
-		if cand == railIRNoBlock && hdr.succ1 != railIRNoBlock && hdr.succ1 != hdrID {
-			b1 := &f.blocks[hdr.succ1]
-			if b1.term == irTermJump && b1.succ0 == hdrID && len(b1.preds) == 1 && b1.preds[0] == hdrID && len(b1.phis) == 0 {
-				cand = hdr.succ1
+		if cand == railIRNoBlock && hdr.Succ1 != railIRNoBlock && hdr.Succ1 != hdrID {
+			b1 := &f.Blocks[hdr.Succ1]
+			if b1.Term == irTermJump && b1.Succ0 == hdrID && len(b1.Preds) == 1 && b1.Preds[0] == hdrID && len(b1.Phis) == 0 {
+				cand = hdr.Succ1
 				backFalse = true
 			}
 		}
 		if cand == railIRNoBlock {
 			return plan, false
 		}
-		for _, nid := range hdr.nodes {
-			nd := &f.nodes[nid]
-			if nd.dead || nd.op.isConst() || nd.op == irNop {
+		for _, nid := range hdr.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op.IsConst() || nd.Op == irNop {
 				continue
 			}
-			if !nd.op.isPure() {
+			if !nd.Op.IsPure() {
 				return plan, false
 			}
 		}
@@ -231,8 +232,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		backPred = bodyID
 	}
 
-	body := &f.blocks[bodyID]
-	if len(body.nodes) == 0 || len(body.nodes) > 128 {
+	body := &f.Blocks[bodyID]
+	if len(body.Nodes) == 0 || len(body.Nodes) > 128 {
 		return plan, false
 	}
 
@@ -246,42 +247,42 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	}
 	var stepPhis [2]stepPhiInfo
 	nStepPhis := 0
-	for _, pnid := range hdr.phis {
-		pnd := &f.nodes[pnid]
-		if pnd.dead {
+	for _, pnid := range hdr.Phis {
+		pnd := &f.Nodes[pnid]
+		if pnd.Dead {
 			continue
 		}
-		pd := &f.phis[pnd.arg0]
-		if pd.inCount != 2 {
+		pd := &f.Phis[pnd.Arg0]
+		if pd.InCount != 2 {
 			return plan, false
 		}
 		bv := uint16(railIRNoVal)
-		for k := uint16(0); k < pd.inCount; k++ {
-			if f.phiInputs[pd.inStart+uint32(k)].pred == backPred {
-				bv = f.phiInputs[pd.inStart+uint32(k)].val
+		for k := uint16(0); k < pd.InCount; k++ {
+			if f.PhiInputs[pd.InStart+uint32(k)].Pred == backPred {
+				bv = f.PhiInputs[pd.InStart+uint32(k)].Val
 			}
 		}
 		if bv == pnid {
 			continue
 		}
-		if nStepPhis >= 2 || pnd.typ != mtI32 || bv == railIRNoVal || int(bv) >= len(f.nodes) {
+		if nStepPhis >= 2 || pnd.Typ != t2.MtI32 || bv == railIRNoVal || int(bv) >= len(f.Nodes) {
 			return plan, false
 		}
-		nextNd := &f.nodes[bv]
-		if nextNd.dead || nextNd.block != bodyID {
+		nextNd := &f.Nodes[bv]
+		if nextNd.Dead || nextNd.Block != bodyID {
 			return plan, false
 		}
 		st := int64(0)
-		switch nextNd.op {
+		switch nextNd.Op {
 		case irI32Add:
-			if nextNd.arg0 == pnid && f.nodes[nextNd.arg1].op == irConstI32 {
-				st = int64(int32(f.nodes[nextNd.arg1].imm64))
-			} else if nextNd.arg1 == pnid && f.nodes[nextNd.arg0].op == irConstI32 {
-				st = int64(int32(f.nodes[nextNd.arg0].imm64))
+			if nextNd.Arg0 == pnid && f.Nodes[nextNd.Arg1].Op == irConstI32 {
+				st = int64(int32(f.Nodes[nextNd.Arg1].Imm64))
+			} else if nextNd.Arg1 == pnid && f.Nodes[nextNd.Arg0].Op == irConstI32 {
+				st = int64(int32(f.Nodes[nextNd.Arg0].Imm64))
 			}
 		case irI32Sub:
-			if nextNd.arg0 == pnid && f.nodes[nextNd.arg1].op == irConstI32 {
-				st = -int64(int32(f.nodes[nextNd.arg1].imm64))
+			if nextNd.Arg0 == pnid && f.Nodes[nextNd.Arg1].Op == irConstI32 {
+				st = -int64(int32(f.Nodes[nextNd.Arg1].Imm64))
 			}
 		}
 		if st != 1 && st != 2 && st != 4 && st != 8 && st != 16 && st != 32 && st != 64 && st != -1 {
@@ -314,13 +315,13 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			idxPhiID, idxNextID, step = stepPhis[1].phiID, stepPhis[1].nextID, -1
 			ptrPhiID, ptrNextID, ptrStep = stepPhis[0].phiID, stepPhis[0].nextID, stepPhis[0].step
 		} else if stepPhis[0].step > 0 && stepPhis[1].step > 0 {
-			condNd := &f.nodes[hdr.termCond]
+			condNd := &f.Nodes[hdr.TermCond]
 			usesPhi := func(sp stepPhiInfo) bool {
 				tv := sp.nextID
 				if twoBlock {
 					tv = sp.phiID
 				}
-				return hdr.termCond == tv || condNd.arg0 == tv || condNd.arg1 == tv
+				return hdr.TermCond == tv || condNd.Arg0 == tv || condNd.Arg1 == tv
 			}
 			if usesPhi(stepPhis[0]) && !usesPhi(stepPhis[1]) {
 				idxPhiID, idxNextID, step = stepPhis[0].phiID, stepPhis[0].nextID, stepPhis[0].step
@@ -339,12 +340,12 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	// Scan body: collect 1..32 stores, 0 loads, no other side effects.
 	var storeIDs [32]uint16
 	nStores := 0
-	for _, nid := range body.nodes {
-		nd := &f.nodes[nid]
-		if nd.dead || nd.op.isConst() || nd.op == irNop {
+	for _, nid := range body.Nodes {
+		nd := &f.Nodes[nid]
+		if nd.Dead || nd.Op.IsConst() || nd.Op == irNop {
 			continue
 		}
-		switch nd.op {
+		switch nd.Op {
 		case irStore:
 			if nStores >= len(storeIDs) {
 				return plan, false
@@ -366,8 +367,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	if twoBlock {
 		condTestVal = idxPhiID
 	}
-	condNd := &f.nodes[hdr.termCond]
-	if condNd.dead {
+	condNd := &f.Nodes[hdr.TermCond]
+	if condNd.Dead {
 		return plan, false
 	}
 
@@ -376,23 +377,23 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	var isCountDn bool
 
 	if step == -1 {
-		if backTrue && hdr.termCond == condTestVal {
+		if backTrue && hdr.TermCond == condTestVal {
 			cmpOp, isCountDn = irI32Ne, true
-		} else if backFalse && condNd.op == irI32Eqz && condNd.arg0 == condTestVal {
+		} else if backFalse && condNd.Op == irI32Eqz && condNd.Arg0 == condTestVal {
 			cmpOp, isCountDn = irI32Ne, true
 		} else {
-			op := condNd.op
+			op := condNd.Op
 			if backFalse {
 				op = invertIntCmpOp(op)
 			}
 			var other uint16 = railIRNoVal
-			if condNd.arg0 == condTestVal {
-				other = condNd.arg1
-			} else if condNd.arg1 == condTestVal {
-				other = condNd.arg0
+			if condNd.Arg0 == condTestVal {
+				other = condNd.Arg1
+			} else if condNd.Arg1 == condTestVal {
+				other = condNd.Arg0
 				op = swapIntCmpOp(op)
 			}
-			if other != railIRNoVal && f.nodes[other].op == irConstI32 && uint32(f.nodes[other].imm64) == 0 && (op == irI32Ne || op == irI32GtU) {
+			if other != railIRNoVal && f.Nodes[other].Op == irConstI32 && uint32(f.Nodes[other].Imm64) == 0 && (op == irI32Ne || op == irI32GtU) {
 				cmpOp, isCountDn = irI32Ne, true
 			}
 		}
@@ -401,31 +402,31 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		}
 	} else {
 		// Also handle `br_if(idxNext)` when idx counts up to 0 (e.g. idx = -6144; idx += 32; br_if(idx)).
-		if backTrue && hdr.termCond == condTestVal {
+		if backTrue && hdr.TermCond == condTestVal {
 			cmpOp = irI32Ne
 			limNode = railIRNoVal // means limit == 0
-		} else if backFalse && condNd.op == irI32Eqz && condNd.arg0 == condTestVal {
+		} else if backFalse && condNd.Op == irI32Eqz && condNd.Arg0 == condTestVal {
 			cmpOp = irI32Ne
 			limNode = railIRNoVal // means limit == 0
 		} else {
-			op := condNd.op
+			op := condNd.Op
 			if backFalse {
 				op = invertIntCmpOp(op)
 			}
 			var other uint16 = railIRNoVal
-			if condNd.arg0 == condTestVal {
-				other = condNd.arg1
-			} else if condNd.arg1 == condTestVal {
-				other = condNd.arg0
+			if condNd.Arg0 == condTestVal {
+				other = condNd.Arg1
+			} else if condNd.Arg1 == condTestVal {
+				other = condNd.Arg0
 				op = swapIntCmpOp(op)
 			} else {
 				return plan, false
 			}
-			if other == railIRNoVal || int(other) >= len(f.nodes) {
+			if other == railIRNoVal || int(other) >= len(f.Nodes) {
 				return plan, false
 			}
-			on := &f.nodes[other]
-			if on.dead || (!on.op.isConst() && (on.block == hdrID || on.block == bodyID)) {
+			on := &f.Nodes[other]
+			if on.Dead || (!on.Op.IsConst() && (on.Block == hdrID || on.Block == bodyID)) {
 				return plan, false
 			}
 			if op != irI32LtU && op != irI32LtS && op != irI32Ne {
@@ -450,12 +451,12 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	}
 
 	if nStores == 1 {
-		st := &f.nodes[storeIDs[0]]
-		stFlags := st.sub & irMemFlagMask
-		stSub := st.sub &^ irMemFlagMask
-		stScale := (st.sub & irMemScaleMask) >> irMemScaleShift
-		isConstBase := (stFlags &^ irMemScaleMask) == irMemConstBaseFlag
-		if ((stFlags&^irMemScaleMask) != 0 && !isConstBase) || st.arg1 == railIRNoVal {
+		st := &f.Nodes[storeIDs[0]]
+		stFlags := st.Sub & irMemFlagMask
+		stSub := st.Sub &^ irMemFlagMask
+		stScale := st.MemScale()
+		isConstBase := stFlags == irMemConstBaseFlag
+		if (stFlags != 0 && !isConstBase) || st.Arg1 == railIRNoVal {
 			return plan, false
 		}
 		elemSz := int64(irMemSizeBytes(stSub))
@@ -465,48 +466,48 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		if ptrPhiID != railIRNoVal && (ptrStep != elemSz || (absStep != 1 && absStep != elemSz)) {
 			return plan, false
 		}
-		valNd := &f.nodes[st.arg1]
-		if valNd.dead || (!valNd.op.isConst() && (valNd.block == hdrID || valNd.block == bodyID)) {
+		valNd := &f.Nodes[st.Arg1]
+		if valNd.Dead || (!valNd.Op.IsConst() && (valNd.Block == hdrID || valNd.Block == bodyID)) {
 			return plan, false
 		}
 		var baseNode uint16 = railIRNoVal
 		var hostBase uint16 = railIRNoVal
 		var baseConst uint32
 		if isConstBase {
-			if st.arg0 != targetID || st.arg2 == railIRNoVal || int(st.arg2) >= len(f.nodes) {
+			if st.Arg0 != targetID || st.Arg2 == railIRNoVal || int(st.Arg2) >= len(f.Nodes) {
 				return plan, false
 			}
-			hb := &f.nodes[st.arg2]
-			if hb.dead || hb.block == hdrID || hb.block == bodyID || (hb.op != irHostBase && hb.op != irHostConstBase) {
+			hb := &f.Nodes[st.Arg2]
+			if hb.Dead || hb.Block == hdrID || hb.Block == bodyID || (hb.Op != irHostBase && hb.Op != irHostConstBase) {
 				return plan, false
 			}
 			wantScale := int64(1) << stScale
 			if addrStep*wantScale != elemSz {
 				return plan, false
 			}
-			hostBase = st.arg2
-			if hb.op == irHostConstBase {
+			hostBase = st.Arg2
+			if hb.Op == irHostConstBase {
 				baseConst = 0
 			} else {
-				baseConst = st.imm32
+				baseConst = st.Imm32
 			}
 		} else if stScale != 0 {
 			wantScale := int64(1) << stScale
 			if addrStep*wantScale != elemSz {
 				return plan, false
 			}
-			if st.arg0 == targetID {
-				baseConst = st.imm32
-			} else if isCountDn && ptrPhiID == railIRNoVal && st.arg0 == idxPhiID {
-				baseConst = st.imm32 + uint32(elemSz)
+			if st.Arg0 == targetID {
+				baseConst = st.Imm32
+			} else if isCountDn && ptrPhiID == railIRNoVal && st.Arg0 == idxPhiID {
+				baseConst = st.Imm32 + uint32(elemSz)
 			} else {
 				return plan, false
 			}
 		} else {
 			var okAddr bool
-			baseNode, baseConst, okAddr = f.matchSIMDConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, addrStep, st.imm32)
+			baseNode, baseConst, okAddr = matchSIMDConstFillAddr(f, st.Arg0, targetID, hdrID, bodyID, elemSz, addrStep, st.Imm32)
 			if !okAddr && isCountDn && ptrPhiID == railIRNoVal {
-				baseNode, baseConst, okAddr = f.matchSIMDConstFillAddr(st.arg0, idxPhiID, hdrID, bodyID, elemSz, addrStep, st.imm32)
+				baseNode, baseConst, okAddr = matchSIMDConstFillAddr(f, st.Arg0, idxPhiID, hdrID, bodyID, elemSz, addrStep, st.Imm32)
 				if okAddr {
 					baseConst += uint32(elemSz)
 				}
@@ -531,7 +532,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 			hostBase:  hostBase,
 			baseNode:  baseNode,
 			baseConst: baseConst,
-			valNode:   st.arg1,
+			valNode:   st.Arg1,
 		}
 		if isSIMDConstTripsTooSmall(f, idxPhiID, backPred, step, cmpOp, limNode, twoBlock, 16/elemSz) {
 			return plan, false
@@ -543,15 +544,15 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	if isCountDn || twoBlock {
 		return plan, false
 	}
-	st0 := &f.nodes[storeIDs[0]]
-	if st0.arg1 == railIRNoVal {
+	st0 := &f.Nodes[storeIDs[0]]
+	if st0.Arg1 == railIRNoVal {
 		return plan, false
 	}
-	elemSz := int64(irMemSizeBytes(st0.sub &^ irMemFlagMask))
+	elemSz := int64(irMemSizeBytes(st0.Sub &^ irMemFlagMask))
 	if elemSz != 1 && elemSz != 2 && elemSz != 4 && elemSz != 8 {
 		return plan, false
 	}
-	st0Scale := (st0.sub & irMemScaleMask) >> irMemScaleShift
+	st0Scale := st0.MemScale()
 	iterBytes := int64(nStores) * elemSz
 	addrTarget := idxPhiID
 	if ptrPhiID != railIRNoVal {
@@ -566,22 +567,22 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	} else if iterBytes != absStep {
 		return plan, false
 	}
-	val0 := &f.nodes[st0.arg1]
-	if val0.dead || (!val0.op.isConst() && (val0.block == hdrID || val0.block == bodyID)) {
+	val0 := &f.Nodes[st0.Arg1]
+	if val0.Dead || (!val0.Op.IsConst() && (val0.Block == hdrID || val0.Block == bodyID)) {
 		return plan, false
 	}
 	var baseNode uint16 = railIRNoVal
 	var minConst uint32
 	var offs [32]uint32
 	for i := 0; i < nStores; i++ {
-		st := &f.nodes[storeIDs[i]]
-		stFlags := st.sub & irMemFlagMask
-		if int64(irMemSizeBytes(st.sub&^irMemFlagMask)) != elemSz {
+		st := &f.Nodes[storeIDs[i]]
+		stFlags := st.Sub & irMemFlagMask
+		if int64(irMemSizeBytes(st.Sub&^irMemFlagMask)) != elemSz {
 			return plan, false
 		}
-		vn := &f.nodes[st.arg1]
-		if st.arg1 != st0.arg1 {
-			if !val0.op.isConst() || !vn.op.isConst() || vn.imm64 != val0.imm64 {
+		vn := &f.Nodes[st.Arg1]
+		if st.Arg1 != st0.Arg1 {
+			if !val0.Op.IsConst() || !vn.Op.IsConst() || vn.Imm64 != val0.Imm64 {
 				return plan, false
 			}
 		}
@@ -589,15 +590,15 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		var bc uint32
 		var okA bool
 		if stFlags == 0 && st0Scale == 0 {
-			bn, bc, okA = f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, st.imm32)
-		} else if (stFlags&^irMemScaleMask) == 0 && st0Scale != 0 {
-			stScale := (st.sub & irMemScaleMask) >> irMemScaleShift
-			if stScale == st0Scale && st.arg0 == addrTarget {
-				bc, okA = st.imm32, true
+			bn, bc, okA = matchSIMDConstFillAddr(f, st.Arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, st.Imm32)
+		} else if stFlags == 0 && st0Scale != 0 {
+			stScale := st.MemScale()
+			if stScale == st0Scale && st.Arg0 == addrTarget {
+				bc, okA = st.Imm32, true
 			}
-		} else if stFlags == irMemConstBaseFlag && st0Scale == 0 && st.arg2 != railIRNoVal && int(st.arg2) < len(f.nodes) && f.nodes[st.arg2].op == irHostConstBase {
-			hbOff := f.nodes[st.arg2].imm32
-			bn, bc, okA = f.matchSIMDConstFillAddr(st.arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, hbOff)
+		} else if stFlags == irMemConstBaseFlag && st0Scale == 0 && st.Arg2 != railIRNoVal && int(st.Arg2) < len(f.Nodes) && f.Nodes[st.Arg2].Op == irHostConstBase {
+			hbOff := f.Nodes[st.Arg2].Imm32
+			bn, bc, okA = matchSIMDConstFillAddr(f, st.Arg0, addrTarget, hdrID, bodyID, elemSz, elemSz, hbOff)
 		}
 		if !okA {
 			return plan, false
@@ -647,7 +648,7 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 		hostBase:  railIRNoVal,
 		baseNode:  baseNode,
 		baseConst: minConst,
-		valNode:   st0.arg1,
+		valNode:   st0.Arg1,
 	}
 	minT := int64(32) / iterBytes
 	if minT < 1 {
@@ -659,8 +660,8 @@ func (f *irFunc) matchSIMDConstFillLoop(hdrID uint16) (simdConstFillPlan, bool) 
 	return plan, true
 }
 
-func (f *irFunc) isSIMDConstFillLoop(hdrID uint16) bool {
-	_, ok := f.matchSIMDConstFillLoop(hdrID)
+func isSIMDConstFillLoop(f *irFunc, hdrID uint16) bool {
+	_, ok := matchSIMDConstFillLoop(f, hdrID)
 	return ok
 }
 
@@ -671,20 +672,20 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	if !e.f.guardMode {
 		return -1
 	}
-	plan, ok := e.ir.matchSIMDConstFillLoop(hdrID)
+	plan, ok := matchSIMDConstFillLoop(e.ir, hdrID)
 	if !ok {
 		return -1
 	}
-	idxNd := &e.ir.nodes[plan.idxPhiID]
-	idxReg := idxNd.physReg
-	if idxReg == regNone || idxReg == RAX || idxReg == RDX || idxReg == RSP || idxReg == RBX {
+	idxNd := &e.ir.Nodes[plan.idxPhiID]
+	idxReg := idxNd.PhysReg
+	if Reg(idxReg) == regNone || Reg(idxReg) == RAX || Reg(idxReg) == RDX || Reg(idxReg) == RSP || Reg(idxReg) == RBX {
 		return -1
 	}
 	ptrReg := regNone
 	if plan.ptrPhiID != railIRNoVal {
-		pnd := &e.ir.nodes[plan.ptrPhiID]
-		ptrReg = pnd.physReg
-		if ptrReg == regNone || ptrReg == idxReg || ptrReg == RAX || ptrReg == RDX || ptrReg == RSP || ptrReg == RBX {
+		pnd := &e.ir.Nodes[plan.ptrPhiID]
+		ptrReg = Reg(pnd.PhysReg)
+		if ptrReg == regNone || ptrReg == Reg(idxReg) || ptrReg == RAX || ptrReg == RDX || ptrReg == RSP || ptrReg == RBX {
 			return -1
 		}
 	}
@@ -698,17 +699,17 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			limIsConst = true
 			limConst = 0
 		} else {
-			ln := &e.ir.nodes[plan.limNode]
-			if ln.op.isConst() {
+			ln := &e.ir.Nodes[plan.limNode]
+			if ln.Op.IsConst() {
 				limIsConst = true
-				limConst = uint32(ln.imm64)
-			} else if ln.physReg == regNone && ln.homeSlot != railIRNoSlot {
-				limSpillOff = e.spillOff(ln.homeSlot)
+				limConst = uint32(ln.Imm64)
+			} else if ln.PhysReg == t2.RegNone && ln.HomeSlot != railIRNoSlot {
+				limSpillOff = e.spillOff(ln.HomeSlot)
 			} else {
-				if ln.physReg == regNone || ln.physReg == idxReg || ln.physReg == RAX || ln.physReg == RDX {
+				if ln.PhysReg == t2.RegNone || ln.PhysReg == idxReg || Reg(ln.PhysReg) == RAX || Reg(ln.PhysReg) == RDX {
 					return -1
 				}
-				limReg = ln.physReg
+				limReg = Reg(ln.PhysReg)
 			}
 		}
 	}
@@ -716,36 +717,36 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	var baseReg Reg = regNone
 	var baseSpillOff int32 = -1
 	if plan.baseNode != railIRNoVal {
-		bn := &e.ir.nodes[plan.baseNode]
-		if bn.physReg == regNone && bn.homeSlot != railIRNoSlot {
-			baseSpillOff = e.spillOff(bn.homeSlot)
+		bn := &e.ir.Nodes[plan.baseNode]
+		if bn.PhysReg == t2.RegNone && bn.HomeSlot != railIRNoSlot {
+			baseSpillOff = e.spillOff(bn.HomeSlot)
 		} else {
-			if bn.physReg == regNone || bn.physReg == idxReg || bn.physReg == RAX || bn.physReg == RDX {
+			if bn.PhysReg == t2.RegNone || bn.PhysReg == idxReg || Reg(bn.PhysReg) == RAX || Reg(bn.PhysReg) == RDX {
 				return -1
 			}
-			baseReg = bn.physReg
+			baseReg = Reg(bn.PhysReg)
 		}
 	}
 	var hostBaseReg Reg = regNone
 	if plan.hostBase != railIRNoVal {
-		hbn := &e.ir.nodes[plan.hostBase]
-		if hbn.physReg == regNone || hbn.physReg == idxReg || hbn.physReg == RAX || hbn.physReg == RDX {
+		hbn := &e.ir.Nodes[plan.hostBase]
+		if hbn.PhysReg == t2.RegNone || hbn.PhysReg == idxReg || Reg(hbn.PhysReg) == RAX || Reg(hbn.PhysReg) == RDX {
 			return -1
 		}
-		hostBaseReg = hbn.physReg
+		hostBaseReg = Reg(hbn.PhysReg)
 	}
 
-	valNd := &e.ir.nodes[plan.valNode]
-	valIsConst := valNd.op.isConst()
+	valNd := &e.ir.Nodes[plan.valNode]
+	valIsConst := valNd.Op.IsConst()
 	if !valIsConst {
-		if valNd.physReg == regNone {
+		if valNd.PhysReg == t2.RegNone {
 			return -1
 		}
-		if !valNd.typ.isFloat() {
-			if valNd.physReg == idxReg || valNd.physReg == ptrReg || valNd.physReg == RAX || valNd.physReg == RDX {
+		if !valNd.Typ.IsFloat() {
+			if valNd.PhysReg == idxReg || Reg(valNd.PhysReg) == ptrReg || Reg(valNd.PhysReg) == RAX || Reg(valNd.PhysReg) == RDX {
 				return -1
 			}
-		} else if valNd.physReg == 0 || valNd.physReg == 1 {
+		} else if valNd.PhysReg == 0 || valNd.PhysReg == 1 {
 			return -1
 		}
 	}
@@ -769,7 +770,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		}
 	}
 	if plan.isCountDn {
-		a.MovRegReg32(RAX, idxReg)
+		a.MovRegReg32(RAX, Reg(idxReg))
 		a.AluRI(5, RAX, 1, false) // sub eax, 1
 		addBail(a.JccPlaceholder(condB))
 	} else {
@@ -786,13 +787,13 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		}
 		if plan.cmpOp == irI32LtS {
 			// Require idx >= 0 so unsigned 32-bit linear address arithmetic matches scalar.
-			a.TestSelf(idxReg, false)
+			a.TestSelf(Reg(idxReg), false)
 			addBail(a.JccPlaceholder(condL))
-			a.AluRR(0x39, RAX, idxReg, false) // cmp lim, idx
-			addBail(a.JccPlaceholder(condLE)) // lim <=s idx -> bail
-			a.AluRR(0x29, RAX, idxReg, false) // eax = lim - idx
+			a.AluRR(0x39, RAX, Reg(idxReg), false) // cmp lim, idx
+			addBail(a.JccPlaceholder(condLE))      // lim <=s idx -> bail
+			a.AluRR(0x29, RAX, Reg(idxReg), false) // eax = lim - idx
 		} else {
-			a.AluRR(0x29, RAX, idxReg, false) // eax = lim - idx (mod 2^32)
+			a.AluRR(0x29, RAX, Reg(idxReg), false) // eax = lim - idx (mod 2^32)
 			if limIsConst && limConst == 0 && plan.cmpOp == irI32Ne {
 				// Wrapping count-up to 0 (e.g. idx = -6144; idx += 32; br_if(idx != 0)):
 				// eax = (0 - idx) mod 2^32 is exact remaining bytes! Bail only if eax == 0.
@@ -866,7 +867,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 		// 2-Phi forward memset: start address is simply ptrReg (forward!).
 		a.MovRegReg32(RDX, ptrReg)
 	} else if plan.isCountDn {
-		a.MovRegReg32(RDX, idxReg)
+		a.MovRegReg32(RDX, Reg(idxReg))
 		if scaleShift == 0 {
 			a.AluRR(0x29, RDX, RAX, false) // edx = idx - kBytes
 			addBail(a.JccPlaceholder(condB))
@@ -881,7 +882,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			addBail(a.JccPlaceholder(condB))
 		}
 	} else {
-		a.MovRegReg32(RDX, idxReg)
+		a.MovRegReg32(RDX, Reg(idxReg))
 		if scaleShift > 0 {
 			ovfMask := ^uint32(0) << (32 - scaleShift)
 			a.TestImm(RDX, ovfMask, false)
@@ -920,39 +921,39 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 
 	// Step 4: Splat fill value into XMM0 (and YMM0 if AVX2).
-	if valIsConst && valNd.imm64 == 0 {
+	if valIsConst && valNd.Imm64 == 0 {
 		e.loadImmFP(0, 0, true)
 	} else if valIsConst {
 		var rep uint64
 		switch plan.elemSz {
 		case 1:
-			b := uint64(uint8(valNd.imm64))
+			b := uint64(uint8(valNd.Imm64))
 			rep = b * 0x0101010101010101
 		case 2:
-			h := uint64(uint16(valNd.imm64))
+			h := uint64(uint16(valNd.Imm64))
 			rep = h * 0x0001000100010001
 		case 4:
-			w := uint64(uint32(valNd.imm64))
+			w := uint64(uint32(valNd.Imm64))
 			rep = w | (w << 32)
 		default:
-			rep = valNd.imm64
+			rep = valNd.Imm64
 		}
 		a.Push(RAX)
 		a.MovImm64(RAX, rep)
 		a.MovGprToXmm(0, RAX, true)
 		a.Pop(RAX)
 		a.Punpcklqdq(0, 0)
-	} else if valNd.typ.isFloat() {
+	} else if valNd.Typ.IsFloat() {
 		if plan.elemSz == 4 {
-			a.Pshufd(0, valNd.physReg, 0x00)
+			a.Pshufd(0, Reg(valNd.PhysReg), 0x00)
 		} else {
-			a.Pshufd(0, valNd.physReg, 0x44)
+			a.Pshufd(0, Reg(valNd.PhysReg), 0x44)
 		}
 	} else {
 		switch plan.elemSz {
 		case 1:
 			a.Push(RCX)
-			a.Movzx8(RCX, valNd.physReg, false)
+			a.Movzx8(RCX, Reg(valNd.PhysReg), false)
 			a.Push(RAX)
 			a.MovImm64(RAX, 0x0101010101010101)
 			a.IMul(RCX, RAX, true)
@@ -962,7 +963,7 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			a.Punpcklqdq(0, 0)
 		case 2:
 			a.Push(RCX)
-			a.Movzx16(RCX, valNd.physReg, false)
+			a.Movzx16(RCX, Reg(valNd.PhysReg), false)
 			a.Push(RAX)
 			a.MovImm64(RAX, 0x0001000100010001)
 			a.IMul(RCX, RAX, true)
@@ -971,10 +972,10 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 			a.Pop(RCX)
 			a.Punpcklqdq(0, 0)
 		case 4:
-			a.MovGprToXmm(0, valNd.physReg, false)
+			a.MovGprToXmm(0, Reg(valNd.PhysReg), false)
 			a.Pshufd(0, 0, 0)
 		default:
-			a.MovGprToXmm(0, valNd.physReg, true)
+			a.MovGprToXmm(0, Reg(valNd.PhysReg), true)
 			a.Punpcklqdq(0, 0)
 		}
 	}
@@ -984,17 +985,17 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	}
 	if scaleShift == 0 {
 		if plan.isCountDn {
-			a.AluRR(0x29, idxReg, RAX, false)
+			a.AluRR(0x29, Reg(idxReg), RAX, false)
 		} else {
-			a.AluRR(0x01, idxReg, RAX, false)
+			a.AluRR(0x01, Reg(idxReg), RAX, false)
 		}
 	} else {
 		a.Push(RAX)
 		a.ShiftImm(5, RAX, scaleShift, false)
 		if plan.isCountDn {
-			a.AluRR(0x29, idxReg, RAX, false)
+			a.AluRR(0x29, Reg(idxReg), RAX, false)
 		} else {
-			a.AluRR(0x01, idxReg, RAX, false)
+			a.AluRR(0x01, Reg(idxReg), RAX, false)
 		}
 		a.Pop(RAX)
 	}
@@ -1105,14 +1106,14 @@ func (e *irEmitter) tryEmitSIMDConstFillPreLoop(hdrID uint16) int {
 	if canSkipTail {
 		if limIsConst {
 			if limConst == 0 {
-				a.TestSelf(idxReg, false)
+				a.TestSelf(Reg(idxReg), false)
 			} else {
-				a.AluRI(7, idxReg, int32(limConst), false)
+				a.AluRI(7, Reg(idxReg), int32(limConst), false)
 			}
 		} else if limSpillOff >= 0 {
-			a.AluRM(0x3B, idxReg, RSP, limSpillOff, false)
+			a.AluRM(0x3B, Reg(idxReg), RSP, limSpillOff, false)
 		} else {
-			a.Cmp32(idxReg, limReg)
+			a.Cmp32(Reg(idxReg), limReg)
 		}
 		e.emitSkipScalarTailExit(hdrID, exitBlk)
 	}

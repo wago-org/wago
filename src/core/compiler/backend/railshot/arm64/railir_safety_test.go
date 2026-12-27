@@ -10,6 +10,7 @@
 package arm64
 
 import (
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	"testing"
 
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
@@ -70,76 +71,76 @@ func TestARM64OpPreservesFlagsAudit(t *testing.T) {
 		nd   irNode
 		args []irNode
 	}
-	gp0 := irNode{op: irParam, typ: mtI32, physReg: X2, homeSlot: railIRNoSlot}
-	gp1 := irNode{op: irParam, typ: mtI32, physReg: X3, homeSlot: railIRNoSlot}
-	gp64_0 := irNode{op: irParam, typ: mtI64, physReg: X4, homeSlot: railIRNoSlot}
-	gp64_1 := irNode{op: irParam, typ: mtI64, physReg: X5, homeSlot: railIRNoSlot}
-	fp0 := irNode{op: irParam, typ: mtF32, physReg: 2, homeSlot: railIRNoSlot}
-	fp1 := irNode{op: irParam, typ: mtF32, physReg: 3, homeSlot: railIRNoSlot}
-	fd0 := irNode{op: irParam, typ: mtF64, physReg: 4, homeSlot: railIRNoSlot}
-	fd1 := irNode{op: irParam, typ: mtF64, physReg: 5, homeSlot: railIRNoSlot}
+	gp0 := irNode{Op: irParam, Typ: t2.MachineType(mtI32), PhysReg: t2.Reg(X2), HomeSlot: railIRNoSlot}
+	gp1 := irNode{Op: irParam, Typ: t2.MachineType(mtI32), PhysReg: t2.Reg(X3), HomeSlot: railIRNoSlot}
+	gp64_0 := irNode{Op: irParam, Typ: t2.MachineType(mtI64), PhysReg: t2.Reg(X4), HomeSlot: railIRNoSlot}
+	gp64_1 := irNode{Op: irParam, Typ: t2.MachineType(mtI64), PhysReg: t2.Reg(X5), HomeSlot: railIRNoSlot}
+	fp0 := irNode{Op: irParam, Typ: t2.MachineType(mtF32), PhysReg: 2, HomeSlot: railIRNoSlot}
+	fp1 := irNode{Op: irParam, Typ: t2.MachineType(mtF32), PhysReg: 3, HomeSlot: railIRNoSlot}
+	fd0 := irNode{Op: irParam, Typ: t2.MachineType(mtF64), PhysReg: 4, HomeSlot: railIRNoSlot}
+	fd1 := irNode{Op: irParam, Typ: t2.MachineType(mtF64), PhysReg: 5, HomeSlot: railIRNoSlot}
 
 	probes := []probe{
-		{"irCopy", irNode{op: irCopy, typ: mtI32, arg0: 0, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irConstI32", irNode{op: irConstI32, typ: mtI32, imm64: 0x12345678, physReg: X6, homeSlot: railIRNoSlot}, nil},
-		{"irConstI64", irNode{op: irConstI64, typ: mtI64, imm64: 0x123456789ABCDEF0, physReg: X6, homeSlot: railIRNoSlot}, nil},
-		{"irI32Add", irNode{op: irI32Add, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32Sub", irNode{op: irI32Sub, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32Mul", irNode{op: irI32Mul, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32And", irNode{op: irI32And, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32Or", irNode{op: irI32Or, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32Xor", irNode{op: irI32Xor, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32Shl", irNode{op: irI32Shl, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32ShrS", irNode{op: irI32ShrS, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32ShrU", irNode{op: irI32ShrU, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32Rotl", irNode{op: irI32Rotl, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32Rotr", irNode{op: irI32Rotr, typ: mtI32, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
-		{"irI32Clz", irNode{op: irI32Clz, typ: mtI32, arg0: 0, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irI32Ctz", irNode{op: irI32Ctz, typ: mtI32, arg0: 0, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irI32Popcnt", irNode{op: irI32Popcnt, typ: mtI32, arg0: 0, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irI32Bswap", irNode{op: irI32Bswap, typ: mtI32, arg0: 0, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irI64Add", irNode{op: irI64Add, typ: mtI64, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
-		{"irI64Sub", irNode{op: irI64Sub, typ: mtI64, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
-		{"irI64Mul", irNode{op: irI64Mul, typ: mtI64, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
-		{"irI64And", irNode{op: irI64And, typ: mtI64, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
-		{"irI64Or", irNode{op: irI64Or, typ: mtI64, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
-		{"irI64Xor", irNode{op: irI64Xor, typ: mtI64, arg0: 0, arg1: 1, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
-		{"irI32WrapI64", irNode{op: irI32WrapI64, typ: mtI32, arg0: 0, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp64_0}},
-		{"irI64ExtendI32S", irNode{op: irI64ExtendI32S, typ: mtI64, arg0: 0, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irI64ExtendI32U", irNode{op: irI64ExtendI32U, typ: mtI64, arg0: 0, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irI32Extend8S", irNode{op: irI32Extend8S, typ: mtI32, arg0: 0, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irI32Extend16S", irNode{op: irI32Extend16S, typ: mtI32, arg0: 0, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irF32Add", irNode{op: irF32Add, typ: mtF32, arg0: 0, arg1: 1, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fp0, fp1}},
-		{"irF32Sub", irNode{op: irF32Sub, typ: mtF32, arg0: 0, arg1: 1, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fp0, fp1}},
-		{"irF32Mul", irNode{op: irF32Mul, typ: mtF32, arg0: 0, arg1: 1, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fp0, fp1}},
-		{"irF32Div", irNode{op: irF32Div, typ: mtF32, arg0: 0, arg1: 1, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fp0, fp1}},
-		{"irF32Abs", irNode{op: irF32Abs, typ: mtF32, arg0: 0, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fp0}},
-		{"irF32Neg", irNode{op: irF32Neg, typ: mtF32, arg0: 0, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fp0}},
-		{"irF32Sqrt", irNode{op: irF32Sqrt, typ: mtF32, arg0: 0, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fp0}},
-		{"irF64Add", irNode{op: irF64Add, typ: mtF64, arg0: 0, arg1: 1, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fd0, fd1}},
-		{"irF64Sub", irNode{op: irF64Sub, typ: mtF64, arg0: 0, arg1: 1, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fd0, fd1}},
-		{"irF64Mul", irNode{op: irF64Mul, typ: mtF64, arg0: 0, arg1: 1, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fd0, fd1}},
-		{"irF64Div", irNode{op: irF64Div, typ: mtF64, arg0: 0, arg1: 1, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fd0, fd1}},
-		{"irF32DemoteF64", irNode{op: irF32DemoteF64, typ: mtF32, arg0: 0, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fd0}},
-		{"irF64PromoteF32", irNode{op: irF64PromoteF32, typ: mtF64, arg0: 0, physReg: 6, homeSlot: railIRNoSlot}, []irNode{fp0}},
-		{"irLoad_guard", irNode{op: irLoad, typ: mtI32, sub: irMemI32, arg0: 0, imm32: 16, physReg: X6, homeSlot: railIRNoSlot}, []irNode{gp0}},
-		{"irStore_guard", irNode{op: irStore, typ: mtNone, sub: irMemI32, arg0: 0, arg1: 1, imm32: 16, physReg: regNone, homeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irCopy", irNode{Op: irCopy, Typ: t2.MachineType(mtI32), Arg0: 0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irConstI32", irNode{Op: irConstI32, Typ: t2.MachineType(mtI32), Imm64: 0x12345678, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, nil},
+		{"irConstI64", irNode{Op: irConstI64, Typ: t2.MachineType(mtI64), Imm64: 0x123456789ABCDEF0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, nil},
+		{"irI32Add", irNode{Op: irI32Add, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32Sub", irNode{Op: irI32Sub, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32Mul", irNode{Op: irI32Mul, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32And", irNode{Op: irI32And, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32Or", irNode{Op: irI32Or, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32Xor", irNode{Op: irI32Xor, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32Shl", irNode{Op: irI32Shl, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32ShrS", irNode{Op: irI32ShrS, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32ShrU", irNode{Op: irI32ShrU, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32Rotl", irNode{Op: irI32Rotl, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32Rotr", irNode{Op: irI32Rotr, Typ: t2.MachineType(mtI32), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
+		{"irI32Clz", irNode{Op: irI32Clz, Typ: t2.MachineType(mtI32), Arg0: 0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irI32Ctz", irNode{Op: irI32Ctz, Typ: t2.MachineType(mtI32), Arg0: 0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irI32Popcnt", irNode{Op: irI32Popcnt, Typ: t2.MachineType(mtI32), Arg0: 0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irI32Bswap", irNode{Op: irI32Bswap, Typ: t2.MachineType(mtI32), Arg0: 0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irI64Add", irNode{Op: irI64Add, Typ: t2.MachineType(mtI64), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
+		{"irI64Sub", irNode{Op: irI64Sub, Typ: t2.MachineType(mtI64), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
+		{"irI64Mul", irNode{Op: irI64Mul, Typ: t2.MachineType(mtI64), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
+		{"irI64And", irNode{Op: irI64And, Typ: t2.MachineType(mtI64), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
+		{"irI64Or", irNode{Op: irI64Or, Typ: t2.MachineType(mtI64), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
+		{"irI64Xor", irNode{Op: irI64Xor, Typ: t2.MachineType(mtI64), Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp64_0, gp64_1}},
+		{"irI32WrapI64", irNode{Op: irI32WrapI64, Typ: t2.MachineType(mtI32), Arg0: 0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp64_0}},
+		{"irI64ExtendI32S", irNode{Op: irI64ExtendI32S, Typ: t2.MachineType(mtI64), Arg0: 0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irI64ExtendI32U", irNode{Op: irI64ExtendI32U, Typ: t2.MachineType(mtI64), Arg0: 0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irI32Extend8S", irNode{Op: irI32Extend8S, Typ: t2.MachineType(mtI32), Arg0: 0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irI32Extend16S", irNode{Op: irI32Extend16S, Typ: t2.MachineType(mtI32), Arg0: 0, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irF32Add", irNode{Op: irF32Add, Typ: t2.MachineType(mtF32), Arg0: 0, Arg1: 1, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fp0, fp1}},
+		{"irF32Sub", irNode{Op: irF32Sub, Typ: t2.MachineType(mtF32), Arg0: 0, Arg1: 1, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fp0, fp1}},
+		{"irF32Mul", irNode{Op: irF32Mul, Typ: t2.MachineType(mtF32), Arg0: 0, Arg1: 1, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fp0, fp1}},
+		{"irF32Div", irNode{Op: irF32Div, Typ: t2.MachineType(mtF32), Arg0: 0, Arg1: 1, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fp0, fp1}},
+		{"irF32Abs", irNode{Op: irF32Abs, Typ: t2.MachineType(mtF32), Arg0: 0, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fp0}},
+		{"irF32Neg", irNode{Op: irF32Neg, Typ: t2.MachineType(mtF32), Arg0: 0, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fp0}},
+		{"irF32Sqrt", irNode{Op: irF32Sqrt, Typ: t2.MachineType(mtF32), Arg0: 0, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fp0}},
+		{"irF64Add", irNode{Op: irF64Add, Typ: t2.MachineType(mtF64), Arg0: 0, Arg1: 1, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fd0, fd1}},
+		{"irF64Sub", irNode{Op: irF64Sub, Typ: t2.MachineType(mtF64), Arg0: 0, Arg1: 1, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fd0, fd1}},
+		{"irF64Mul", irNode{Op: irF64Mul, Typ: t2.MachineType(mtF64), Arg0: 0, Arg1: 1, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fd0, fd1}},
+		{"irF64Div", irNode{Op: irF64Div, Typ: t2.MachineType(mtF64), Arg0: 0, Arg1: 1, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fd0, fd1}},
+		{"irF32DemoteF64", irNode{Op: irF32DemoteF64, Typ: t2.MachineType(mtF32), Arg0: 0, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fd0}},
+		{"irF64PromoteF32", irNode{Op: irF64PromoteF32, Typ: t2.MachineType(mtF64), Arg0: 0, PhysReg: 6, HomeSlot: railIRNoSlot}, []irNode{fp0}},
+		{"irLoad_guard", irNode{Op: irLoad, Typ: t2.MachineType(mtI32), Sub: irMemI32, Arg0: 0, Imm32: 16, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot}, []irNode{gp0}},
+		{"irStore_guard", irNode{Op: irStore, Typ: t2.MachineType(mtNone), Sub: irMemI32, Arg0: 0, Arg1: 1, Imm32: 16, PhysReg: t2.Reg(regNone), HomeSlot: railIRNoSlot}, []irNode{gp0, gp1}},
 	}
 
 	for _, tc := range probes {
-		if !irOpPreservesFlags(tc.nd.op, true) {
+		if !irOpPreservesFlags(tc.nd.Op, true) {
 			t.Fatalf("%s unexpectedly reported irOpPreservesFlags=false", tc.name)
 		}
 		nodes := make([]irNode, 0, len(tc.args)+1)
 		nodes = append(nodes, tc.args...)
 		targetID := uint16(len(nodes))
-		tc.nd.block = 0
+		tc.nd.Block = 0
 		nodes = append(nodes, tc.nd)
 
 		ir := &irFunc{
-			nodes:  nodes,
-			blocks: []irBlock{{id: 0, nodes: []uint16{targetID}, term: irTermReturn, termCond: railIRNoVal, succ0: railIRNoBlock, succ1: railIRNoBlock}},
-			rpo:    []uint16{0},
+			Nodes:  nodes,
+			Blocks: []irBlock{{ID: 0, Nodes: []uint16{targetID}, Term: irTermReturn, TermCond: railIRNoVal, Succ0: railIRNoBlock, Succ1: railIRNoBlock}},
+			RPO:    []uint16{0},
 		}
 		var asm a64.Asm
 		host := &fn{a: &asm, guardMode: true}
@@ -171,31 +172,31 @@ func TestARM64OpPreservesFlagsAudit(t *testing.T) {
 // that emits CMP #0 + CSNEG and clobbers NZCV flags before a second irSelect.
 func TestARM64FlagsOnlyInvalidatedAcrossFusedABS(t *testing.T) {
 	ir := &irFunc{
-		nodes: []irNode{
-			{op: irParam, typ: mtI32, block: 0, physReg: X2, homeSlot: railIRNoSlot},                                 // 0: a
-			{op: irParam, typ: mtI32, block: 0, physReg: X3, homeSlot: railIRNoSlot},                                 // 1: b
-			{op: irParam, typ: mtI32, block: 0, physReg: X4, homeSlot: railIRNoSlot},                                 // 2: x
-			{op: irConstI32, typ: mtI32, block: 0, imm64: 31, remat: true, physReg: regNone, homeSlot: railIRNoSlot}, // 3: 31
-			{op: irI32LtS, typ: mtI32, block: 0, arg0: 0, arg1: 1, physReg: X5, homeSlot: railIRNoSlot},              // 4: cmp = a < b
-			{op: irSelect, typ: mtI32, block: 0, arg0: 0, arg1: 1, arg2: 4, physReg: X6, homeSlot: railIRNoSlot},     // 5: sel1
-			{op: irI32ShrS, typ: mtI32, block: 0, arg0: 2, arg1: 3, physReg: X7, homeSlot: railIRNoSlot},             // 6: x >> 31
-			{op: irI32Xor, typ: mtI32, block: 0, arg0: 2, arg1: 6, physReg: X8, homeSlot: railIRNoSlot},              // 7: x ^ (x >> 31)
-			{op: irI32Sub, typ: mtI32, block: 0, arg0: 7, arg1: 6, physReg: X9, homeSlot: railIRNoSlot},              // 8: abs(x)
-			{op: irSelect, typ: mtI32, block: 0, arg0: 8, arg1: 5, arg2: 4, physReg: X10, homeSlot: railIRNoSlot},    // 9: sel2 using cmp!
+		Nodes: []irNode{
+			{Op: irParam, Typ: t2.MachineType(mtI32), Block: 0, PhysReg: t2.Reg(X2), HomeSlot: railIRNoSlot},                                 // 0: a
+			{Op: irParam, Typ: t2.MachineType(mtI32), Block: 0, PhysReg: t2.Reg(X3), HomeSlot: railIRNoSlot},                                 // 1: b
+			{Op: irParam, Typ: t2.MachineType(mtI32), Block: 0, PhysReg: t2.Reg(X4), HomeSlot: railIRNoSlot},                                 // 2: x
+			{Op: irConstI32, Typ: t2.MachineType(mtI32), Block: 0, Imm64: 31, Remat: true, PhysReg: t2.Reg(regNone), HomeSlot: railIRNoSlot}, // 3: 31
+			{Op: irI32LtS, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 0, Arg1: 1, PhysReg: t2.Reg(X5), HomeSlot: railIRNoSlot},              // 4: cmp = a < b
+			{Op: irSelect, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 0, Arg1: 1, Arg2: 4, PhysReg: t2.Reg(X6), HomeSlot: railIRNoSlot},     // 5: sel1
+			{Op: irI32ShrS, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 2, Arg1: 3, PhysReg: t2.Reg(X7), HomeSlot: railIRNoSlot},             // 6: x >> 31
+			{Op: irI32Xor, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 2, Arg1: 6, PhysReg: t2.Reg(X8), HomeSlot: railIRNoSlot},              // 7: x ^ (x >> 31)
+			{Op: irI32Sub, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 7, Arg1: 6, PhysReg: t2.Reg(X9), HomeSlot: railIRNoSlot},              // 8: abs(x)
+			{Op: irSelect, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 8, Arg1: 5, Arg2: 4, PhysReg: t2.Reg(X10), HomeSlot: railIRNoSlot},    // 9: sel2 using cmp!
 		},
-		blocks: []irBlock{
+		Blocks: []irBlock{
 			{
-				id:       0,
-				nodes:    []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
-				term:     irTermReturn,
-				termCond: 9,
-				succ0:    railIRNoBlock,
-				succ1:    railIRNoBlock,
+				ID:       0,
+				Nodes:    []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+				Term:     irTermReturn,
+				TermCond: 9,
+				Succ0:    railIRNoBlock,
+				Succ1:    railIRNoBlock,
 			},
 		},
-		rpo: []uint16{0},
+		RPO: []uint16{0},
 	}
-	ir.markPreRegAllocFusions()
+	ir.MarkPreRegAllocFusions()
 	var asm a64.Asm
 	em := irEmitter{
 		f:  &fn{a: &asm, guardMode: true},
@@ -215,44 +216,44 @@ func TestARM64FlagsOnlyInvalidatedAcrossFusedABS(t *testing.T) {
 func TestARM64CorePassesInvariants(t *testing.T) {
 	f := acquireIRFunc()
 	defer releaseIRFunc(f)
-	f.nodes = []irNode{
-		{op: irParam, typ: mtI32, block: 0, imm32: 0},          // 0: p0
-		{op: irConstI32, typ: mtI32, block: 0, imm64: 7},       // 1: 7
-		{op: irI32Add, typ: mtI32, block: 0, arg0: 0, arg1: 1}, // 2: p0 + 7
-		{op: irI32Add, typ: mtI32, block: 0, arg0: 0, arg1: 1}, // 3: duplicate p0 + 7 (CSE target)
-		{op: irI32Add, typ: mtI32, block: 0, arg0: 2, arg1: 3}, // 4: (p0+7) + (p0+7)
-		{op: irI32Mul, typ: mtI32, block: 0, arg0: 0, arg1: 1}, // 5: dead mul (DCE target)
+	f.Nodes = []irNode{
+		{Op: irParam, Typ: t2.MachineType(mtI32), Block: 0, Imm32: 0},          // 0: p0
+		{Op: irConstI32, Typ: t2.MachineType(mtI32), Block: 0, Imm64: 7},       // 1: 7
+		{Op: irI32Add, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 0, Arg1: 1}, // 2: p0 + 7
+		{Op: irI32Add, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 0, Arg1: 1}, // 3: duplicate p0 + 7 (CSE target)
+		{Op: irI32Add, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 2, Arg1: 3}, // 4: (p0+7) + (p0+7)
+		{Op: irI32Mul, Typ: t2.MachineType(mtI32), Block: 0, Arg0: 0, Arg1: 1}, // 5: dead mul (DCE target)
 	}
-	f.blocks = []irBlock{
+	f.Blocks = []irBlock{
 		{
-			id:       0,
-			nodes:    []uint16{0, 1, 2, 3, 4, 5},
-			term:     irTermReturn,
-			termCond: 4,
-			succ0:    railIRNoBlock,
-			succ1:    railIRNoBlock,
+			ID:       0,
+			Nodes:    []uint16{0, 1, 2, 3, 4, 5},
+			Term:     irTermReturn,
+			TermCond: 4,
+			Succ0:    railIRNoBlock,
+			Succ1:    railIRNoBlock,
 		},
 	}
-	f.nParams = 1
-	f.resultType = mtI32
-	f.computeRPO()
-	if len(f.rpo) != 1 || f.rpo[0] != 0 {
-		t.Fatalf("unexpected RPO: %v", f.rpo)
+	f.NParams = 1
+	f.ResultType = t2.MachineType(mtI32)
+	f.ComputeRPO()
+	if len(f.RPO) != 1 || f.RPO[0] != 0 {
+		t.Fatalf("unexpected RPO: %v", f.RPO)
 	}
-	if !f.runLocalCSE() {
+	if !f.RunLocalCSE() {
 		t.Fatal("expected runLocalCSE to eliminate duplicate add")
 	}
-	f.runDCE()
-	if !f.nodes[5].dead {
+	f.RunDCE()
+	if !f.Nodes[5].Dead {
 		t.Fatal("expected dead mul node 5 to be eliminated by DCE")
 	}
-	if f.nodes[4].arg0 != 2 || f.nodes[4].arg1 != 2 {
-		t.Fatalf("expected CSE to rewrite node 4 args to (2, 2), got (%d, %d)", f.nodes[4].arg0, f.nodes[4].arg1)
+	if f.Nodes[4].Arg0 != 2 || f.Nodes[4].Arg1 != 2 {
+		t.Fatalf("expected CSE to rewrite node 4 args to (2, 2), got (%d, %d)", f.Nodes[4].Arg0, f.Nodes[4].Arg1)
 	}
-	if err := f.runRegAlloc(0, 0, 0, nil, false, nil, true, false); err != nil {
+	if err := f.RunRegAlloc(0, 0, 0, nil, false, nil, true, false); err != nil {
 		t.Fatalf("runRegAlloc failed: %v", err)
 	}
-	if f.nodes[4].physReg == regNone {
+	if f.Nodes[4].PhysReg == t2.RegNone {
 		t.Fatal("expected live return value node 4 to receive a physical register")
 	}
 }

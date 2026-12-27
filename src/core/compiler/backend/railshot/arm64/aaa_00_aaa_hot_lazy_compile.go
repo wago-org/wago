@@ -1030,9 +1030,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 					ordered = append(ordered, fIdx)
 					lc.funcWave[fIdx] = 0
 					if wg, wh, ok := scanLeafWrittenGlobals(lc.m.Code[fIdx].BodyBytes, &lc.classifier); ok {
-						lc.calleeClobbers[fIdx].writtenGlobals = wg
-						lc.calleeClobbers[fIdx].writesHighGlobal = wh
-						lc.calleeClobbers[fIdx].globalsValid = true
+						lc.calleeClobbers[fIdx].WrittenGlobals = wg
+						lc.calleeClobbers[fIdx].WritesHighGlobal = wh
+						lc.calleeClobbers[fIdx].GlobalsValid = true
 					}
 				}
 			}
@@ -1049,9 +1049,9 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 			f0 := batch[0]
 			lc.funcWave[f0] = 0
 			if wg, wh, ok := scanLeafWrittenGlobals(lc.m.Code[f0].BodyBytes, &lc.classifier); ok {
-				lc.calleeClobbers[f0].writtenGlobals = wg
-				lc.calleeClobbers[f0].writesHighGlobal = wh
-				lc.calleeClobbers[f0].globalsValid = true
+				lc.calleeClobbers[f0].WrittenGlobals = wg
+				lc.calleeClobbers[f0].WritesHighGlobal = wh
+				lc.calleeClobbers[f0].GlobalsValid = true
 			}
 		} else if len(batch) == 1 {
 			lc.funcWave[batch[0]] = batchWave

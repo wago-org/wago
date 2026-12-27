@@ -1091,6 +1091,8 @@ type Func struct {
 	CallSiteOf     map[uint16]int
 	UsedCSGP       RegMask
 	UsedCSFP       RegMask
+	SIMDClobGP     RegMask
+	SIMDClobFP     RegMask
 	AltHomes       []AltHome
 	PromotedLo32GP RegMask
 	Lo32Ranges     *[32][]PosRange
@@ -1192,6 +1194,39 @@ func (f *Func) AltHomeOf(v uint16) AltHome {
 		return f.AltHomes[v]
 	}
 	return AltHome{}
+}
+
+// HasNodeHome reports whether SSA node v has any allocated home (register,
+// stack spill slot, or alternate home).
+func (f *Func) HasNodeHome(v uint16) bool {
+	if int(v) >= len(f.Nodes) {
+		return false
+	}
+	nd := &f.Nodes[v]
+	return nd.PhysReg != RegNone || nd.HomeSlot != NoSlot || f.AltHomeOf(v).Kind != AltNone
+}
+
+// CachedTypeKey returns the structural type key for typeIdx, using the
+// builder's module cache when available.
+func (f *Func) CachedTypeKey(m *wasm.Module, typeIdx uint32) (uint64, bool) {
+	if f.builder != nil && f.builder.m == m {
+		return f.builder.cachedTypeKey(typeIdx)
+	}
+	return m.StructuralTypeKeyChecked(typeIdx)
+}
+
+// IsLo32Protected reports whether physical GP register r carries a live hi32
+// packed value at program position pos.
+func (f *Func) IsLo32Protected(r Reg, pos int32) bool {
+	if !f.PromotedLo32GP.Has(r) || f.Lo32Ranges == nil || int(r) >= len(f.Lo32Ranges) {
+		return false
+	}
+	for _, pr := range f.Lo32Ranges[r] {
+		if pos >= pr.Start && pos <= pr.End {
+			return true
+		}
+	}
+	return false
 }
 
 // InvalidateVecPlans marks every block's attached VecPlan stale after an IR
@@ -1388,6 +1423,8 @@ func ResetFunc(f *Func) *Func {
 	f.CallSiteOf = nil
 	f.UsedCSGP = 0
 	f.UsedCSFP = 0
+	f.SIMDClobGP = 0
+	f.SIMDClobFP = 0
 	f.RegAllocated = false
 	f.VecLoopMatcher = nil
 	if f.VecPlans != nil {

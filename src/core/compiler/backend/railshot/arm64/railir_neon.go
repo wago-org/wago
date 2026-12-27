@@ -10,6 +10,7 @@
 package arm64
 
 import (
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
 )
 
@@ -21,7 +22,7 @@ import (
 // scalarOff so the existing scalar loop handles the remaining 1..VL tail
 // iterations with 100% exact Wasm semantics. Returns -1 when not applicable.
 func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
-	if !e.f.guardMode || e.ir.hasV128 {
+	if !e.f.guardMode || e.ir.HasV128 {
 		return -1
 	}
 	if off := e.tryEmitNeonMultiWordCopyPreLoop(bid); off >= 0 {
@@ -42,16 +43,16 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	if off := e.tryEmitNeonArrayPreLoop(bid); off >= 0 {
 		return off
 	}
-	b := &e.ir.blocks[bid]
-	if !b.isLoopHdr || b.term != irTermBranch || len(b.preds) != 2 {
+	b := &e.ir.Blocks[bid]
+	if !b.IsLoopHdr || b.Term != irTermBranch || len(b.Preds) != 2 {
 		return -1
 	}
-	backTrue := b.succ0 == bid
-	backFalse := b.succ1 == bid
+	backTrue := b.Succ0 == bid
+	backFalse := b.Succ1 == bid
 	if backTrue == backFalse {
 		return -1
 	}
-	if len(b.nodes) == 0 || len(b.nodes) > 24 {
+	if len(b.Nodes) == 0 || len(b.Nodes) > 24 {
 		return -1
 	}
 	// Require zero register-shuffling moves on the self-backedge so NEON updates
@@ -70,29 +71,29 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	}
 	var phisBuf [6]livePhi
 	phis := phisBuf[:0]
-	for _, pnid := range b.phis {
-		pnd := &e.ir.nodes[pnid]
-		if pnd.dead {
+	for _, pnid := range b.Phis {
+		pnd := &e.ir.Nodes[pnid]
+		if pnd.Dead {
 			continue
 		}
-		if len(phis) >= len(phisBuf) || pnd.physReg == regNone {
+		if len(phis) >= len(phisBuf) || pnd.PhysReg == t2.RegNone {
 			return -1
 		}
-		pd := &e.ir.phis[pnd.arg0]
-		if pd.inCount != 2 {
+		pd := &e.ir.Phis[pnd.Arg0]
+		if pd.InCount != 2 {
 			return -1
 		}
-		ins := e.ir.phiInputs[pd.inStart : pd.inStart+2]
+		ins := e.ir.PhiInputs[pd.InStart : pd.InStart+2]
 		backVal := railIRNoVal
-		if ins[0].pred == bid {
-			backVal = ins[0].val
-		} else if ins[1].pred == bid {
-			backVal = ins[1].val
+		if ins[0].Pred == bid {
+			backVal = ins[0].Val
+		} else if ins[1].Pred == bid {
+			backVal = ins[1].Val
 		}
-		if backVal == railIRNoVal || int(backVal) >= len(e.ir.nodes) {
+		if backVal == railIRNoVal || int(backVal) >= len(e.ir.Nodes) {
 			return -1
 		}
-		phis = append(phis, livePhi{id: pnid, backVal: backVal, typ: pnd.typ, reg: pnd.physReg})
+		phis = append(phis, livePhi{id: pnid, backVal: backVal, typ: machineType(pnd.Typ), reg: Reg(pnd.PhysReg)})
 	}
 	if len(phis) < 1 || len(phis) > 4 {
 		return -1
@@ -112,28 +113,28 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 
 	// Helper: check if val is phi + constStep (32-bit or 64-bit).
 	matchStep := func(phiID, nextID uint16) (int64, bool) {
-		nn := &e.ir.nodes[nextID]
-		if nn.dead || nn.block != bid {
+		nn := &e.ir.Nodes[nextID]
+		if nn.Dead || nn.Block != bid {
 			return 0, false
 		}
-		switch nn.op {
+		switch nn.Op {
 		case irI32Add:
-			if nn.arg0 == phiID && nn.arg1 != railIRNoVal && e.ir.nodes[nn.arg1].op == irConstI32 {
-				return int64(int32(e.ir.nodes[nn.arg1].imm64)), true
+			if nn.Arg0 == phiID && nn.Arg1 != railIRNoVal && e.ir.Nodes[nn.Arg1].Op == irConstI32 {
+				return int64(int32(e.ir.Nodes[nn.Arg1].Imm64)), true
 			}
-			if nn.arg1 == phiID && nn.arg0 != railIRNoVal && e.ir.nodes[nn.arg0].op == irConstI32 {
-				return int64(int32(e.ir.nodes[nn.arg0].imm64)), true
+			if nn.Arg1 == phiID && nn.Arg0 != railIRNoVal && e.ir.Nodes[nn.Arg0].Op == irConstI32 {
+				return int64(int32(e.ir.Nodes[nn.Arg0].Imm64)), true
 			}
 		case irI32Sub:
-			if nn.arg0 == phiID && nn.arg1 != railIRNoVal && e.ir.nodes[nn.arg1].op == irConstI32 {
-				return -int64(int32(e.ir.nodes[nn.arg1].imm64)), true
+			if nn.Arg0 == phiID && nn.Arg1 != railIRNoVal && e.ir.Nodes[nn.Arg1].Op == irConstI32 {
+				return -int64(int32(e.ir.Nodes[nn.Arg1].Imm64)), true
 			}
 		case irI64Add:
-			if nn.arg0 == phiID && nn.arg1 != railIRNoVal && e.ir.nodes[nn.arg1].op == irConstI64 {
-				return int64(e.ir.nodes[nn.arg1].imm64), true
+			if nn.Arg0 == phiID && nn.Arg1 != railIRNoVal && e.ir.Nodes[nn.Arg1].Op == irConstI64 {
+				return int64(e.ir.Nodes[nn.Arg1].Imm64), true
 			}
-			if nn.arg1 == phiID && nn.arg0 != railIRNoVal && e.ir.nodes[nn.arg0].op == irConstI64 {
-				return int64(e.ir.nodes[nn.arg0].imm64), true
+			if nn.Arg1 == phiID && nn.Arg0 != railIRNoVal && e.ir.Nodes[nn.Arg0].Op == irConstI64 {
+				return int64(e.ir.Nodes[nn.Arg0].Imm64), true
 			}
 		}
 		return 0, false
@@ -144,32 +145,32 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	var storesBuf [2]uint16
 	loads := loadsBuf[:0]
 	stores := storesBuf[:0]
-	for _, nid := range b.nodes {
-		nd := &e.ir.nodes[nid]
-		if nd.dead || nd.op.isConst() || nd.op == irNop || nd.op == irParam || nd.op == irPhi {
+	for _, nid := range b.Nodes {
+		nd := &e.ir.Nodes[nid]
+		if nd.Dead || nd.Op.IsConst() || nd.Op == irNop || nd.Op == irParam || nd.Op == irPhi {
 			continue
 		}
-		if nd.op == irLoad {
+		if nd.Op == irLoad {
 			if len(loads) >= len(loadsBuf) {
 				return -1
 			}
 			loads = append(loads, nid)
-		} else if nd.op == irStore {
+		} else if nd.Op == irStore {
 			if len(stores) >= len(storesBuf) {
 				return -1
 			}
 			stores = append(stores, nid)
-		} else if !nd.op.isPure() {
+		} else if !nd.Op.IsPure() {
 			return -1
 		}
 	}
 
 	// Parse loop exit condition on one of the counter Phis.
-	if b.termCond == railIRNoVal || int(b.termCond) >= len(e.ir.nodes) {
+	if b.TermCond == railIRNoVal || int(b.TermCond) >= len(e.ir.Nodes) {
 		return -1
 	}
-	condNd := &e.ir.nodes[b.termCond]
-	if condNd.dead || condNd.block != bid {
+	condNd := &e.ir.Nodes[b.TermCond]
+	if condNd.Dead || condNd.Block != bid {
 		return -1
 	}
 
@@ -184,9 +185,9 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	boundOK := false
 
 	// Check countdown: cbnz(cntNext) or irI32Ne(cntNext, 0).
-	if backTrue && condNd.op == irI32Sub {
+	if backTrue && condNd.Op == irI32Sub {
 		for pi, lp := range phis {
-			if lp.typ == mtI32 && lp.backVal == b.termCond {
+			if lp.typ == mtI32 && lp.backVal == b.TermCond {
 				if st, ok := matchStep(lp.id, lp.backVal); ok && st == -1 {
 					bound = loopBound{idxPhiIdx: pi, step: -1, cmpOp: irI32Ne, limNode: railIRNoVal, isCountDn: true}
 					boundOK = true
@@ -195,9 +196,9 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 			}
 		}
 	}
-	if !boundOK && condNd.op == irI32Eqz && backFalse {
+	if !boundOK && condNd.Op == irI32Eqz && backFalse {
 		for pi, lp := range phis {
-			if lp.typ == mtI32 && lp.backVal == condNd.arg0 {
+			if lp.typ == mtI32 && lp.backVal == condNd.Arg0 {
 				if st, ok := matchStep(lp.id, lp.backVal); ok && st == -1 {
 					bound = loopBound{idxPhiIdx: pi, step: -1, cmpOp: irI32Ne, limNode: railIRNoVal, isCountDn: true}
 					boundOK = true
@@ -207,7 +208,7 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		}
 	}
 	if !boundOK {
-		op := condNd.op
+		op := condNd.Op
 		if backFalse {
 			op = invertIntCmpOp(op)
 		}
@@ -222,34 +223,34 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 				}
 				var other uint16 = railIRNoVal
 				normOp := op
-				if condNd.arg0 == lp.backVal {
-					other = condNd.arg1
-				} else if condNd.arg1 == lp.backVal {
-					other = condNd.arg0
+				if condNd.Arg0 == lp.backVal {
+					other = condNd.Arg1
+				} else if condNd.Arg1 == lp.backVal {
+					other = condNd.Arg0
 					normOp = swapIntCmpOp(op)
 				} else {
 					continue
 				}
-				if other == railIRNoVal || int(other) >= len(e.ir.nodes) {
+				if other == railIRNoVal || int(other) >= len(e.ir.Nodes) {
 					continue
 				}
-				on := &e.ir.nodes[other]
-				if on.block == bid && !on.op.isConst() {
+				on := &e.ir.Nodes[other]
+				if on.Block == bid && !on.Op.IsConst() {
 					continue
 				}
-				if st == -1 && normOp == irI32Ne && on.op == irConstI32 && on.imm64 == 0 {
+				if st == -1 && normOp == irI32Ne && on.Op == irConstI32 && on.Imm64 == 0 {
 					bound = loopBound{idxPhiIdx: pi, step: -1, cmpOp: irI32Ne, limNode: railIRNoVal, isCountDn: true}
 					boundOK = true
 					break
 				}
 				if st > 0 && (normOp == irI32LtU || normOp == irI32LtS || normOp == irI32Ne) {
-					if !on.op.isConst() && on.physReg == regNone {
+					if !on.Op.IsConst() && on.PhysReg == t2.RegNone {
 						continue
 					}
-					if !on.op.isConst() {
+					if !on.Op.IsConst() {
 						conflict := false
 						for _, p2 := range phis {
-							if !p2.typ.isFloat() && p2.reg == on.physReg {
+							if !p2.typ.isFloat() && p2.reg == Reg(on.PhysReg) {
 								conflict = true
 								break
 							}
@@ -274,10 +275,10 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	// =========================================================================
 	if len(loads) == 1 && len(stores) == 0 && (len(phis) == 2 || len(phis) == 3) {
 		ldID := loads[0]
-		ld := &e.ir.nodes[ldID]
-		flags := ld.sub & irMemFlagMask
-		sub := ld.sub &^ irMemFlagMask
-		if (flags != 0 && flags != irMemHostBaseFlag) || ld.imm32 != 0 {
+		ld := &e.ir.Nodes[ldID]
+		flags := ld.Sub & irMemFlagMask
+		sub := ld.Sub &^ irMemFlagMask
+		if (flags != 0 && flags != irMemHostBaseFlag) || ld.Imm32 != 0 {
 			return -1
 		}
 		if sub != irMemI8U && sub != irMemI32 && sub != irMemI32U {
@@ -287,7 +288,7 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		// Find pointer Phi feeding ld.arg0.
 		ptrIdx := -1
 		for pi, lp := range phis {
-			if lp.id == ld.arg0 {
+			if lp.id == ld.Arg0 {
 				ptrIdx = pi
 				break
 			}
@@ -324,32 +325,32 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 			return -1
 		}
 		accPhi := phis[accIdx]
-		accNext := &e.ir.nodes[accPhi.backVal]
-		if accNext.dead || accNext.block != bid {
+		accNext := &e.ir.Nodes[accPhi.backVal]
+		if accNext.Dead || accNext.Block != bid {
 			return -1
 		}
 		var termID uint16 = railIRNoVal
-		if accPhi.typ == mtI32 && accNext.op == irI32Add {
-			if accNext.arg0 == accPhi.id {
-				termID = accNext.arg1
-			} else if accNext.arg1 == accPhi.id {
-				termID = accNext.arg0
+		if accPhi.typ == mtI32 && accNext.Op == irI32Add {
+			if accNext.Arg0 == accPhi.id {
+				termID = accNext.Arg1
+			} else if accNext.Arg1 == accPhi.id {
+				termID = accNext.Arg0
 			}
-		} else if accPhi.typ == mtI64 && accNext.op == irI64Add {
-			if accNext.arg0 == accPhi.id {
-				termID = accNext.arg1
-			} else if accNext.arg1 == accPhi.id {
-				termID = accNext.arg0
+		} else if accPhi.typ == mtI64 && accNext.Op == irI64Add {
+			if accNext.Arg0 == accPhi.id {
+				termID = accNext.Arg1
+			} else if accNext.Arg1 == accPhi.id {
+				termID = accNext.Arg0
 			}
 		}
-		if termID == railIRNoVal || int(termID) >= len(e.ir.nodes) {
+		if termID == railIRNoVal || int(termID) >= len(e.ir.Nodes) {
 			return -1
 		}
 		// Unwrap optional i64.extend_i32_u for 64-bit accumulators.
 		if accPhi.typ == mtI64 {
-			tn := &e.ir.nodes[termID]
-			if tn.op == irI64ExtendI32U && tn.arg0 != railIRNoVal {
-				termID = tn.arg0
+			tn := &e.ir.Nodes[termID]
+			if tn.Op == irI64ExtendI32U && tn.Arg0 != railIRNoVal {
+				termID = tn.Arg0
 			} else {
 				return -1
 			}
@@ -368,21 +369,21 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		} else if (sub == irMemI32 || sub == irMemI32U) && termID == ldID && accPhi.typ == mtI32 {
 			kind = redI32Sum
 		} else if sub == irMemI8U {
-			tn := &e.ir.nodes[termID]
-			if tn.op == irI32Eq && tn.block == bid {
-				if tn.arg0 == ldID {
-					targetID = tn.arg1
-				} else if tn.arg1 == ldID {
-					targetID = tn.arg0
+			tn := &e.ir.Nodes[termID]
+			if tn.Op == irI32Eq && tn.Block == bid {
+				if tn.Arg0 == ldID {
+					targetID = tn.Arg1
+				} else if tn.Arg1 == ldID {
+					targetID = tn.Arg0
 				}
-				if targetID != railIRNoVal && int(targetID) < len(e.ir.nodes) {
-					tnd := &e.ir.nodes[targetID]
-					if tnd.op == irConstI32 && tnd.imm64 <= 255 {
+				if targetID != railIRNoVal && int(targetID) < len(e.ir.Nodes) {
+					tnd := &e.ir.Nodes[targetID]
+					if tnd.Op == irConstI32 && tnd.Imm64 <= 255 {
 						kind = redByteEq
-					} else if tnd.block != bid && tnd.physReg != regNone {
+					} else if tnd.Block != bid && tnd.PhysReg != t2.RegNone {
 						conflict := false
 						for _, p2 := range phis {
-							if !p2.typ.isFloat() && p2.reg == tnd.physReg {
+							if !p2.typ.isFloat() && p2.reg == Reg(tnd.PhysReg) {
 								conflict = true
 								break
 							}
@@ -416,11 +417,11 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 			addBail(a.Bcond(a64.CondCC))
 		} else {
 			var limReg Reg
-			if e.ir.nodes[bound.limNode].op.isConst() {
-				e.loadImmGP(X17, e.ir.nodes[bound.limNode].imm64, false)
+			if e.ir.Nodes[bound.limNode].Op.IsConst() {
+				e.loadImmGP(X17, e.ir.Nodes[bound.limNode].Imm64, false)
 				limReg = X17
 			} else {
-				limReg = e.ir.nodes[bound.limNode].physReg
+				limReg = Reg(e.ir.Nodes[bound.limNode].PhysReg)
 			}
 			if bound.cmpOp == irI32LtS {
 				a.CmpReg32(idxPhi.reg, limReg)
@@ -473,9 +474,9 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		}
 
 		// 2. Check target fits in 0..255 for dynamic byte-eq target (after length bailout!).
-		if kind == redByteEq && !e.ir.nodes[targetID].op.isConst() {
-			tReg := e.ir.nodes[targetID].physReg
-			if !a.TstImm32(tReg, 0xFFFFFF00) {
+		if kind == redByteEq && !e.ir.Nodes[targetID].Op.IsConst() {
+			tReg := e.ir.Nodes[targetID].PhysReg
+			if !a.TstImm32(Reg(tReg), 0xFFFFFF00) {
 				return -1
 			}
 			addBail(a.Bcond(a64.CondNE))
@@ -518,10 +519,10 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		// 5. Emit 128-bit NEON vector loop using ONLY V1, V15, V31, X1, X16, X17.
 		switch kind {
 		case redByteEq:
-			if tnd := &e.ir.nodes[targetID]; tnd.op.isConst() {
-				a.NeonMoviB(1, uint8(tnd.imm64))
+			if tnd := &e.ir.Nodes[targetID]; tnd.Op.IsConst() {
+				a.NeonMoviB(1, uint8(tnd.Imm64))
 			} else {
-				a.NeonDupGprB(1, tnd.physReg)
+				a.NeonDupGprB(1, Reg(tnd.PhysReg))
 			}
 			outerOff := a.Len()
 			a.MovImm32(X17, 255)
@@ -607,16 +608,16 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	if len(loads) == 1 && len(stores) == 1 && (len(phis) == 2 || len(phis) == 3) {
 		ldID := loads[0]
 		stID := stores[0]
-		ld := &e.ir.nodes[ldID]
-		st := &e.ir.nodes[stID]
-		ldFlags := ld.sub & irMemFlagMask
-		stFlags := st.sub & irMemFlagMask
-		ldSub := ld.sub &^ irMemFlagMask
-		stSub := st.sub &^ irMemFlagMask
+		ld := &e.ir.Nodes[ldID]
+		st := &e.ir.Nodes[stID]
+		ldFlags := ld.Sub & irMemFlagMask
+		stFlags := st.Sub & irMemFlagMask
+		ldSub := ld.Sub &^ irMemFlagMask
+		stSub := st.Sub &^ irMemFlagMask
 		if (ldFlags != 0 && ldFlags != irMemHostBaseFlag) || (stFlags != 0 && stFlags != irMemHostBaseFlag) {
 			return -1
 		}
-		if ld.imm32 != 0 || st.imm32 != 0 || st.arg1 != ldID {
+		if ld.Imm32 != 0 || st.Imm32 != 0 || st.Arg1 != ldID {
 			return -1
 		}
 		elemSz := int64(irMemSizeBytes(ldSub))
@@ -627,10 +628,10 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		}
 		srcIdx, dstIdx := -1, -1
 		for pi, lp := range phis {
-			if lp.id == ld.arg0 {
+			if lp.id == ld.Arg0 {
 				srcIdx = pi
 			}
-			if lp.id == st.arg0 {
+			if lp.id == st.Arg0 {
 				dstIdx = pi
 			}
 		}
@@ -677,11 +678,11 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 			addBail(a.Bcond(a64.CondCC))
 		} else {
 			var limReg Reg
-			if e.ir.nodes[bound.limNode].op.isConst() {
-				e.loadImmGP(X17, e.ir.nodes[bound.limNode].imm64, false)
+			if e.ir.Nodes[bound.limNode].Op.IsConst() {
+				e.loadImmGP(X17, e.ir.Nodes[bound.limNode].Imm64, false)
 				limReg = X17
 			} else {
-				limReg = e.ir.nodes[bound.limNode].physReg
+				limReg = Reg(e.ir.Nodes[bound.limNode].PhysReg)
 			}
 			if bound.cmpOp == irI32LtS {
 				a.CmpReg32(idxPhi.reg, limReg)
@@ -832,10 +833,10 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	// =========================================================================
 	if len(loads) == 0 && len(stores) == 1 && (len(phis) == 1 || len(phis) == 2) {
 		stID := stores[0]
-		st := &e.ir.nodes[stID]
-		stFlags := st.sub & irMemFlagMask
-		stSub := st.sub &^ irMemFlagMask
-		if (stFlags != 0 && stFlags != irMemHostBaseFlag) || st.imm32 != 0 || st.arg1 == railIRNoVal {
+		st := &e.ir.Nodes[stID]
+		stFlags := st.Sub & irMemFlagMask
+		stSub := st.Sub &^ irMemFlagMask
+		if (stFlags != 0 && stFlags != irMemHostBaseFlag) || st.Imm32 != 0 || st.Arg1 == railIRNoVal {
 			return -1
 		}
 		elemSz := int64(irMemSizeBytes(stSub))
@@ -844,7 +845,7 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		}
 		dstIdx := -1
 		for pi, lp := range phis {
-			if lp.id == st.arg0 {
+			if lp.id == st.Arg0 {
 				dstIdx = pi
 				break
 			}
@@ -865,14 +866,14 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 				return -1
 			}
 		}
-		valNd := &e.ir.nodes[st.arg1]
-		valIsConst := valNd.op.isConst()
-		if !valIsConst && (valNd.block == bid || valNd.physReg == regNone) {
+		valNd := &e.ir.Nodes[st.Arg1]
+		valIsConst := valNd.Op.IsConst()
+		if !valIsConst && (valNd.Block == bid || valNd.PhysReg == t2.RegNone) {
 			return -1
 		}
-		if !valIsConst && !valNd.typ.isFloat() {
+		if !valIsConst && !valNd.Typ.IsFloat() {
 			for _, p2 := range phis {
-				if !p2.typ.isFloat() && p2.reg == valNd.physReg {
+				if !p2.typ.isFloat() && p2.reg == Reg(valNd.PhysReg) {
 					return -1
 				}
 			}
@@ -894,11 +895,11 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 			addBail(a.Bcond(a64.CondCC))
 		} else {
 			var limReg Reg
-			if e.ir.nodes[bound.limNode].op.isConst() {
-				e.loadImmGP(X17, e.ir.nodes[bound.limNode].imm64, false)
+			if e.ir.Nodes[bound.limNode].Op.IsConst() {
+				e.loadImmGP(X17, e.ir.Nodes[bound.limNode].Imm64, false)
 				limReg = X17
 			} else {
-				limReg = e.ir.nodes[bound.limNode].physReg
+				limReg = Reg(e.ir.Nodes[bound.limNode].PhysReg)
 			}
 			if bound.cmpOp == irI32LtS {
 				a.CmpReg32(idxPhi.reg, limReg)
@@ -955,10 +956,10 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		}
 
 		// Splat fill value into V1.
-		if valIsConst && valNd.imm64 == 0 {
+		if valIsConst && valNd.Imm64 == 0 {
 			a.NeonMoviB(1, 0)
 		} else if valIsConst {
-			e.loadImmGP(X17, valNd.imm64, elemSz == 8)
+			e.loadImmGP(X17, valNd.Imm64, elemSz == 8)
 			switch elemSz {
 			case 1:
 				a.NeonDupGprB(1, X17)
@@ -969,22 +970,22 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 			default:
 				a.NeonDupGprD(1, X17)
 			}
-		} else if valNd.typ.isFloat() {
+		} else if valNd.Typ.IsFloat() {
 			if elemSz == 8 {
-				a.NeonDupLaneD(1, valNd.physReg, 0)
+				a.NeonDupLaneD(1, Reg(valNd.PhysReg), 0)
 			} else {
-				a.NeonDupLaneS(1, valNd.physReg, 0)
+				a.NeonDupLaneS(1, Reg(valNd.PhysReg), 0)
 			}
 		} else {
 			switch elemSz {
 			case 1:
-				a.NeonDupGprB(1, valNd.physReg)
+				a.NeonDupGprB(1, Reg(valNd.PhysReg))
 			case 2:
-				a.NeonDupGprH(1, valNd.physReg)
+				a.NeonDupGprH(1, Reg(valNd.PhysReg))
 			case 4:
-				a.NeonDupGprS(1, valNd.physReg)
+				a.NeonDupGprS(1, Reg(valNd.PhysReg))
 			default:
-				a.NeonDupGprD(1, valNd.physReg)
+				a.NeonDupGprD(1, Reg(valNd.PhysReg))
 			}
 		}
 
@@ -1044,10 +1045,10 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	// =========================================================================
 	if (len(loads) == 1 || len(loads) == 2) && len(stores) == 1 && (len(phis) >= 1 && len(phis) <= 3) {
 		stID := stores[0]
-		st := &e.ir.nodes[stID]
-		stFlags := st.sub & irMemFlagMask
-		stSub := st.sub &^ irMemFlagMask
-		if (stFlags != 0 && stFlags != irMemHostBaseFlag) || st.imm32 != 0 || (stSub != irMemF32 && stSub != irMemF64) {
+		st := &e.ir.Nodes[stID]
+		stFlags := st.Sub & irMemFlagMask
+		stSub := st.Sub &^ irMemFlagMask
+		if (stFlags != 0 && stFlags != irMemHostBaseFlag) || st.Imm32 != 0 || (stSub != irMemF32 && stSub != irMemF64) {
 			return -1
 		}
 		f64 := stSub == irMemF64
@@ -1055,24 +1056,24 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 		if f64 {
 			elemSz = 8
 		}
-		opID := st.arg1
-		if opID == railIRNoVal || int(opID) >= len(e.ir.nodes) {
+		opID := st.Arg1
+		if opID == railIRNoVal || int(opID) >= len(e.ir.Nodes) {
 			return -1
 		}
-		opNd := &e.ir.nodes[opID]
-		if opNd.dead || opNd.block != bid {
+		opNd := &e.ir.Nodes[opID]
+		if opNd.Dead || opNd.Block != bid {
 			return -1
 		}
-		isFAdd := (!f64 && opNd.op == irF32Add) || (f64 && opNd.op == irF64Add)
-		isFSub := (!f64 && opNd.op == irF32Sub) || (f64 && opNd.op == irF64Sub)
-		isFMul := (!f64 && opNd.op == irF32Mul) || (f64 && opNd.op == irF64Mul)
+		isFAdd := (!f64 && opNd.Op == irF32Add) || (f64 && opNd.Op == irF64Add)
+		isFSub := (!f64 && opNd.Op == irF32Sub) || (f64 && opNd.Op == irF64Sub)
+		isFMul := (!f64 && opNd.Op == irF32Mul) || (f64 && opNd.Op == irF64Mul)
 		if !isFAdd && !isFSub && !isFMul {
 			return -1
 		}
 
 		dstIdx := -1
 		for pi, lp := range phis {
-			if lp.id == st.arg0 {
+			if lp.id == st.Arg0 {
 				dstIdx = pi
 				break
 			}
@@ -1092,13 +1093,13 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 
 		if !twoLoads {
 			ldID := loads[0]
-			ld := &e.ir.nodes[ldID]
-			ldFlags := ld.sub & irMemFlagMask
-			if (ldFlags != 0 && ldFlags != irMemHostBaseFlag) || ld.sub&^irMemFlagMask != stSub || ld.imm32 != 0 {
+			ld := &e.ir.Nodes[ldID]
+			ldFlags := ld.Sub & irMemFlagMask
+			if (ldFlags != 0 && ldFlags != irMemHostBaseFlag) || ld.Sub&^irMemFlagMask != stSub || ld.Imm32 != 0 {
 				return -1
 			}
 			for pi, lp := range phis {
-				if lp.id == ld.arg0 {
+				if lp.id == ld.Arg0 {
 					srcIdx = pi
 					break
 				}
@@ -1110,43 +1111,43 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 				return -1
 			}
 			srcHost = ldFlags == irMemHostBaseFlag
-			if opNd.arg0 == ldID {
-				invFP = opNd.arg1
-			} else if opNd.arg1 == ldID {
-				invFP = opNd.arg0
+			if opNd.Arg0 == ldID {
+				invFP = opNd.Arg1
+			} else if opNd.Arg1 == ldID {
+				invFP = opNd.Arg0
 				invOnLHS = true
 			} else {
 				return -1
 			}
-			if invFP == railIRNoVal || int(invFP) >= len(e.ir.nodes) {
+			if invFP == railIRNoVal || int(invFP) >= len(e.ir.Nodes) {
 				return -1
 			}
-			invNd := &e.ir.nodes[invFP]
-			if !invNd.op.isConst() && (invNd.block == bid || invNd.physReg == regNone) {
+			invNd := &e.ir.Nodes[invFP]
+			if !invNd.Op.IsConst() && (invNd.Block == bid || invNd.PhysReg == t2.RegNone) {
 				return -1
 			}
 		} else {
 			// Two loads: one must read from dstPhi (in-place) and the other from srcPhi != dstPhi!
-			ld0, ld1 := &e.ir.nodes[loads[0]], &e.ir.nodes[loads[1]]
-			if (ld0.sub&irMemFlagMask != 0 && ld0.sub&irMemFlagMask != irMemHostBaseFlag) ||
-				(ld1.sub&irMemFlagMask != 0 && ld1.sub&irMemFlagMask != irMemHostBaseFlag) ||
-				ld0.sub&^irMemFlagMask != stSub || ld1.sub&^irMemFlagMask != stSub ||
-				ld0.imm32 != 0 || ld1.imm32 != 0 {
+			ld0, ld1 := &e.ir.Nodes[loads[0]], &e.ir.Nodes[loads[1]]
+			if (ld0.Sub&irMemFlagMask != 0 && ld0.Sub&irMemFlagMask != irMemHostBaseFlag) ||
+				(ld1.Sub&irMemFlagMask != 0 && ld1.Sub&irMemFlagMask != irMemHostBaseFlag) ||
+				ld0.Sub&^irMemFlagMask != stSub || ld1.Sub&^irMemFlagMask != stSub ||
+				ld0.Imm32 != 0 || ld1.Imm32 != 0 {
 				return -1
 			}
 			var dstLdID, srcLdID uint16
-			if ld0.arg0 == phis[dstIdx].id && ld1.arg0 != phis[dstIdx].id {
+			if ld0.Arg0 == phis[dstIdx].id && ld1.Arg0 != phis[dstIdx].id {
 				dstLdID, srcLdID = loads[0], loads[1]
-				srcHost = ld1.sub&irMemFlagMask == irMemHostBaseFlag
-			} else if ld1.arg0 == phis[dstIdx].id && ld0.arg0 != phis[dstIdx].id {
+				srcHost = ld1.Sub&irMemFlagMask == irMemHostBaseFlag
+			} else if ld1.Arg0 == phis[dstIdx].id && ld0.Arg0 != phis[dstIdx].id {
 				dstLdID, srcLdID = loads[1], loads[0]
-				srcHost = ld0.sub&irMemFlagMask == irMemHostBaseFlag
+				srcHost = ld0.Sub&irMemFlagMask == irMemHostBaseFlag
 			} else {
 				return -1
 			}
-			srcLd := &e.ir.nodes[srcLdID]
+			srcLd := &e.ir.Nodes[srcLdID]
 			for pi, lp := range phis {
-				if lp.id == srcLd.arg0 {
+				if lp.id == srcLd.Arg0 {
 					srcIdx = pi
 					break
 				}
@@ -1157,9 +1158,9 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 			if srcStep, okS := matchStep(phis[srcIdx].id, phis[srcIdx].backVal); !okS || srcStep != elemSz {
 				return -1
 			}
-			if opNd.arg0 == dstLdID && opNd.arg1 == srcLdID {
+			if opNd.Arg0 == dstLdID && opNd.Arg1 == srcLdID {
 				invOnLHS = false
-			} else if opNd.arg0 == srcLdID && opNd.arg1 == dstLdID {
+			} else if opNd.Arg0 == srcLdID && opNd.Arg1 == dstLdID {
 				invOnLHS = true
 			} else {
 				return -1
@@ -1205,11 +1206,11 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 			addBail(a.Bcond(a64.CondCC))
 		} else {
 			var limReg Reg
-			if e.ir.nodes[bound.limNode].op.isConst() {
-				e.loadImmGP(X17, e.ir.nodes[bound.limNode].imm64, false)
+			if e.ir.Nodes[bound.limNode].Op.IsConst() {
+				e.loadImmGP(X17, e.ir.Nodes[bound.limNode].Imm64, false)
 				limReg = X17
 			} else {
-				limReg = e.ir.nodes[bound.limNode].physReg
+				limReg = Reg(e.ir.Nodes[bound.limNode].PhysReg)
 			}
 			if bound.cmpOp == irI32LtS {
 				a.CmpReg32(idxPhi.reg, limReg)
@@ -1289,18 +1290,18 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 
 		// Splat invariant FP scalar into V1 for 1-load maps.
 		if !twoLoads {
-			invNd := &e.ir.nodes[invFP]
-			if invNd.op.isConst() {
-				e.loadImmFP(1, invNd.imm64, f64)
+			invNd := &e.ir.Nodes[invFP]
+			if invNd.Op.IsConst() {
+				e.loadImmFP(1, invNd.Imm64, f64)
 				if f64 {
 					a.NeonDupLaneD(1, 1, 0)
 				} else {
 					a.NeonDupLaneS(1, 1, 0)
 				}
 			} else if f64 {
-				a.NeonDupLaneD(1, invNd.physReg, 0)
+				a.NeonDupLaneD(1, Reg(invNd.PhysReg), 0)
 			} else {
-				a.NeonDupLaneS(1, invNd.physReg, 0)
+				a.NeonDupLaneS(1, Reg(invNd.PhysReg), 0)
 			}
 		}
 
@@ -1414,8 +1415,8 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 // registers (X1, X16, X17, Q1, Q15), falling back cleanly to the scalar loop on
 // OOB, wrap, overlap (< 64B), or carry-in mismatch.
 func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
-	hdr := &e.ir.blocks[hdrID]
-	if !hdr.isLoopHdr || hdr.term != irTermBranch || len(hdr.preds) != 2 || hdr.termCond == railIRNoVal {
+	hdr := &e.ir.Blocks[hdrID]
+	if !hdr.IsLoopHdr || hdr.Term != irTermBranch || len(hdr.Preds) != 2 || hdr.TermCond == railIRNoVal {
 		return -1
 	}
 
@@ -1423,8 +1424,8 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 	// top-tested loop (hdr -> body -> hdr).
 	var bodyID uint16
 	isTopTested := false
-	backTrue := hdr.succ0 == hdrID
-	backFalse := hdr.succ1 == hdrID
+	backTrue := hdr.Succ0 == hdrID
+	backFalse := hdr.Succ1 == hdrID
 	if backTrue != backFalse {
 		bodyID = hdrID
 	} else if !backTrue && !backFalse {
@@ -1433,35 +1434,35 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 			if cand == railIRNoBlock || cand == hdrID {
 				return false
 			}
-			cb := &e.ir.blocks[cand]
-			if cb.isLoopHdr || len(cb.preds) != 1 || cb.preds[0] != hdrID || cb.term != irTermJump || cb.succ0 != hdrID {
+			cb := &e.ir.Blocks[cand]
+			if cb.IsLoopHdr || len(cb.Preds) != 1 || cb.Preds[0] != hdrID || cb.Term != irTermJump || cb.Succ0 != hdrID {
 				return false
 			}
-			for _, pnid := range cb.phis {
-				if !e.ir.nodes[pnid].dead {
+			for _, pnid := range cb.Phis {
+				if !e.ir.Nodes[pnid].Dead {
 					return false
 				}
 			}
 			return true
 		}
-		if tryBody(hdr.succ0) {
-			bodyID = hdr.succ0
+		if tryBody(hdr.Succ0) {
+			bodyID = hdr.Succ0
 			isTopTested = true
 			backTrue = true
-		} else if tryBody(hdr.succ1) {
-			bodyID = hdr.succ1
+		} else if tryBody(hdr.Succ1) {
+			bodyID = hdr.Succ1
 			isTopTested = true
 			backFalse = true
 		} else {
 			return -1
 		}
 		// Header must have only pure compare/const nodes (no loads/stores/calls).
-		for _, nid := range hdr.nodes {
-			nd := &e.ir.nodes[nid]
-			if nd.dead || nd.op.isConst() || nd.op == irNop || nd.op == irParam || nd.op == irPhi {
+		for _, nid := range hdr.Nodes {
+			nd := &e.ir.Nodes[nid]
+			if nd.Dead || nd.Op.IsConst() || nd.Op == irNop || nd.Op == irParam || nd.Op == irPhi {
 				continue
 			}
-			if !nd.op.isPure() {
+			if !nd.Op.IsPure() {
 				return -1
 			}
 		}
@@ -1469,8 +1470,8 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 		return -1
 	}
 
-	body := &e.ir.blocks[bodyID]
-	if len(body.nodes) < 10 || len(body.nodes) > 40 {
+	body := &e.ir.Blocks[bodyID]
+	if len(body.Nodes) < 10 || len(body.Nodes) > 40 {
 		return -1
 	}
 	// Require zero edge shuffle moves on the backedge bodyID -> hdrID.
@@ -1487,32 +1488,32 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 	}
 	var phisBuf [5]livePhi
 	phis := phisBuf[:0]
-	for _, pnid := range hdr.phis {
-		pnd := &e.ir.nodes[pnid]
-		if pnd.dead {
+	for _, pnid := range hdr.Phis {
+		pnd := &e.ir.Nodes[pnid]
+		if pnd.Dead {
 			continue
 		}
-		if len(phis) >= len(phisBuf) || pnd.typ != mtI32 || pnd.physReg == regNone {
+		if len(phis) >= len(phisBuf) || pnd.Typ != t2.MtI32 || pnd.PhysReg == t2.RegNone {
 			return -1
 		}
-		if pnd.physReg == X1 || pnd.physReg == X16 || pnd.physReg == X17 {
+		if Reg(pnd.PhysReg) == X1 || Reg(pnd.PhysReg) == X16 || Reg(pnd.PhysReg) == X17 {
 			return -1
 		}
-		pd := &e.ir.phis[pnd.arg0]
-		if pd.inCount != 2 {
+		pd := &e.ir.Phis[pnd.Arg0]
+		if pd.InCount != 2 {
 			return -1
 		}
-		ins := e.ir.phiInputs[pd.inStart : pd.inStart+2]
+		ins := e.ir.PhiInputs[pd.InStart : pd.InStart+2]
 		backVal := railIRNoVal
-		if ins[0].pred == bodyID {
-			backVal = ins[0].val
-		} else if ins[1].pred == bodyID {
-			backVal = ins[1].val
+		if ins[0].Pred == bodyID {
+			backVal = ins[0].Val
+		} else if ins[1].Pred == bodyID {
+			backVal = ins[1].Val
 		}
-		if backVal == railIRNoVal || int(backVal) >= len(e.ir.nodes) {
+		if backVal == railIRNoVal || int(backVal) >= len(e.ir.Nodes) {
 			return -1
 		}
-		phis = append(phis, livePhi{id: pnid, backVal: backVal, reg: pnd.physReg})
+		phis = append(phis, livePhi{id: pnid, backVal: backVal, reg: Reg(pnd.PhysReg)})
 	}
 	if len(phis) != 3 && len(phis) != 4 {
 		return -1
@@ -1526,20 +1527,20 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 	}
 
 	matchI32Step := func(phiID, nextID uint16) (int32, bool) {
-		nn := &e.ir.nodes[nextID]
-		if nn.dead || nn.block != bodyID {
+		nn := &e.ir.Nodes[nextID]
+		if nn.Dead || nn.Block != bodyID {
 			return 0, false
 		}
-		if nn.op == irI32Add {
-			if nn.arg0 == phiID && nn.arg1 != railIRNoVal && e.ir.nodes[nn.arg1].op == irConstI32 {
-				return int32(e.ir.nodes[nn.arg1].imm64), true
+		if nn.Op == irI32Add {
+			if nn.Arg0 == phiID && nn.Arg1 != railIRNoVal && e.ir.Nodes[nn.Arg1].Op == irConstI32 {
+				return int32(e.ir.Nodes[nn.Arg1].Imm64), true
 			}
-			if nn.arg1 == phiID && nn.arg0 != railIRNoVal && e.ir.nodes[nn.arg0].op == irConstI32 {
-				return int32(e.ir.nodes[nn.arg0].imm64), true
+			if nn.Arg1 == phiID && nn.Arg0 != railIRNoVal && e.ir.Nodes[nn.Arg0].Op == irConstI32 {
+				return int32(e.ir.Nodes[nn.Arg0].Imm64), true
 			}
-		} else if nn.op == irI32Sub {
-			if nn.arg0 == phiID && nn.arg1 != railIRNoVal && e.ir.nodes[nn.arg1].op == irConstI32 {
-				return -int32(e.ir.nodes[nn.arg1].imm64), true
+		} else if nn.Op == irI32Sub {
+			if nn.Arg0 == phiID && nn.Arg1 != railIRNoVal && e.ir.Nodes[nn.Arg1].Op == irConstI32 {
+				return -int32(e.ir.Nodes[nn.Arg1].Imm64), true
 			}
 		}
 		return 0, false
@@ -1549,34 +1550,34 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 	var loadsBuf [4]uint16
 	var storesBuf [4]uint16
 	nLoads, nStores := 0, 0
-	for _, nid := range body.nodes {
-		nd := &e.ir.nodes[nid]
-		if nd.dead || nd.op.isConst() || nd.op == irNop || nd.op == irParam || nd.op == irPhi {
+	for _, nid := range body.Nodes {
+		nd := &e.ir.Nodes[nid]
+		if nd.Dead || nd.Op.IsConst() || nd.Op == irNop || nd.Op == irParam || nd.Op == irPhi {
 			continue
 		}
-		switch nd.op {
+		switch nd.Op {
 		case irLoad:
-			if nLoads >= 4 || (nd.sub&^irMemFlagMask) != irMemI32 {
+			if nLoads >= 4 || (nd.Sub&^irMemFlagMask) != irMemI32 {
 				return -1
 			}
-			flags := nd.sub & irMemFlagMask
+			flags := nd.Sub & irMemFlagMask
 			if flags != 0 && flags != irMemConstBaseFlag {
 				return -1
 			}
 			loadsBuf[nLoads] = nid
 			nLoads++
 		case irStore:
-			if nStores >= 4 || (nd.sub&^irMemFlagMask) != irMemI32 {
+			if nStores >= 4 || (nd.Sub&^irMemFlagMask) != irMemI32 {
 				return -1
 			}
-			flags := nd.sub & irMemFlagMask
+			flags := nd.Sub & irMemFlagMask
 			if flags != 0 && flags != irMemConstBaseFlag {
 				return -1
 			}
 			storesBuf[nStores] = nid
 			nStores++
 		default:
-			if !nd.op.isPure() {
+			if !nd.Op.IsPure() {
 				return -1
 			}
 		}
@@ -1587,13 +1588,13 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 
 	// Identify dstPhi (common store base with step +16), srcPhi (common load base with step +16),
 	// and cntPhi (step -16).
-	dstBase := e.ir.nodes[storesBuf[0]].arg0
-	srcBase := e.ir.nodes[loadsBuf[0]].arg0
+	dstBase := e.ir.Nodes[storesBuf[0]].Arg0
+	srcBase := e.ir.Nodes[loadsBuf[0]].Arg0
 	if dstBase == srcBase {
 		return -1
 	}
 	for i := 1; i < 4; i++ {
-		if e.ir.nodes[storesBuf[i]].arg0 != dstBase || e.ir.nodes[loadsBuf[i]].arg0 != srcBase {
+		if e.ir.Nodes[storesBuf[i]].Arg0 != dstBase || e.ir.Nodes[loadsBuf[i]].Arg0 != srcBase {
 			return -1
 		}
 	}
@@ -1625,11 +1626,11 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 
 	// Verify loop condition on cntPhi (if top-tested) or cntPhi.backVal (if bottom-tested):
 	// continue while val >= minBound (unsigned).
-	condNd := &e.ir.nodes[hdr.termCond]
-	if condNd.dead || condNd.block != hdrID {
+	condNd := &e.ir.Nodes[hdr.TermCond]
+	if condNd.Dead || condNd.Block != hdrID {
 		return -1
 	}
-	op := condNd.op
+	op := condNd.Op
 	if backFalse {
 		op = invertIntCmpOp(op)
 	}
@@ -1638,11 +1639,11 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 		wantCntVal = phis[cntIdx].id
 	}
 	var cVal uint32
-	if condNd.arg0 == wantCntVal && condNd.arg1 != railIRNoVal && e.ir.nodes[condNd.arg1].op == irConstI32 {
-		cVal = uint32(e.ir.nodes[condNd.arg1].imm64)
-	} else if condNd.arg1 == wantCntVal && condNd.arg0 != railIRNoVal && e.ir.nodes[condNd.arg0].op == irConstI32 {
+	if condNd.Arg0 == wantCntVal && condNd.Arg1 != railIRNoVal && e.ir.Nodes[condNd.Arg1].Op == irConstI32 {
+		cVal = uint32(e.ir.Nodes[condNd.Arg1].Imm64)
+	} else if condNd.Arg1 == wantCntVal && condNd.Arg0 != railIRNoVal && e.ir.Nodes[condNd.Arg0].Op == irConstI32 {
 		op = swapIntCmpOp(op)
-		cVal = uint32(e.ir.nodes[condNd.arg0].imm64)
+		cVal = uint32(e.ir.Nodes[condNd.Arg0].Imm64)
 	} else {
 		return -1
 	}
@@ -1662,11 +1663,11 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 	// Verify the 4 stores cover dst+{0,4,8,12} in order.
 	var stByOff [4]uint16
 	for i := 0; i < 4; i++ {
-		st := &e.ir.nodes[storesBuf[i]]
-		if st.imm32 > 12 || (st.imm32&3) != 0 {
+		st := &e.ir.Nodes[storesBuf[i]]
+		if st.Imm32 > 12 || (st.Imm32&3) != 0 {
 			return -1
 		}
-		slot := st.imm32 >> 2
+		slot := st.Imm32 >> 2
 		if stByOff[slot] != 0 {
 			return -1
 		}
@@ -1682,13 +1683,13 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 			return -1
 		}
 		for m := uint32(0); m < 4; m++ {
-			st := &e.ir.nodes[stByOff[m]]
-			ldID := st.arg1
-			if ldID == railIRNoVal || int(ldID) >= len(e.ir.nodes) {
+			st := &e.ir.Nodes[stByOff[m]]
+			ldID := st.Arg1
+			if ldID == railIRNoVal || int(ldID) >= len(e.ir.Nodes) {
 				return -1
 			}
-			ld := &e.ir.nodes[ldID]
-			if ld.op != irLoad || ld.block != bodyID || ld.arg0 != srcBase || ld.imm32 != m*4 {
+			ld := &e.ir.Nodes[ldID]
+			if ld.Op != irLoad || ld.Block != bodyID || ld.Arg0 != srcBase || ld.Imm32 != m*4 {
 				return -1
 			}
 		}
@@ -1702,42 +1703,42 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 		// store[m] = (ld[m] << (32-sh)) | (prev >>> sh), sh in {8, 16, 24}, k = sh/8,
 		// ld[m] at src + 4*(m+1) - k, carry.backVal == ld[3].
 		matchExtr := func(v uint16) (hiWord, loWord uint16, sh uint32, ok bool) {
-			if v == railIRNoVal || int(v) >= len(e.ir.nodes) {
+			if v == railIRNoVal || int(v) >= len(e.ir.Nodes) {
 				return 0, 0, 0, false
 			}
-			orNd := &e.ir.nodes[v]
-			if orNd.dead || orNd.op != irI32Or || orNd.arg0 == railIRNoVal || orNd.arg1 == railIRNoVal {
+			orNd := &e.ir.Nodes[v]
+			if orNd.Dead || orNd.Op != irI32Or || orNd.Arg0 == railIRNoVal || orNd.Arg1 == railIRNoVal {
 				return 0, 0, 0, false
 			}
-			a0, a1 := &e.ir.nodes[orNd.arg0], &e.ir.nodes[orNd.arg1]
+			a0, a1 := &e.ir.Nodes[orNd.Arg0], &e.ir.Nodes[orNd.Arg1]
 			var shlNd, shrNd *irNode
-			if a0.op == irI32Shl && a1.op == irI32ShrU {
+			if a0.Op == irI32Shl && a1.Op == irI32ShrU {
 				shlNd, shrNd = a0, a1
-			} else if a1.op == irI32Shl && a0.op == irI32ShrU {
+			} else if a1.Op == irI32Shl && a0.Op == irI32ShrU {
 				shlNd, shrNd = a1, a0
 			} else {
 				return 0, 0, 0, false
 			}
-			if shlNd.arg1 == railIRNoVal || shrNd.arg1 == railIRNoVal {
+			if shlNd.Arg1 == railIRNoVal || shrNd.Arg1 == railIRNoVal {
 				return 0, 0, 0, false
 			}
-			cL, cR := &e.ir.nodes[shlNd.arg1], &e.ir.nodes[shrNd.arg1]
-			if cL.op != irConstI32 || cR.op != irConstI32 {
+			cL, cR := &e.ir.Nodes[shlNd.Arg1], &e.ir.Nodes[shrNd.Arg1]
+			if cL.Op != irConstI32 || cR.Op != irConstI32 {
 				return 0, 0, 0, false
 			}
-			sL := uint32(cL.imm64) & 31
-			sR := uint32(cR.imm64) & 31
+			sL := uint32(cL.Imm64) & 31
+			sR := uint32(cR.Imm64) & 31
 			if (sR != 8 && sR != 16 && sR != 24) || sL+sR != 32 {
 				return 0, 0, 0, false
 			}
-			return shlNd.arg0, shrNd.arg0, sR, true
+			return shlNd.Arg0, shrNd.Arg0, sR, true
 		}
 
 		prevWord := phis[carryIdx].id
 		var sh uint32
 		for m := uint32(0); m < 4; m++ {
-			st := &e.ir.nodes[stByOff[m]]
-			hiW, loW, sR, ok := matchExtr(st.arg1)
+			st := &e.ir.Nodes[stByOff[m]]
+			hiW, loW, sR, ok := matchExtr(st.Arg1)
 			if !ok || loW != prevWord {
 				return -1
 			}
@@ -1747,11 +1748,11 @@ func (e *irEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 			} else if sR != sh {
 				return -1
 			}
-			if hiW == railIRNoVal || int(hiW) >= len(e.ir.nodes) {
+			if hiW == railIRNoVal || int(hiW) >= len(e.ir.Nodes) {
 				return -1
 			}
-			ld := &e.ir.nodes[hiW]
-			if ld.op != irLoad || ld.block != bodyID || ld.arg0 != srcBase || ld.imm32 != 4*(m+1)-kShift {
+			ld := &e.ir.Nodes[hiW]
+			if ld.Op != irLoad || ld.Block != bodyID || ld.Arg0 != srcBase || ld.Imm32 != 4*(m+1)-kShift {
 				return -1
 			}
 			prevWord = hiW

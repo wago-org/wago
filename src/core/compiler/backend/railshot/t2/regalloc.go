@@ -9,7 +9,6 @@ package t2
 
 import (
 	"cmp"
-	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"math/bits"
 	"slices"
 )
@@ -3426,7 +3425,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		}
 	}
 
-	var gpSpills, fpSpills []shared.HomeHull
+	var gpSpills, fpSpills []HomeHull
 	var gpSpillVals, fpSpillVals []uint16
 	if cap(f.RAPhiCoalesced) < nNodes {
 		f.RAPhiCoalesced = SlabMake[bool](f.TmpSlab, nNodes)
@@ -4344,10 +4343,10 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 					f.Nodes[vItem.val].Remat = true
 					noteHostDemoted(vItem.val)
 				} else if isFloat {
-					fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(vIV.Start), EndInst: uint32(vIV.End + 1), Width: 8})
+					fpSpills = append(fpSpills, HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(vIV.Start), EndInst: uint32(vIV.End + 1), Width: 8})
 					fpSpillVals = append(fpSpillVals, vItem.val)
 				} else {
-					gpSpills = append(gpSpills, shared.HomeHull{HomeID: uint16(len(gpSpillVals)), StartInst: uint32(vIV.Start), EndInst: uint32(vIV.End + 1), Width: 8})
+					gpSpills = append(gpSpills, HomeHull{HomeID: uint16(len(gpSpillVals)), StartInst: uint32(vIV.Start), EndInst: uint32(vIV.End + 1), Width: 8})
 					gpSpillVals = append(gpSpillVals, vItem.val)
 				}
 				f.Nodes[iv.Val].PhysReg = reg
@@ -4363,10 +4362,10 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 				f.Nodes[iv.Val].Remat = true
 				noteHostDemoted(iv.Val)
 			} else if isFloat {
-				fpSpills = append(fpSpills, shared.HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(iv.Start), EndInst: uint32(iv.End + 1), Width: 8})
+				fpSpills = append(fpSpills, HomeHull{HomeID: uint16(len(fpSpillVals)), StartInst: uint32(iv.Start), EndInst: uint32(iv.End + 1), Width: 8})
 				fpSpillVals = append(fpSpillVals, iv.Val)
 			} else {
-				gpSpills = append(gpSpills, shared.HomeHull{HomeID: uint16(len(gpSpillVals)), StartInst: uint32(iv.Start), EndInst: uint32(iv.End + 1), Width: 8})
+				gpSpills = append(gpSpills, HomeHull{HomeID: uint16(len(gpSpillVals)), StartInst: uint32(iv.Start), EndInst: uint32(iv.End + 1), Width: 8})
 				gpSpillVals = append(gpSpillVals, iv.Val)
 			}
 		}
@@ -4379,7 +4378,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 	// that occupied all registers during an earlier prefix, intervals spilled during
 	// that prefix now have completely free register ranges. Reclaim them without
 	// adding any call-site saves or evictions, using un-truncated ivEnd[] bounds.
-	reclaimEvictedSpills := func(isFloat bool, callerPool, calleePool []Reg, spills *[]shared.HomeHull, spillVals *[]uint16) {
+	reclaimEvictedSpills := func(isFloat bool, callerPool, calleePool []Reg, spills *[]HomeHull, spillVals *[]uint16) {
 		nS := len(*spillVals)
 		if nS == 0 {
 			return
@@ -4938,13 +4937,13 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 
 	// Pack spill slots via O(H log H) Switchyard PackHomeHulls, coalescing
 	// non-overlapping spilled Phi/input HomeHulls first to eliminate [SP]->[SP] copies!
-	packCoalesced := func(spills []shared.HomeHull, spillVals []uint16, baseSlot int) int {
+	packCoalesced := func(spills []HomeHull, spillVals []uint16, baseSlot int) int {
 		nS := len(spills)
 		if nS == 0 {
 			return 0
 		}
 		if nS < 4 || len(f.Phis) == 0 {
-			slots, totalBytes := shared.PackHomeHulls(spills)
+			slots, totalBytes := PackHomeHulls(spills)
 			for i, s := range slots {
 				f.Nodes[spillVals[i]].HomeSlot = int16(baseSlot + int(s.Offset/8))
 			}
@@ -5015,18 +5014,18 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 			}
 		}
 		if !mergedAny {
-			slots, totalBytes := shared.PackHomeHulls(spills)
+			slots, totalBytes := PackHomeHulls(spills)
 			for i, s := range slots {
 				f.Nodes[spillVals[i]].HomeSlot = int16(baseSlot + int(s.Offset/8))
 			}
 			return int(totalBytes / 8)
 		}
 		rootMap := SlabMakeNoZero[int32](f.TmpSlab, nS)
-		mergedHulls := SlabCap[shared.HomeHull](f.TmpSlab, nS)
+		mergedHulls := SlabCap[HomeHull](f.TmpSlab, nS)
 		for i := 0; i < nS; i++ {
 			if parent[i] == int32(i) {
 				rootMap[i] = int32(len(mergedHulls))
-				mergedHulls = append(mergedHulls, shared.HomeHull{
+				mergedHulls = append(mergedHulls, HomeHull{
 					HomeID:    uint16(len(mergedHulls)),
 					StartInst: hStart[i],
 					EndInst:   hEnd[i],
@@ -5034,7 +5033,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 				})
 			}
 		}
-		slots, totalBytes := shared.PackHomeHulls(mergedHulls)
+		slots, totalBytes := PackHomeHulls(mergedHulls)
 		for i := 0; i < nS; i++ {
 			r := find(int32(i))
 			s := slots[rootMap[r]]
@@ -5068,7 +5067,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		}
 	}
 	type bypassCoalescePair struct{ mPhi, hPhi uint16 }
-	runBypassCoalesce := func(spills []shared.HomeHull, spillVals []uint16) ([]shared.HomeHull, []uint16, []bypassCoalescePair) {
+	runBypassCoalesce := func(spills []HomeHull, spillVals []uint16) ([]HomeHull, []uint16, []bypassCoalescePair) {
 		var pairs []bypassCoalescePair
 		if !f.HasAnyLoop || len(spills) == 0 || len(f.Phis) == 0 {
 			return spills, spillVals, nil
@@ -5284,7 +5283,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		}
 		return spills, spillVals, pairs
 	}
-	promoteBypassToHeaderReg := func(spills []shared.HomeHull, spillVals []uint16, isFloat bool) ([]shared.HomeHull, []uint16) {
+	promoteBypassToHeaderReg := func(spills []HomeHull, spillVals []uint16, isFloat bool) ([]HomeHull, []uint16) {
 		if !f.HasAnyLoop || len(spills) == 0 || len(f.Phis) == 0 {
 			return spills, spillVals
 		}
@@ -5631,7 +5630,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		f.UsedCSGP = realCSGP
 		f.UsedCSFP = realCSFP
 	}
-	if f.HasAnyLoop {
+	if f.HasAnyLoop && f.target().Arch != ArchARM64 {
 		f.computeLoopLiveMasks()
 	}
 	f.RegAllocated = true

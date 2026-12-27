@@ -9,50 +9,53 @@
 
 package amd64
 
-import "testing"
+import (
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
+	"testing"
+)
 
 // TestLoopLiveMaskAltHomeBank verifies that irAltHi32 alternate spill homes
 // are recorded in loopLiveGP (not loopLiveFP), while XMM-backed alternate homes
 // are recorded in loopLiveFP.
 func TestLoopLiveMaskAltHomeBank(t *testing.T) {
 	var f irFunc
-	f.hasAnyLoop = true
-	f.blocks = []irBlock{
+	f.HasAnyLoop = true
+	f.Blocks = []irBlock{
 		{
-			isLoopHdr: true,
-			startPos:  10,
-			endPos:    20,
-			preds:     []uint16{1, 0},
-			term:      irTermBranch,
-			succ0:     0,
-			succ1:     2,
-			nodes:     []uint16{0, 1, 0, 1, 0, 1},
+			IsLoopHdr: true,
+			StartPos:  10,
+			EndPos:    20,
+			Preds:     []uint16{1, 0},
+			Term:      irTermBranch,
+			Succ0:     0,
+			Succ1:     2,
+			Nodes:     []uint16{0, 1, 0, 1, 0, 1},
 		},
 	}
-	f.nodes = []irNode{
-		{op: irParam, typ: mtI32, physReg: regNone, block: 0, pos: 10},
-		{op: irParam, typ: mtI32, physReg: regNone, block: 0, pos: 10},
+	f.Nodes = []irNode{
+		{Op: irParam, Typ: t2.MachineType(mtI32), PhysReg: t2.Reg(regNone), Block: 0, Pos: 10},
+		{Op: irParam, Typ: t2.MachineType(mtI32), PhysReg: t2.Reg(regNone), Block: 0, Pos: 10},
 	}
-	f.altHomes = []irAltHome{
-		{kind: irAltHi32, reg: R10},
-		{kind: irAltFPScalar, reg: 5},
+	f.AltHomes = []irAltHome{
+		{Kind: irAltHi32, Reg: t2.Reg(R10)},
+		{Kind: irAltFPScalar, Reg: 5},
 	}
-	f.intervals = []irInterval{
-		{val: 0, start: 0, end: 30},
-		{val: 1, start: 0, end: 30},
+	f.Intervals = []irInterval{
+		{Val: 0, Start: 0, End: 30},
+		{Val: 1, Start: 0, End: 30},
 	}
-	f.computeLoopLiveMasks()
-	b := &f.blocks[0]
-	if !b.loopLiveGP.has(R10) {
-		t.Fatalf("expected loopLiveGP to include R10 for irAltHi32, got %#x", uint32(b.loopLiveGP))
+	f.ComputeLoopLiveMasks()
+	b := &f.Blocks[0]
+	if !b.LoopLiveGP.Has(t2.Reg(R10)) {
+		t.Fatalf("expected loopLiveGP to include R10 for irAltHi32, got %#x", uint32(b.LoopLiveGP))
 	}
-	if b.loopLiveFP.has(R10) {
-		t.Fatalf("expected loopLiveFP NOT to include R10 for irAltHi32, got %#x", uint32(b.loopLiveFP))
+	if b.LoopLiveFP.Has(t2.Reg(R10)) {
+		t.Fatalf("expected loopLiveFP NOT to include R10 for irAltHi32, got %#x", uint32(b.LoopLiveFP))
 	}
-	if !b.loopLiveFP.has(5) {
-		t.Fatalf("expected loopLiveFP to include XMM5 for irAltFPScalar, got %#x", uint32(b.loopLiveFP))
+	if !b.LoopLiveFP.Has(5) {
+		t.Fatalf("expected loopLiveFP to include XMM5 for irAltFPScalar, got %#x", uint32(b.LoopLiveFP))
 	}
-	if b.loopLiveGP.has(5) {
-		t.Fatalf("expected loopLiveGP NOT to include reg 5 for irAltFPScalar, got %#x", uint32(b.loopLiveGP))
+	if b.LoopLiveGP.Has(5) {
+		t.Fatalf("expected loopLiveGP NOT to include reg 5 for irAltFPScalar, got %#x", uint32(b.LoopLiveGP))
 	}
 }

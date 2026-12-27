@@ -38,15 +38,15 @@ func TestSlabGeometricGrowthAndRewind(t *testing.T) {
 
 	// Verify LIFO Mark/Rewind reuses backing memory without growth.
 	m := tmp.Mark()
+	usedStart := tmp.Used()
 	s1 := SlabMake[uint32](tmp, 256)
 	s1[0] = 42
-	offBefore := tmp.off
-	if offBefore == 0 {
-		t.Fatal("expected tmp.off > 0")
+	if tmp.Used() <= usedStart {
+		t.Fatalf("expected tmp.Used() > %d, got %d", usedStart, tmp.Used())
 	}
 	tmp.Rewind(m)
-	if tmp.off != m.off {
-		t.Fatalf("expected Rewind to restore offset %d, got %d", m.off, tmp.off)
+	if tmp.Used() != usedStart {
+		t.Fatalf("expected Rewind to restore offset %d, got %d", usedStart, tmp.Used())
 	}
 	s2 := SlabMake[uint32](tmp, 256)
 	if s2[0] != 0 {

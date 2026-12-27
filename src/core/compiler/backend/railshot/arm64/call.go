@@ -2875,11 +2875,11 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 					if locIdx < len(f.locals) && !(f.tracksGCFrameRoots() && f.gcFrameRoots.TracksLocal(uint32(locIdx))) {
 						d := f.locals[locIdx]
 						preserved := f.calleeSavedABI && f.isCalleeSavedLocalIndex(locIdx)
-						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid && d.reg != regNone {
+						if !preserved && localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].Valid && d.reg != regNone {
 							if d.isFloat {
-								preserved = !f.calleeClobbers[localIdx].fp.has(d.reg) && !fpArgResMask.has(d.reg)
+								preserved = !regMask(f.calleeClobbers[localIdx].FP).has(d.reg) && !fpArgResMask.has(d.reg)
 							} else {
-								preserved = !f.calleeClobbers[localIdx].gp.has(d.reg) && !gpArgResMask.has(d.reg)
+								preserved = !regMask(f.calleeClobbers[localIdx].GP).has(d.reg) && !gpArgResMask.has(d.reg)
 							}
 						}
 						if preserved {
@@ -2898,10 +2898,10 @@ func (f *fn) emitMixedRegisterCallVia(localIdx int, indirect Reg, ft *wasm.CompT
 		f.flush()
 	}
 	// Save dirty locals before register moves or deferred local-home loads.
-	if localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
+	if localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].Valid {
 		f.publishCalleeSavedLocalsForEH()
-		gpClobbers := f.calleeClobbers[localIdx].gp | gpArgResMask
-		fpClobbers := f.calleeClobbers[localIdx].fp | fpArgResMask
+		gpClobbers := regMask(f.calleeClobbers[localIdx].GP) | gpArgResMask
+		fpClobbers := regMask(f.calleeClobbers[localIdx].FP) | fpArgResMask
 		if f.calleeSavedABI {
 			gpClobbers &^= f.calleeSavedGPMask
 			fpClobbers &^= f.calleeSavedFPMask
