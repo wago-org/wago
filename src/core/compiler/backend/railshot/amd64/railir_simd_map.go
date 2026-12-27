@@ -1650,6 +1650,7 @@ func buildSIMDMapDAG(f *irFunc, e *irEmitter, hdrID uint16, plan *simdMapPlan) (
 			stSub, stSz = wantMemSub, plan.elemSz
 		}
 		if stSz < 4 {
+			hasNarrowStore = true
 		}
 		di, okD := findOrAddSrc(plan.dstIV[si], plan.dstBase[si], plan.dstAddC[si], plan.dstMemOff[si], stSub, stSz)
 		if !okD {

@@ -10626,8 +10626,6 @@ func tryCompileRailIR(
 			ir.runDCE()
 		}
 	}
-	if !fastTier {
-	}
 	ir.markConstRemat()
 	ir.markPreRegAllocFusions()
 	if err := ir.runRegAlloc(csGP, csFP, excludeGP, calleeClobbers, csABI, roModGlobals, guardMode, fastTier && !(ir.hasAnyLoop && len(m.Code) < 32 && len(ir.rpo) <= 512 && len(ir.nodes) <= 6144)); err != nil {
