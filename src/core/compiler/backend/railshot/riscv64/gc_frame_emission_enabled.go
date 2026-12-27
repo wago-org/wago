@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo && (!wago_no_gc || !wago_no_exception_handling)
+//go:build linux && !tinygo && !wago_target_tinygo && (!wago_no_gc || !wago_no_exception_handling)
 
 package riscv64
 
@@ -77,8 +77,15 @@ func (f *integerEmitter) finishScalarGCFrameRoots() error {
 
 func (f *integerEmitter) finishSWARGCFrameRoots(allocations int) error {
 	plan := f.mode.plan
-	if plan != nil && (!plan.Exact || plan.SafepointCount() != allocations || plan.CallsiteCount() != plan.CallMaskCount()) {
+	if plan == nil {
+		return nil
+	}
+	if !plan.Exact || plan.SafepointCount()+int(f.gcDeadAllocations) != allocations ||
+		plan.CallsiteCount()+int(f.gcDeadCalls) != plan.CallMaskCount() {
 		return unsupported("incomplete SWAR GC frame-root callsites")
+	}
+	if !finalizeGCFrameRootMasks(plan, f.gcDeadAllocations, f.gcDeadCalls) {
+		return unsupported("invalid dead SWAR GC frame-root masks")
 	}
 	return nil
 }

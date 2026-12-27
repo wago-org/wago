@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -1653,7 +1653,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				return integerSummary{}, unsupported("global index")
 			}
 			g := state.globals[idx]
-			reference := g.reference || wasm.EqualValType(g.typ, wasm.FuncRef) || buildfeatures.GC != 0 && state.i31Core && (isI31CoreRef(g.typ) || wasm.EqualValType(g.typ, wasm.I31Ref) || wasm.EqualValType(g.typ, wasm.AnyRef) || (state.gcStructPacked || state.gcStructBasic || state.gcArrayInitElem || state.gcArrayInitData || state.gcArrayFill || state.gcArrayCopy) && g.typ.Kind() == wasm.ValRef)
+			reference := g.reference || g.functionRef || wasm.EqualValType(g.typ, wasm.FuncRef) || buildfeatures.GC != 0 && state.i31Core && (isI31CoreRef(g.typ) || wasm.EqualValType(g.typ, wasm.I31Ref) || wasm.EqualValType(g.typ, wasm.AnyRef) || (state.gcStructPacked || state.gcStructBasic || state.gcArrayInitElem || state.gcArrayInitData || state.gcArrayFill || state.gcArrayCopy) && g.typ.Kind() == wasm.ValRef)
 			if reference && !state.i31Core && (!privateRefs || !state.importReferences || g.mutable && !state.localMutableReferences) {
 				return integerSummary{}, unsupported("immutable retained reference global required")
 			}
@@ -1665,8 +1665,8 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 				if _, err = popClass(reference); err != nil {
 					return integerSummary{}, err
 				}
-				functionCarrier := g.typ.Kind() == wasm.ValRef && (g.typ.Ref().Heap().Kind() == wasm.HeapTypeIndex || g.typ.Ref().Heap() == wasm.AbsHeap(wasm.HeapFunc) || g.typ.Ref().Heap() == wasm.AbsHeap(wasm.HeapNoFunc))
-				parkedGlobalStore := buildfeatures.ReferenceSignatures && (state.publicReferenceStores && functionCarrier || state.mutableFuncrefGlobalClear || state.mutableFuncrefGlobalSetSelf || state.mutableFuncrefGlobalCopy || state.mutableFuncrefGlobalMove || state.mutableFuncrefGlobalBidirectionalCopy || state.mutableFuncrefGlobalLocalCopy || state.mutableFuncrefGlobalLocalPublish && idx == 0 || state.mutableFuncrefGlobalLocalTransfer || state.mutableFuncrefGlobalLocalExport || state.mutableFuncrefGlobalLocalObserve || state.mutableFuncrefGlobalLocalCall)
+				functionCarrier := g.functionRef || (!state.gcRootedScalar && g.typ.Kind() == wasm.ValRef && (g.typ.Ref().Heap().Kind() == wasm.HeapTypeIndex || g.typ.Ref().Heap() == wasm.AbsHeap(wasm.HeapFunc) || g.typ.Ref().Heap() == wasm.AbsHeap(wasm.HeapNoFunc)))
+				parkedGlobalStore := buildfeatures.ReferenceSignatures && ((state.publicReferenceStores || state.gcRootedScalar) && functionCarrier || state.mutableFuncrefGlobalClear || state.mutableFuncrefGlobalSetSelf || state.mutableFuncrefGlobalCopy || state.mutableFuncrefGlobalMove || state.mutableFuncrefGlobalBidirectionalCopy || state.mutableFuncrefGlobalLocalCopy || state.mutableFuncrefGlobalLocalPublish && idx == 0 || state.mutableFuncrefGlobalLocalTransfer || state.mutableFuncrefGlobalLocalExport || state.mutableFuncrefGlobalLocalObserve || state.mutableFuncrefGlobalLocalCall)
 				if buildfeatures.RISCV64CollectorFrameRoots && state.gcRootedScalar && wasm.ExternReferenceType(g.typ) {
 					callCount++
 					if callCount > maxFunctionCallSites {
@@ -1680,7 +1680,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 					if state.mutableFuncrefGlobalCopy || (state.mutableFuncrefGlobalMove && idx == 1) {
 						want = 1
 					}
-					indexedStore := state.publicReferenceStores || state.mutableFuncrefGlobalBidirectionalCopy || state.mutableFuncrefGlobalLocalTransfer
+					indexedStore := state.publicReferenceStores || state.gcRootedScalar || state.mutableFuncrefGlobalBidirectionalCopy || state.mutableFuncrefGlobalLocalTransfer
 					if (!indexedStore && idx != want) || state.mutableFuncrefGlobalLocalTransfer && idx != 1 && idx != 2 || !reference {
 						return integerSummary{}, unsupported("mutable funcref store target")
 					}
@@ -1689,7 +1689,7 @@ func walkInteger(fn *wasm.Func, ft *wasm.CompType, state *moduleState, emit *int
 						return integerSummary{}, unsupported("mutable funcref store helper count")
 					}
 					if live && emit != nil {
-						if !state.publicReferenceStores && (state.mutableFuncrefGlobalClear || (state.mutableFuncrefGlobalMove && idx == 0)) {
+						if !state.publicReferenceStores && !state.gcRootedScalar && (state.mutableFuncrefGlobalClear || (state.mutableFuncrefGlobalMove && idx == 0)) {
 							emit.clearGuestGlobal()
 						} else if indexedStore {
 							emit.storeGuestGlobalIndexed(h, idx)

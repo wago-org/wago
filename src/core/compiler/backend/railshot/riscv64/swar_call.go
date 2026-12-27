@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -161,7 +161,7 @@ func (f *integerEmitter) swarIndirectCallAt(sig *wasm.CompType, key uint64, base
 	} else {
 		f.a.Jalr(enc.RA, enc.X28, 0)
 	}
-	if f.mode.gcRootedScalar && returnOffset != 0 {
+	if returnOffset != 0 {
 		if buildfeatures.RISCV64CollectorFrameRoots {
 			f.recordGCFrameCallsiteAdjusted(returnOffset, stackAdjust, hiddenRefs)
 		}

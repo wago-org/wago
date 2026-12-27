@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -200,7 +200,7 @@ func tailRAOwnedBound(s tailRAOwnerSpec) (int, int, error) {
 			return 0, 0, unsupported("private tail exact ordered results")
 		}
 		for i, typ := range site.caller.signature.Results {
-			if !wasm.EqualValType(typ, site.target.signature.Results[i]) {
+			if !tailCompatibleValTransport(typ, site.target.signature.Results[i]) {
 				return 0, 0, unsupported("private tail exact ordered results")
 			}
 		}
@@ -240,6 +240,28 @@ func tailRAOwnedBound(s tailRAOwnerSpec) (int, int, error) {
 		}
 	}
 	return metadata, codeBytes, nil
+}
+
+func tailCompatibleValTransport(a, b wasm.ValType) bool {
+	return wasm.EqualValType(a, b) || (a.Kind() == wasm.ValRef && b.Kind() == wasm.ValRef)
+}
+
+func tailCompatibleFuncTransport(a, b *wasm.CompType) bool {
+	if a == nil || b == nil || a.Kind != wasm.CompFunc || b.Kind != wasm.CompFunc ||
+		len(a.Params) != len(b.Params) || len(a.Results) != len(b.Results) {
+		return false
+	}
+	for i := range a.Params {
+		if !tailCompatibleValTransport(a.Params[i], b.Params[i]) {
+			return false
+		}
+	}
+	for i := range a.Results {
+		if !tailCompatibleValTransport(a.Results[i], b.Results[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func newTailRAOwner(s tailRAOwnerSpec) (*tailRAOwner, error) {

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -159,7 +159,7 @@ func (f *integerEmitter) storeGuestGlobalIndexedAt(offset int32, index uint32) {
 	f.restoreCallTransport()
 	f.Load(5, offset, true)
 	f.a.Sd(enc.X5, enc.X10, 0)
-	f.a.Addi(enc.X5, enc.Zero, int32(index))
+	f.a.Constant32(enc.X5, index)
 	f.a.Sd(enc.X5, enc.X10, 8)
 	f.calls = append(f.calls, directCall{site: f.a.JumpLong(true), helper: guestGlobalStoreIndexed})
 	f.restoreCallTransport()
@@ -599,12 +599,16 @@ func (f *integerEmitter) gcObjectTableSetAt(indexOffset, valueOffset int32, tabl
 }
 
 func (f *integerEmitter) gcObjectTableFill(base int, tableIndex uint32, roots ...[]bool) {
+	f.gcObjectTableFillAt(f.SpillOffset(base), f.SpillOffset(base+1), f.SpillOffset(base+2), tableIndex, roots...)
+}
+
+func (f *integerEmitter) gcObjectTableFillAt(dstOffset, valOffset, countOffset int32, tableIndex uint32, roots ...[]bool) {
 	f.restoreCallTransport()
-	f.Load(5, f.SpillOffset(base), false)
+	f.Load(5, dstOffset, false)
 	f.a.Sd(enc.X5, enc.X10, 0) // zero-normalized destination index
-	f.Load(5, f.SpillOffset(base+1), true)
+	f.Load(5, valOffset, true)
 	f.a.Sd(enc.X5, enc.X10, 8) // compact GC reference
-	f.Load(5, f.SpillOffset(base+2), false)
+	f.Load(5, countOffset, false)
 	f.a.Sd(enc.X5, enc.X10, 16) // zero-normalized element count
 	f.a.Constant32(enc.X5, tableIndex)
 	f.a.Sd(enc.X5, enc.X10, 24)

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -184,19 +184,26 @@ func ownedTableBounds(m *wasm.Module, public bool) error {
 		}
 		remaining -= int(table.Type.Limits.Min)
 	}
-	if buildfeatures.ReferenceSignatures && public && len(m.Tables) == 1 && m.Tables[0].Init != nil && !rootedScalarTableReference(wasm.RefVal(m.Tables[0].Type.Ref), m) {
-		global, err := admitTableInitializer(*m.Tables[0].Init, m, m.Tables[0].Type.Ref)
-		if err != nil {
-			return err
-		}
-		if global {
-			// The shared frontend expands a global initializer to one active
-			// segment containing the initial table length. Account for that
-			// synthetic retained metadata before ordinary segments.
-			if len(m.Elements) >= productionElementSegmentLimit(public) || m.Tables[0].Type.Limits.Min > uint64(remaining) {
-				return unsupported("table global initializer aggregate bound")
+	if buildfeatures.ReferenceSignatures && public {
+		for i := range m.Tables {
+			table := &m.Tables[i]
+			if table.Init == nil || rootedScalarTableReference(wasm.RefVal(table.Type.Ref), m) {
+				continue
 			}
-			remaining -= int(m.Tables[0].Type.Limits.Min)
+			global, err := admitTableInitializer(*table.Init, m, table.Type.Ref)
+			if err != nil {
+				return err
+			}
+			if global {
+				// The shared frontend expands a global initializer to one active
+				// segment containing the initial table length. Account for that
+				// synthetic retained metadata before ordinary segments.
+				syntheticAggregateInitializers++
+				if len(m.Elements)+syntheticAggregateInitializers > productionElementSegmentLimit(public) || table.Type.Limits.Min > uint64(remaining) {
+					return unsupported("table global initializer aggregate bound")
+				}
+				remaining -= int(table.Type.Limits.Min)
+			}
 		}
 	}
 	for _, e := range m.Elements {
@@ -2761,7 +2768,7 @@ func (f *integerEmitter) indirectCallKeys(sig functionSpec, keys []uint64, base,
 	} else {
 		f.a.Jalr(enc.RA, enc.X28, 0)
 	}
-	if f.mode.gcRootedScalar && returnOffset != 0 {
+	if returnOffset != 0 {
 		if buildfeatures.RISCV64CollectorFrameRoots {
 			f.recordGCFrameCallsiteAdjusted(returnOffset, stackAdjust, hiddenRefs)
 		}

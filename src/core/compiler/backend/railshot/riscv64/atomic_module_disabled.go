@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo && wago_no_threads
+//go:build linux && !tinygo && !wago_target_tinygo && wago_no_threads
 
 package riscv64
 

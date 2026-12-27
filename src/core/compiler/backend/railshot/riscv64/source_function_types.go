@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -242,7 +242,7 @@ func sourceMayReceiveForeignFunctions(m *wasm.Module) bool {
 		switch export.Index.Kind {
 		case wasm.ExternTable:
 			table, ok := m.TableType(export.Index.Index)
-			if ok && (table.Ref == wasm.FuncRef.Ref() || buildfeatures.ReferenceSignatures && wasm.FunctionReferenceType(m, wasm.RefVal(table.Ref))) {
+			if ok && (table.Ref == wasm.FuncRef.Ref() || buildfeatures.ReferenceSignatures && (wasm.FunctionReferenceType(m, wasm.RefVal(table.Ref)) || functionStorage)) {
 				return true
 			}
 		case wasm.ExternGlobal:
@@ -250,7 +250,7 @@ func sourceMayReceiveForeignFunctions(m *wasm.Module) bool {
 				continue
 			}
 			global, ok := m.GlobalTypeByIndex(export.Index.Index)
-			if ok && global.Mutable && (wasm.FunctionReferenceType(m, global.Type) || functionStorage && global.Type.Kind() == wasm.ValRef) {
+			if ok && (global.Mutable && wasm.FunctionReferenceType(m, global.Type) || functionStorage && global.Type.Kind() == wasm.ValRef) {
 				return true
 			}
 		case wasm.ExternFunc:

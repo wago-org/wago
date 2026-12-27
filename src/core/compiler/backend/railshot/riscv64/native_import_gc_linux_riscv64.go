@@ -87,5 +87,5 @@ func NativeImportParentHostControlInStack(view, stackLimit, stackTop uintptr) ui
 //
 //go:nocheckptr
 func nativeImportStackSlice(address uintptr, length int) []byte {
-	return unsafe.Slice((*byte)(unsafe.Pointer(address)), length)
+	return unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&address))), length)
 }

@@ -45,9 +45,15 @@ func ScanForwardMergeDeadLocals(r *wasm.Reader, localBase int, candidates []Merg
 			return 0, 0, false
 		}
 		switch op {
-		case 0x00, 0x0f: // unreachable / return
+		case 0x00: // unreachable
 			deadGP, deadFP = addActiveMergeCandidates(deadGP, deadFP, active, candidates)
 			return deadGP, deadFP, true
+		case 0x0f: // return only exits the physical function when not inlined
+			if localBase == 0 {
+				deadGP, deadFP = addActiveMergeCandidates(deadGP, deadFP, active, candidates)
+				return deadGP, deadFP, true
+			}
+			return 0, 0, false
 		case 0x0b: // only the physical function end proves every candidate dead
 			if localBase == 0 && peek.BytesLeft() == 0 {
 				deadGP, deadFP = addActiveMergeCandidates(deadGP, deadFP, active, candidates)

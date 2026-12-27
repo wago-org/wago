@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -84,7 +84,7 @@ func (f *integerEmitter) referenceCall(sig *wasm.CompType, key uint64, base, ref
 	// Argument transport uses X5/X6 and reserved address scratch; X14 survives.
 	f.swarCallArguments(sig, base, spill)
 	returnOffset, stackAdjust := f.nativeTableCallKeysMode(keys, swarSignatureSlots(sig.Params), swarSignatureSlots(sig.Results), checkedType)
-	if f.mode.gcRootedScalar && returnOffset != 0 {
+	if returnOffset != 0 {
 		if buildfeatures.RISCV64CollectorFrameRoots {
 			f.recordGCFrameCallsiteAdjusted(returnOffset, stackAdjust, hiddenRefs)
 		}
@@ -97,7 +97,7 @@ func (f *integerEmitter) referenceCall(sig *wasm.CompType, key uint64, base, ref
 	}
 	f.restoreCallTransport()
 	for j, typ := range sig.Results {
-		wide := scalarWide(typ) || f.mode.referenceFunctions && typ.Kind() == wasm.ValRef
+		wide := scalarWide(typ) || typ.Kind() == wasm.ValRef
 		if wide {
 			f.a.Ld(enc.X5, enc.X13, int32(j*8))
 		} else {

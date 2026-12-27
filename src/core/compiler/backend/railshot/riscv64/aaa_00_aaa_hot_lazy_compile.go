@@ -207,6 +207,9 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	if usesSWAR, err := UsesSWARWithAnalysis(m, analysis); err != nil || usesSWAR {
 		return nil, nil
 	}
+	if atomicHelperSlots(m, analysis) != 0 {
+		return nil, nil
+	}
 	opts.production = true
 	opts.publicStarts = true
 	opts.hostImports = true
@@ -220,7 +223,6 @@ func NewLazyCompiler(m *wasm.Module, opts CompileOptions, analysis *wasm.Validat
 	}
 	state.integerSourceLimit = min(publicModuleByteLimit(opts), MaxModuleBytes)
 	state.foreignTableCalls = opts.ForeignTableCalls
-	state.capacity = max(state.capacity, atomicHelperSlots(m, analysis))
 
 	n := len(m.Code)
 	totalBody := 0
@@ -646,11 +648,22 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 		const internalOffsetMask = (uint(1) << 54) - 1
 		directPreparedBit := ^(^uint(0) >> 1)
 		directPreparedBoundedBit := directPreparedBit >> 2
+		savedEntry := make([]int, len(results))
+		savedInternal := make([]int, len(results))
+		rollback := func() {
+			for i := range results {
+				fIdx := results[i].localIdx
+				atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.entry[fIdx])), uintptr(savedEntry[i]))
+				atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.internalEntry[fIdx])), uintptr(savedInternal[i]))
+			}
+		}
 		for i := range results {
 			cur = (cur + 15) &^ 15
 			fIdx := results[i].localIdx
+			savedEntry[i] = lc.entry[fIdx]
+			savedInternal[i] = lc.internalEntry[fIdx]
 			atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.entry[fIdx])), uintptr(cur))
-			flags := uint(lc.internalEntry[fIdx]) &^ internalOffsetMask
+			flags := uint(savedInternal[i]) &^ internalOffsetMask
 			if results[i].directOff != 0 {
 				flags |= directPreparedBit
 				if results[i].directBounded {
@@ -667,13 +680,16 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			base := lc.entry[fIdx]
 			for _, call := range results[i].calls {
 				if call.atomicHelper != 0 || call.helper != 0 {
+					rollback()
 					return 0, fmt.Errorf("rv64: lazy function %d: helper call unsupported in lazy batch", fIdx)
 				}
 				if uint64(call.callee) >= uint64(len(lc.entry)) {
+					rollback()
 					return 0, fmt.Errorf("rv64: lazy function %d: invalid call target %d", fIdx, call.callee)
 				}
 				target := lc.entry[call.callee]
 				if err := image.PatchLong(base+call.site, int64(target)); err != nil {
+					rollback()
 					return 0, fmt.Errorf("rv64: lazy direct call relocation: %w", err)
 				}
 			}

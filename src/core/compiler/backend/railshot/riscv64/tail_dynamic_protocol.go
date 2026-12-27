@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -254,13 +254,13 @@ func (o *tailRADynamicOwner) validate(trampoline uintptr) error {
 			if err := h.Validate(); err != nil {
 				return err
 			}
-			if !wasm.FuncTypeEqual(t.signature, h.signature) || t.published != h.image || t.info.Entry != h.offset || t.info.CodeBytes != h.certificate.CodeBytes() || t.job != h.job || tailRAPointer(t.context) != tailRAPointer(h.context) || tailRAPointer(t.directory) != tailRAPointer(h.anchor) || f.published != h.image || f.info.Entry != h.offset || f.info.CodeBytes != h.certificate.CodeBytes() {
+			if !tailCompatibleFuncTransport(t.signature, h.signature) || t.published != h.image || t.info.Entry != h.offset || t.info.CodeBytes != h.certificate.CodeBytes() || t.job != h.job || tailRAPointer(t.context) != tailRAPointer(h.context) || tailRAPointer(t.directory) != tailRAPointer(h.anchor) || f.published != h.image || f.info.Entry != h.offset || f.info.CodeBytes != h.certificate.CodeBytes() {
 				return unsupported("dynamic host target differs from certified owner")
 			}
 		} else if err := t.validate(true); err != nil {
 			return err
 		}
-		if !t.info.invocationContext || !wasm.FuncTypeEqual(f.signature, t.signature) || len(t.directory) != 0 && binary.LittleEndian.Uint64(t.directory[16:]) != uint64(t.job.LinMemBase()) {
+		if !t.info.invocationContext || !tailCompatibleFuncTransport(f.signature, t.signature) || len(t.directory) != 0 && binary.LittleEndian.Uint64(t.directory[16:]) != uint64(t.job.LinMemBase()) {
 			return unsupported("dynamic tail exact producer signature/anchor")
 		}
 		if p := o.proxy(i); p != nil {
@@ -519,7 +519,7 @@ func (e *tailRAEmitter) dynamicNativeTarget(d *tailRADynamicSite, params, result
 				matching = matching && o.signatureKeys[i] == d.key
 			}
 			if d.typeImage != nil {
-				transport := wasm.FuncTypeEqual(f.signature, &wasm.CompType{Kind: wasm.CompFunc, Params: params, Results: results}) && wasm.FuncTypeEqual(t.signature, f.signature)
+				transport := tailCompatibleFuncTransport(f.signature, &wasm.CompType{Kind: wasm.CompFunc, Params: params, Results: results}) && tailCompatibleFuncTransport(t.signature, f.signature)
 				accepted := o.signatureKeys != nil && o.signatureKeys[i] == d.key
 				if !accepted && transport && o.signatureKeys != nil {
 					var err error

@@ -242,7 +242,7 @@ func (r *RailRegion) HasDominatingFact(kind DomFactKind, val0, val1 uint16, off 
 		if kind == FactNoSignedDivOverflow && f.Val1 != val1 {
 			continue
 		}
-		if kind == FactNoOOB && (off < f.Offset || off+uint32(width) > f.Offset+uint32(f.Width)) {
+		if kind == FactNoOOB && (off < f.Offset || uint64(off)+uint64(width) > uint64(f.Offset)+uint64(f.Width)) {
 			continue
 		}
 		if kind == FactNaturallyAligned && f.Width < width {
