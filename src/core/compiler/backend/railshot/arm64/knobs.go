@@ -23,7 +23,7 @@ import (
 var (
 	optimizationBindingsOnce sync.Once
 	optimizationBindings     *optimization.Bindings
-	optBindingsInitialized   atomic.Bool
+	optBindingsMutated       atomic.Bool
 	hasWagoEnv               = detectWagoEnv()
 )
 
@@ -42,15 +42,20 @@ func ensureOptimizationBindings() *optimization.Bindings {
 }
 
 func resolveSelection(opts CompileOptions) (optimization.Selection, error) {
-	if opts.Selection == optimization.AllEnabledSelection() || (!opts.Selection.Valid() && len(opts.Optimizations) == 0 &&
-		opts.OptimizationSnapshot == (OptimizationSnapshot{}) &&
-		len(opts.OptimizationDeltas) == 0 &&
-		!optBindingsInitialized.Load() && !hasWagoEnv) {
-		return optimization.AllEnabledSelection(), nil
-	}
+	// Always initialize opt* globals via sync.Once before any caller can read
+	// them, eliminating concurrent read/write races with AllEnabledSelection.
 	bindings := ensureOptimizationBindings()
+	if opts.Selection == optimization.AllEnabledSelection() {
+		return opts.Selection, nil
+	}
 	if bindings.Owns(opts.Selection) {
 		return opts.Selection, nil
+	}
+	if !opts.Selection.Valid() && len(opts.Optimizations) == 0 &&
+		opts.OptimizationSnapshot == (OptimizationSnapshot{}) &&
+		len(opts.OptimizationDeltas) == 0 &&
+		!optBindingsMutated.Load() && !hasWagoEnv {
+		return optimization.AllEnabledSelection(), nil
 	}
 	return bindings.ResolveSnapshot(opts.Optimizations, opts.OptimizationSnapshot, opts.OptimizationDeltas)
 }
@@ -187,7 +192,6 @@ var (
 )
 
 func initOptimizationBindings() {
-	optBindingsInitialized.Store(true)
 	b := newOptimizationBindings()
 	optimizationBindings = b
 	optMemoryMinimumBounds = b.Option("memory-min-bounds")
@@ -307,7 +311,10 @@ type CodegenPolicy = shared.CodegenPolicy
 
 func OptKnobs() []KnobInfo { return ensureOptimizationBindings().Infos() }
 
-func SetOptKnob(name string, on bool) bool { return ensureOptimizationBindings().Set(name, on) }
+func SetOptKnob(name string, on bool) bool {
+	optBindingsMutated.Store(true)
+	return ensureOptimizationBindings().Set(name, on)
+}
 
 func currentCodegenPolicy() CodegenPolicy {
 	selection, err := ensureOptimizationBindings().ResolveSnapshot(nil, OptimizationSnapshot{}, nil)

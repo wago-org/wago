@@ -313,7 +313,7 @@ func (f *fn) condenseCompare(node *elem, dest Reg) Reg {
 			// always false), so materialize it and compare register-register. A load
 			// whose address borrows a pinned local must use a fresh destination and
 			// must not release the local's register.
-			r := f.memRefValue(right)
+			r := f.memRefValueAvoid(right, maskOf(L))
 			f.cmpRR(L, r, w)
 			f.release(r)
 			f.releaseMemRef(right.st)
@@ -421,6 +421,12 @@ func (f *fn) condenseDivRem(node *elem, dest Reg) Reg {
 	left := f.s.arg0(node)
 	right := f.s.arg1(node)
 
+	// Preserve left-to-right trap order before evaluating the divisor or
+	// trapping on a constant-zero divisor.
+	if f.treeMayTrap(left) {
+		f.materialize(left)
+	}
+
 	// Constant divisor: strength-reduce to shifts / multiply-high, avoiding the divide.
 	if right.elemKind() == ekValue && right.st.kind == stConst {
 		if r, ok := f.tryDivByConst(node, dest, right.st.cval); ok {
@@ -430,6 +436,7 @@ func (f *fn) condenseDivRem(node *elem, dest Reg) Reg {
 
 	// Divisor and dividend into ordinary registers (SDIV/UDIV read both without
 	// clobbering either).
+	savedPinned := f.pinned
 	divisor := f.materialize(right)
 	f.pinned = f.pinned.add(divisor)
 	dividend := f.allocReg(maskOf(divisor))
@@ -444,8 +451,7 @@ func (f *fn) condenseDivRem(node *elem, dest Reg) Reg {
 	}
 
 	// The result register: honor the caller hint when it is free of the operand
-	// registers, else a fresh temp (the remainder path also needs a scratch quotient
-	// distinct from result).
+	// registers, else a fresh temp.
 	result := dest
 	if result == regNone || result == divisor || result == dividend {
 		result = f.allocReg(maskOf(divisor, dividend))
@@ -465,22 +471,17 @@ func (f *fn) condenseDivRem(node *elem, dest Reg) Reg {
 		f.a.MovImm64(result, 0) // remainder is 0
 		done := f.a.Branch()
 		f.patchBranch19(notM1, f.a.Len())
-		q := f.allocReg(maskOf(divisor, dividend, result))
-		f.sdiv(q, dividend, divisor, w)
-		f.msub(result, q, divisor, dividend, w) // rem = dividend - q*divisor
-		f.release(q)
+		f.sdiv(X16, dividend, divisor, w)
+		f.msub(result, X16, divisor, dividend, w) // rem = dividend - q*divisor
 		f.patchBranch26(done, f.a.Len())
 	case !wantRem: // div_u
 		f.udiv(result, dividend, divisor, w)
 	default: // rem_u
-		q := f.allocReg(maskOf(divisor, dividend, result))
-		f.udiv(q, dividend, divisor, w)
-		f.msub(result, q, divisor, dividend, w) // rem = dividend - q*divisor
-		f.release(q)
+		f.udiv(X16, dividend, divisor, w)
+		f.msub(result, X16, divisor, dividend, w) // rem = dividend - q*divisor
 	}
 
-	f.pinned = f.pinned.remove(divisor)
-	f.pinned = f.pinned.remove(dividend)
+	f.pinned = savedPinned
 	f.release(divisor)
 	f.release(dividend)
 

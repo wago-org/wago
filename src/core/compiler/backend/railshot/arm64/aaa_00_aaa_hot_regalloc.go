@@ -322,7 +322,10 @@ func (f *fn) materialize(e *elem) Reg {
 	case stFPSpill:
 		f.stats.addReload()
 		vr := e.st.reg
+		savedFPinned := f.fpinned
+		f.fpinned = f.fpinned.add(vr)
 		r := f.allocReg(0)
+		f.fpinned = savedFPinned
 		before := f.a.Len()
 		f.a.FmovToGpr(r, vr, e.st.typ == mtI64)
 		f.stats.addGCSpillReloadBytes(f.a.Len() - before)
@@ -334,7 +337,12 @@ func (f *fn) materialize(e *elem) Reg {
 		return r
 	case stSlot:
 		f.stats.addReload()
+		oldFloor := f.spillFloor
+		if end := e.st.slotIndex() + e.st.typ.stackSlots(); end > f.spillFloor {
+			f.spillFloor = end
+		}
 		r := f.allocReg(0)
+		f.spillFloor = oldFloor
 		before := f.a.Len()
 		f.ld64(r, SP, f.spillOff(e.st.slotIndex()))
 		f.stats.addGCSpillReloadBytes(f.a.Len() - before)

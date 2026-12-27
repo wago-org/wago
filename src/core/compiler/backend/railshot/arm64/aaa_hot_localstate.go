@@ -210,10 +210,15 @@ func (f *fn) spillLocalsForClobbersAtWithDeadRef(gpClobbers, fpClobbers regMask,
 	}
 }
 
-// reloadLocalsForCall restores every pinned local after a call — only for the
-// non-STACK_REG model (usesCalls false); STACK_REG reloads lazily on read.
+// reloadLocalsForCall restores every pinned local clobbered by a call — only
+// for the non-STACK_REG model (usesCalls false); STACK_REG reloads lazily on read.
 func (f *fn) reloadLocalsForCall() {
-	f.reloadLocalsForClobbers(^regMask(0), ^regMask(0))
+	gpClobbers, fpClobbers := ^regMask(0), ^regMask(0)
+	if f.calleeSavedABI {
+		gpClobbers &^= f.calleeSavedGPMask
+		fpClobbers &^= f.calleeSavedFPMask
+	}
+	f.reloadLocalsForClobbers(gpClobbers, fpClobbers)
 }
 
 func (f *fn) reloadLocalsForClobbers(gpClobbers, fpClobbers regMask) {

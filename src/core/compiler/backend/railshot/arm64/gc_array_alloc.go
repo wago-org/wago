@@ -105,7 +105,13 @@ func (f *fn) emitNurseryAllocation(typeIndex uint32, fallback []int, initObject 
 	// No fallbacks or safepoints after this point. Publish only initialized data.
 	f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
 	f.ld64(X17, X17, gc.NativeInstanceViewLocalTypesOffset)
-	f.ld32(X17, X17, int32(typeIndex*4))
+	if typeIndex <= 4095 {
+		f.ld32(X17, X17, int32(typeIndex*4))
+	} else {
+		f.a.MovImm64(X11, uint64(typeIndex)*4)
+		f.a.Add64(X17, X17, X11)
+		f.ld32(X17, X17, 0)
+	}
 	f.st32(X16, 0, X17)
 	f.st32(X16, 4, X3)
 	initObject()

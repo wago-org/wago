@@ -420,11 +420,13 @@ func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) 
 		}
 	}
 
+	savedTableTargetsQueued := lc.tableTargetsQueued
 	batch := lc.collectReachableUncompiledLocked(roots)
 	if len(batch) == 0 {
 		return 0, nil
 	}
 	if err := lc.compact.materializeBatch(lc.m, lc.numFuncs, batch); err != nil {
+		lc.tableTargetsQueued = savedTableTargetsQueued
 		return 0, err
 	}
 
@@ -434,6 +436,7 @@ func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) 
 		skipRailIR, exportLoopCalled = lc.startOnlySkipAndLoopSetsLocked(roots[0], batch)
 	}
 	if err := lc.compileAndPublishBatchLocked(batch, skipRailIR, exportLoopCalled); err != nil {
+		lc.tableTargetsQueued = savedTableTargetsQueued
 		return 0, err
 	}
 	return len(batch), nil
@@ -721,6 +724,11 @@ func (lc *LazyCompiler) enqueueTableAndGlobalFuncRefsLocked(enqueue func(int)) {
 	for i := range lc.m.Globals {
 		scanExpr(lc.m.Globals[i].Init)
 	}
+	for i := range lc.m.Tables {
+		if lc.m.Tables[i].Init != nil {
+			scanExpr(*lc.m.Tables[i].Init)
+		}
+	}
 }
 
 type lazyCompiledFunc struct {
@@ -808,7 +816,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 	totalEmitBytes := 0
 	anyComplexBounded := false
 	n := len(lc.m.Code)
-	moduleHasTailCall := lc.analysis != nil && lc.analysis.ValidFor(lc.m) && lc.analysis.Flags()&wasm.ValidatedFuncHasTailCall != 0
+	moduleHasTailCall := lc.analysis == nil || !lc.analysis.ValidFor(lc.m) || lc.analysis.Flags()&wasm.ValidatedFuncHasTailCall != 0
 
 	// Wave 2B: when compiling a multi-function batch (or single-function recursive module),
 	// populate per-batch calleeHints (hintPreservesCallerPins) and build a batch-scoped
@@ -1266,6 +1274,14 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 		return nil
 	}
 
+	savedEntries := make([]int, len(results))
+	savedInternals := make([]int, len(results))
+	for i := range results {
+		fIdx := results[i].localIdx
+		savedEntries[i] = lc.entry[fIdx]
+		savedInternals[i] = lc.internalEntry[fIdx]
+	}
+
 	// Publish the entire batch directly into the contiguous MAP_JIT slab under
 	// a single pthread_jit_write_protect_np toggle + sys_icache_invalidate.
 	_, _, err := lc.jitArena.PublishBatchAtOffset(totalEmitBytes, 64, func(slab []byte, startOff int) (int, error) {
@@ -1330,6 +1346,11 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, ex
 		return cur - startOff, nil
 	})
 	if err != nil {
+		for i := range results {
+			fIdx := results[i].localIdx
+			atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.entry[fIdx])), uintptr(savedEntries[i]))
+			atomic.StoreUintptr((*uintptr)(unsafe.Pointer(&lc.internalEntry[fIdx])), uintptr(savedInternals[i]))
+		}
 		return err
 	}
 

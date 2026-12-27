@@ -783,17 +783,15 @@ func (b *irBuilder) scanLoopWrittenLocals(r *wasm.Reader) ([]uint16, bool) {
 		}
 		switch op {
 		case 0x02, 0x03, 0x04: // block, loop, if
-			if b.v6GCMode {
-				if next, ok := peek.Peek(); ok && (next == 0x63 || next == 0x64) {
-					if _, err := peek.Byte(); err != nil {
-						return nil, false
-					}
-					if _, _, err := peek.RefHeapType(); err != nil {
-						return nil, false
-					}
-					depth++
-					continue
+			if next, ok := peek.Peek(); ok && (next == 0x63 || next == 0x64) {
+				if _, err := peek.Byte(); err != nil {
+					return nil, false
 				}
+				if _, _, err := peek.RefHeapType(); err != nil {
+					return nil, false
+				}
+				depth++
+				continue
 			}
 			if _, err := peek.I64(); err != nil {
 				return nil, false
@@ -2463,17 +2461,15 @@ func (b *irBuilder) skipConstIfArm(r *wasm.Reader, stopAtElse bool) (bool, error
 		}
 		switch op {
 		case 0x02, 0x03, 0x04:
-			if b.v6GCMode {
-				if next, ok := r.Peek(); ok && (next == 0x63 || next == 0x64) {
-					if _, err := r.Byte(); err != nil {
-						return false, errRailIRFallback
-					}
-					if _, _, err := r.RefHeapType(); err != nil {
-						return false, errRailIRFallback
-					}
-					depth++
-					continue
+			if next, ok := r.Peek(); ok && (next == 0x63 || next == 0x64) {
+				if _, err := r.Byte(); err != nil {
+					return false, errRailIRFallback
 				}
+				if _, _, err := r.RefHeapType(); err != nil {
+					return false, errRailIRFallback
+				}
+				depth++
+				continue
 			}
 			if _, err := r.I64(); err != nil {
 				return false, errRailIRFallback
@@ -5472,8 +5468,10 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 				}
 			} else if sub == 24 && v != railIRNoVal {
 				// Taken branch of br_on_cast to non-null (ref i31): tag non-null
-				// so downstream i31.get_s/u elides the redundant null check!
-				nn, err := b.addNode(irNode{op: irGCV6AsNonNull, typ: mtI64, sub: 1, arg0: ref, arg1: railIRNoVal, refKind: 2})
+				// (refKind=3, not 2, since i31 is NOT a concrete struct/array heap ref)
+				// so downstream i31.get_s/u elides the redundant null check without
+				// letting ref.test/cast skip i31 tag checks!
+				nn, err := b.addNode(irNode{op: irGCV6AsNonNull, typ: mtI64, sub: 1, arg0: ref, arg1: railIRNoVal, refKind: 3})
 				if err != nil {
 					return err
 				}
@@ -5592,7 +5590,7 @@ func (b *irBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			return err
 		}
 		nv := v
-		if b.fn.nodes[v].refKind != 2 {
+		if b.fn.nodes[v].refKind != 2 && b.fn.nodes[v].refKind != 3 {
 			nv, err = b.addGVNNode(irNode{op: irGCV6AsNonNull, typ: mtI64, arg0: v, arg1: railIRNoVal}, false)
 			if err != nil {
 				return err
@@ -5626,21 +5624,15 @@ func (b *irBuilder) closedWorldCallRefTargets(typeIdx uint32) ([]int, bool) {
 	if b.m == nil || b.m.ImportedFuncCount() != 0 || len(b.m.Imports) != 0 || len(b.m.Tables) != 0 {
 		return nil, false
 	}
-	canon, ok := b.cachedTypeKey(typeIdx)
-	if !ok {
-		return nil, false
-	}
+	reqRef := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIdx}), false)
 	var targets []int
 	for i := range b.m.Code {
 		if i >= len(b.m.FuncTypes) {
 			return nil, false
 		}
 		ftIdx := b.m.FuncTypes[i].Index
-		fc, ok := b.cachedTypeKey(ftIdx)
-		if !ok {
-			return nil, false
-		}
-		if fc == canon {
+		actRef := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: ftIdx}), false)
+		if b.m.ReferenceTypeSubtype(actRef, reqRef) {
 			targets = append(targets, i)
 			if len(targets) > 2 {
 				return nil, false
@@ -5658,26 +5650,81 @@ func (b *irBuilder) moduleHasNoExternRef() bool {
 	if b.m == nil || len(b.m.Imports) != 0 {
 		return false
 	}
-	isExtern := func(vt wasm.ValType) bool {
+	visited := make(map[uint32]bool)
+	var heapMayContainExtern func(ownerTypeIdx uint32, ht wasm.HeapType) bool
+	var valMayContainExtern func(ownerTypeIdx uint32, vt wasm.ValType) bool
+	heapMayContainExtern = func(ownerTypeIdx uint32, ht wasm.HeapType) bool {
+		switch ht.Kind() {
+		case wasm.HeapAbs:
+			abs := ht.Abs()
+			return abs == wasm.HeapExtern || abs == wasm.HeapNoExtern || abs == wasm.HeapAny ||
+				abs == wasm.HeapEq || abs == wasm.HeapStruct || abs == wasm.HeapArray
+		case wasm.HeapTypeIndex:
+			flatIdx := b.resolveRecTypeIdx(ownerTypeIdx, ht.Type())
+			if visited[flatIdx] {
+				return false
+			}
+			visited[flatIdx] = true
+			st, ok := b.m.TypeSubType(flatIdx)
+			if !ok || !st.Final {
+				return true
+			}
+			switch st.Comp.Kind {
+			case wasm.CompStruct:
+				for _, fld := range st.Comp.Fields {
+					s := fld.Storage()
+					if !s.Packed() && valMayContainExtern(flatIdx, s.Val()) {
+						return true
+					}
+				}
+			case wasm.CompArray:
+				s := st.Comp.Array.Storage()
+				if !s.Packed() && valMayContainExtern(flatIdx, s.Val()) {
+					return true
+				}
+			case wasm.CompFunc:
+				for _, rt := range st.Comp.Results {
+					if valMayContainExtern(flatIdx, rt) {
+						return true
+					}
+				}
+			default:
+				return true
+			}
+			return false
+		default:
+			return true
+		}
+	}
+	valMayContainExtern = func(ownerTypeIdx uint32, vt wasm.ValType) bool {
 		if vt.Kind() != wasm.ValRef {
 			return false
 		}
-		ht := vt.Ref().Heap()
-		if ht.Kind() != wasm.HeapAbs {
-			return false
-		}
-		abs := ht.Abs()
-		return abs == wasm.HeapExtern || abs == wasm.HeapNoExtern || abs == wasm.HeapAny
+		return heapMayContainExtern(ownerTypeIdx, vt.Ref().Heap())
 	}
 	for _, exp := range b.m.Exports {
-		if exp.Index.Kind == wasm.ExternFunc {
+		switch exp.Index.Kind {
+		case wasm.ExternFunc:
 			fi := int(exp.Index.Index) - b.m.ImportedFuncCount()
 			if ft, ok := b.m.LocalFuncType(fi); ok {
 				for _, pt := range ft.Params {
-					if isExtern(pt) {
+					if valMayContainExtern(0, pt) {
 						return false
 					}
 				}
+			}
+		case wasm.ExternGlobal:
+			gt, ok := b.m.GlobalTypeByIndex(exp.Index.Index)
+			if !ok {
+				return false
+			}
+			if gt.Type.Kind() == wasm.ValRef && (gt.Mutable || valMayContainExtern(0, gt.Type)) {
+				return false
+			}
+		case wasm.ExternTable:
+			tt, ok := b.m.TableType(exp.Index.Index)
+			if !ok || heapMayContainExtern(0, tt.Ref.Heap()) {
+				return false
 			}
 		}
 	}

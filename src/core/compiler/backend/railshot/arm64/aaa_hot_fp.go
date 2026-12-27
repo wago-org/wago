@@ -37,5 +37,5 @@ func (f *fn) allocFReg(avoid regMask) Reg {
 			return r
 		}
 	}
-	panic("arm64: no V register available to spill")
+	panic(regExhausted{class: "FP/vector"})
 }

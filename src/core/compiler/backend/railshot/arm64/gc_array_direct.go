@@ -156,7 +156,13 @@ func (f *fn) resolveExactGCObject(typeIndex uint32, nurseryOnly bool, cold func(
 	// Resolve the module-local type into this collector's canonical domain.
 	f.ld64(X9, linMemReg, -int32(abi.GCNativeViewPtrOffset))
 	f.ld64(X9, X9, gc.NativeInstanceViewLocalTypesOffset)
-	f.ld32(X17, X9, int32(typeIndex*4))
+	if typeIndex <= 4095 {
+		f.ld32(X17, X9, int32(typeIndex*4))
+	} else {
+		f.a.MovImm64(X17, uint64(typeIndex)*4)
+		f.a.Add64(X17, X9, X17)
+		f.ld32(X17, X17, 0)
+	}
 	f.ld32(X16, X10, 0)
 	f.cmpRR(X16, X17, false)
 	cold(f.a.Bcond(condNE))
@@ -175,7 +181,7 @@ func (f *fn) arrayReferenceStoreShortcut(typeIndex uint32, argSlot int) int {
 	if heap.Kind() != wasm.HeapTypeIndex {
 		return -1
 	}
-	child := heap.Type().Index
+	child := resolveV6RecTypeIdx(f.m, typeIndex, heap.Type())
 	childLayout, ok := f.gcTypeLayout(child, wasm.CompStruct)
 	if !ok {
 		childLayout, ok = f.gcTypeLayout(child, wasm.CompArray)

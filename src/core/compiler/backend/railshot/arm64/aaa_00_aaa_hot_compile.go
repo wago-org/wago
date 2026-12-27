@@ -2915,8 +2915,10 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		hasCall = false
 		f.stats.peep("all-calls-inlined")
 	}
+	pageShift0 := mt0.EffectivePageSizeLog2()
+	minMemAtLeast4 := mt0.Limits.Min != 0 && (pageShift0 >= 2 || mt0.Limits.Min >= uint64(4)>>pageShift0)
 	if !f.threadedMemory0 && commonBoundsLimitEnabled && hints.bounds4OpCount() >= 2 && f.memSizeReg != regNone && !hasCall && hints.flags.has(hintHasControlFlow) && len(modGlobals) == 0 &&
-		mt0.Limits.Min != 0 && touchesMemory {
+		minMemAtLeast4 && touchesMemory {
 		f.memLimitReg, f.memLimitExtent = X25, 4
 		f.reserved = f.reserved.add(f.memLimitReg)
 		f.stats.peep("common-bounds-limit")

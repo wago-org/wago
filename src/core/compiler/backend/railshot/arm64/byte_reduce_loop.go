@@ -137,6 +137,9 @@ func (f *fn) writeByteReduceLocal(local int, src Reg) {
 }
 
 func (f *fn) emitWordReduceLoop(p byteReducePlan) {
+	if f.loopInterruptible() {
+		return
+	}
 	oldPinned, oldFPinned := f.pinned, f.fpinned
 	var regs [4]Reg
 	var vectors [2]Reg

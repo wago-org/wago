@@ -129,6 +129,25 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 			continue
 		}
 		// Inspect each incoming edge P -> M.
+		origSucc0, origSucc1 := m.succ0, m.succ1
+		hoistedConsts := false
+		hoistMConsts := func() {
+			if hoistedConsts {
+				return
+			}
+			hoistedConsts = true
+			kept := m.nodes[:0]
+			for _, nid := range m.nodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && nd.op.isConst() {
+					nd.block = 0
+					f.blocks[0].nodes = append(f.blocks[0].nodes, nid)
+					continue
+				}
+				kept = append(kept, nid)
+			}
+			m.nodes = kept
+		}
 		for k := uint16(0); k < p.inCount; {
 			inp := f.phiInputs[p.inStart+uint32(k)]
 			predID := inp.pred
@@ -241,6 +260,7 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 				k++
 				continue
 			}
+			hoistMConsts()
 			tgt.preds = append(tgt.preds, predID)
 			if tgtHasPhi {
 				for _, pnid := range tgt.phis {
@@ -288,6 +308,41 @@ func (f *irFunc) threadConstBranchEdges(allowShortCircuit bool) bool {
 			m.phis = m.phis[:0]
 			m.term = irTermNone
 			m.succ0, m.succ1 = railIRNoBlock, railIRNoBlock
+			pruneDeadPred := func(sID uint16) {
+				if sID == railIRNoBlock || int(sID) >= len(f.blocks) {
+					return
+				}
+				sb := &f.blocks[sID]
+				wp := 0
+				for _, pr := range sb.preds {
+					if pr != mID {
+						sb.preds[wp] = pr
+						wp++
+					}
+				}
+				sb.preds = sb.preds[:wp]
+				for _, pnid := range sb.phis {
+					if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
+						continue
+					}
+					sp := &f.phis[f.nodes[pnid].arg0]
+					for si := uint16(0); si < sp.inCount; {
+						if f.phiInputs[sp.inStart+uint32(si)].pred == mID {
+							last := sp.inCount - 1
+							if si < last {
+								f.phiInputs[sp.inStart+uint32(si)] = f.phiInputs[sp.inStart+uint32(last)]
+							}
+							sp.inCount--
+						} else {
+							si++
+						}
+					}
+				}
+			}
+			pruneDeadPred(origSucc0)
+			if origSucc1 != origSucc0 {
+				pruneDeadPred(origSucc1)
+			}
 		}
 	}
 	if changed {
@@ -342,7 +397,7 @@ func (f *irFunc) mergeSinglePredBlocks() bool {
 				break
 			}
 			b := &f.blocks[bID]
-			if b.isLoopHdr || len(b.preds) != 1 || b.preds[0] != aID || hasLivePhi(b) {
+			if b.isLoopHdr || b.loopDepth != a.loopDepth || len(b.preds) != 1 || b.preds[0] != aID || hasLivePhi(b) {
 				break
 			}
 			// Avoid creating duplicate predecessor edges on any successor of B.
@@ -469,11 +524,14 @@ func (f *irFunc) foldSafeLoadOffsets() {
 	}
 	var maxOff map[uint16]uint64
 	isBarrier := func(op irOp) bool {
-		switch op {
-		case irStore, irCall, irCallIndirect, irGlobalSet, irMemCopy, irMemFill, irMemGrow, irUnreachable:
-			return true
+		if op.isPure() {
+			return false
 		}
-		return false
+		switch op {
+		case irLoad, irGlobalGet, irMemSize:
+			return false
+		}
+		return true
 	}
 	for _, bid := range f.rpo {
 		nodes := f.blocks[bid].nodes
@@ -501,7 +559,7 @@ func (f *irFunc) foldSafeLoadOffsets() {
 				}
 				for i := segStart; i < segEnd; i++ {
 					nd := &f.nodes[nodes[i]]
-					if nd.dead || nd.op != irLoad || (nd.sub&irMemConstBaseFlag) != 0 || nd.arg0 == railIRNoVal {
+					if nd.dead || nd.op != irLoad || (nd.sub&irMemFlagMask) != 0 || nd.arg0 == railIRNoVal {
 						continue
 					}
 					off := uint64(nd.imm32)
@@ -511,7 +569,7 @@ func (f *irFunc) foldSafeLoadOffsets() {
 				}
 				for i := segStart; i < segEnd; i++ {
 					nd := &f.nodes[nodes[i]]
-					if nd.dead || nd.op != irLoad || (nd.sub&irMemConstBaseFlag) != 0 || nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes {
+					if nd.dead || nd.op != irLoad || (nd.sub&irMemFlagMask) != 0 || nd.arg0 == railIRNoVal || int(nd.arg0) >= nNodes {
 						continue
 					}
 					an := &f.nodes[nd.arg0]
@@ -1877,12 +1935,11 @@ func (f *irFunc) unrollPredicatedBitScanLoops(groupSizes []int) bool {
 			if nd.dead {
 				continue
 			}
-			switch nd.op {
-			case irStore, irCall, irCallIndirect, irMemGrow, irMemCopy, irMemFill, irUnreachable, irSpillGap, irReloadGap, irParam, irPhi, irGlobalSet, irGCV6StructAlloc, irGCV6ArrayAlloc, irGCV6BoundsCheck:
-				okBody = false
-			case irLoad:
+			if nd.op == irLoad {
 				loadCount++
 				ldNID = nid
+			} else if (!nd.op.isPure() && nd.op != irGlobalGet && nd.op != irMemSize) || nd.op == irParam || nd.op == irPhi {
+				okBody = false
 			}
 			if !okBody || loadCount > 1 {
 				okBody = false
@@ -2621,6 +2678,9 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 					}
 				}
 			}
+			for _, up := range phis {
+				bumpUse(up.backVal)
+			}
 			for pi, up := range phis {
 				if len(splitAccs) >= 2 {
 					break
@@ -2640,7 +2700,7 @@ func (f *irFunc) unrollSmallInnerLoops(factor int) bool {
 				if !((bn.arg0 == up.phiID && bn.arg1 != up.phiID) || (bn.arg1 == up.phiID && bn.arg0 != up.phiID)) {
 					continue
 				}
-				if useCnt[up.phiID] != 1 || useCnt[up.backVal] != 0 {
+				if useCnt[up.phiID] != 1 || useCnt[up.backVal] != 1 {
 					continue
 				}
 				if _, escPhi := directUseBlks[up.phiID]; escPhi {
@@ -4307,7 +4367,7 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 		reorderedInPlace := make([]bool, len(mBlk.phis))
 		if mutuallyExclusive && jumpIsTrue && len(f.nodes)+len(mBlk.phis)+4 < int(railIRNoVal) {
 			onlyTwoPredsPreview := len(mBlk.preds) == 2 && !mBlk.isLoopHdr
-			usedOutsideMPhi := func(val uint16) bool {
+			usedOutsideMPhi := func(val uint16, ownerPhiIdx int) bool {
 				if bCondID == val {
 					return true
 				}
@@ -4336,16 +4396,17 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 							}
 						}
 					}
-					if bid == mID {
-						continue
-					}
-					for _, pnid := range b.phis {
+					for otherPi, pnid := range b.phis {
 						if f.nodes[pnid].dead || f.nodes[pnid].op != irPhi {
 							continue
 						}
 						p := &f.phis[f.nodes[pnid].arg0]
 						for k := uint16(0); k < p.inCount; k++ {
-							if f.phiInputs[p.inStart+uint32(k)].val == val {
+							inp := f.phiInputs[p.inStart+uint32(k)]
+							if bid == mID && otherPi == ownerPhiIdx && inp.pred == falsePred {
+								continue
+							}
+							if inp.val == val {
 								return true
 							}
 						}
@@ -4373,7 +4434,7 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 					if !vfn.dead && vfn.block == branchArm && vfn.op == irSelect &&
 						vfn.arg2 == mutExInnerCond &&
 						vfn.arg1 != railIRNoVal && int(vfn.arg1) < len(f.nodes) &&
-						f.nodes[vfn.arg1].block != branchArm && !usedOutsideMPhi(vF) {
+						f.nodes[vfn.arg1].block != branchArm && !usedOutsideMPhi(vF, pi) {
 						// Associative recurrence delta extraction (i32 and i64):
 						// When `vT = x + K1`, `vInnerT = x + K2`, `vBase = x` (mutually exclusive
 						// headCond & innerCond), factor out `x` into `x + select(K2, select(K1, 0, headCond), innerCond)`
@@ -4456,14 +4517,6 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 								xNext = uint16(len(f.nodes))
 								f.nodes = append(f.nodes, irNode{op: addOp, typ: pnd.typ, arg0: xBase, arg1: vF, arg2: railIRNoVal, block: headID})
 							}
-							// In branchArm's exit select `select(oldSub, const, innerCond)`, when innerCond is true
-							// `d2 == K2` so `xNext == xBase + K2 == oldSub`; substitute `oldSub -> xNext` so `oldSub` becomes dead.
-							for _, bnid := range bb.nodes {
-								bn := &f.nodes[bnid]
-								if !bn.dead && bn.op == irSelect && bn.arg0 == oldSub && bn.arg2 == innerCond {
-									bn.arg0 = xNext
-								}
-							}
 							// Insert xNext right after vF inside bb.nodes so it precedes any exit select using it.
 							posVF := -1
 							for bi, bnid := range bb.nodes {
@@ -4473,6 +4526,15 @@ func (f *irFunc) tryIfConvertSemiDiamond(
 								}
 							}
 							if posVF >= 0 {
+								// In branchArm's exit select `select(oldSub, const, innerCond)` strictly AFTER vF,
+								// when innerCond is true `d2 == K2` so `xNext == xBase + K2 == oldSub`;
+								// substitute `oldSub -> xNext` without creating a use-before-def.
+								for bi := posVF + 1; bi < len(bb.nodes); bi++ {
+									bn := &f.nodes[bb.nodes[bi]]
+									if !bn.dead && bn.op == irSelect && bn.arg0 == oldSub && bn.arg2 == innerCond {
+										bn.arg0 = xNext
+									}
+								}
 								bb.nodes = append(bb.nodes, 0)
 								copy(bb.nodes[posVF+2:], bb.nodes[posVF+1:])
 								bb.nodes[posVF+1] = xNext

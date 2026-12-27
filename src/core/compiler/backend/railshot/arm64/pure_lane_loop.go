@@ -624,7 +624,11 @@ func (f *fn) provePureLane(sc *pureLaneScratch, condNode int) bool {
 				} else if v.op == 0x72 {
 					if p.nodes[v.b].op == 0x41 && p.nodes[v.b].v >= 1 && p.nodes[v.b].v <= 0x7fffffff && posOK[v.a] {
 						posMin[i] = p.nodes[v.b].v
-						posMax[i] = posMax[v.a] | p.nodes[v.b].v
+						mask := uint32(0)
+						if posMax[v.a] > 0 {
+							mask = (^uint32(0)) >> uint(bits.LeadingZeros32(posMax[v.a]))
+						}
+						posMax[i] = mask | p.nodes[v.b].v
 						posOK[i] = posMax[i] <= 0x7fffffff
 					}
 				}
@@ -638,12 +642,18 @@ func (f *fn) provePureLane(sc *pureLaneScratch, condNode int) bool {
 			} else if v.op == 0x6e && valid[v.a] && valid[v.b] && posOK[v.b] && posMin[v.b] >= 1 {
 				valid[i] = true
 			}
+			if !valid[i] {
+				return false
+			}
 		case 0x6d:
 			if valid[v.a] && p.nodes[v.a].op != 0x41 && p.nodes[v.b].op == 0x41 {
 				d := int32(p.nodes[v.b].v)
 				valid[i] = d >= 2
 			} else if valid[v.a] && valid[v.b] && posOK[v.b] && posMin[v.b] >= 1 {
 				valid[i] = true
+			}
+			if !valid[i] {
+				return false
 			}
 		case 0x1b:
 			valid[i] = valid[v.a] && valid[v.b] && valid[v.c]
@@ -739,7 +749,7 @@ func (f *fn) provePureLane(sc *pureLaneScratch, condNode int) bool {
 				saved := *mulNode
 				*mulNode = mLeaf
 				if peelFNV(int(iv.a), local, terms, mulNode) {
-					if len(*terms) >= pureLaneMaxAccTerms {
+					if len(*terms) >= pureLaneMaxAccTerms || p.n >= len(p.nodes) {
 						*mulNode = saved
 						return false
 					}
@@ -756,7 +766,7 @@ func (f *fn) provePureLane(sc *pureLaneScratch, condNode int) bool {
 				saved := *mulNode
 				*mulNode = mLeaf
 				if peelFNV(int(iv.b), local, terms, mulNode) {
-					if len(*terms) >= pureLaneMaxAccTerms {
+					if len(*terms) >= pureLaneMaxAccTerms || p.n >= len(p.nodes) {
 						*mulNode = saved
 						return false
 					}
@@ -1705,15 +1715,15 @@ func (f *fn) emitPureLanePlan(sc *pureLaneScratch) {
 		f.a.MovImm64(X16, uint64(v.divConstVal[k]))
 		f.a.NeonDupGprS(v.divConstReg[k], X16)
 	}
-	findDivConst := func(val uint32) Reg {
+	findDivConst := func(val uint32, fallback Reg) Reg {
 		for k := 0; k < v.nDivConsts; k++ {
 			if v.divConstVal[k] == val {
 				return v.divConstReg[k]
 			}
 		}
 		f.a.MovImm64(X16, uint64(val))
-		f.a.NeonDupGprS(v.tmpC, X16)
-		return v.tmpC
+		f.a.NeonDupGprS(fallback, X16)
+		return fallback
 	}
 	for i := 0; i < p.nAcc; i++ {
 		switch p.accs[i].kind {
@@ -1901,7 +1911,7 @@ func (f *fn) emitPureLanePlan(sc *pureLaneScratch) {
 				}
 			} else {
 				magic, shift, add := railshot.MagicU(uint64(d), 32)
-				vMagic := findDivConst(uint32(magic))
+				vMagic := findDivConst(uint32(magic), dst)
 				f.a.NeonUmullDfromS(v.tmp0, a, vMagic)
 				f.a.NeonUmull2DfromS(v.tmp1, a, vMagic)
 				f.a.NeonUzp2S(dst, v.tmp0, v.tmp1)
@@ -1914,7 +1924,7 @@ func (f *fn) emitPureLanePlan(sc *pureLaneScratch) {
 					f.a.NeonUshrS(dst, dst, uint8(shift))
 				}
 				if n.op == 0x70 {
-					vD := findDivConst(d)
+					vD := findDivConst(d, v.tmp1)
 					f.a.NeonMulS(v.tmp0, dst, vD)
 					f.a.NeonSubS(dst, a, v.tmp0)
 				}
@@ -1941,7 +1951,7 @@ func (f *fn) emitPureLanePlan(sc *pureLaneScratch) {
 				f.a.NeonSshrS(dst, dst, k)
 			} else {
 				magic, shift, addN := railshot.MagicS(uint64(d), 32)
-				vMagic := findDivConst(uint32(magic))
+				vMagic := findDivConst(uint32(magic), dst)
 				f.a.NeonSmullDfromS(v.tmp0, a, vMagic)
 				f.a.NeonSmull2DfromS(v.tmp1, a, vMagic)
 				f.a.NeonUzp2S(dst, v.tmp0, v.tmp1)
@@ -1955,17 +1965,21 @@ func (f *fn) emitPureLanePlan(sc *pureLaneScratch) {
 				f.a.NeonAddS(dst, dst, v.tmp0)
 			}
 		case 0x1b:
-			useC := v.tmpC
-			use0 := v.tmp0
-			a := loadOp(int(n.a), useC)
-			if a == useC {
-				useC = use0
+			a := loadOp(int(n.a), v.tmpC)
+			bScratch := v.tmpC
+			if a == v.tmpC {
+				bScratch = v.tmp0
 			}
-			b := loadOp(int(n.b), useC)
-			if b == useC {
-				useC = use0
+			b := loadOp(int(n.b), bScratch)
+			cScratch := bScratch
+			if b == bScratch {
+				if bScratch == v.tmpC {
+					cScratch = v.tmp0
+				} else {
+					cScratch = dst
+				}
 			}
-			c := loadOp(int(n.c), useC)
+			c := loadOp(int(n.c), cScratch)
 			f.a.NeonCmeqS(dst, c, v.vZero)
 			f.a.NeonBsl16b(dst, b, a)
 		}

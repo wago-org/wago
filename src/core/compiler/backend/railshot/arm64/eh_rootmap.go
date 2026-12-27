@@ -11,7 +11,9 @@ package arm64
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
+	"slices"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -208,6 +210,9 @@ func BuildExceptionRootMaps(m *wasm.Module) ([]nativeabi.FunctionRootMap, error)
 			}
 		}
 		if len(slots) != 0 {
+			slices.SortFunc(slots, func(a, b nativeabi.RootSlot) int {
+				return cmp.Compare(a.Offset, b.Offset)
+			})
 			maps = append(maps, nativeabi.FunctionRootMap{LocalFunction: uint32(function), FrameBytes: uint32(frameBytes), Slots: slots})
 		}
 	}

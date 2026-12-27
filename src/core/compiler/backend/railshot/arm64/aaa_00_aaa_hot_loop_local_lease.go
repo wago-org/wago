@@ -117,7 +117,7 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 		switch op {
 		case 0x02, 0x03, 0x04: // block, loop, if
 			structured = true
-			if _, err := peek.I64(); err != nil {
+			if _, err := peek.BlockType(); err != nil {
 				return plan, false
 			}
 			depth++
@@ -483,7 +483,7 @@ func (f *fn) beginLoopLocalLease(r *wasm.Reader, fr *ctrlFrame) {
 			}
 		}
 		if zero {
-			f.materializeZeroLocal(x, false)
+			f.materializeZeroLocal(x, true)
 			f.locals[x].state = lsReg
 		} else {
 			f.loadLocalReg(x, reg, isFloat)
@@ -539,15 +539,21 @@ func (f *fn) finishLoopLocalLease(depth int) {
 				f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
 			}
 			prevState := plan.lentOuterState[i]
-			if !f.unreachable && (!f.usesCalls || prevState == lsReg || prevState == lsStackReg) {
-				f.loadLocalReg(int(outer), reg, isFloat)
-				if f.usesCalls {
-					f.locals[outer].state = lsStackReg
+			if !f.unreachable {
+				if !f.usesCalls || prevState == lsReg || prevState == lsStackReg {
+					f.loadLocalReg(int(outer), reg, isFloat)
+					if f.usesCalls {
+						f.locals[outer].state = lsStackReg
+					} else {
+						f.locals[outer].state = lsReg
+					}
 				} else {
-					f.locals[outer].state = lsReg
+					f.locals[outer].state = lsMem
 				}
+			} else if !f.usesCalls {
+				f.locals[outer].state = lsReg
 			} else {
-				f.locals[outer].state = lsMem
+				f.locals[outer].state = prevState
 			}
 		}
 	}

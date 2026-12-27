@@ -170,7 +170,7 @@ func (f *fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codegen.
 	// and inline v6 shortcuts never touch X21/X22/X23/X25 or D8..D14, so v6 GC
 	// functions only need to save the callee-saved registers they actually use.
 	mayCallGo := hints.flags.has(hintCallsImport) ||
-		(hints.flags.has(hintHasNonDirectCall) && (f.m.ImportedFuncCount() > 0 || (!f.gcDisableLegacyHandleCast && len(gcTypeLayouts) > 0) || f.hasSharedMemory())) ||
+		hints.flags.has(hintHasNonDirectCall) ||
 		f.ehTryCap > 0 || (!f.gcDisableLegacyHandleCast && (f.gcStructHelpers || f.gcArrayHelpers || f.gcFrameRoots != nil))
 	if mayCallGo {
 		saveGP = f.calleeSavedGPMask

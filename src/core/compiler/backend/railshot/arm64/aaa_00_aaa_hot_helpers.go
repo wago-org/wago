@@ -41,12 +41,12 @@ func (f *fn) ldst(store bool, size int, rt, base Reg, disp int32) {
 		} else {
 			f.a.Load32(rt, rt, 0)
 		}
-	case base == SP && disp >= 0:
+	case disp >= 0:
 		addr := rt
 		remaining := uint32(disp)
 		if store {
 			addr = X16
-			if rt == X16 {
+			if rt == X16 || (base == X16 && base != SP) {
 				// X17 can hold an exception root or indirect call target here.
 				// Preserve it across the address calculation without enlarging
 				// the function's permanent frame.
@@ -55,10 +55,12 @@ func (f *fn) ldst(store bool, size int, rt, base Reg, disp int32) {
 				f.a.Store64(X17, SP, 0)
 				f.a.ObserveRegalloc(previous)
 				addr = X17
-				remaining += 16
+				if base == SP {
+					remaining += 16
+				}
 			}
 		}
-		from := SP
+		from := base
 		for remaining >= 0x1000 {
 			step := remaining &^ uint32(0xfff)
 			if step > 0xfff000 {
@@ -81,10 +83,12 @@ func (f *fn) ldst(store bool, size int, rt, base Reg, disp int32) {
 		default:
 			f.a.Load32(rt, addr, 0)
 		}
-		if store {
-			f.a.ObserveFrameStore(rt, disp, size)
-		} else {
-			f.a.ObserveFrameLoad(rt, disp, size)
+		if base == SP {
+			if store {
+				f.a.ObserveFrameStore(rt, disp, size)
+			} else {
+				f.a.ObserveFrameLoad(rt, disp, size)
+			}
 		}
 		if store && addr == X17 {
 			previous := f.a.ObserveRegalloc(nil)

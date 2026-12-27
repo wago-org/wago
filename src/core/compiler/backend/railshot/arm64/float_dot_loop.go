@@ -227,6 +227,17 @@ func (f *fn) inspectFloatDotLoop(source *wasm.Reader) (p floatDotPlan, ok bool) 
 			if nProd != 2 && nProd != 4 {
 				return p, false
 			}
+			// Reject any dead/unmatched f64.load so OOB load traps are never dropped.
+			var usedLoad [96]bool
+			for k := 0; k < nProd; k++ {
+				usedLoad[prodA[k]] = true
+				usedLoad[prodB[k]] = true
+			}
+			for i := f.nLocals; i < n; i++ {
+				if nodes[i].op == 0x2b && !usedLoad[i] {
+					return p, false
+				}
+			}
 			// Reverse to exact source execution order [0..nProd-1].
 			for l, r := 0, nProd-1; l < r; l, r = l+1, r-1 {
 				prodA[l], prodA[r] = prodA[r], prodA[l]

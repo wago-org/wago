@@ -609,13 +609,14 @@ func arm64ScanClobbersWithBL(code []byte, allowDirectBL bool) (gp, fp regMask) {
 			op1 := (w >> 28) & 0x3
 			op2 := (w >> 23) & 0x3
 			if op1 == 0 && (w>>24)&1 == 0 && (w>>22)&1 == 0 {
-				// Exclusives / atomics / LD1/ST1: conservatively mark Rt, Rt2, Rn.
+				// Exclusives / atomics / LD1/ST1: conservatively mark Rt, Rt2, Rs (STLXR/STXR status), Rn.
 				if isSIMD {
 					addFP(w & 31)
 					addFP((w >> 10) & 31)
 				} else {
 					addGP(w & 31)
 					addGP((w >> 10) & 31)
+					addGP((w >> 16) & 31)
 				}
 				if (w>>21)&1 != 0 {
 					addGP((w >> 5) & 31)

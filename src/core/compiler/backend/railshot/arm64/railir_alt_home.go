@@ -500,13 +500,14 @@ func (f *irFunc) assignAltSpillHomes(
 				if un.typ == mtI32 {
 					gpNonI32Busy[un.physReg] = append(gpNonI32Busy[un.physReg], irPosRange{nodeStart[u], nodeEnd[u]})
 				}
-				return
 			}
 			if un.op == irPhi {
 				p := &f.phis[un.arg0]
 				for k := uint16(0); k < p.inCount; k++ {
 					markNeeds64(f.phiInputs[p.inStart+uint32(k)].val)
 				}
+			} else if un.op == irCopy {
+				markNeeds64(un.arg0)
 			}
 		}
 		for _, bid := range f.rpo {
@@ -527,7 +528,8 @@ func (f *irFunc) assignAltSpillHomes(
 					continue
 				}
 				switch nd.op {
-				case irI64Add, irI64Sub, irI64Mul, irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+				case irI64Add, irI64Sub, irI64Mul, irI64Umulh, irI64Smulh, irI64MulDivCheck,
+					irI64DivS, irI64DivU, irI64RemS, irI64RemU,
 					irI64And, irI64Or, irI64Xor, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
 					irI64Clz, irI64Ctz, irI64Popcnt, irI64Eqz,
 					irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,
@@ -535,11 +537,11 @@ func (f *irFunc) assignAltSpillHomes(
 					irF32ConvertI64S, irF32ConvertI64U, irF64ConvertI64S, irF64ConvertI64U, irF64ReinterpretI64,
 					irCall, irCallIndirect, irV128Unary, irV128Binary, irV128Ternary, irGCV6ArrayAlloc:
 					f.forEachNodeArg(nd, markNeeds64)
-				case irCopy, irSelect, irGlobalSet:
+				case irCopy, irSelect, irGlobalSet, irPrefixXor, irSpillGap:
 					if nd.typ == mtI64 || nd.op == irGlobalSet {
 						f.forEachNodeArg(nd, markNeeds64)
 					}
-				case irStore:
+				case irStore, irGCV6StructSet:
 					if (nd.sub &^ irMemFlagMask) == irMemI64 {
 						markNeeds64(nd.arg1)
 					}
@@ -872,7 +874,7 @@ func (f *irFunc) assignAltSpillHomes(
 		}
 
 		// --- Tier C: lo32/hi32 symmetric halves (cost-guarded, recurrence-vetoed) ---
-		if !assigned && cfg.enableTierC && c.isI32 {
+		if !assigned && cfg.enableTierC && c.isI32 && c.inLoop {
 			bestHost := regNone
 			var bestPenalty uint64 = ^uint64(0)
 			for hi := 0; hi < nGPHost; hi++ {

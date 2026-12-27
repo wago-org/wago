@@ -135,8 +135,9 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 				if depth == 0 {
 					return p, false
 				}
-				// Disallow writing a carried induction local inside a conditional block.
-				if inBlock && entryRead[x] {
+				// Disallow writing a carried induction local inside a conditional block,
+				// or any local after a conditional br_if inside the block.
+				if inBlock && (entryRead[x] || sawBrIf) {
 					return p, false
 				}
 				values[x] = stack[depth-1]
@@ -335,11 +336,13 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 				pivotLoc := -1
 				pivotIsLoad := false
 				var dstBias, srcBias uint32
+				var usedLoad [96]bool
 				for k := 0; k < 2; k++ {
 					u := updates[k]
 					if u.stVal != u.cand || nodes[u.dstLd].op != 0x28 {
 						return p, false
 					}
+					usedLoad[u.dstLd] = true
 					// dst load addr and store addr must both be dstPtr + dstBias + 4*k.
 					hp1, iv1, b1, ok1 := flatten(u.stAddr, dstPtr)
 					hp2, iv2, b2, ok2 := flatten(int(nodes[u.dstLd].a), dstPtr)
@@ -372,6 +375,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 					if !okS {
 						return p, false
 					}
+					usedLoad[sNode] = true
 					if k == 0 {
 						srcBias = sb
 					} else if sb != srcBias+4 {
@@ -382,6 +386,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 					var isLd bool
 					if pn.op == 0x28 && nodes[pn.a].op == 0x20 && isInv(int(nodes[pn.a].a)) {
 						pl, isLd = int(nodes[pn.a].a), true
+						usedLoad[pvNode] = true
 					} else if pn.op == 0x20 && isInv(int(pn.a)) {
 						pl, isLd = int(pn.a), false
 					} else {
@@ -390,6 +395,11 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 					if k == 0 {
 						pivotLoc, pivotIsLoad = pl, isLd
 					} else if pl != pivotLoc || isLd != pivotIsLoad {
+						return p, false
+					}
+				}
+				for i := f.nLocals; i < n; i++ {
+					if nodes[i].op == 0x28 && !usedLoad[i] {
 						return p, false
 					}
 				}
@@ -426,11 +436,13 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 			}
 			valLoc, srcInv := -1, -1
 			var dstBias, srcBias uint32
+			var usedLoad [96]bool
 			for k := 0; k < 2; k++ {
 				u := updates[k]
 				if u.stVal != u.cand || nodes[u.dstLd].op != 0x28 {
 					return p, false
 				}
+				usedLoad[u.dstLd] = true
 				hp1, iv1, b1, ok1 := flatten(u.stAddr, idxLoc)
 				hp2, iv2, b2, ok2 := flatten(int(nodes[u.dstLd].a), idxLoc)
 				if !ok1 || !ok2 || !hp1 || !hp2 || iv1 >= 0 || iv2 >= 0 || b1 != b2 {
@@ -452,6 +464,7 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 				if nodes[sNode].op != 0x28 || nodes[vNode].op != 0x20 || !isInv(int(nodes[vNode].a)) {
 					return p, false
 				}
+				usedLoad[sNode] = true
 				hpS, ivS, bS, okS := flatten(int(nodes[sNode].a), idxLoc)
 				if !okS || !hpS {
 					return p, false
@@ -459,6 +472,11 @@ func (f *fn) inspectMinPlusBranchLoop(source *wasm.Reader) (p minPlusBranchPlan,
 				if k == 0 {
 					valLoc, srcInv, srcBias = int(nodes[vNode].a), ivS, bS
 				} else if int(nodes[vNode].a) != valLoc || ivS != srcInv || bS != srcBias-4 {
+					return p, false
+				}
+			}
+			for i := f.nLocals; i < n; i++ {
+				if nodes[i].op == 0x28 && !usedLoad[i] {
 					return p, false
 				}
 			}

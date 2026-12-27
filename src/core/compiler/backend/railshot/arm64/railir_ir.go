@@ -325,6 +325,10 @@ func (op irOp) isCompare() bool {
 	return (op >= irI32Eq && op <= irI64GeU) || (op >= irF32Eq && op <= irF64Ge) || op == irI32Eqz || op == irI64Eqz
 }
 
+func (op irOp) isFloatCompare() bool {
+	return (op >= irF32Eq && op <= irF32Ge) || (op >= irF64Eq && op <= irF64Ge)
+}
+
 func (op irOp) hasResult() bool {
 	switch op {
 	case irNop, irGlobalSet, irStore, irMemCopy, irMemFill, irUnreachable, irSpillGap, irGCV6StructSet, irGCV6BoundsCheck:

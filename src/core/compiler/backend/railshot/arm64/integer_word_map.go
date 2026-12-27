@@ -275,6 +275,10 @@ func (p *integerWordMapPlan) finishWithPointer(entryRead [32]bool, forcedPointer
 		unusedLoad := false
 		for i := 0; i < p.n; i++ {
 			if p.nodes[i].Op == 0x28 {
+				if p.storeOp != 0x36 {
+					unusedLoad = true
+					break
+				}
 				matched := false
 				for k := 0; k < p.storeN; k++ {
 					v := 0

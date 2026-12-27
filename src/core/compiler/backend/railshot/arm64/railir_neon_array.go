@@ -627,12 +627,8 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 				}
 			}
 		}
-		for idx := range e.ir.intervals {
-			iv := &e.ir.intervals[idx]
-			if iv.start <= b.endPos && iv.end >= b.startPos {
-				markFP(iv.val)
-			}
-		}
+		_, liveFP := e.liveRegsAtLoopEntry(bid)
+		usedFP |= uint32(liveFP)
 		for i := range e.ir.nodes {
 			nd := &e.ir.nodes[i]
 			if nd.dead || nd.op.isConst() {
@@ -665,6 +661,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 			dstA, srcA     linAddr
 			scalarReg      Reg
 			scalarLoadAddr Reg
+			scalarLoadNID  uint16
 			scalarFromLoad bool
 		}
 		var matchedLoads loadSet
@@ -752,6 +749,7 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							return false
 						}
 						res.scalarLoadAddr = lr
+						res.scalarLoadNID = kCand
 						res.scalarFromLoad = true
 						return true
 					}
@@ -767,6 +765,8 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 		l0, ok0 := matchMinPlusStore(stores[0])
 		if ok0 {
 			allOK := true
+			var laneScalarLoads [4]uint16
+			laneScalarLoads[0] = l0.scalarLoadNID
 			for k := 1; k < nStores; k++ {
 				lk, okk := matchMinPlusStore(stores[k])
 				if !okk || !linAddrShiftedBy(l0.dstA, lk.dstA, uint32(k*4)) ||
@@ -775,6 +775,38 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					lk.scalarReg != l0.scalarReg || lk.scalarLoadAddr != l0.scalarLoadAddr {
 					allOK = false
 					break
+				}
+				laneScalarLoads[k] = lk.scalarLoadNID
+			}
+			// For unrolled loops (nStores > 1) with scalarFromLoad, the 4-element
+			// aliasing bridge reloads sAddr before each element store. That is only
+			// bit-exact when each unrolled lane had its own distinct reload AFTER the
+			// previous lane's store; otherwise bail to scalar if sAddr aliases dst.
+			reloadPerElem := nStores == 1
+			if allOK && l0.scalarFromLoad && nStores > 1 {
+				nodePos := func(target uint16) int {
+					for idx, nid := range b.nodes {
+						if nid == target {
+							return idx
+						}
+					}
+					return -1
+				}
+				reloadPerElem = true
+				for k := 0; k < nStores; k++ {
+					lPos := nodePos(laneScalarLoads[k])
+					sPos := nodePos(stores[k])
+					if lPos < 0 || sPos < 0 || lPos > sPos {
+						reloadPerElem = false
+						break
+					}
+					if k > 0 {
+						prevSPos := nodePos(stores[k-1])
+						if prevSPos < 0 || lPos < prevSPos {
+							reloadPerElem = false
+							break
+						}
+					}
 				}
 			}
 			if allOK && matchedLoads.n != totalLoads {
@@ -855,43 +887,51 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					ltStart := a.Bcond(a64.CondCC)
 
 					// --- Split path: dstStart <= sAddr < dstEnd ---
-					// Reject if [sAddr, sAddr+4) straddles a 16-byte chunk boundary ((rel & 15) > 12).
-					a.Sub64(X1, l0.scalarLoadAddr, X16)
-					a.AndImm32(X1, X1, 15)
-					a.CmpImm32(X1, 12)
-					skips = append(skips, a.Bcond(a64.CondHI))
-					// Compute part1 = (sAddr - dstStart) &^ 15 into X1.
-					a.Sub64(X1, l0.scalarLoadAddr, X16)
-					a.AndImm32(X1, X1, ^uint32(15))
-					a.Add64(X16, linMemReg, X16)
-					a.Add64(X17, linMemReg, X17)
-					skipPart1 := a.Cbz32(X1)
-					a.FLdrIdxUXTW(31, linMemReg, l0.scalarLoadAddr, false)
-					a.NeonDupLaneS(31, 31, 0)
-					advanceAllStepPhis(a)
-					emitMinPlusLoop(a)
-
-					// 4-element bit-exact bridge covering [X16, X16+16) (contains [sAddr, sAddr+4)).
-					a.PatchBranch19(skipPart1, a.Len())
-					for bk := int32(0); bk < 16; bk += 4 {
-						a.FLoadDisp(1, X16, bk, false)
-						a.FLoadDisp(15, X17, bk, false)
+					var jmpMainLoop int
+					hasSplitPath := reloadPerElem
+					if !hasSplitPath {
+						// Shared pre-store scalar load in an unrolled loop: bail to
+						// scalar when sAddr aliases [dstStart, dstEnd).
+						skips = append(skips, a.Branch())
+					} else {
+						// Reject if [sAddr, sAddr+4) straddles a 16-byte chunk boundary ((rel & 15) > 12).
+						a.Sub64(X1, l0.scalarLoadAddr, X16)
+						a.AndImm32(X1, X1, 15)
+						a.CmpImm32(X1, 12)
+						skips = append(skips, a.Bcond(a64.CondHI))
+						// Compute part1 = (sAddr - dstStart) &^ 15 into X1.
+						a.Sub64(X1, l0.scalarLoadAddr, X16)
+						a.AndImm32(X1, X1, ^uint32(15))
+						a.Add64(X16, linMemReg, X16)
+						a.Add64(X17, linMemReg, X17)
+						skipPart1 := a.Cbz32(X1)
 						a.FLdrIdxUXTW(31, linMemReg, l0.scalarLoadAddr, false)
-						a.NeonAddS(15, 15, 31)
-						a.NeonSminS(1, 1, 15)
-						a.FStoreDisp(X16, bk, 1, false)
+						a.NeonDupLaneS(31, 31, 0)
+						advanceAllStepPhis(a)
+						emitMinPlusLoop(a)
+
+						// 4-element bit-exact bridge covering [X16, X16+16) (contains [sAddr, sAddr+4)).
+						a.PatchBranch19(skipPart1, a.Len())
+						for bk := int32(0); bk < 16; bk += 4 {
+							a.FLoadDisp(1, X16, bk, false)
+							a.FLoadDisp(15, X17, bk, false)
+							a.FLdrIdxUXTW(31, linMemReg, l0.scalarLoadAddr, false)
+							a.NeonAddS(15, 15, 31)
+							a.NeonSminS(1, 1, 15)
+							a.FStoreDisp(X16, bk, 1, false)
+						}
+						a.AddImm64(X16, X16, 16)
+						a.AddImm64(X17, X17, 16)
+						for si := 0; si < nStep; si++ {
+							a.AddImm32(stepPhis[si].reg, stepPhis[si].reg, 16)
+						}
+						// Recompute remaining vecBytes for suffix after sAddr (now sAddr + 4 <= dst).
+						skips = append(skips, emitRemAndVecBytes(a)...)
+						a.FLdrIdxUXTW(31, linMemReg, l0.scalarLoadAddr, false)
+						a.NeonDupLaneS(31, 31, 0)
+						advanceAllStepPhis(a)
+						jmpMainLoop = a.Branch()
 					}
-					a.AddImm64(X16, X16, 16)
-					a.AddImm64(X17, X17, 16)
-					for si := 0; si < nStep; si++ {
-						a.AddImm32(stepPhis[si].reg, stepPhis[si].reg, 16)
-					}
-					// Recompute remaining vecBytes for suffix after sAddr (now sAddr + 4 <= dst).
-					skips = append(skips, emitRemAndVecBytes(a)...)
-					a.FLdrIdxUXTW(31, linMemReg, l0.scalarLoadAddr, false)
-					a.NeonDupLaneS(31, 31, 0)
-					advanceAllStepPhis(a)
-					jmpMainLoop := a.Branch()
 
 					// --- sAddr < dstStart: disjoint iff dstStart >= 4 && sAddr <= dstStart - 4 ---
 					a.PatchBranch19(ltStart, a.Len())
@@ -917,7 +957,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 					a.Add64(X17, linMemReg, X17)
 					advanceAllStepPhis(a)
 
-					a.PatchBranch26(jmpMainLoop, a.Len())
+					if hasSplitPath {
+						a.PatchBranch26(jmpMainLoop, a.Len())
+					}
 					emitMinPlusLoop(a)
 				} else {
 					a.NeonDupGprS(31, l0.scalarReg)
@@ -1207,6 +1249,31 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 						hasSrc := false
 						okChain := true
 						var matchedLoads loadSet
+						addTapLoad := func(v uint16) bool {
+							if nTaps >= len(tapAddrs) {
+								return false
+							}
+							vn := &e.ir.nodes[v]
+							if vn.dead || vn.op != irLoad || (vn.sub&^irMemFlagMask) != irMemF64 || (vn.sub&irMemFlagMask) != 0 {
+								return false
+							}
+							sa, okS := matchAddr(vn.arg0, vn.imm32)
+							if !okS || !addLoadID(&matchedLoads, v) {
+								return false
+							}
+							if !hasSrc {
+								srcBase = linAddr{phiReg: sa.phiReg, invBase: sa.invBase}
+								hasSrc = true
+							} else if sa.phiReg != srcBase.phiReg || sa.invBase != srcBase.invBase {
+								return false
+							}
+							tapAddrs[nTaps] = sa
+							nTaps++
+							return true
+						}
+						// Restrict to strictly left-associative f64.add chains (((t0+t1)+t2)+...)
+						// because IEEE-754 f64.add is non-associative and NEON evaluates
+						// left-to-right.
 						var collect func(v uint16)
 						collect = func(v uint16) {
 							if !okChain || nTaps >= len(tapAddrs) {
@@ -1220,27 +1287,14 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							}
 							if vn.op == irF64Add {
 								collect(vn.arg0)
-								collect(vn.arg1)
+								if !okChain || !addTapLoad(vn.arg1) {
+									okChain = false
+								}
 								return
 							}
-							if vn.op == irLoad && (vn.sub&^irMemFlagMask) == irMemF64 && (vn.sub&irMemFlagMask) == 0 {
-								sa, okS := matchAddr(vn.arg0, vn.imm32)
-								if !okS || !addLoadID(&matchedLoads, v) {
-									okChain = false
-									return
-								}
-								if !hasSrc {
-									srcBase = linAddr{phiReg: sa.phiReg, invBase: sa.invBase}
-									hasSrc = true
-								} else if sa.phiReg != srcBase.phiReg || sa.invBase != srcBase.invBase {
-									okChain = false
-									return
-								}
-								tapAddrs[nTaps] = sa
-								nTaps++
-								return
+							if !addTapLoad(v) {
+								okChain = false
 							}
-							okChain = false
 						}
 						collect(sumID)
 						if okChain && nTaps >= 2 && hasSrc && matchedLoads.n == totalLoads {
@@ -1318,20 +1372,20 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 									}
 								}
 								if anchor != 0 {
-									a.AddImm64(X17, X17, anchor)
+									emitAddImm64U24(a, X17, X17, anchor)
 								}
 								emitTapLdrQ := func(dst Reg, rel uint32) {
 									d := int32(rel) - int32(anchor)
 									if (d >= -256 && d <= 255) || (d >= 0 && d%16 == 0) {
 										a.LdrQ(dst, X17, d)
 									} else if d > 0 {
-										a.AddImm64(X17, X17, uint32(d))
+										emitAddImm64U24(a, X17, X17, uint32(d))
 										a.LdrQ(dst, X17, 0)
-										a.SubImm64(X17, X17, uint32(d))
+										emitSubImm64U24(a, X17, X17, uint32(d))
 									} else {
-										a.SubImm64(X17, X17, uint32(-d))
+										emitSubImm64U24(a, X17, X17, uint32(-d))
 										a.LdrQ(dst, X17, 0)
-										a.AddImm64(X17, X17, uint32(-d))
+										emitAddImm64U24(a, X17, X17, uint32(-d))
 									}
 								}
 
@@ -1772,12 +1826,9 @@ func (e *irEmitter) tryEmitNeonArrayPreLoop(bid uint16) int {
 							}
 						}
 					}
-					for idx := range e.ir.intervals {
-						iv := &e.ir.intervals[idx]
-						if iv.start <= b.endPos && iv.end >= b.startPos {
-							markBusy(iv.val)
-						}
-					}
+					liveGP, liveFP := e.liveRegsAtLoopEntry(bid)
+					usedGP |= uint32(liveGP)
+					usedFP |= uint32(liveFP)
 					for i := range e.ir.nodes {
 						nd := &e.ir.nodes[i]
 						if nd.dead || nd.op.isConst() {

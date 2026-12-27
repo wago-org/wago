@@ -372,8 +372,9 @@ func (f *fn) straightLineLoadExtent(r *wasm.Reader, kind uint8, idx uint32, exte
 			if err != nil {
 				return extent
 			}
-			nextKind, nextIdx = 1, x
-			if floatLoadSpanEnabled && !crossedSelect && kind == 1 && x == idx {
+			lx := x + uint32(f.localBase)
+			nextKind, nextIdx = 1, lx
+			if floatLoadSpanEnabled && !crossedSelect && kind == 1 && lx == idx {
 				if d, ok := f.peekPositiveLoadOffset(&scan); ok {
 					nextBias = d
 					extended = true
@@ -395,7 +396,7 @@ func (f *fn) straightLineLoadExtent(r *wasm.Reader, kind uint8, idx uint32, exte
 			}
 		case op == 0x21 || op == 0x22:
 			x, err := scan.U32()
-			if err != nil || kind == 1 && x == idx {
+			if err != nil || kind == 1 && x+uint32(f.localBase) == idx {
 				return extent
 			}
 		case op >= 0x28 && op <= 0x35:

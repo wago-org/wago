@@ -78,7 +78,7 @@ func (f *fn) emitGCArrayCopyPrefix(source *wasm.Reader) {
 		return
 	}
 	plan, ok := f.inspectGCArrayCopyLoop(source)
-	if !ok {
+	if !ok || f.localConstZero(plan.dst) || f.localConstZero(plan.src) || f.localConstZero(plan.index) {
 		return
 	}
 	var regs [3]Reg
@@ -96,16 +96,11 @@ func (f *fn) emitGCArrayCopyPrefix(source *wasm.Reader) {
 	if f.loopInterruptible() {
 		f.emitInterruptCheck(true)
 	}
-	// Establish local homes on both the fast and slow edges.
-	for _, local := range []int{plan.dst, plan.src, plan.index} {
-		if _, _, pinned := f.pinReg(local); pinned {
-			f.recoverLocal(local)
-		} else if f.localConstZero(local) {
-			f.materializeZeroLocal(local, true)
-		}
-	}
+	// Do not mutate pinned-local states after convergeFrameBranchState has
+	// recorded the loop entry state: caller-saved pins demoted to lsMem must
+	// remain in memory across both the prefix and the loop header.
 	readLocal := func(local int, reg Reg) {
-		if home, _, pinned := f.pinReg(local); pinned {
+		if home, _, pinned := f.pinReg(local); pinned && (f.locals[local].state == lsReg || f.locals[local].state == lsStackReg) {
 			f.a.MovReg64(reg, home)
 		} else {
 			f.ld64(reg, SP, f.localOff(local))
@@ -150,7 +145,7 @@ func (f *fn) emitGCArrayCopyPrefix(source *wasm.Reader) {
 	f.a.SubImm32(index, index, 1)
 	f.patchBranch19(f.a.Cbnz32(index), scalarLoop)
 	f.patchBranch19(finish, f.a.Len())
-	if home, _, pinned := f.pinReg(plan.index); pinned {
+	if home, _, pinned := f.pinReg(plan.index); pinned && (f.locals[plan.index].state == lsReg || f.locals[plan.index].state == lsStackReg) {
 		f.a.MovReg32(home, X17)
 		if f.locals[plan.index].state == lsStackReg {
 			f.storeLocalReg(plan.index, home, false)

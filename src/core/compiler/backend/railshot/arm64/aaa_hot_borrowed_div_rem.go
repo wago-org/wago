@@ -66,18 +66,14 @@ func (f *fn) condenseBorrowedDivRem(node *elem, dest Reg) Reg {
 		f.a.MovImm64(result, 0) // remainder is 0
 		done := f.a.Branch()
 		f.patchBranch19(notM1, f.a.Len())
-		q := f.allocReg(maskOf(divisor, dividend, result))
-		f.sdiv(q, dividend, divisor, w)
-		f.msub(result, q, divisor, dividend, w) // rem = dividend - q*divisor
-		f.release(q)
+		f.sdiv(X16, dividend, divisor, w)
+		f.msub(result, X16, divisor, dividend, w) // rem = dividend - q*divisor
 		f.patchBranch26(done, f.a.Len())
 	case !wantRem: // div_u
 		f.udiv(result, dividend, divisor, w)
 	default: // rem_u
-		q := f.allocReg(maskOf(divisor, dividend, result))
-		f.udiv(q, dividend, divisor, w)
-		f.msub(result, q, divisor, dividend, w) // rem = dividend - q*divisor
-		f.release(q)
+		f.udiv(X16, dividend, divisor, w)
+		f.msub(result, X16, divisor, dividend, w) // rem = dividend - q*divisor
 	}
 
 	f.pinned = previousPins

@@ -374,6 +374,10 @@ func (f *fn) tableGrow(r *wasm.Reader) error {
 	old := f.allocReg(maskOf(delta).add(ref).add(tbl))
 	f.ld32(old, tbl, 0)
 	nw := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old))
+	// Allocate dst before any conditional branch so eviction spills execute
+	// unconditionally on every path. Reuse dst for the max bound check,
+	// descriptor snapshotting, and the destination entry cursor.
+	dst := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
 	addr64 := f.tableAddr64(tableIdx)
 	if addr64 {
 		f.a.MovReg64(nw, old)
@@ -384,18 +388,13 @@ func (f *fn) tableGrow(r *wasm.Reader) error {
 	}
 	// ADDS carry set is unsigned overflow at either operand width.
 	failOverflow := f.a.Bcond(a64.CondCS)
-	max := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
-	f.ld32(max, tbl, 4)
-	f.cmpRR(nw, max, addr64)
+	f.ld32(dst, tbl, 4)
+	f.cmpRR(nw, dst, addr64)
 	failMax := f.a.Bcond(condA)
-	f.release(max)
 	// table.grow keeps the descriptor pointer, old length, and new length live
-	// across descriptor snapshotting and the fill loop. Those helpers allocate
-	// scratch registers internally, so protect these fixed live temporaries just
-	// like table.fill protects its destination/count registers.
+	// across descriptor snapshotting and the fill loop.
 	f.pinned = f.pinned.add(tbl).add(old).add(nw)
-	f.snapshotFuncrefDescriptor(ref, valSlot)
-	dst := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
+	f.snapshotFuncrefDescriptorWithTmp(ref, valSlot, dst)
 	f.a.MovReg32(dst, old)
 	f.tableEntryAddr(dst, tbl)
 	f.fillTableEntries(dst, delta, valSlot, vec0, vec1)
@@ -417,6 +416,8 @@ func (f *fn) tableGrow(r *wasm.Reader) error {
 	f.release(tbl)
 	f.release(nw)
 	f.release(dst)
+	f.releaseF(vec0)
+	f.releaseF(vec1)
 	if addr64 {
 		f.pushReg(old, mtI64)
 	} else {
@@ -438,6 +439,7 @@ func (f *fn) externrefTableGrow(tableIdx uint32) error {
 	old := f.allocReg(maskOf(delta).add(ref).add(tbl))
 	f.ld32(old, tbl, 0)
 	nw := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old))
+	dst := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
 	addr64 := f.tableAddr64(tableIdx)
 	if addr64 {
 		f.a.MovReg64(nw, old)
@@ -447,13 +449,10 @@ func (f *fn) externrefTableGrow(tableIdx uint32) error {
 		f.a.Adds32(nw, nw, delta)
 	}
 	failOverflow := f.a.Bcond(a64.CondCS)
-	max := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
-	f.ld32(max, tbl, 4)
-	f.cmpRR(nw, max, addr64)
+	f.ld32(dst, tbl, 4)
+	f.cmpRR(nw, dst, addr64)
 	failMax := f.a.Bcond(condA)
-	f.release(max)
 	f.pinned = f.pinned.add(tbl).add(old).add(nw)
-	dst := f.allocReg(maskOf(delta).add(ref).add(tbl).add(old).add(nw))
 	f.a.MovReg32(dst, old)
 	f.typedTableEntryAddr(dst, tbl, tableIdx)
 	if f.gcDisableLegacyHandleCast {
@@ -658,8 +657,13 @@ func (f *fn) refEq() {
 }
 
 func (f *fn) snapshotFuncrefDescriptor(ref Reg, slot int) {
-	null := f.zeroBranch(ref, true, true)
 	tmp := f.allocReg(maskOf(ref))
+	f.snapshotFuncrefDescriptorWithTmp(ref, slot, tmp)
+	f.release(tmp)
+}
+
+func (f *fn) snapshotFuncrefDescriptorWithTmp(ref Reg, slot int, tmp Reg) {
+	null := f.zeroBranch(ref, true, true)
 	f.ld64(tmp, ref, runtime.TableEntryCodePtrOffset)
 	f.trapIfZero(tmp, true, true, trapIndirectOOB)
 	f.st64(SP, f.spillOff(slot), tmp)
@@ -667,7 +671,6 @@ func (f *fn) snapshotFuncrefDescriptor(ref Reg, slot int) {
 		f.ld64(tmp, ref, off)
 		f.st64(SP, f.spillOff(slot+i), tmp)
 	}
-	f.release(tmp)
 	ready := f.a.Branch() // imm26
 	f.patchBranch19(null, f.a.Len())
 	f.a.MovImm64(ref, 0) // zero the descriptor register (was XorSelf32)

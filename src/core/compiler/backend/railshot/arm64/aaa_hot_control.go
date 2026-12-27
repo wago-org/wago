@@ -808,6 +808,7 @@ func (f *fn) trySimpleIfLocalSet(r *wasm.Reader) (bool, error) {
 	if cond == nil {
 		return false, fmt.Errorf("arm64: if without condition")
 	}
+	f.recoverLocal(x)
 	f.realizeLocalRefs(x, f.s.baseOfValentBlock(cond))
 	creg, cOwned := f.materializeRead(f.popValue())
 	var toElse int
@@ -1024,7 +1025,8 @@ func (f *fn) opBrTable(r *wasm.Reader) error {
 		f.recordPCRelative(adrSite)
 		if compactIDs {
 			f.stats.peep("br-table-compact")
-			f.a.LoadIdx(X17, X16, ireg, 0, 1, false, true) // X17 = target ID
+			f.a.MovReg32(X17, ireg)                        // zero-extend i32 index before 64-bit LoadIdx
+			f.a.LoadIdx(X17, X16, X17, 0, 1, false, true)  // X17 = target ID
 			f.a.AddImm64(X16, X16, uint32(align4(len(labels))))
 			f.a.AddShifted(X17, X16, X17, 2, false) // X17 = &branchVector[ID]
 		} else {

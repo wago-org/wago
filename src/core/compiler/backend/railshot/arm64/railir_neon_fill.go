@@ -34,7 +34,8 @@ type neonConstFillPlan struct {
 	storeFlags  uint8
 	hostBase    uint16 // optional loop-invariant irHostBase node (when storeFlags has irMemConstBaseFlag)
 	baseNode    uint16 // optional loop-invariant base GP node (railIRNoVal if none)
-	baseConst   uint32 // constant bias added to address (includes store.imm32 and any +/- const)
+	baseConst   uint32 // 32-bit wrapping constant bias from add/sub arithmetic
+	memOff      uint32 // non-wrapping Wasm memarg.offset (added in 64-bit)
 	valNode     uint16 // constant or loop-invariant value node
 }
 
@@ -459,6 +460,7 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 	var baseNode uint16 = railIRNoVal
 	var hostBase uint16 = railIRNoVal
 	var baseConst uint32
+	var memOff uint32
 	if nStores == 1 {
 		if isConstBase {
 			// st.arg0 is index, st.arg2 is loop-invariant irHostBase.
@@ -489,17 +491,19 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 				return plan, false
 			}
 			if st.arg0 == targetID {
-				baseConst = st.imm32
+				memOff = st.imm32
 			} else if isCountDn && ptrPhiID == railIRNoVal && st.arg0 == idxPhiID {
-				baseConst = st.imm32 + uint32(elemSz)
+				baseConst = uint32(elemSz)
+				memOff = st.imm32
 			} else {
 				return plan, false
 			}
 		} else {
 			var okAddr bool
-			baseNode, baseConst, okAddr = f.matchConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, absStep, st.imm32)
+			memOff = st.imm32
+			baseNode, baseConst, okAddr = f.matchConstFillAddr(st.arg0, targetID, hdrID, bodyID, elemSz, absStep, 0)
 			if !okAddr && isCountDn && ptrPhiID == railIRNoVal {
-				baseNode, baseConst, okAddr = f.matchConstFillAddr(st.arg0, idxPhiID, hdrID, bodyID, elemSz, absStep, st.imm32)
+				baseNode, baseConst, okAddr = f.matchConstFillAddr(st.arg0, idxPhiID, hdrID, bodyID, elemSz, absStep, 0)
 				if okAddr {
 					baseConst += uint32(elemSz)
 				}
@@ -527,8 +531,10 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		} else if absStep != iterBytes {
 			return plan, false
 		}
-		var minConst uint32
-		var offs [32]uint32
+		var minAdd, minMem uint32
+		sameAdd, sameMem := true, true
+		var addOffs [32]uint32
+		var memOffs [32]uint32
 		for i := 0; i < nStores; i++ {
 			si := &f.nodes[storeIDs[i]]
 			siFlags := si.sub & irMemFlagMask
@@ -542,33 +548,47 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 				}
 			}
 			var bn uint16 = railIRNoVal
-			var bc uint32
+			var bc, mo uint32
 			var okA bool
 			if siFlags == 0 {
-				bn, bc, okA = f.matchConstFillAddr(si.arg0, targetID, hdrID, bodyID, elemSz, elemSz, si.imm32)
+				mo = si.imm32
+				bn, bc, okA = f.matchConstFillAddr(si.arg0, targetID, hdrID, bodyID, elemSz, elemSz, 0)
 			} else if siFlags == irMemConstBaseFlag && si.arg2 != railIRNoVal && int(si.arg2) < len(f.nodes) && f.nodes[si.arg2].op == irHostConstBase {
-				hbOff := f.nodes[si.arg2].imm32
-				bn, bc, okA = f.matchConstFillAddr(si.arg0, targetID, hdrID, bodyID, elemSz, elemSz, hbOff)
+				mo = f.nodes[si.arg2].imm32
+				bn, bc, okA = f.matchConstFillAddr(si.arg0, targetID, hdrID, bodyID, elemSz, elemSz, 0)
 			}
 			if !okA {
 				return plan, false
 			}
 			if i == 0 {
 				baseNode = bn
-				minConst = bc
+				minAdd, minMem = bc, mo
 			} else {
 				if bn != baseNode {
 					return plan, false
 				}
-				if bc < minConst {
-					minConst = bc
+				if bc != addOffs[0] {
+					sameAdd = false
+				}
+				if mo != memOffs[0] {
+					sameMem = false
+				}
+				if bc < minAdd {
+					minAdd = bc
+				}
+				if mo < minMem {
+					minMem = mo
 				}
 			}
-			offs[i] = bc
+			addOffs[i] = bc
+			memOffs[i] = mo
+		}
+		if !sameAdd && !sameMem {
+			return plan, false
 		}
 		seen := uint64(0)
 		for i := 0; i < nStores; i++ {
-			d := offs[i] - minConst
+			d := (addOffs[i] - minAdd) + (memOffs[i] - minMem)
 			if d%uint32(elemSz) != 0 {
 				return plan, false
 			}
@@ -581,7 +601,8 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		if seen != (uint64(1)<<uint(nStores))-1 {
 			return plan, false
 		}
-		baseConst = minConst
+		baseConst = minAdd
+		memOff = minMem
 	}
 
 	// Reject tiny constant-trip loops (< 64/elemSz trips) so scalar full-unrolling
@@ -665,6 +686,7 @@ func (f *irFunc) matchNeonConstFillLoop(hdrID uint16) (neonConstFillPlan, bool) 
 		hostBase:    hostBase,
 		baseNode:    baseNode,
 		baseConst:   baseConst,
+		memOff:      memOff,
 		valNode:     st.arg1,
 	}
 	return plan, true
@@ -774,7 +796,7 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 		a.B = a.B[:startCodeOff]
 		return -1
 	}
-	var bailPatches [24]int
+	var bailPatches [32]int
 	nBail := 0
 	addBail := func(br int) {
 		bailPatches[nBail] = br
@@ -879,9 +901,7 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	// checking every 32-bit addition/shift for unsigned overflow (bail to scalar if wrap).
 	ptrScaleShift := uint8(0)
 	if ptrReg != regNone {
-		if plan.ptrStep == 1 {
-			ptrScaleShift = scaleShift
-		} else if plan.ptrStep < iterBytes {
+		if plan.ptrStep < iterBytes {
 			switch iterBytes / plan.ptrStep {
 			case 2:
 				ptrScaleShift = 1
@@ -940,22 +960,39 @@ func (e *irEmitter) tryEmitNeonConstFillPreLoop(hdrID uint16) int {
 	if plan.baseConst != 0 {
 		e.loadImmGP(X17, uint64(plan.baseConst), false)
 		a.Adds32(X16, X16, X17)
-		if !(limIsConst && limConst == 0 && plan.cmpOp == irI32Ne && !plan.isCountDn) {
+		if !(plan.memOff == 0 && limIsConst && limConst == 0 && plan.cmpOp == irI32Ne && !plan.isCountDn) {
 			addBail(a.Bcond(a64.CondCS))
 		}
 	}
-	// Verify [guestBase + W16, guestBase + W16 + W1) does not wrap 32-bit Wasm address space.
+	// Verify 32-bit index does not wrap across X1 bytes, then add non-wrapping
+	// memarg.offset in 64-bit and verify exact Wasm memory bounds against bdCurBytes
+	// before advancing Phis or writing any bytes (including jSmallFill countdowns!).
 	if hostBaseReg != regNone {
 		a.Sub64(X17, hostBaseReg, linMemReg)
-		a.Add64(X17, X17, X16)
-		a.Add64(X17, X17, X1)
-		a.LsrImm(X17, X17, 32, false)
-		addBail(a.Cbnz64(X17))
-		a.AddExtUXTW(X16, hostBaseReg, X16)
+		a.Add64(X16, X17, X16)
+		if plan.memOff != 0 {
+			e.loadImmGP(X17, uint64(plan.memOff), false)
+			a.Add64(X16, X16, X17)
+		}
+		e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+		a.Subs64(X17, X17, X1)
+		addBail(a.Bcond(a64.CondCC))
+		a.CmpReg64(X16, X17)
+		addBail(a.Bcond(a64.CondHI))
+		a.Add64(X16, linMemReg, X16)
 	} else {
 		a.Adds32(X17, X16, X1)
 		addBail(a.Bcond(a64.CondCS))
-		a.AddExtUXTW(X16, linMemReg, X16)
+		if plan.memOff != 0 {
+			e.loadImmGP(X17, uint64(plan.memOff), false)
+			a.Add64(X16, X16, X17)
+		}
+		e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+		a.Subs64(X17, X17, X1)
+		addBail(a.Bcond(a64.CondCC))
+		a.CmpReg64(X16, X17)
+		addBail(a.Bcond(a64.CondHI))
+		a.Add64(X16, linMemReg, X16)
 	}
 
 	// Step 4: Splat fill value into V1.

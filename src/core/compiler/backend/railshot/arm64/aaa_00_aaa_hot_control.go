@@ -1349,7 +1349,7 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 			if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && rN == 0 {
 				f.tryHoistV6LoopArray(r)
 			}
-			if f.gcDisableLegacyHandleCast && f.gcStructHelpers && (f.v6ArrLoopDepth == 0 || f.v6ArrLocal2 < 0) && f.v6AllocLoopDepth == 0 && rN == 0 && !f.moduleEH {
+			if f.gcDisableLegacyHandleCast && f.gcStructHelpers && (f.v6ArrLoopDepth == 0 || f.v6ArrLocal2 < 0) && f.v6AllocLoopDepth == 0 && rN == 0 && !f.moduleEH && !f.loopInterruptible() {
 				f.tryHoistV6LoopAlloc(r)
 			}
 			f.beginLoopLocalLease(r, &fr)

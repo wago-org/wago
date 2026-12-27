@@ -13,10 +13,14 @@ package arm64
 // value (the address register is reused when owned; a borrowed pinned-local
 // address loads into a fresh register). The caller releases the result.
 func (f *fn) memRefValue(e *elem) Reg {
+	return f.memRefValueAvoid(e, 0)
+}
+
+func (f *fn) memRefValueAvoid(e *elem, avoid regMask) Reg {
 	st := e.st
 	dst := st.reg
 	if st.memBorrow() >= 0 {
-		dst = f.allocReg(maskOf(st.reg))
+		dst = f.allocReg(avoid.add(st.reg))
 	}
 	f.loadMemRef(dst, e)
 	return dst

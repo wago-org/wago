@@ -99,10 +99,11 @@ func (f *fn) materializeZeroLocal(x int, needSlot bool) {
 		return
 	}
 	if needSlot {
-		r := f.allocReg(0)
-		f.a.MovImm64(r, 0)
-		f.st64(a64.SP, f.localOff(x), r)
-		f.release(r)
+		off := f.localOff(x)
+		f.st64(a64.SP, off, a64.ZR)
+		if f.localType[x] == mtV128 {
+			f.st64(a64.SP, off+8, a64.ZR)
+		}
 		f.locals[x].state = lsMem
 	}
 }

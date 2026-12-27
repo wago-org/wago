@@ -43,6 +43,7 @@ type neonRedAccSpec struct {
 	exprRoot2 uint16 // second i32 operand for neonRedSumMulU64 (railIRNoVal otherwise)
 	condRoot  uint16 // railIRNoVal if unconditional
 	condTrue  bool   // true: update when cond != 0; false: update when cond == 0
+	condBit0  bool   // true: test (cond & 1) != 0 instead of cond != 0 (from and(cmp, guard))
 }
 
 type neonRedLoadSpec struct {
@@ -53,7 +54,8 @@ type neonRedLoadSpec struct {
 	baseShift uint8  // optional left shift applied to baseNode: (base + idx) << baseShift
 	baseNode  uint16 // railIRNoVal if pure const base
 	hostBase  uint16 // railIRNoVal unless irMemConstBaseFlag
-	off       int64  // constant byte offset (can be signed from i32.add/sub)
+	off       int64  // 32-bit wrapping constant byte offset from i32.add/sub
+	memOff    uint32 // non-wrapping Wasm memarg.offset (or irHostConstBase.imm32)
 }
 
 type neonTrapGuard struct {
@@ -879,14 +881,14 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 					if !cn.dead && inLoop(cn.block) && cn.op == irI32And && cn.arg0 != railIRNoVal && cn.arg1 != railIRNoVal {
 						if op, ok := matchMinMaxCmp(cn.arg0, nn.arg0); ok {
 							plan.accs[plan.nAcc] = neonRedAccSpec{
-								phiID: ph.id, op: op, exprRoot: nn.arg0, exprRoot2: railIRNoVal, condRoot: cn.arg1, condTrue: true,
+								phiID: ph.id, op: op, exprRoot: nn.arg0, exprRoot2: railIRNoVal, condRoot: cn.arg1, condTrue: true, condBit0: true,
 							}
 							plan.nAcc++
 							continue
 						}
 						if op, ok := matchMinMaxCmp(cn.arg1, nn.arg0); ok {
 							plan.accs[plan.nAcc] = neonRedAccSpec{
-								phiID: ph.id, op: op, exprRoot: nn.arg0, exprRoot2: railIRNoVal, condRoot: cn.arg0, condTrue: true,
+								phiID: ph.id, op: op, exprRoot: nn.arg0, exprRoot2: railIRNoVal, condRoot: cn.arg0, condTrue: true, condBit0: true,
 							}
 							plan.nAcc++
 							continue
@@ -966,15 +968,15 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 			}
 			sp.hostBase = ld.arg2
 			if hb.op == irHostConstBase {
-				sp.off = int64(hb.imm32)
+				sp.memOff = hb.imm32
 			} else if hb.op == irHostBase {
 				initBase = ld.arg2
-				sp.off = 0
+				sp.memOff = 0
 			} else {
 				return sp, false
 			}
 		} else {
-			sp.off = int64(ld.imm32)
+			sp.memOff = ld.imm32
 		}
 
 		// Match against either idxPhi (usePtrB=false) or ptrBPhi (usePtrB=true).
@@ -1231,6 +1233,30 @@ func (f *irFunc) matchNeonReduceDAGLoop(hdrID uint16) (neonRedDAGPlan, bool) {
 		}
 		trapGuards[nTrapGuards] = tg
 		nTrapGuards++
+	}
+
+	// Ensure every live irLoad in loopBlks is consumed by the DAG or a trap guard;
+	// an unused/dropped irLoad can still trap OOB on skipped vector iterations.
+	for bi := 0; bi < nLoopBlks; bi++ {
+		for _, nid := range f.blocks[loopBlks[bi]].nodes {
+			nd := &f.nodes[nid]
+			if nd.dead || nd.op != irLoad {
+				continue
+			}
+			if visited[nid] {
+				continue
+			}
+			isGuard := false
+			for gi := 0; gi < nTrapGuards; gi++ {
+				if trapGuards[gi].fromLoad && trapGuards[gi].loadNID == nid {
+					isGuard = true
+					break
+				}
+			}
+			if !isGuard {
+				return plan, false
+			}
+		}
 	}
 
 	plan.hdrID = hdrID
@@ -1886,7 +1912,12 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			if tg.boundNode == railIRNoVal {
 				a.MovImm32(cntGP, int32(tg.addOff))
 			} else {
-				a.MovReg32(cntGP, f.nodes[tg.boundNode].physReg)
+				bn := &f.nodes[tg.boundNode]
+				if bn.op.isConst() {
+					a.MovImm32(cntGP, int32(uint32(bn.imm64)))
+				} else {
+					a.MovReg32(cntGP, bn.physReg)
+				}
 				if tg.addOff != 0 {
 					if tg.addOff <= 4095 {
 						a.AddImm32(cntGP, cntGP, tg.addOff)
@@ -1900,7 +1931,10 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 				a.MovImm64(a64.X16, uint64(tg.memOff))
 				a.Add64(cntGP, cntGP, a64.X16)
 			}
-			a.MovImm64(a64.X16, 0xFFFF_FFFC)
+			// Verify [cntGP, cntGP+4) is in bounds of current Wasm memory before loading.
+			e.f.ld64(a64.X16, a64.X26, -int32(bdCurBytes))
+			a.SubsImm64(a64.X16, a64.X16, 4)
+			skipBranches = append(skipBranches, a.Bcond(a64.CondCC))
 			a.CmpReg64(cntGP, a64.X16)
 			skipBranches = append(skipBranches, a.Bcond(a64.CondHI))
 			a.Add64(a64.X16, a64.X26, cntGP)
@@ -1911,7 +1945,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			if tg.subConst != 0 {
 				if tg.subConst > 0 && tg.subConst <= 4095 {
 					a.SubImm32(cntGP, cntGP, uint32(tg.subConst))
-				} else if tg.subConst < 0 && -tg.subConst <= 4095 {
+				} else if tg.subConst < 0 && tg.subConst >= -4095 {
 					a.AddImm32(cntGP, cntGP, uint32(-tg.subConst))
 				} else {
 					a.MovImm32(a64.X16, tg.subConst)
@@ -1936,7 +1970,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 			a.MovReg32(a64.X16, ivReg)
 		} else if tg.ivAdd > 0 && tg.ivAdd <= 4095 {
 			a.AddImm32(a64.X16, ivReg, uint32(tg.ivAdd))
-		} else if tg.ivAdd < 0 && -tg.ivAdd <= 4095 {
+		} else if tg.ivAdd < 0 && tg.ivAdd >= -4095 {
 			a.SubImm32(a64.X16, ivReg, uint32(-tg.ivAdd))
 		} else {
 			a.MovImm32(a64.X16, tg.ivAdd)
@@ -2018,11 +2052,14 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		if ld.off != 0 {
 			if ld.off > 0 && ld.off <= 4095 {
 				a.AddImm32(addrDst, addrDst, uint32(ld.off))
+			} else if ld.off < 0 && ld.off >= -4095 {
+				a.SubImm32(addrDst, addrDst, uint32(-ld.off))
 			} else {
 				a.MovImm32(a64.X16, int32(ld.off))
 				a.Add32(addrDst, addrDst, a64.X16)
 			}
 		}
+		// Check 32-bit wraparound of the 32-bit index expression across [0 .. count-1].
 		a.SubImm32(a64.X16, a64.X17, 1)
 		if ld.elemSz == 1 {
 			a.Add64(a64.X16, addrDst, a64.X16)
@@ -2035,8 +2072,30 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		}
 		a.LsrImm(a64.X16, a64.X16, 32, false)
 		skipBranches = append(skipBranches, a.Cbnz64(a64.X16))
+		// Apply non-wrapping memarg.offset in 64-bit and verify exact Wasm memory bounds.
+		if ld.memOff != 0 {
+			a.MovImm32(a64.X16, int32(ld.memOff))
+			a.Add64(addrDst, addrDst, a64.X16)
+		}
+		if ld.elemSz == 1 {
+			a.Add64(addrDst, addrDst, a64.X17)
+		} else if ld.elemSz == 2 {
+			a.AddShiftedReg(addrDst, addrDst, a64.X17, a64.RegShiftLSL, 1, false)
+		} else {
+			a.AddShiftedReg(addrDst, addrDst, a64.X17, a64.RegShiftLSL, 2, false)
+		}
+		e.f.ld64(a64.X16, a64.X26, -int32(bdCurBytes))
+		a.CmpReg64(addrDst, a64.X16)
+		skipBranches = append(skipBranches, a.Bcond(a64.CondHI))
 		if hasPtrR {
-			a.AddExtUXTW(ptrR, a64.X26, ptrR)
+			if ld.elemSz == 1 {
+				a.Sub64(ptrR, ptrR, a64.X17)
+			} else if ld.elemSz == 2 {
+				a.SubShiftedReg(ptrR, ptrR, a64.X17, a64.RegShiftLSL, 1, false)
+			} else {
+				a.SubShiftedReg(ptrR, ptrR, a64.X17, a64.RegShiftLSL, 2, false)
+			}
+			a.Add64(ptrR, a64.X26, ptrR)
 		}
 	}
 
@@ -2148,12 +2207,18 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		if ld.off != 0 {
 			if ld.off > 0 && ld.off <= 4095 {
 				a.AddImm32(a64.X17, a64.X17, uint32(ld.off))
+			} else if ld.off < 0 && ld.off >= -4095 {
+				a.SubImm32(a64.X17, a64.X17, uint32(-ld.off))
 			} else {
 				a.MovImm32(a64.X16, int32(ld.off))
 				a.Add32(a64.X17, a64.X17, a64.X16)
 			}
 		}
-		a.AddExtUXTW(a64.X16, a64.X26, a64.X17)
+		if ld.memOff != 0 {
+			a.MovImm32(a64.X16, int32(ld.memOff))
+			a.Add64(a64.X17, a64.X17, a64.X16)
+		}
+		a.Add64(a64.X16, a64.X26, a64.X17)
 		loadPtrReg[unpinnedLoadID] = a64.X16
 	}
 
@@ -2181,13 +2246,13 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 				if ldStep == 4 {
 					scale = 1
 				}
-				effOff := ld.off + laneByteOff*ld.elemSz
+				effMem := int64(ld.memOff) + laneByteOff*ld.elemSz
 				basePtr := a64.X16
 				disp := int32(0)
 				if ptrR, ok := loadPtrReg[nid]; ok {
 					basePtr = ptrR
 					disp = int32(laneByteOff * ld.elemSz)
-				} else if plan.cmpOp != irI32Ne && ld.baseNode == railIRNoVal && effOff >= 0 && effOff <= 4095 && (effOff%16 == 0 || (ld.memKind != irMemI32 && effOff%8 == 0)) {
+				} else if plan.cmpOp != irI32Ne && ld.baseNode == railIRNoVal && ld.off == 0 && effMem >= 0 && effMem <= 4095 && (effMem%16 == 0 || (ld.memKind != irMemI32 && effMem%8 == 0)) {
 					if scale == 1 {
 						a.AddExtUXTW(a64.X16, a64.X26, ldIdxReg)
 					} else if scale == 2 {
@@ -2197,7 +2262,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 						a.LslImm(a64.X17, ldIdxReg, 2, true)
 						a.AddExtUXTW(a64.X16, a64.X26, a64.X17)
 					}
-					disp = int32(effOff)
+					disp = int32(effMem)
 				} else {
 					if ld.baseNode != railIRNoVal {
 						bn := &f.nodes[ld.baseNode]
@@ -2224,15 +2289,25 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 							a.LslImm(a64.X17, ldIdxReg, 2, true)
 						}
 					}
-					if effOff != 0 {
-						if effOff <= 4095 {
-							a.AddImm32(a64.X17, a64.X17, uint32(effOff))
+					if ld.off != 0 {
+						if ld.off > 0 && ld.off <= 4095 {
+							a.AddImm32(a64.X17, a64.X17, uint32(ld.off))
+						} else if ld.off < 0 && ld.off >= -4095 {
+							a.SubImm32(a64.X17, a64.X17, uint32(-ld.off))
 						} else {
-							a.MovImm32(a64.X16, int32(effOff))
+							a.MovImm32(a64.X16, int32(ld.off))
 							a.Add32(a64.X17, a64.X17, a64.X16)
 						}
 					}
-					a.AddExtUXTW(a64.X16, a64.X26, a64.X17)
+					if effMem != 0 {
+						if effMem > 0 && effMem <= 4095 {
+							a.AddImm64(a64.X17, a64.X17, uint32(effMem))
+						} else {
+							a.MovImm64(a64.X16, uint64(effMem))
+							a.Add64(a64.X17, a64.X17, a64.X16)
+						}
+					}
+					a.Add64(a64.X16, a64.X26, a64.X17)
 				}
 				switch ld.memKind {
 				case irMemI32:
@@ -2379,6 +2454,7 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 		// Accumulate each lane into curAcc[i]!
 		var lastMaskCond uint16 = railIRNoVal
 		var lastMaskTrue bool
+		var lastMaskBit0 bool
 		for i := 0; i < plan.nAcc; i++ {
 			acc := plan.accs[i]
 			va := curAcc[i]
@@ -2418,13 +2494,23 @@ func (e *irEmitter) tryEmitNeonReduceDAGPreLoop(bid uint16) int {
 					a.NeonUmaxS(va, va, ve)
 				}
 			} else {
-				if acc.condRoot != lastMaskCond || acc.condTrue != lastMaskTrue {
-					a.NeonCmeqZero(vTmp0, dagReg[acc.condRoot], 4)
-					if acc.condTrue {
-						a.NeonNot16b(vTmp0, vTmp0)
+				if acc.condRoot != lastMaskCond || acc.condTrue != lastMaskTrue || acc.condBit0 != lastMaskBit0 {
+					if acc.condBit0 {
+						// Test (cond & 1) != 0: (cond << 31) >>s 31 yields 0xFFFFFFFF iff bit 0 is set.
+						a.NeonShlS(vTmp0, dagReg[acc.condRoot], 31)
+						a.NeonSshrS(vTmp0, vTmp0, 31)
+						if !acc.condTrue {
+							a.NeonNot16b(vTmp0, vTmp0)
+						}
+					} else {
+						a.NeonCmeqZero(vTmp0, dagReg[acc.condRoot], 4)
+						if acc.condTrue {
+							a.NeonNot16b(vTmp0, vTmp0)
+						}
 					}
 					lastMaskCond = acc.condRoot
 					lastMaskTrue = acc.condTrue
+					lastMaskBit0 = acc.condBit0
 				}
 				switch acc.op {
 				case neonRedSum:

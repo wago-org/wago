@@ -424,6 +424,11 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	// live in an argument register (X5-X7 for 6+-arg calls) or be clobbered by the
 	// staging below. Argument sources remain protected until the parallel moves
 	// resolve all aliases. Lazy reload on the next read — WARP's STACK_REG model.
+	reloadGP, reloadFP := ^regMask(0), ^regMask(0)
+	if f.calleeSavedABI {
+		reloadGP &^= f.calleeSavedGPMask
+		reloadFP &^= f.calleeSavedFPMask
+	}
 	if !preservesPins {
 		f.discardDeadTerminalCallLocals()
 		if localIdx >= 0 && localIdx < len(f.calleeClobbers) && f.calleeClobbers[localIdx].valid {
@@ -437,6 +442,7 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 				gpClobbers &^= f.calleeSavedGPMask
 				fpClobbers &^= f.calleeSavedFPMask
 			}
+			reloadGP, reloadFP = gpClobbers, fpClobbers
 			f.spillLocalsForClobbers(gpClobbers, fpClobbers)
 			f.stats.peep("call-wave-clobber-mask")
 		} else if localIdx >= 0 && f.directCalleePreservesFP(localIdx) {
@@ -447,7 +453,8 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 			if f.calleeSavedABI {
 				gpClobbers &^= f.calleeSavedGPMask
 			}
-			f.spillLocalsForClobbers(gpClobbers, regMask(0xff))
+			reloadGP, reloadFP = gpClobbers, regMask(0xff)
+			f.spillLocalsForClobbers(reloadGP, reloadFP)
 			f.stats.peep("call-preserve-fp-pins")
 		} else {
 			f.spillLocalsForCall()
@@ -608,8 +615,8 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 		}
 	}
 	if !preservesPins {
-		f.reloadLocalsForCall() // non-STACK_REG model only
-		f.derivePinnedGlobals() // reload value-pinned globals: the callee may have changed the shared cell
+		f.reloadLocalsForClobbers(reloadGP, reloadFP) // non-STACK_REG model only
+		f.derivePinnedGlobals()                       // reload value-pinned globals: the callee may have changed the shared cell
 	}
 	// No post-call trap check: a callee trap jumps straight back to enterNative
 	// via emitTrap's handler-jump, so control never returns here with *trap set.

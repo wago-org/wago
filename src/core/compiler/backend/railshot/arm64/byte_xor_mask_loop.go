@@ -248,6 +248,7 @@ func (f *fn) inspectByteXorMaskLoop(source *wasm.Reader) (p byteXorMaskPlan, ok 
 			// Verify each store k=0..nStores-1 is buf[idx+k] ^= key[(idx+k)&3].
 			p.bufInv = -1
 			p.keyInv = -1
+			var usedLoad [96]bool
 			for k := 0; k < nStores; k++ {
 				st := stores[k]
 				hasIdx, bInv, bBias, ok := flatten(st.addr)
@@ -267,6 +268,8 @@ func (f *fn) inspectByteXorMaskLoop(source *wasm.Reader) (p byteXorMaskPlan, ok 
 				if la.op != 0x2d || lb.op != 0x2d {
 					return p, false
 				}
+				usedLoad[xv.a] = true
+				usedLoad[xv.b] = true
 				// One load must match the exact store address; the other is the key byte.
 				bufLoad, keyLoad := la, lb
 				hA, iA, bsA, okA := flatten(int(la.a))
@@ -317,6 +320,12 @@ func (f *fn) inspectByteXorMaskLoop(source *wasm.Reader) (p byteXorMaskPlan, ok 
 				}
 				mHasIdx, mInv, mBias, okM := flatten(ma)
 				if !okM || !mHasIdx || mInv >= 0 || mBias != uint32(k) {
+					return p, false
+				}
+			}
+			// Reject any dead/unmatched i32.load8_u so OOB load traps are never dropped.
+			for i := f.nLocals; i < n; i++ {
+				if nodes[i].op == 0x2d && !usedLoad[i] {
 					return p, false
 				}
 			}

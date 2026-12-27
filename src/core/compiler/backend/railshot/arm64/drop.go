@@ -11,6 +11,10 @@ package arm64
 
 import "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 
+func (f *fn) treeMayTrap(e *elem) bool {
+	return !f.treeDiscardable(e)
+}
+
 func (f *fn) treeDiscardable(e *elem) bool {
 	if e == nil || e.elemKind() == ekSkip || e.elemKind() == ekBlock {
 		return false

@@ -113,5 +113,12 @@ func (f *fn) staticallyInBounds(off uint64, size int) bool {
 		return false
 	}
 	memory, ok := f.m.MemoryType(0)
-	return ok && !memory.Limits.Addr64 && bound+off+uint64(size) <= memory.Limits.Min<<16
+	if !ok || memory.Limits.Addr64 {
+		return false
+	}
+	pageShift := memory.EffectivePageSizeLog2()
+	if pageShift > 32 || memory.Limits.Min > (^uint64(0))>>pageShift {
+		return false
+	}
+	return bound+off+uint64(size) <= memory.Limits.Min<<pageShift
 }

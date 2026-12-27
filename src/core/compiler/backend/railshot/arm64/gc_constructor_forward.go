@@ -71,6 +71,9 @@ func (f *fn) tryForwardGCConstructorGet(r *wasm.Reader, sourceType uint32, sourc
 	switch forward.kind {
 	case stConst:
 	case stLocalRef, stLocalReg:
+		if f.localDeadAtCallStore(int(forward.aux)) {
+			return storage{}, wasm.Reader{}, false
+		}
 		forward.kind = stLocalRef
 		forward.reg = regNone
 	default:
@@ -91,6 +94,21 @@ func (f *fn) tryForwardGCConstructorGet(r *wasm.Reader, sourceType uint32, sourc
 	return forward, next, true
 }
 
+func (f *fn) localDeadAtCallStore(x int) bool {
+	if x < 0 || x >= len(f.locals) {
+		return false
+	}
+	if pos, ok := f.deadCallLocalPosition(); ok && x < len(f.intervalLast) {
+		if f.intervalLast[x] == 0 || f.intervalLast[x] <= pos {
+			return true
+		}
+	}
+	if f.v6IsLocalDeadAtCurPC(x) {
+		return true
+	}
+	return x < 64 && f.gcCallDeadRefMask&(1<<uint(x)) != 0
+}
+
 func (f *fn) constructorSubtypeProof(source, target uint32) bool {
 	actual := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: source}), false)
 	required := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: target}), false)
@@ -100,7 +118,17 @@ func (f *fn) constructorSubtypeProof(source, target uint32) bool {
 func (f *fn) pushForwardedStorage(st storage) {
 	if st.kind == stLocalRef {
 		x := int(st.aux)
-		if reg, _, ok := f.pinReg(x); ok && (f.locals[x].state == lsReg || f.locals[x].state == lsStackReg) {
+		if f.localConstZero(x) {
+			if reg, _, ok := f.pinReg(x); ok {
+				f.recoverLocal(x)
+				f.pushValue(storage{kind: stLocalReg, typ: st.typ, reg: reg, aux: st.aux})
+				return
+			}
+			f.pushValue(zeroStorage(st.typ))
+			return
+		}
+		if reg, _, ok := f.pinReg(x); ok {
+			f.recoverLocal(x)
 			f.pushValue(storage{kind: stLocalReg, typ: st.typ, reg: reg, aux: st.aux})
 			return
 		}
