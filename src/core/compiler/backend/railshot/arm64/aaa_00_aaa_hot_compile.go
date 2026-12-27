@@ -24,6 +24,7 @@ import (
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/internal/functionworkers"
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/optimization"
@@ -1079,165 +1080,25 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			}
 		}()
 		pressureAt := shared.PressureThreshold(opts.MemoryPressureAt, codeCap)
-		type serialWave0Result struct {
-			valid                 bool
-			start, end            int
-			internalOff           int
-			relocs                []callReloc
-			requiresLSE           bool
-			usedARM64Features     shared.ARM64Features
-			directPrepared        bool
-			directPreparedLight   bool
-			directPreparedBounded bool
-			gcI31Induction        bool
-			gcReducedBounded      bool
-			gcHelperUses          uint64
-			atomicHelperUses      uint8
-			gcDeadBatchLayout     uint64
-		}
-		var wave0Results []serialWave0Result
-		var wave0Code []byte
-		if waveClobberSummaryEnabled && !policy.CompactNative && n > 1 {
-			waveGroups, funcWave, calleeClobbers := buildModuleSCCWaves(m, allHints, hostAdapters, inlineTargets)
+		var waveGroups [][]int
+		var funcWave []uint32
+		var calleeClobbers []calleeClobberSummary
+		var waveClobberOut []calleeClobberSummary
+		var calleeReturnFacts []analysis.ReturnFact
+		var waveReturnOut []analysis.ReturnFact
+		if waveClobberSummaryEnabled && !policy.CompactNative && n > 1 && opts.GCFrameRoots == nil && !opts.Profile && !opts.SourceMaps && !opts.UnwindMaps {
+			waveGroups, funcWave, calleeClobbers = buildModuleSCCWaves(m, allHints, hostAdapters, inlineTargets)
 			if len(waveGroups) > 1 {
-				wave0Results = make([]serialWave0Result, n)
-				wave0Code = make([]byte, 0, min(codeCap, 64<<10))
-				waveClobberOut := make([]calleeClobberSummary, n)
-				// Compile all earlier waves (0..len(waveGroups)-2) in topological order,
-				// publishing exact transitive clobber masks after each completed wave
-				// (matching compileModuleParallel byte-for-byte).
-				for w := 0; w < len(waveGroups)-1; w++ {
-					if w > 0 {
-						sc.calleeClobbers = calleeClobbers
-					}
-					for _, i := range waveGroups[w] {
-						if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
-							continue
-						}
-						var st *CodegenStats
-						if diagnosticsEnabled && ms != nil {
-							st = &CodegenStats{RecordSources: profileEnabled && opts.Profile && opts.SourceMaps, FuncIdx: i, Name: funcDisplayName(m, i, importedFuncs)}
-							ms.Funcs[i] = st
-						}
-						need := asmCapForBody(len(m.Code[i].BodyBytes))
-						if cap(functionScratch) < need {
-							functionScratch = make([]byte, 0, need)
-						}
-						sc.asm.B = functionScratch[:0]
-						hints := hintSidecar.viewAt(allHints[i], i)
-						fnCode, rl, internalOff, err := compileFunc(m, opts.Codegen.Module.GCTypeLayouts, i, hostAdapters[i], guardMode, boundsFacts, opts.Interruptible, modGlobals, &hints, immutableTable, opts.ImportBindings, opts.SyncHostCalls, opts.SyncHostSlots, opts.GCTypeSubtypingRefTest, opts.GCStructHelpers, opts.GCArrayHelpers, opts.GCFrameRoots.Function(i), opts.CustomInstructions, st, inlineTargets, allHints, policy, sc)
-						if err != nil {
-							return nil, fmt.Errorf("arm64: function %d: %w", i, err)
-						}
-						scanCode := fnCode
-						if tail := sc.codeTailDataBytes; tail > 0 && len(fnCode)-tail >= internalOff {
-							scanCode = fnCode[:len(fnCode)-tail]
-						}
-						recordClobberSummaryInto(i, scanCode, internalOff, rl, allHints[i], calleeClobbers, waveClobberOut, uint32(w), funcWave)
-						start := len(wave0Code)
-						wave0Code = append(wave0Code, fnCode...)
-						var rlCopy []callReloc
-						if len(rl) > 0 {
-							rlCopy = append([]callReloc(nil), rl...)
-						}
-						wave0Results[i] = serialWave0Result{
-							valid:                 true,
-							start:                 start,
-							end:                   len(wave0Code),
-							internalOff:           internalOff,
-							relocs:                rlCopy,
-							requiresLSE:           sc.fnState.requiresLSE,
-							usedARM64Features:     sc.fnState.usedARM64Features,
-							directPrepared:        sc.directPrepared,
-							directPreparedLight:   sc.directPreparedLight,
-							directPreparedBounded: sc.directPreparedBounded,
-							gcI31Induction:        sc.fnState.gcI31Induction,
-							gcReducedBounded:      sc.fnState.gcReducedBounded,
-							gcHelperUses:          sc.fnState.gcHelperUses,
-							atomicHelperUses:      sc.fnState.atomicHelperUses,
-							gcDeadBatchLayout:     sc.fnState.gcDeadBatchLayout,
-						}
-						functionScratch = retainStreamedFunctionScratch(sc.asm, fnCode)
-					}
-					for _, idx := range waveGroups[w] {
-						if waveClobberOut[idx].Valid {
-							calleeClobbers[idx] = waveClobberOut[idx]
-						}
-					}
+				waveClobberOut = make([]calleeClobberSummary, n)
+				if n <= 512 {
+					calleeReturnFacts = make([]analysis.ReturnFact, n)
+					waveReturnOut = make([]analysis.ReturnFact, n)
 				}
-				sc.calleeClobbers = calleeClobbers
+			} else {
+				waveGroups = nil
 			}
 		}
-		for i := range m.Code {
-			if wave0Results != nil && wave0Results[i].valid {
-				w0 := &wave0Results[i]
-				if pad := functionStartPadding(len(codeBuffer.Bytes()), len(m.Code[i].BodyBytes), hostAdapters[i], allHints[i], policy); pad != 0 {
-					if streamingImage {
-						var zero [64]byte
-						for pad > 0 {
-							chunk := min(pad, len(zero))
-							if err := codeBuffer.AppendStreamed(zero[:chunk]); err != nil {
-								return nil, err
-							}
-							pad -= chunk
-						}
-						streamingImage = codeBuffer.StreamingStaging()
-					} else if err := codeBuffer.AppendZeros(pad); err != nil {
-						return nil, fmt.Errorf("arm64: grow code image: %w", err)
-					}
-				}
-				code := codeBuffer.Bytes()
-				entry[i] = len(code)
-				internalEntry[i] = len(code) + w0.internalOff
-				requiresLSE = requiresLSE || w0.requiresLSE
-				usedARM64Features |= w0.usedARM64Features
-				if hostAdapters[i] {
-					trapBodyCluster.reset()
-				}
-				if w0.directPrepared {
-					directPrepared = markDirectPrepared(directPrepared, n, i)
-				}
-				if w0.directPreparedLight {
-					directPreparedLight = markDirectPrepared(directPreparedLight, n, i)
-				}
-				gcHelperUses |= w0.gcHelperUses
-				atomicHelperUses |= w0.atomicHelperUses
-				if w0.gcDeadBatchLayout != 0 {
-					if gcDeadBatchLayouts == nil {
-						gcDeadBatchLayouts = make([]uint64, n)
-					}
-					gcDeadBatchLayouts[i] = w0.gcDeadBatchLayout
-				}
-				if w0.gcI31Induction {
-					gcI31Inductions = markDirectPrepared(gcI31Inductions, n, i)
-				}
-				if w0.gcReducedBounded {
-					gcReducedBounded = markDirectPrepared(gcReducedBounded, n, i)
-				}
-				if w0.directPreparedBounded {
-					directPreparedBounded = markDirectPrepared(directPreparedBounded, n, i)
-				}
-				if !relocs.appendFunction(i, w0.relocs) {
-					return nil, fmt.Errorf("arm64: module call relocations exceed 32-bit range")
-				}
-				fnCode := wave0Code[w0.start:w0.end]
-				if streamingImage {
-					if err := codeBuffer.AppendStreamed(fnCode); err != nil {
-						return nil, fmt.Errorf("arm64: write code image: %w", err)
-					}
-					streamingImage = codeBuffer.StreamingStaging()
-				} else {
-					if err := codeBuffer.Append(fnCode); err != nil {
-						return nil, fmt.Errorf("arm64: grow code image: %w", err)
-					}
-					codeBuffer.ReclaimStagingPrefix()
-				}
-				if !pressureDone && opts.MemoryPressure != nil && len(codeBuffer.Bytes()) >= pressureAt {
-					pressureDone = true
-					opts.MemoryPressure()
-				}
-				continue
-			}
+		emitFunc := func(i int, recordClobber bool, wave uint32) error {
 			var st *CodegenStats
 			if diagnosticsEnabled && ms != nil {
 				st = &CodegenStats{RecordSources: profileEnabled && opts.Profile && opts.SourceMaps, FuncIdx: i, Name: funcDisplayName(m, i, importedFuncs)}
@@ -1246,9 +1107,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
 				st.peep("inline-dead-body")
 				if !relocs.appendFunction(i, nil) {
-					return nil, fmt.Errorf("arm64: module call relocations exceed 32-bit range")
+					return fmt.Errorf("arm64: module call relocations exceed 32-bit range")
 				}
-				continue
+				return nil
 			}
 			// Align and reserve before lowering so the assembler can emit straight
 			// into the module-owned image. If an unusually large function outgrows
@@ -1260,13 +1121,13 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					for pad > 0 {
 						n := min(pad, len(zero))
 						if err := codeBuffer.AppendStreamed(zero[:n]); err != nil {
-							return nil, err
+							return err
 						}
 						pad -= n
 					}
 					streamingImage = codeBuffer.StreamingStaging()
 				} else if err := codeBuffer.AppendZeros(pad); err != nil {
-					return nil, fmt.Errorf("arm64: grow code image: %w", err)
+					return fmt.Errorf("arm64: grow code image: %w", err)
 				}
 			}
 			code := codeBuffer.Bytes()
@@ -1284,7 +1145,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 						functionScratch = nil
 						tail, err = functionStaging.AppendTail(0)
 						if err != nil {
-							return nil, fmt.Errorf("arm64: reserve function staging: %w", err)
+							return fmt.Errorf("arm64: reserve function staging: %w", err)
 						}
 					}
 				}
@@ -1302,14 +1163,25 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 				}
 				tail, err = codeBuffer.AppendTail(asmCap)
 				if err != nil {
-					return nil, fmt.Errorf("arm64: grow code image: %w", err)
+					return fmt.Errorf("arm64: grow code image: %w", err)
 				}
 			}
 			sc.asm.B = tail
+			sc.lastReturnFact = analysis.ReturnFact{}
 			hints := hintSidecar.viewAt(allHints[i], i)
 			fnCode, rl, internalOff, err := compileFunc(m, opts.Codegen.Module.GCTypeLayouts, i, hostAdapters[i], guardMode, boundsFacts, opts.Interruptible, modGlobals, &hints, immutableTable, opts.ImportBindings, opts.SyncHostCalls, opts.SyncHostSlots, opts.GCTypeSubtypingRefTest, opts.GCStructHelpers, opts.GCArrayHelpers, opts.GCFrameRoots.Function(i), opts.CustomInstructions, st, inlineTargets, allHints, policy, sc)
 			if err != nil {
-				return nil, fmt.Errorf("arm64: function %d: %w", i, err)
+				return fmt.Errorf("arm64: function %d: %w", i, err)
+			}
+			if recordClobber {
+				scanCode := fnCode
+				if tailBytes := sc.codeTailDataBytes; tailBytes > 0 && len(fnCode)-tailBytes >= internalOff {
+					scanCode = fnCode[:len(fnCode)-tailBytes]
+				}
+				recordClobberSummaryInto(i, scanCode, internalOff, rl, allHints[i], calleeClobbers, waveClobberOut, wave, funcWave)
+				if waveReturnOut != nil && sc.lastReturnFact.Flags != 0 {
+					waveReturnOut[i] = sc.lastReturnFact
+				}
 			}
 			requiresLSE = requiresLSE || sc.fnState.requiresLSE
 			usedARM64Features |= sc.fnState.usedARM64Features
@@ -1357,11 +1229,11 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 				directPreparedBounded = markDirectPrepared(directPreparedBounded, n, i)
 			}
 			if !relocs.appendFunction(i, rl) {
-				return nil, fmt.Errorf("arm64: module call relocations exceed 32-bit range")
+				return fmt.Errorf("arm64: module call relocations exceed 32-bit range")
 			}
 			if streamingImage {
 				if err := codeBuffer.AppendStreamed(fnCode); err != nil {
-					return nil, fmt.Errorf("arm64: write code image: %w", err)
+					return fmt.Errorf("arm64: write code image: %w", err)
 				}
 				if diagnosticsEnabled && ms != nil {
 					peak := uint64(cap(fnCode)) + uint64(codeBuffer.StreamingScratchCapacity())
@@ -1372,7 +1244,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					sc.asm.B = nil
 					functionScratch = nil
 					if err := functionStaging.Close(); err != nil {
-						return nil, fmt.Errorf("arm64: release function staging: %w", err)
+						return fmt.Errorf("arm64: release function staging: %w", err)
 					}
 					functionStaging = nil
 				} else {
@@ -1381,7 +1253,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			} else {
 				if !codeBuffer.CommitTail(fnCode) && !codeBuffer.AdoptHeapImage(fnCode) {
 					if err := codeBuffer.Append(fnCode); err != nil {
-						return nil, fmt.Errorf("arm64: grow code image: %w", err)
+						return fmt.Errorf("arm64: grow code image: %w", err)
 					}
 				}
 				codeBuffer.ReclaimStagingPrefix()
@@ -1389,6 +1261,37 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			if !pressureDone && opts.MemoryPressure != nil && len(codeBuffer.Bytes()) >= pressureAt {
 				pressureDone = true
 				opts.MemoryPressure()
+			}
+			return nil
+		}
+		if len(waveGroups) > 1 {
+			for w, grp := range waveGroups {
+				if w > 0 {
+					sc.calleeClobbers = calleeClobbers
+					sc.calleeReturnFacts = calleeReturnFacts
+				}
+				record := w < len(waveGroups)-1
+				for _, i := range grp {
+					if err := emitFunc(i, record, uint32(w)); err != nil {
+						return nil, err
+					}
+				}
+				if record {
+					for _, idx := range grp {
+						if waveClobberOut[idx].Valid {
+							calleeClobbers[idx] = waveClobberOut[idx]
+						}
+						if waveReturnOut != nil && waveReturnOut[idx].Flags != 0 {
+							calleeReturnFacts[idx] = waveReturnOut[idx]
+						}
+					}
+				}
+			}
+		} else {
+			for i := range m.Code {
+				if err := emitFunc(i, false, 0); err != nil {
+					return nil, err
+				}
 			}
 		}
 		if streamingImage {
@@ -1441,7 +1344,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		if codeBuffer.BeginStagingFixups() {
 			fixupStaging = codeBuffer
 		}
-		if err := patchCallRelocsReclaim(code, entry, internalEntry, &relocs, fixupStaging, ms); err != nil {
+		if err := patchCallRelocsReclaimOrder(code, entry, internalEntry, &relocs, fixupStaging, waveGroups, ms); err != nil {
 			return nil, err
 		}
 		directPreparedBounded = mergeGCReducedBounds(resolveBoundedPreparedEntries(m, directPreparedBounded, allHints, relocs, immutableTable), gcReducedBounded)
@@ -1557,11 +1460,15 @@ func finalizeOmittedInlineEntries(entry, internalEntry []int, relocs *callRelocT
 }
 
 func patchCallRelocsReclaim(code []byte, entry, internalEntry []int, relocs *callRelocTable, staging *coreruntime.CodeBuffer, diagnostics ...*ModuleStats) error {
+	return patchCallRelocsReclaimOrder(code, entry, internalEntry, relocs, staging, nil, diagnostics...)
+}
+
+func patchCallRelocsReclaimOrder(code []byte, entry, internalEntry []int, relocs *callRelocTable, staging *coreruntime.CodeBuffer, waveGroups [][]int, diagnostics ...*ModuleStats) error {
 	if len(entry) < relocs.functions() {
 		return fmt.Errorf("arm64: relocation entry table has %d functions, want at least %d", len(entry), relocs.functions())
 	}
 	asm := &a64.Asm{B: code}
-	for i := 0; i < relocs.functions(); i++ {
+	patchOne := func(i int) error {
 		base := entry[i]
 		functionRelocs := relocs.serialFunction(i)
 		if relocs.results != nil {
@@ -1607,6 +1514,22 @@ func patchCallRelocsReclaim(code []byte, entry, internalEntry []int, relocs *cal
 					ms.NativeSize.DeadFrameReservationBytes -= 8
 				}
 			}
+		}
+		return nil
+	}
+	if len(waveGroups) > 1 {
+		for _, grp := range waveGroups {
+			for _, i := range grp {
+				if err := patchOne(i); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for i := 0; i < relocs.functions(); i++ {
+		if err := patchOne(i); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2568,7 +2491,8 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	// The encoder accepts only a tiny straight-line window whose instructions
 	// preserve the base, index, and X16. Branches and unknown words terminate the
 	// proof, so check-elided code can use the same local reuse safely.
-	sc.asm.ReuseIndexedBase = policy.EnabledOption(optIndexedBaseReuse) && !sc.noIndexedReuse
+	coldLarge := !policy.CompactNative && len(m.Code) >= 512 && !hints.flags.has(hintHasLoop|hintHasInlineLoopCall)
+	sc.asm.ReuseIndexedBase = policy.EnabledOption(optIndexedBaseReuse) && !sc.noIndexedReuse && !coldLarge
 	// Repeated execution can repay the encoder's bitmask-matching work even
 	// when whole-function native compaction is disabled.
 	sc.asm.DisableLogicalMoveImmediate = !logicalMoveImmediateEnabled ||
@@ -2581,6 +2505,11 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	globalIdx := m.ImportedFuncCount() + funcIdx
 	f := &sc.fnState
 	localType, localSlot, locals, globalReg := f.localType, f.localSlot, f.locals, f.globalReg
+	for _, g := range f.globalPinIndices[:f.nGlobalPins] {
+		if int(g) < len(globalReg) {
+			globalReg[g] = regNone
+		}
+	}
 	mt0, _ := m.MemoryType(0)
 	boundedMemcopy := len(c.BodyBytes) <= 4096 && hints.memOpCount() <= 128
 	// Initialize worker-owned state in place. A populated fn literal retains
@@ -2747,7 +2676,7 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	f.v6ForceColdNextPF = false
 	f.v6StructSetDstReg = regNone
 	f.v6StructSetFused = false
-	f.v6HasLocalLastGet = false
+	f.t1Live = nil
 	i, slots := 0, 0
 	isArrayRefValType := func(vt wasm.ValType) bool {
 		if vt.Kind() != wasm.ValRef {
@@ -3320,8 +3249,8 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 		f.scopedConstHints = scopedConstHintsFrom(hints)
 	}
 	f.usesCalls = hasCall && policy.EnabledOption(optStackReg)
-	if f.gcDisableLegacyHandleCast && !f.hasLoop && f.usesCalls && !f.moduleEH && f.nLocals > 0 && f.nLocals <= 64 {
-		f.computeV6LocalLastGet(c.BodyBytes, hints)
+	if f.gcDisableLegacyHandleCast && f.usesCalls && !f.moduleEH && f.nLocals > 0 && f.nLocals <= 64 {
+		f.computeT1LocalLiveness(c.BodyBytes)
 	}
 	// A call-free leaf extends the deepest checked stack by exactly one frame; the
 	// fence's 256 KiB margin (runtime stackFenceMargin) absorbs that when the frame
@@ -3702,6 +3631,7 @@ func (f *fn) assignPinnedLocals(scores []uint32, globalHints []shared.GlobalHint
 		idx := int(c.idx)
 		if c.global {
 			f.globalReg[idx] = gpPool[k]
+			f.recordGlobalPin(uint32(idx))
 			f.stats.addPinnedGlobalValue()
 			f.pinnedLocalMask = f.pinnedLocalMask.add(gpPool[k])
 		} else {
@@ -3837,14 +3767,47 @@ func globalRegValue(state Reg) Reg {
 }
 
 func (f *fn) initGlobalRegs(n int) {
+	f.nGlobalPins = 0
 	if cap(f.globalReg) < n {
 		f.globalReg = make([]Reg, n)
-	} else {
-		f.globalReg = f.globalReg[:n]
+		for i := range f.globalReg {
+			f.globalReg[i] = regNone
+		}
+		if f.sc != nil {
+			f.sc.globalRegCleanLen = n
+		}
+		return
 	}
-	for i := range f.globalReg {
-		f.globalReg[i] = regNone
+	f.globalReg = f.globalReg[:n]
+	clean := 0
+	if f.sc != nil {
+		clean = f.sc.globalRegCleanLen
 	}
+	if clean < n {
+		for i := clean; i < n; i++ {
+			f.globalReg[i] = regNone
+		}
+		if f.sc != nil {
+			f.sc.globalRegCleanLen = n
+		}
+	}
+}
+
+func (f *fn) recordGlobalPin(global uint32) {
+	n := int(f.nGlobalPins)
+	at := 0
+	for at < n && f.globalPinIndices[at] < global {
+		at++
+	}
+	if at < n && f.globalPinIndices[at] == global {
+		return
+	}
+	if n == len(f.globalPinIndices) {
+		panic("arm64: global pins exceed physical registers")
+	}
+	copy(f.globalPinIndices[at+1:n+1], f.globalPinIndices[at:n])
+	f.globalPinIndices[at] = global
+	f.nGlobalPins++
 }
 
 // installModuleGlobals records the module-wide global→register pins on this
@@ -3860,6 +3823,7 @@ func (f *fn) installModuleGlobals(pins []moduleGlobalPin) {
 	f.moduleGlobals = pins
 	for _, p := range pins {
 		f.globalReg[p.global] = p.reg
+		f.recordGlobalPin(p.global)
 	}
 }
 
@@ -3878,7 +3842,9 @@ func (f *fn) isModuleGlobal(g int) bool {
 // offset-0 prologue reloads). Register-ABI calls and returns carry nothing.
 // scratch must be a register safe to clobber at the call site.
 func (f *fn) deriveModuleGlobals() {
-	for g, state := range f.globalReg {
+	for _, global := range f.globalPinIndices[:f.nGlobalPins] {
+		g := int(global)
+		state := f.globalReg[g]
 		reg := globalRegValue(state)
 		if reg == regNone || !f.isModuleGlobal(g) {
 			continue
@@ -3899,7 +3865,9 @@ func (f *fn) storeModuleGlobals(scratch Reg) {
 
 // Trap exits also persist dirty function-local value pins using a fixed scratch.
 func (f *fn) storeGlobalPins(scratch Reg, valuePins bool) {
-	for g, state := range f.globalReg {
+	for _, global := range f.globalPinIndices[:f.nGlobalPins] {
+		g := int(global)
+		state := f.globalReg[g]
 		reg := globalRegValue(state)
 		if reg == regNone || (!f.isModuleGlobal(g) && (!valuePins || !globalRegIsDirty(state))) {
 			continue
@@ -3922,7 +3890,9 @@ func (f *fn) derivePinnedGlobals() {
 // Fixed-register sequences use it to restore their narrow scratch bank without
 // touching unrelated value pins.
 func (f *fn) derivePinnedGlobalsIn(regs regMask) {
-	for g, state := range f.globalReg {
+	for _, global := range f.globalPinIndices[:f.nGlobalPins] {
+		g := int(global)
+		state := f.globalReg[g]
 		reg := globalRegValue(state)
 		if reg == regNone || f.isModuleGlobal(g) {
 			continue
@@ -3964,7 +3934,9 @@ func (f *fn) storePinnedGlobals(dirtyOnly bool) {
 
 // storePinnedGlobalsIn writes only globals assigned to registers in regs.
 func (f *fn) storePinnedGlobalsIn(regs regMask, dirtyOnly bool) {
-	for g, state := range f.globalReg {
+	for _, global := range f.globalPinIndices[:f.nGlobalPins] {
+		g := int(global)
+		state := f.globalReg[g]
 		reg := globalRegValue(state)
 		if reg == regNone || f.isModuleGlobal(g) || (globalRegIsFloat(state) && regs != ^regMask(0)) || (!globalRegIsFloat(state) && !regs.has(reg)) || (dirtyOnly && !globalRegIsDirty(state)) {
 			continue
@@ -4000,7 +3972,7 @@ func (f *fn) zeroDeclaredLocals(localScores []uint32) {
 		pendingZero := int32(-1)
 		// AArch64 has a zero register (XZR): store it directly, no scratch to clear.
 		for i := f.nParams; i < f.nLocals; i++ {
-			if entryInitElision && i < 64 && localScores[i]&localScoreEntryInitialized != 0 && (!gcCandidate || !f.gcFrameRoots.TracksLocal(uint32(i)) || !f.gcFrameRoots.Conservative) {
+			if entryInitElision && i < 64 && (localScores[i]&localScoreEntryInitialized != 0 || (!gcCandidate && f.t1Live != nil && f.t1Live.IsDeadAtEntry(i))) && (!gcCandidate || !f.gcFrameRoots.TracksLocal(uint32(i)) || !f.gcFrameRoots.Conservative) {
 				if pairZeros {
 					pendingZero = f.flushDeclaredZeroSlot(pendingZero)
 				}

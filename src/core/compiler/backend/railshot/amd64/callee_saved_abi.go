@@ -189,6 +189,13 @@ func buildAMD64CalleeClobbers(m *wasm.Module, allHints []funcHints, calleeSavedG
 }
 
 func (f *fn) isCalleeSavedLocalIndex(x int) bool {
+	if uint(x) < 64 {
+		return f.calleeSavedLocalMask&(uint64(1)<<uint(x)) != 0
+	}
+	return f.isCalleeSavedLocalIndexSlow(x)
+}
+
+func (f *fn) isCalleeSavedLocalIndexSlow(x int) bool {
 	if !f.calleeSavedABI || x < 0 || x >= len(f.locals) {
 		return false
 	}
@@ -203,6 +210,33 @@ func (f *fn) isCalleeSavedLocalIndex(x int) bool {
 		return f.calleeSavedFPMask.has(d.reg)
 	}
 	return f.calleeSavedGPMask.has(d.reg)
+}
+
+func (f *fn) refreshCalleeSavedLocalMask() {
+	if !f.calleeSavedABI {
+		f.calleeSavedLocalMask = 0
+		return
+	}
+	var mask uint64
+	limit := min(len(f.locals), 64)
+	tracksGC := f.gcFrameRoots != nil && f.gcFrameRoots.Candidate
+	for x := 0; x < limit; x++ {
+		d := f.locals[x]
+		if d.reg == regNone {
+			continue
+		}
+		if tracksGC && f.gcFrameRoots.TracksLocal(uint32(x)) {
+			continue
+		}
+		if d.isFloat {
+			if f.calleeSavedFPMask.has(d.reg) {
+				mask |= uint64(1) << uint(x)
+			}
+		} else if f.calleeSavedGPMask.has(d.reg) {
+			mask |= uint64(1) << uint(x)
+		}
+	}
+	f.calleeSavedLocalMask = mask
 }
 
 // reconcileWrapperCallLocals restores any callee-saved pinned locals on the
@@ -288,6 +322,7 @@ func (f *fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codegen.
 	if n := saveGP.count() + saveFP.count(); n > 0 {
 		f.calleeSaveBytes = align16(8 * n)
 	}
+	f.refreshCalleeSavedLocalMask()
 }
 
 func (f *fn) calleeSaveBaseOff() int32 {

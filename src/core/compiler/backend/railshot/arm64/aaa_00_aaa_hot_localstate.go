@@ -63,6 +63,9 @@ func (f *fn) recoverLocal(x int) {
 
 // markLocalDirty records that pinned local x was just written (value only in reg).
 func (f *fn) markLocalDirty(x int) {
+	if uint(x) < 64 {
+		f.localConstMask &^= uint64(1) << uint(x)
+	}
 	if f.usesCalls || f.lazyZero || len(f.intervalLast) != 0 {
 		f.locals[x].state = lsReg
 	}
@@ -202,6 +205,11 @@ func (f *fn) convergeEdgeToWithDead(target *packedLocStates, deadGP, deadFP regM
 			// entries, backedges, or control-flow joins.
 			regOnly := registerTarget || f.isCalleeSavedLocalIndex(x)
 			if local.state == lsReg && (!regOnly || (!firstEdge && target.get(slot) != lsReg)) {
+				if f.v6IsLocalDeadAtCurPC(x) {
+					local.state = lsMem
+					f.stats.peep("merge-dead-store")
+					continue
+				}
 				f.storeLocalReg(x, local.reg, local.isFloat)
 				local.state = lsStackReg
 			}

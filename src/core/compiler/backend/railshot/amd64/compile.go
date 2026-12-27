@@ -26,6 +26,7 @@ import (
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/optimization"
@@ -540,6 +541,7 @@ type fn struct {
 	// CALL-FREE loop are pinned there (the spill/reload lands on out-of-loop calls).
 	// regNone when g is not pinned. See globals.go / assignPinnedLocals.
 	globalReg []Reg // high bit records a dirty value pin; physical registers are below 16
+	t1Live    *shared.T1LocalLiveness
 	// Keep synchronization work bounded by physical pins, in global-index order.
 	globalPinIndices [16]uint32
 	nGlobalPins      uint8
@@ -633,6 +635,8 @@ type fn struct {
 	calleeSavedABI           bool
 	calleeSavedGPMask        regMask
 	calleeSavedFPMask        regMask
+	calleeSavedLocalMask     uint64 // locals 0..63 pinned in callee-saved regs (excluding GC frame roots)
+	localConstMask           uint64 // locals 0..63 holding known straight-line constant in sc.localConstVal
 	calleeSaveGP             regMask
 	calleeSaveFP             regMask
 	freserved                regMask
@@ -662,6 +666,9 @@ type transient struct {
 	tmpRoots          []*elem
 	tmpTypes          []machineType
 	tmpTypes2         []machineType
+	tmpCallTypes      []machineType
+	tmpSavedLocals    []localDef
+	tmpFastLocals     []localDef
 	tmpGCRoots        []bool
 	tmpGCRoots2       []bool
 	tmpGCOffsets      []uint32
@@ -915,17 +922,22 @@ type scratch struct {
 	amd64Features         shared.AMD64Features
 	usedAMD64Features     shared.AMD64Features
 	stack                 *stack // the valent-block operand stack
-	stackCap              int    // deferred initial reservation for function-level fallback
-	mappedOperands        bool   // amortize mapping setup across a nontrivial module
-	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
-	lazyCompile           bool   // on-demand compilation of invoked functions only
-	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
+	globalRegCleanLen     int    // prefix of fnState.globalReg already filled with regNone
+	t1Live                shared.T1LocalLiveness
+	localConstVal         [64]uint64
+	stackCap              int  // deferred initial reservation for function-level fallback
+	mappedOperands        bool // amortize mapping setup across a nontrivial module
+	taskDirectCalls       bool // local direct calls cannot yield to a TinyGo task
+	lazyCompile           bool // on-demand compilation of invoked functions only
+	v6GCABI               bool // cached WAGO_GC_PROFILE != "" per module compile
 	skipRailIR            bool
 	railIR                *irFunc
 	tierPlan              *moduleTierPlan
 	calleeSavedGP         regMask
 	calleeSavedFP         regMask
 	calleeClobbers        []irCalleeClobber
+	calleeReturnFacts     []analysis.ReturnFact
+	lastReturnFact        analysis.ReturnFact
 	privateGlobalOwner    []int32
 	globalInitOnlyWriter  []int32
 	startGlobalConsts     []shared.StartGlobalConst
@@ -2250,7 +2262,34 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		var trapBodyCluster sharedTrapBodyClusterAMD64
 		relocArena := make([]callReloc, 0, relocCap)
 		var hints funcHintView
-		for i := range m.Code {
+		var waveGroups [][]int
+		var funcWave []uint32
+		var callsImport []bool
+		var waveClobberOut []irCalleeClobber
+		var calleeReturnFacts []analysis.ReturnFact
+		var waveReturnOut []analysis.ReturnFact
+		if waveClobberSummaryEnabledAMD64 && !policy.CompactNative && literalOffsets == nil && n > 1 && n <= 512 && opts.GCFrameRoots == nil && !opts.Profile && !opts.SourceMaps && !opts.UnwindMaps {
+			var initClobbers []irCalleeClobber
+			waveGroups, funcWave, callsImport, initClobbers = buildModuleSCCWavesAMD64(m, allHints, hostAdapters, inlineTargets)
+			if len(waveGroups) > 1 {
+				if sc.calleeClobbers == nil {
+					sc.calleeClobbers = make([]irCalleeClobber, n)
+				}
+				for idx := range initClobbers {
+					if initClobbers[idx].GlobalsValid && !sc.calleeClobbers[idx].GlobalsValid {
+						sc.calleeClobbers[idx].WrittenGlobals = initClobbers[idx].WrittenGlobals
+						sc.calleeClobbers[idx].WritesHighGlobal = initClobbers[idx].WritesHighGlobal
+						sc.calleeClobbers[idx].GlobalsValid = true
+					}
+				}
+				waveClobberOut = make([]irCalleeClobber, n)
+				calleeReturnFacts = make([]analysis.ReturnFact, n)
+				waveReturnOut = make([]analysis.ReturnFact, n)
+			} else {
+				waveGroups = nil
+			}
+		}
+		emitFunc := func(i int, recordClobber bool, myWave uint32) error {
 			var st *CodegenStats
 			if diagnosticsEnabled && ms != nil {
 				st = &CodegenStats{RecordAdapterUnwind: profileEnabled && opts.Profile && opts.UnwindMaps, RecordUnwind: profileEnabled && opts.Profile && opts.UnwindMaps, RecordSources: profileEnabled && opts.Profile && opts.SourceMaps, FuncIdx: i, Name: funcDisplayName(m, i, importedFuncs)}
@@ -2261,7 +2300,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 				if literalOffsets != nil {
 					literalOffsets[i+1] = uint32(len(literalWords))
 				}
-				continue
+				return nil
 			}
 			// Align and reserve before lowering so the assembler can emit straight
 			// into the module-owned image. If an unusually large function outgrows
@@ -2269,7 +2308,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			// preserves the old capacity-underestimate fallback.
 			if pad := functionStartPadding(len(codeBuffer.Bytes()), len(m.Code[i].BodyBytes), hostAdapters[i], allHints[i], policy); pad != 0 {
 				if err := codeBuffer.AppendZeros(pad); err != nil {
-					return nil, fmt.Errorf("amd64: grow code image: %w", err)
+					return fmt.Errorf("amd64: grow code image: %w", err)
 				}
 			}
 			code := codeBuffer.Bytes()
@@ -2277,17 +2316,24 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			tailCap := asmTailCapacityAMD64(len(m.Code[i].BodyBytes), policy)
 			tail, err := codeBuffer.AppendTail(tailCap)
 			if err != nil {
-				return nil, fmt.Errorf("amd64: grow code image: %w", err)
+				return fmt.Errorf("amd64: grow code image: %w", err)
 			}
 			sc.asm.B = tail
 			sc.asm.Rel32Sites = nil
 			sc.rel32TailBound = false
 			sc.localRefs.Sites = nil
 			sc.localRefTailBound = false
+			sc.lastReturnFact = analysis.ReturnFact{}
 			hints = hintSidecar.viewAt(allHints[i], i)
 			fnCode, rl, internalOff, err := compileFunc(m, opts.Codegen.Module.GCTypeLayouts, i, hostAdapters[i], guardMode, boundsFacts, opts.Interruptible, moduleHasSIMD, modGlobals, &hints, immutableTables, opts.ImportBindings, opts.SyncHostCalls, opts.SyncHostSlots, opts.GCTypeSubtypingRefTest, opts.GCStructHelpers, opts.GCArrayHelpers, opts.CustomInstructions, opts.GCFrameRoots.Function(i), st, inlineTargets, sc, referenceWrapperTargets, opts.Codegen.Module.GCBodyViews)
 			if err != nil {
-				return nil, fmt.Errorf("amd64: function %d: %w", i, err)
+				return fmt.Errorf("amd64: function %d: %w", i, err)
+			}
+			if recordClobber {
+				recordAMD64ClobberSummaryInto(i, rl, allHints[i], callsImport[i], sc.lastRailIRClobber, sc.calleeSavedGP, sc.calleeSavedFP, sc.calleeClobbers, waveClobberOut, myWave, funcWave)
+				if sc.lastReturnFact.Flags != 0 {
+					waveReturnOut[i] = sc.lastReturnFact
+				}
 			}
 			requiresBMI2 = requiresBMI2 || sc.asm.UsesBMI2
 			requiresBitCount |= sc.asm.BitCountState >> 4
@@ -2332,7 +2378,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			if literalOffsets != nil {
 				literalWords = append(literalWords, sc.fnState.literalWords...)
 				if uint64(len(literalWords)) > math.MaxUint32 {
-					return nil, fmt.Errorf("amd64: module literal metadata exceeds uint32")
+					return fmt.Errorf("amd64: module literal metadata exceeds uint32")
 				}
 				literalOffsets[i+1] = uint32(len(literalWords))
 			}
@@ -2341,13 +2387,43 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			}
 			if !codeBuffer.CommitTail(fnCode) {
 				if err := codeBuffer.Append(fnCode); err != nil {
-					return nil, fmt.Errorf("amd64: grow code image: %w", err)
+					return fmt.Errorf("amd64: grow code image: %w", err)
 				}
 			}
 			codeBuffer.ReclaimStagingPrefix()
 			if !pressureDone && opts.MemoryPressure != nil && len(codeBuffer.Bytes()) >= pressureAt {
 				pressureDone = true
 				opts.MemoryPressure()
+			}
+			return nil
+		}
+		if len(waveGroups) > 1 {
+			for w, grp := range waveGroups {
+				if w > 0 {
+					sc.calleeReturnFacts = calleeReturnFacts
+				}
+				record := w < len(waveGroups)-1
+				for _, i := range grp {
+					if err := emitFunc(i, record, uint32(w)); err != nil {
+						return nil, err
+					}
+				}
+				if record {
+					for _, idx := range grp {
+						if waveClobberOut[idx].Valid {
+							sc.calleeClobbers[idx] = waveClobberOut[idx]
+						}
+						if waveReturnOut[idx].Flags != 0 {
+							calleeReturnFacts[idx] = waveReturnOut[idx]
+						}
+					}
+				}
+			}
+		} else {
+			for i := range m.Code {
+				if err := emitFunc(i, false, 0); err != nil {
+					return nil, err
+				}
 			}
 		}
 		sharedAdapterBytes := 0
@@ -4085,6 +4161,11 @@ func compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeLayout, fu
 	}
 	sc.asm.CompactAccumulatorImmediates = compactAccumulatorImmediatePolicy(policy)
 	localType, localSlot, locals, globalReg := f.localType, f.localSlot, f.locals, f.globalReg
+	for _, g := range f.globalPinIndices[:f.nGlobalPins] {
+		if int(g) < len(globalReg) {
+			globalReg[g] = regNone
+		}
+	}
 	mt0, _ := m.MemoryType(0)
 	bmi2Rorx := policy.EnabledOption(optBMI2Rorx)
 	if optsFeatures := sc.amd64Features; !optsFeatures.Has(shared.AMD64BMI2) {
@@ -5156,11 +5237,26 @@ func (f *fn) initGlobalRegs(n int) {
 	f.nGlobalPins = 0
 	if cap(f.globalReg) < n {
 		f.globalReg = make([]Reg, n)
-	} else {
-		f.globalReg = f.globalReg[:n]
+		for i := range f.globalReg {
+			f.globalReg[i] = regNone
+		}
+		if f.sc != nil {
+			f.sc.globalRegCleanLen = n
+		}
+		return
 	}
-	for i := range f.globalReg {
-		f.globalReg[i] = regNone
+	f.globalReg = f.globalReg[:n]
+	clean := 0
+	if f.sc != nil {
+		clean = f.sc.globalRegCleanLen
+	}
+	if clean < n {
+		for i := clean; i < n; i++ {
+			f.globalReg[i] = regNone
+		}
+		if f.sc != nil {
+			f.sc.globalRegCleanLen = n
+		}
 	}
 }
 
@@ -5401,7 +5497,7 @@ func (f *fn) zeroDeclaredLocals(localScores []uint32) {
 		a := f.a
 		a.XorSelf32(RAX)
 		for i := f.nParams; i < f.nLocals; i++ {
-			if entryInitElision && i < 64 && localScores[i]&localScoreEntryInitialized != 0 {
+			if entryInitElision && i < 64 && (localScores[i]&localScoreEntryInitialized != 0 || (f.t1Live != nil && f.t1Live.IsDeadAtEntry(i))) {
 				continue
 			}
 			if pr, isFloat, ok := f.pinReg(i); ok && !isFloat {

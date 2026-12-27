@@ -31,7 +31,7 @@ type growCallEdge struct {
 }
 
 const (
-	maxGrowCallEdges = 1 << 18 // at most 2 MiB of edge payload
+	maxGrowCallEdges = 1 << 20 // at most 8 MiB of edge payload (allocated lazily in 16 KiB chunks)
 	growCallChunk    = 1 << 11
 )
 

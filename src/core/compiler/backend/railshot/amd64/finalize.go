@@ -254,10 +254,13 @@ func (f *fn) finalizeNativeCode(internalOff int) (int, error) {
 		return 0, fmt.Errorf("amd64 finalizer: jump-table fragment exceeds 32-bit function domain")
 	}
 	oldLen := len(f.a.B)
-	if !profileEnabled && !f.compactNative() && uint64(oldLen) <= uint64(^uint32(0)) && internalOff == 0 &&
-		len(f.relocs) == 0 && f.adapterReturnOff == 0 && f.trapBodyEnd == 0 && f.gcFrameRoots == nil {
-		// No offsets change and no function-relative metadata needs mapping.
-		return 0, nil
+	if !profileEnabled && !f.compactNative() && uint64(oldLen) <= uint64(^uint32(0)) {
+		if f.selfEntryAfterPoll != 0 {
+			if err := f.resolveSelfEntryAdvance(internalOff, f.selfEntryAfterPoll); err != nil {
+				return 0, err
+			}
+		}
+		return internalOff, nil
 	}
 	result, frameDeleted, holeDeleted, err := f.finalizeFrameAdjustments()
 	if err != nil {

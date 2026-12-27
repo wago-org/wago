@@ -43,9 +43,9 @@ func (f *fn) straightLineBlock(r *wasm.Reader, kind ctrlKind, params, results in
 		}
 	}
 	if f.makesCalls || f.inlineTargets.empty() {
-		return shared.IsFallthroughBlock(r, f.classifier, nil, nestedFallthroughIfEnabled)
+		return shared.IsFallthroughBlock(r, &f.classifier, nil, nestedFallthroughIfEnabled)
 	}
-	return shared.IsFallthroughBlock(r, f.classifier, func(index uint32) bool {
+	return shared.IsFallthroughBlock(r, &f.classifier, func(index uint32) bool {
 		t := f.inlineTargets.target(int(index))
 		_, reserved := f.inlineBase[int(index)]
 		return reserved && t != nil && (t.integerPairLeaf() || f.inlineTupleFallsThrough(t))

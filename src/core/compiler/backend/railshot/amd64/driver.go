@@ -394,8 +394,18 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 		// second local read. i64 is excluded because reference locals share its
 		// machine type and their gets publish exact GC-root metadata. Regional
 		// locals retain their event-driven lifetime.
+		isConstSet := false
+		var constSetVal int64
+		if uint(written) < 64 && f.sc != nil && !f.gcFrameLocal(written) && uint(written) < uint(len(f.localType)) {
+			if top := f.s.back(); top != nil && top.isValue() && top.st.kind == stConst {
+				if typ := f.localType[written]; top.st.typ == typ && (typ == mtI32 || typ == mtI64) {
+					isConstSet = true
+					constSetVal = top.st.cval
+				}
+			}
+		}
 		if op == 0x21 && setGetTeeFoldEnabled && f.inlineTailConstants == nil &&
-			f.localType[written] == mtI32 &&
+			(f.localType[written] == mtI32 || f.localType[written] == mtF32 || f.localType[written] == mtF64) &&
 			(written >= len(f.intervalReg) || f.intervalReg[written] == regNone) {
 			look := *r
 			if next, ok := look.Peek(); ok && next == 0x20 {
@@ -403,6 +413,10 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 				if got, err := look.U32(); err == nil && got == x {
 					fact := f.gcPendingReference
 					f.setLocal(r, written, true)
+					if isConstSet {
+						f.localConstMask |= uint64(1) << uint(written)
+						f.sc.localConstVal[written] = uint64(constSetVal)
+					}
 					f.storeGCLocalTypeFact(written, fact)
 					if err := r.JumpTo(look.Offset()); err != nil {
 						return err
@@ -415,12 +429,19 @@ func (f *fn) emitPlain(r *wasm.Reader, op byte) error {
 		if op == 0x22 {
 			if next, ok := r.Peek(); ok && next == 0x20 {
 				if f.tryFoldNewtonSqrt(r, written) {
+					if uint(written) < 64 {
+						f.localConstMask &^= uint64(1) << uint(written)
+					}
 					break
 				}
 			}
 		}
 		fact := f.gcPendingReference
 		f.setLocal(r, written, op == 0x22) // localBase remaps an inlined callee's locals; 0 otherwise
+		if isConstSet {
+			f.localConstMask |= uint64(1) << uint(written)
+			f.sc.localConstVal[written] = uint64(constSetVal)
+		}
 		f.storeGCLocalTypeFact(written, fact)
 		if op == 0x21 {
 			f.gcPendingReference = gcReferenceTypeFact{}
@@ -1777,6 +1798,12 @@ func (f *fn) setLocalValue(reader *wasm.Reader, x int, tee bool) {
 		}
 		return
 	}
+	if !tee && f.a.LocalRefs == nil && e.isValue() && e.st.kind == stConst && f.localType[x] == mtI32 {
+		f.a.StoreImm32Mem(RSP, f.localAddr(x), int32(e.st.cval))
+		f.locals[x].state = lsMem
+		f.erase(e)
+		return
+	}
 	if e.isDeferred() {
 		f.condense(e, regNone)
 	}
@@ -1803,7 +1830,10 @@ func skipDroppedLiteral(r *wasm.Reader) bool {
 // pushPlainLocalGet shares ordinary local reads with proved bulk expressions.
 func (f *fn) pushPlainLocalGet(x uint32) {
 	var value *elem
-	if f.localConstZero(int(x)) {
+	if x < 64 && f.localConstMask&(uint64(1)<<x) != 0 && f.sc != nil {
+		value = f.pushValue(storage{kind: stConst, typ: f.localType[x], cval: int64(f.sc.localConstVal[x])})
+		f.stats.peep("local-const-fwd")
+	} else if f.localConstZero(int(x)) {
 		if pr, _, ok := f.pinReg(int(x)); ok {
 			f.recoverLocal(int(x)) // materialize the lazy zero into the pinned register
 			value = f.s.pushLocalRead(stLocalReg, f.localType[x], pr, x)

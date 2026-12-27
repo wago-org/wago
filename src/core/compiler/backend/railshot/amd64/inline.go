@@ -1456,6 +1456,7 @@ func (f *fn) inlineCall(t *inlineTarget, caller *wasm.Reader) error {
 		// too large for whole-function compact alignment.
 		f.compactLoopAlign32 = true
 	}
+	f.localConstMask = 0
 	f.inlineDepth++
 	var err error
 	storesConsumed := false
@@ -1468,6 +1469,7 @@ func (f *fn) inlineCall(t *inlineTarget, caller *wasm.Reader) error {
 	}
 	f.inlineForward, f.inlineForwardN = previousForward, previousForwardN
 	f.localBase = old
+	f.localConstMask = 0
 	f.inlineDepth = oldInlineDepth
 	f.compactLoopAlign32 = oldLoopAlign32
 	f.traceFuncIdx, f.tracePCBase, f.wasmPC = oldTraceFunc, oldTraceBase, oldPC

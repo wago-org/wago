@@ -32,6 +32,19 @@ func (f *fn) setLocalPin(x int, reg Reg, isFloat bool) {
 	} else {
 		f.pinnedLocalMask = f.pinnedLocalMask.add(reg)
 	}
+	if uint(x) < 64 && f.calleeSavedABI {
+		if isFloat {
+			if f.calleeSavedFPMask.has(reg) {
+				f.calleeSavedLocalMask |= uint64(1) << uint(x)
+			} else {
+				f.calleeSavedLocalMask &^= uint64(1) << uint(x)
+			}
+		} else if (!f.tracksGCFrameRoots() || !f.gcFrameRoots.TracksLocal(uint32(x))) && f.calleeSavedGPMask.has(reg) {
+			f.calleeSavedLocalMask |= uint64(1) << uint(x)
+		} else {
+			f.calleeSavedLocalMask &^= uint64(1) << uint(x)
+		}
+	}
 }
 
 func (f *fn) clearLocalPin(x int) {
@@ -49,6 +62,9 @@ func (f *fn) clearLocalPin(x int) {
 		} else {
 			f.pinnedLocalMask = f.pinnedLocalMask.remove(reg)
 		}
+	}
+	if uint(x) < 64 {
+		f.calleeSavedLocalMask &^= uint64(1) << uint(x)
 	}
 }
 

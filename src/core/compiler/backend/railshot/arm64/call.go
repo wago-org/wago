@@ -65,13 +65,18 @@ type callReloc struct {
 	tail     bool   // integer proper-tail transfer eligible for entry-test threading
 }
 
-// callRelocTable stores every module relocation in source-function order. One
-// pointer-free offset per function replaces a retained slice header per
-// function; function slices are reconstructed only while finalizing the module.
+type callRelocSpan struct {
+	start uint32
+	end   uint32
+}
+
+// callRelocTable stores every module relocation in a single flat slice indexed
+// by per-function spans. One pointer-free span per function replaces a retained
+// slice header per function and supports emitting functions in arbitrary SCC
+// wave order with zero intermediate copies.
 type callRelocTable struct {
-	offsets       []uint32
+	spans         []callRelocSpan
 	data          []callReloc
-	next          uint32
 	results       []funcResult
 	states        []workerState
 	gcObjectEntry int // appended checked-object leaf; zero if not emitted

@@ -234,6 +234,9 @@ func (f *fn) markLocalDirty(x int) {
 	if f.minBoundLocal == uint32(x)+1 {
 		f.minBoundLocal = 0
 	}
+	if uint(x) < 64 {
+		f.localConstMask &^= uint64(1) << uint(x)
+	}
 	if f.usesCalls || f.lazyZero || f.pinRelinquished || len(f.intervalReg) != 0 || f.locals[x].state == lsMem {
 		f.locals[x].state = lsReg
 	}
@@ -304,7 +307,7 @@ func (f *fn) spillLocalsForCallMode(spillAll bool) {
 			continue
 		}
 		reg, isFloat := f.locals[x].reg, f.locals[x].isFloat
-		dead := discardDead && (f.intervalLast[x] == 0 || f.intervalLast[x] <= position)
+		dead := (discardDead && (f.intervalLast[x] == 0 || f.intervalLast[x] <= position)) || f.t1IsLocalDeadAtCurPC(x)
 		// Argument materialization may have reassigned a relinquished pin to a
 		// temporary. Its local already has a valid frame home; the eager model
 		// must honor that state too, instead of saving the temporary over it.
@@ -333,6 +336,30 @@ func (f *fn) spillLocalsForCallMode(spillAll bool) {
 // Loop-free interval candidates retain exact source offsets for every local's
 // final read. Backedges, EH and inlined readers decline through the existing
 // interval-admission and local guards.
+func (f *fn) computeT1LocalLiveness(body []byte) {
+	if f.sc == nil || f.nLocals <= 0 || f.nLocals > 64 || len(body) == 0 {
+		return
+	}
+	var conservativeMask uint64
+	if f.gcFrameRoots != nil && f.gcFrameRoots.Conservative {
+		for _, loc := range f.gcFrameRoots.Locals {
+			if int(loc.Index) < f.nLocals {
+				conservativeMask |= 1 << loc.Index
+			}
+		}
+	}
+	if f.sc.t1Live.Compute(body, f.nParams, f.nLocals, conservativeMask, &f.sc.classifier) {
+		f.t1Live = &f.sc.t1Live
+	}
+}
+
+func (f *fn) t1IsLocalDeadAtCurPC(x int) bool {
+	if f.t1Live == nil || f.moduleEH || f.inlineDepth != 0 || f.wasmPC < f.tracePCBase || x < 0 || x >= 64 {
+		return false
+	}
+	return f.t1Live.IsDeadAfter(uint32(f.wasmPC-f.tracePCBase), x)
+}
+
 func (f *fn) deadCallLocalPosition() (uint32, bool) {
 	if f.nLocals == 0 || f.hasLoop || f.moduleEH || f.inlineDepth != 0 || f.wasmPC < f.tracePCBase || len(f.intervalLast) != f.nLocals {
 		return 0, false
@@ -577,6 +604,11 @@ func (f *fn) convergeEdgeTo(target *[]locState) {
 			continue
 		}
 		if f.locals[x].state == lsReg && (!regOnly || (!firstEdge && t[i] != lsReg)) {
+			if f.t1IsLocalDeadAtCurPC(x) {
+				f.locals[x].state = lsMem
+				f.stats.peep("merge-dead-store")
+				continue
+			}
 			f.storeLocalReg(x, f.locals[x].reg, f.locals[x].isFloat)
 			f.locals[x].state = lsStackReg
 		}
@@ -591,6 +623,11 @@ func (f *fn) convergeEdgeTo(target *[]locState) {
 	}
 	for i, x := range f.pinnedLocals {
 		if (t[i] == lsStackReg || t[i] == lsReg) && f.locals[x].state == lsMem {
+			if f.t1IsLocalDeadAtCurPC(x) {
+				t[i] = lsMem
+				f.stats.peep("merge-dead-reload")
+				continue
+			}
 			f.loadLocalReg(x, f.locals[x].reg, f.locals[x].isFloat)
 			f.locals[x].state = lsStackReg
 		}

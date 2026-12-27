@@ -143,8 +143,9 @@ func compactTrapBranch(branch int) uint32 {
 // edges, before the common trap exit persists them.
 func (f *fn) prepareEntryTrapPins() {
 	needed := false
-	for g, state := range f.globalReg {
-		needed = needed || (!f.isModuleGlobal(g) && globalRegIsDirty(state))
+	for _, global := range f.globalPinIndices[:f.nGlobalPins] {
+		g := int(global)
+		needed = needed || (!f.isModuleGlobal(g) && globalRegIsDirty(f.globalReg[g]))
 	}
 	if !needed {
 		return

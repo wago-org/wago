@@ -202,6 +202,7 @@ func (f *fn) applyLoopPinExchange(plan uint64) {
 		}
 		plan >>= loopPinBits
 	}
+	f.refreshCalleeSavedLocalMask()
 }
 
 func (f *fn) restoreLoopPinExchange(plan uint64, reachable bool) {
@@ -226,6 +227,7 @@ func (f *fn) restoreLoopPinExchange(plan uint64, reachable bool) {
 			f.locals[old].reg = reg
 			f.locals[old].state = lsStackReg
 		}
+		f.refreshCalleeSavedLocalMask()
 		for i, x := range f.pinnedLocals {
 			if x == newLocal {
 				if old < 0 {

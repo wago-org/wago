@@ -19,18 +19,18 @@ func newCallRelocTable(functions, capacity int) callRelocTable {
 		return callRelocTable{}
 	}
 	return callRelocTable{
-		offsets: make([]uint32, functions+1),
-		data:    make([]callReloc, 0, capacity),
+		spans: make([]callRelocSpan, functions),
+		data:  make([]callReloc, 0, capacity),
 	}
 }
 
 func (t *callRelocTable) appendFunction(index int, relocs []callReloc) bool {
-	if index < 0 || uint64(index) != uint64(t.next) || index+1 >= len(t.offsets) || uint64(len(t.data))+uint64(len(relocs)) > uint64(^uint32(0)) {
+	if index < 0 || index >= len(t.spans) || uint64(len(t.data))+uint64(len(relocs)) > uint64(^uint32(0)) {
 		return false
 	}
+	start := uint32(len(t.data))
 	t.data = append(t.data, relocs...)
-	t.offsets[index+1] = uint32(len(t.data))
-	t.next++
+	t.spans[index] = callRelocSpan{start: start, end: uint32(len(t.data))}
 	return true
 }
 
@@ -38,20 +38,18 @@ func (t *callRelocTable) appendFunction(index int, relocs []callReloc) bool {
 // accessors directly. A combined accessor did not inline and cost 2.55% on the
 // native many-functions compile benchmark.
 func (t callRelocTable) serialFunction(index int) []callReloc {
-	if index < 0 || index+1 >= len(t.offsets) {
+	if index < 0 || index >= len(t.spans) {
 		return nil
 	}
-	return t.data[t.offsets[index]:t.offsets[index+1]]
+	sp := t.spans[index]
+	return t.data[sp.start:sp.end]
 }
 
 func (t callRelocTable) functions() int {
 	if t.results != nil {
 		return len(t.results)
 	}
-	if len(t.offsets) == 0 {
-		return 0
-	}
-	return len(t.offsets) - 1
+	return len(t.spans)
 }
 
 func isIntValType(t wasm.ValType) bool {

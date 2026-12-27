@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"github.com/wago-org/wago/src/core/runtime"
@@ -52,16 +53,7 @@ func irLocalGlobalCellOffset(m *wasm.Module, idx uint32) (int32, bool) {
 }
 
 func irMemSizeBytes(sub uint8) int {
-	switch sub {
-	case irMemI8S, irMemI8U:
-		return 1
-	case irMemI16S, irMemI16U:
-		return 2
-	case irMemI32, irMemI32S, irMemI32U, irMemF32:
-		return 4
-	default:
-		return 8
-	}
+	return t2.MemSizeBytes(sub)
 }
 
 func irMemSignedWide(sub uint8) (signed, wide bool) {
@@ -195,6 +187,9 @@ func (e *irEmitter) modGlobalRegOf(g uint32) (Reg, bool) {
 }
 
 func (e *irEmitter) spillOff(slot int16) int32 {
+	if e.ir.HasV128 && slot >= int16(e.ir.NumSpillGP) {
+		return e.spillBase + int32(e.ir.NumSpillGP)*8 + int32(slot-int16(e.ir.NumSpillGP))*16
+	}
 	return e.spillBase + int32(slot)*8
 }
 
@@ -584,7 +579,11 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 			return 1
 		}
 	}
-	e.f.a.FLoadDisp(scratch, RSP, e.spillOff(nd.HomeSlot), nd.Typ == t2.MtF64)
+	if nd.Typ == t2.MtV128 {
+		e.f.a.MovdquLoadDisp(scratch, RSP, e.spillOff(nd.HomeSlot))
+	} else {
+		e.f.a.FLoadDisp(scratch, RSP, e.spillOff(nd.HomeSlot), nd.Typ == t2.MtF64)
+	}
 	if scratch == 0 {
 		e.xmm0Val = v
 	} else if scratch == 1 {
@@ -636,7 +635,11 @@ func (e *irEmitter) commitFP(nd *irNode, r Reg) {
 			e.xmm0Val = e.curEmitNode
 			return
 		}
-		e.f.a.FStoreDisp(RSP, e.spillOff(nd.HomeSlot), r, nd.Typ == t2.MtF64)
+		if nd.Typ == t2.MtV128 {
+			e.f.a.MovdquStoreDisp(RSP, e.spillOff(nd.HomeSlot), r)
+		} else {
+			e.f.a.FStoreDisp(RSP, e.spillOff(nd.HomeSlot), r, nd.Typ == t2.MtF64)
+		}
 		if r == 0 {
 			e.xmm0Val = e.curEmitNode
 		}
@@ -4025,6 +4028,145 @@ func (e *irEmitter) emitNode(nid uint16) {
 		}
 		e.commitGP(nd, d)
 
+	case irConstV128:
+		c := e.ir.V128Consts[nd.Imm32]
+		d := e.destFP(nd, 0)
+		if c[0] == 0 && c[1] == 0 {
+			a.SseRR(0x66, 0xEF, d, d, false) // pxor d, d
+		} else {
+			e.raxVal = railIRNoVal
+			a.MovImm64(RAX, c[0])
+			a.MovGprToXmm(d, RAX, true)
+			if c[1] != 0 {
+				a.MovImm64(RAX, c[1])
+				a.MovGprToXmm(1, RAX, true)
+				a.SseRR(0x66, 0x6C, d, 1, false) // punpcklqdq d, xmm1
+				e.xmm1Val, e.xmm1Mask = railIRNoVal, 0
+			}
+		}
+		if d == 0 {
+			e.xmm0Val = railIRNoVal
+		}
+		e.commitFP(nd, d)
+		return
+
+	case irV128Unary:
+		d := e.destFP(nd, 0)
+		switch nd.Imm32 {
+		case 17: // i32x4.splat
+			r0 := e.loadGP(nd.Arg0, RAX)
+			a.MovGprToXmm(d, r0, false)
+			a.Pshufd(d, d, 0x00)
+		case 18: // i64x2.splat
+			r0 := e.loadGP(nd.Arg0, RAX)
+			a.MovGprToXmm(d, r0, true)
+			a.SseRR(0x66, 0x6C, d, d, false) // punpcklqdq d, d
+		case 19: // f32x4.splat
+			r0 := e.loadFP(nd.Arg0, 0)
+			a.Pshufd(d, r0, 0x00)
+		case 20: // f64x2.splat
+			r0 := e.loadFP(nd.Arg0, 0)
+			if d != r0 {
+				a.SseRR(0x66, 0x6F, d, r0, false) // movdqa
+			}
+			a.SseRR(0x66, 0x6C, d, d, false) // punpcklqdq d, d
+		case 224, 236: // f32x4.abs / f64x2.abs
+			r0 := e.loadFP(nd.Arg0, 0)
+			e.raxVal = railIRNoVal
+			if nd.Imm32 == 224 {
+				a.MovImm32(RAX, 0x7FFF_FFFF)
+				a.MovGprToXmm(1, RAX, false)
+				a.Pshufd(1, 1, 0x00)
+			} else {
+				a.MovImm64(RAX, 0x7FFF_FFFF_FFFF_FFFF)
+				a.MovGprToXmm(1, RAX, true)
+				a.SseRR(0x66, 0x6C, 1, 1, false)
+			}
+			e.xmm1Val, e.xmm1Mask = railIRNoVal, 0
+			if d != r0 {
+				a.SseRR(0x66, 0x6F, d, r0, false)
+			}
+			a.SseRR(0x66, 0xDB, d, 1, false) // pand
+		case 225, 237: // f32x4.neg / f64x2.neg
+			r0 := e.loadFP(nd.Arg0, 0)
+			e.raxVal = railIRNoVal
+			if nd.Imm32 == 225 {
+				a.MovImm32(RAX, -0x8000_0000)
+				a.MovGprToXmm(1, RAX, false)
+				a.Pshufd(1, 1, 0x00)
+			} else {
+				a.MovImm64(RAX, 0x8000_0000_0000_0000)
+				a.MovGprToXmm(1, RAX, true)
+				a.SseRR(0x66, 0x6C, 1, 1, false)
+			}
+			e.xmm1Val, e.xmm1Mask = railIRNoVal, 0
+			if d != r0 {
+				a.SseRR(0x66, 0x6F, d, r0, false)
+			}
+			a.SseRR(0x66, 0xEF, d, 1, false) // pxor
+		case 227: // f32x4.sqrt
+			r0 := e.loadFP(nd.Arg0, 0)
+			a.SseRR(0x00, 0x51, d, r0, false) // sqrtps
+		case 239: // f64x2.sqrt
+			r0 := e.loadFP(nd.Arg0, 0)
+			a.SseRR(0x66, 0x51, d, r0, false) // sqrtpd
+		}
+		if d == 0 {
+			e.xmm0Val = railIRNoVal
+		}
+		e.commitFP(nd, d)
+		return
+
+	case irV128Binary:
+		r0 := e.loadFP(nd.Arg0, 0)
+		r1 := e.loadFP(nd.Arg1, 1)
+		d := e.destFP(nd, 0)
+		if d == r1 && d != r0 {
+			a.SseRR(0x66, 0x6F, 1, r1, false)
+			e.xmm1Val, e.xmm1Mask = railIRNoVal, 0
+			r1 = 1
+		}
+		if d != r0 {
+			a.SseRR(0x66, 0x6F, d, r0, false)
+		}
+		switch nd.Imm32 {
+		case 78:
+			a.SseRR(0x66, 0xDB, d, r1, false) // pand
+		case 80:
+			a.SseRR(0x66, 0xEB, d, r1, false) // por
+		case 81:
+			a.SseRR(0x66, 0xEF, d, r1, false) // pxor
+		case 174:
+			a.SseRR(0x66, 0xFE, d, r1, false) // paddd
+		case 177:
+			a.SseRR(0x66, 0xFA, d, r1, false) // psubd
+		case 206:
+			a.SseRR(0x66, 0xD4, d, r1, false) // paddq
+		case 209:
+			a.SseRR(0x66, 0xFB, d, r1, false) // psubq
+		case 228:
+			a.SseRR(0x00, 0x58, d, r1, false) // addps
+		case 229:
+			a.SseRR(0x00, 0x5C, d, r1, false) // subps
+		case 230:
+			a.SseRR(0x00, 0x59, d, r1, false) // mulps
+		case 231:
+			a.SseRR(0x00, 0x5E, d, r1, false) // divps
+		case 240:
+			a.SseRR(0x66, 0x58, d, r1, false) // addpd
+		case 241:
+			a.SseRR(0x66, 0x5C, d, r1, false) // subpd
+		case 242:
+			a.SseRR(0x66, 0x59, d, r1, false) // mulpd
+		case 243:
+			a.SseRR(0x66, 0x5E, d, r1, false) // divpd
+		}
+		if d == 0 {
+			e.xmm0Val = railIRNoVal
+		}
+		e.commitFP(nd, d)
+		return
+
 	case irMemCopy:
 		e.emitMemCopy(nd)
 
@@ -5082,6 +5224,19 @@ func (e *irEmitter) emitLoad(nd *irNode) {
 	scale := nd.MemScale()
 	size := irMemSizeBytes(sub)
 	base, idx, disp, hasIdx := e.emitNodeMemAddr(nd, size)
+	if sub == irMemV128 {
+		d := e.destFP(nd, 0)
+		if hasIdx {
+			a.MovdquLoadIdx(d, base, idx, disp)
+		} else {
+			a.MovdquLoadDisp(d, base, disp)
+		}
+		if d == 0 {
+			e.xmm0Val = railIRNoVal
+		}
+		e.commitFP(nd, d)
+		return
+	}
 	if sub == irMemF32 || sub == irMemF64 {
 		f64 := sub == irMemF64
 		d := e.destFP(nd, 0)
@@ -5120,6 +5275,16 @@ func (e *irEmitter) emitStore(nd *irNode) {
 	sub := nd.Sub &^ irMemFlagMask
 	scale := nd.MemScale()
 	size := irMemSizeBytes(sub)
+	if sub == irMemV128 {
+		v := e.loadFP(nd.Arg1, 0)
+		base, idx, disp, hasIdx := e.emitNodeMemAddr(nd, size)
+		if hasIdx {
+			a.MovdquStoreIdx(base, idx, v, disp)
+		} else {
+			a.MovdquStoreDisp(base, disp, v)
+		}
+		return
+	}
 	if sub == irMemF32 || sub == irMemF64 {
 		f64 := sub == irMemF64
 		// Load FP value BEFORE emitMemAddr because loadImmFP uses RAX as scratch!
@@ -5818,7 +5983,11 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		f.calleeSaveBytes = align16(8 * totalCS)
 	}
 	e.spillBase = int32(f.calleeSaveBytes)
-	e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*(ir.NumSpillGP+ir.NumSpillFP+ir.NumGapSlots)))
+	fpSpillStride := 8
+	if ir.HasV128 {
+		fpSpillStride = 16
+	}
+	e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*ir.NumSpillGP + fpSpillStride*(ir.NumSpillFP+ir.NumGapSlots)))
 	rawFrame := int(e.callSaveBase) + 8*ir.CallSaveSlots
 	if e.wrapperABI {
 		e.wrapperResPtrOff = int32(rawFrame)
@@ -6820,6 +6989,10 @@ func tryCompileRailIR(
 		privOwner = sc.privateGlobalOwner
 	}
 	var t2ModGlobBuf [16]t2.ModuleGlobalPin
+	var retFacts []analysis.ReturnFact
+	if sc != nil {
+		retFacts = sc.calleeReturnFacts
+	}
 	raFast, err := ir.OptimizeIR(&t2.OptimizeConfig{
 		Module:               m,
 		FuncIdx:              funcIdx,
@@ -6830,12 +7003,16 @@ func tryCompileRailIR(
 		LazyCompile:          lazyCompile,
 		SmallModule:          smallMod,
 		CalleeClobbers:       calleeClobbers,
+		CalleeReturnFacts:    retFacts,
 		PrivateGlobalOwner:   privOwner,
 		GlobalInitOnlyWriter: globalInitOnlyWriter,
 		ModGlobals:           toT2ModGlobalsInto(t2ModGlobBuf[:0], modGlobals),
 	})
 	if err != nil {
 		return nil, nil, 0, err
+	}
+	if sc != nil {
+		sc.lastReturnFact = ir.ExtractReturnFact()
 	}
 	_ = inlineTargets
 
@@ -6900,8 +7077,19 @@ func tryCompileRailIR(
 	sc.reset()
 	sc.asm.CompactAccumulatorImmediates = compactAccumulatorImmediatePolicy(sc.policy)
 	sc.asm.Grow(asmCapForBody(len(body)))
+	var prevLocalSlot []uint32
+	var prevLocals []localDef
+	var prevGlobalReg []Reg
 	var f *fn
 	if sc != nil {
+		prevLocalSlot = sc.fnState.localSlot[:0]
+		prevLocals = sc.fnState.locals[:0]
+		for _, g := range sc.fnState.globalPinIndices[:sc.fnState.nGlobalPins] {
+			if int(g) < len(sc.fnState.globalReg) {
+				sc.fnState.globalReg[g] = regNone
+			}
+		}
+		prevGlobalReg = sc.fnState.globalReg[:0]
 		f = &sc.fnState
 	} else {
 		f = &fn{}
@@ -6912,6 +7100,9 @@ func tryCompileRailIR(
 		a:                 sc.asm,
 		sc:                sc,
 		localType:         localTypes,
+		localSlot:         prevLocalSlot,
+		locals:            prevLocals,
+		globalReg:         prevGlobalReg,
 		guardMode:         guardMode,
 		policy:            sc.policy,
 		memSizeReg:        R15,

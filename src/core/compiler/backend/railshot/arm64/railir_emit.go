@@ -16,6 +16,7 @@ import (
 
 	v6gc "github.com/wago-org/wago/internal/gc"
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
@@ -10247,6 +10248,10 @@ func tryCompileRailIR(
 		allowPMULL = sc.arm64Features.Has(shared.ARM64PMULL)
 	}
 	var t2ModGlobBuf [16]t2.ModuleGlobalPin
+	var retFacts []analysis.ReturnFact
+	if sc != nil {
+		retFacts = sc.calleeReturnFacts
+	}
 	if err := ir.Optimize(&t2.OptimizeConfig{
 		Module:               m,
 		FuncIdx:              funcIdx,
@@ -10260,6 +10265,7 @@ func tryCompileRailIR(
 		V6GCMode:             v6GCMode,
 		V6ReadOnly:           v6ReadOnly,
 		CalleeClobbers:       calleeClobbers,
+		CalleeReturnFacts:    retFacts,
 		PrivateGlobalOwner:   privOwner,
 		GlobalInitOnlyWriter: globalInitOnlyWriter,
 		ModGlobals:           toT2ModGlobalsInto(t2ModGlobBuf[:0], modGlobals),
@@ -10270,6 +10276,9 @@ func tryCompileRailIR(
 		CalleeSavedABI:       csABI,
 	}); err != nil {
 		return nil, nil, 0, err
+	}
+	if sc != nil {
+		sc.lastReturnFact = ir.ExtractReturnFact()
 	}
 	_ = inlineTargets
 
@@ -10285,10 +10294,21 @@ func tryCompileRailIR(
 	sc.asm.Grow(asmCapForBody(len(body)))
 	var prevGCHelperUses uint64
 	prevUsedARM64Features := shared.ARM64Features(0)
+	var prevLocalSlot []uint32
+	var prevLocals []localDef
+	var prevGlobalReg []Reg
 	var f *fn
 	if sc != nil {
 		prevGCHelperUses = sc.fnState.gcHelperUses
 		prevUsedARM64Features = sc.fnState.usedARM64Features
+		prevLocalSlot = sc.fnState.localSlot[:0]
+		prevLocals = sc.fnState.locals[:0]
+		for _, g := range sc.fnState.globalPinIndices[:sc.fnState.nGlobalPins] {
+			if int(g) < len(sc.fnState.globalReg) {
+				sc.fnState.globalReg[g] = regNone
+			}
+		}
+		prevGlobalReg = sc.fnState.globalReg[:0]
 		f = &sc.fnState
 	} else {
 		f = &fn{}
@@ -10299,6 +10319,9 @@ func tryCompileRailIR(
 		a:                         sc.asm,
 		sc:                        sc,
 		localType:                 localTypes,
+		localSlot:                 prevLocalSlot,
+		locals:                    prevLocals,
+		globalReg:                 prevGlobalReg,
 		guardMode:                 guardMode,
 		policy:                    policy,
 		memSizeReg:                X27,

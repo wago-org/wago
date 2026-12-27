@@ -645,6 +645,7 @@ func (f *fn) inlineCall(t *inlineTarget, caller *wasm.Reader) error {
 	f.localBase = base
 	f.traceFuncIdx, f.tracePCBase = uint32(t.globalIdx), t.localDeclBytes
 	oldInlineDepth := f.inlineDepth
+	f.localConstMask = 0
 	f.inlineDepth++
 	var err error
 	storesAssigned := false
@@ -663,6 +664,7 @@ func (f *fn) inlineCall(t *inlineTarget, caller *wasm.Reader) error {
 	}
 	f.inlineForward, f.inlineForwardN = previousForward, previousForwardN
 	f.localBase = old
+	f.localConstMask = 0
 	f.inlineDepth = oldInlineDepth
 	f.traceFuncIdx, f.tracePCBase, f.wasmPC = oldTraceFunc, oldTraceBase, oldPC
 	if err != nil {

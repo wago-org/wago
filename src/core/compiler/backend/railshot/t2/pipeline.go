@@ -8,6 +8,7 @@
 package t2
 
 import (
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -26,6 +27,7 @@ type OptimizeConfig struct {
 	V6GCMode             bool
 	V6ReadOnly           bool
 	CalleeClobbers       []CalleeClobber
+	CalleeReturnFacts    []analysis.ReturnFact
 	PrivateGlobalOwner   []int32
 	GlobalInitOnlyWriter []int32
 	ModGlobals           []ModuleGlobalPin
@@ -111,6 +113,12 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		return len(f.RPO) > fastRPOCap || len(f.Nodes) > 4096 ||
 			(nCode >= 32 && len(f.Nodes) > 1536 && len(f.RPO) > 96) ||
 			(f.HasAnyCall && nCode >= 32 && (len(f.RPO) > 64 || len(f.Nodes) > 1024))
+	}
+
+	// Propagate interprocedural constant return facts from earlier SCC waves
+	// (keeping every OpCall alive for side effects) before CSE/GVN/folding.
+	if len(cfg.CalleeReturnFacts) > 0 && f.HasAnyCall {
+		f.ApplyCalleeReturnFacts(cfg.CalleeReturnFacts)
 	}
 
 	// Mark init-only globals before CSE/LICM so read-only globals can be hoisted/remat'd.
@@ -423,6 +431,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			if f.OpFlags&FlagMem != 0 {
 				f.forwardDominatedLoads()
 			}
+		}
+		if cfg.GuardMode && (tgt.Caps.SupportsV128 || (tgt.Arch == ArchAMD64 && cfg.CalleeSavedFP == 0)) && f.OpFlags&FlagMem != 0 && f.runSLPVectorize() {
+			postDirty = true
 		}
 		if postDirty {
 			f.runDCE()

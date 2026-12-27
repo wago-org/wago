@@ -253,8 +253,10 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 		}
 		return f.opThrowRef()
 	case 0x10: // call
+		f.localConstMask = 0
 		return f.callOp(r)
 	case 0x11: // call_indirect
+		f.localConstMask = 0
 		return f.callIndirect(r)
 	case 0x12: // return_call
 		if buildfeatures.TailCall == 0 {
@@ -270,6 +272,7 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 		if buildfeatures.TypedFunctionReferences == 0 {
 			return fmt.Errorf("arm64: opcode 0x%02x is disabled in this build", op)
 		}
+		f.localConstMask = 0
 		return f.callRef(r)
 	case 0x15: // return_call_ref
 		if buildfeatures.TailCall == 0 || buildfeatures.TypedFunctionReferences == 0 {
@@ -286,6 +289,7 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 			}
 		}
 		if done, err := f.trySelectLocalSet(r); done || err != nil {
+			f.localConstMask = 0
 			return err
 		}
 		f.emitSelect()
@@ -302,6 +306,7 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 			}
 		}
 		if done, err := f.trySelectLocalSet(r); done || err != nil {
+			f.localConstMask = 0
 			return err
 		}
 		f.emitSelect()
@@ -344,7 +349,10 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 				break
 			}
 		}
-		if f.localConstZero(int(x)) {
+		if uint(x) < 64 && f.localConstMask&(uint64(1)<<uint(x)) != 0 && f.sc != nil {
+			value = f.pushValue(storage{kind: stConst, typ: f.localType[x], cval: int64(f.sc.localConstVal[x])})
+			f.stats.peep("local-const-fwd")
+		} else if f.localConstZero(int(x)) {
 			if pr, _, ok := f.pinReg(int(x)); ok {
 				f.recoverLocal(int(x)) // materialize the lazy zero into the pinned register
 				value = f.pushValue(storage{kind: stLocalReg, typ: f.localType[x], reg: pr, aux: x})
@@ -409,6 +417,35 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 		if written >= 0 && written < 64 {
 			f.localWritten |= 1 << written
 		}
+		isConstSet := false
+		var constSetVal int64
+		if uint(written) < 64 && f.sc != nil && !f.gcFrameLocal(written) && uint(written) < uint(len(f.localType)) {
+			if top := f.s.back(); top != nil && top.elemKind() == ekValue && top.st.kind == stConst {
+				if typ := f.localType[written]; top.st.typ == typ && (typ == mtI32 || typ == mtI64) {
+					isConstSet = true
+					constSetVal = top.st.cval
+				}
+			}
+		}
+		if op == 0x21 && !f.gcDisableLegacyHandleCast && len(f.intervalLast) == 0 && f.inlineDepth == 0 &&
+			uint(written) < uint(len(f.localType)) && (f.localType[written] == mtI32 || f.localType[written] == mtF32 || f.localType[written] == mtF64) {
+			look := *r
+			if next, ok := look.Peek(); ok && next == 0x20 {
+				_, _ = look.Byte()
+				if got, err := look.U32(); err == nil && got == x {
+					f.setLocal(r, written, true)
+					if isConstSet {
+						f.localConstMask |= uint64(1) << uint(written)
+						f.sc.localConstVal[written] = uint64(constSetVal)
+					}
+					if err := r.JumpTo(look.Offset()); err != nil {
+						return err
+					}
+					f.stats.peep("local-set-get-tee")
+					break
+				}
+			}
+		}
 		if op == 0x22 {
 			// Specialized tee rewrites bypass setLocal. Invalidate first; a failed
 			// match falls through and installs the exact source fact below.
@@ -427,6 +464,10 @@ func (f *fn) emitPlainStep(r *wasm.Reader, op byte, allowRun bool) error {
 			}
 		}
 		f.setLocal(r, int(x)+f.localBase, op == 0x22) // localBase remaps an inlined callee's locals; 0 otherwise
+		if isConstSet {
+			f.localConstMask |= uint64(1) << uint(written)
+			f.sc.localConstVal[written] = uint64(constSetVal)
+		}
 		if f.gcDisableLegacyHandleCast && topHadNonNull && written >= 0 && written < 64 {
 			f.v6MarkLocalNullChecked(written)
 		}

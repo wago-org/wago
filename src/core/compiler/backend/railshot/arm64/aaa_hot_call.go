@@ -542,8 +542,9 @@ func (f *fn) emitRegisterCallVia(ft *wasm.CompType, resHint int, preservesPins b
 	noPostCallReload := preservesPins
 	if !noPostCallReload && localIdx >= 0 && f.usesCalls {
 		noPostCallReload = true
-		for g, state := range f.globalReg {
-			if globalRegValue(state) != regNone && !f.isModuleGlobal(g) {
+		for _, global := range f.globalPinIndices[:f.nGlobalPins] {
+			g := int(global)
+			if globalRegValue(f.globalReg[g]) != regNone && !f.isModuleGlobal(g) {
 				noPostCallReload = false
 				break
 			}
@@ -969,18 +970,18 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		// state. Keep targetContext loading and tag stripping exclusively in the
 		// cold wrapper arm so same-instance regABI calls take the leanest path.
 		roots := f.rootsBottomToTop()
-		types := make([]machineType, len(roots))
+		sc := f.scratchState()
+		types := sc.tmpCallTypes[:0]
 		gcRoots := f.gcRootFlags(roots)
-		for i, id := range roots {
+		for _, id := range roots {
 			root := f.s.node(id)
-			types[i] = root.st.typ
-			if root.elemKind() == ekDeferred && root.st.typ != mtNone {
-				types[i] = root.st.typ
-			}
+			types = append(types, root.st.typ)
 		}
+		sc.tmpCallTypes = types
 		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		f.flush()
-		savedLocals := append([]localDef(nil), f.locals...)
+		savedLocals := append(sc.tmpSavedLocals[:0], f.locals...)
+		sc.tmpSavedLocals = savedLocals
 		// FuncRefInternalHomeTag is bit 63 (sign bit): home < 0 iff internal regABI.
 		f.a.CmpImm64(home, 0)
 		wrapper := f.a.Bcond(condGE)
@@ -999,10 +1000,11 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 			f.gcFrameRoots.RecordCallsite(returnOffset, 0, rootOffsets)
 		}
 		f.pinned = f.pinned.remove(code)
-		fastLocals := append([]localDef(nil), f.locals...)
+		fastLocals := append(sc.tmpFastLocals[:0], f.locals...)
+		sc.tmpFastLocals = fastLocals
 		done := f.a.Branch()
 		f.patchBranch19(wrapper, f.a.Len())
-		f.locals = savedLocals
+		f.locals = append(f.locals[:0], savedLocals...)
 		f.setDepthTypesWithGCRoots(types, gcRoots)
 		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		targetContext := idxReg

@@ -19,6 +19,7 @@ import (
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/optimization"
@@ -225,20 +226,24 @@ type fn struct {
 	// WARP-style per-local storage metadata. localType remains as the compact
 	// type table used by existing lowering; locals holds the assigned register and
 	// call-spill state for each local.
-	locals            []localDef
-	pinnedLocalMask   regMask
-	fpinnedLocalMask  regMask
-	freserved         regMask // V-registers reserved out of transient/NEON allocation (unused callee-saved D8..D14)
-	calleeSavedABI    bool
-	calleeSavedGPMask regMask
-	calleeSavedFPMask regMask
-	calleeSaveGP      regMask
-	calleeSaveFP      regMask
-	calleeSaveBytes   int
-	calleeClobbers    []calleeClobberSummary
-	pinSlotMask       uint64
-	hiddenPinSlotMask uint64
-	pinnedLocals      [packedLocStateCapacity]uint32
+	locals               []localDef
+	pinnedLocalMask      regMask
+	fpinnedLocalMask     regMask
+	freserved            regMask // V-registers reserved out of transient/NEON allocation (unused callee-saved D8..D14)
+	calleeSavedABI       bool
+	calleeSavedGPMask    regMask
+	calleeSavedFPMask    regMask
+	calleeSavedLocalMask uint64 // locals 0..63 pinned in callee-saved regs (excluding GC frame roots)
+	localConstMask       uint64 // locals 0..63 holding known straight-line constant in sc.localConstVal
+	calleeSaveGP         regMask
+	calleeSaveFP         regMask
+	calleeSaveBytes      int
+	calleeClobbers       []calleeClobberSummary
+	calleeReturnFacts    []analysis.ReturnFact
+	lastReturnFact       analysis.ReturnFact
+	pinSlotMask          uint64
+	hiddenPinSlotMask    uint64
+	pinnedLocals         [packedLocStateCapacity]uint32
 
 	// Bounded straight-line local intervals. A nonzero last-get offset plus the
 	// score marks eligibility; locals[x].reg exists only while the cache is live.
@@ -421,7 +426,9 @@ type fn struct {
 	// cell around each internal call for coherence, so only globals accessed in a
 	// CALL-FREE loop are pinned there (the spill/reload lands on out-of-loop calls).
 	// regNone when g is not pinned. See globals.go / assignPinnedLocals.
-	globalReg []Reg // high bit records a dirty value pin; physical registers are below 32
+	globalReg        []Reg // high bit records a dirty value pin; physical registers are below 32
+	globalPinIndices [32]uint32
+	nGlobalPins      uint8
 
 	// moduleGlobals is the bounded module-owned set of MODULE-pinned globals. Every
 	// function holds each global's live value in the SAME reserved register, making it a
@@ -585,11 +592,9 @@ type fn struct {
 	gcFrameRoots              *shared.GCFrameRootPlan
 	gcCallsiteIndex           int
 	gcCallDeadRefMask         uint64 // bit x set => GC-ref local x is dead across the pending direct call
-	v6HasLocalLastGet         bool
-	v6LocalLastGet            [64]uint32
-	v6LiveAtPC                []v6LiveEntry // exact backward-liveness bitmask after call/end, sorted descending by off
-	moduleEH                  bool          // reserve the handler register and fixed EH frame area
-	compactFrameHeader        bool          // register ABI: no wrapper results-pointer header
+	t1Live                    *shared.T1LocalLiveness
+	moduleEH                  bool // reserve the handler register and fixed EH frame area
+	compactFrameHeader        bool // register ABI: no wrapper results-pointer header
 
 	// stats collects per-function codegen counters. nil
 	// unless the caller requested collection, in which case every counter method
@@ -649,6 +654,9 @@ type transient struct {
 	tmpRoots          []nodeID
 	tmpTypes          []machineType
 	tmpTypes2         []machineType
+	tmpCallTypes      []machineType
+	tmpSavedLocals    []localDef
+	tmpFastLocals     []localDef
 	tmpGCRoots        []bool
 	tmpGCRoots2       []bool
 	tmpGCOffsets      []uint32
@@ -721,6 +729,8 @@ type scratch struct {
 	calleeSavedGP     regMask
 	calleeSavedFP     regMask
 	calleeClobbers    []calleeClobberSummary
+	calleeReturnFacts []analysis.ReturnFact
+	lastReturnFact    analysis.ReturnFact
 	codeTailDataBytes int // trailing non-instruction data (jump tables + literal pool) excluded from clobber scan
 	forceLargeFrame   bool
 	attemptStage      compileAttemptStage
@@ -762,6 +772,10 @@ type scratch struct {
 	trapArena               *operandArena
 	branchTargets           []uint64
 	branchTargetInline      [64]uint64 // one bit per instruction; covers 16 KiB of native code
+	branchTargetOverflow    []uint64   // reusable overflow backing for large functions (capped)
+	globalRegCleanLen       int        // prefix of fnState.globalReg already filled with regNone
+	t1Live                  shared.T1LocalLiveness
+	localConstVal           [64]uint64
 	repeatedStoreOrigins    [64]uint64 // bounded Wasm-store origin bits for one candidate function
 	repeatedStoreOriginsSet bool
 	repeatedStoreOriginsN   uint16       // conservative admission count; rollback may overcount

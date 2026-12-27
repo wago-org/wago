@@ -1279,10 +1279,8 @@ func (f *fn) setDepthTypesWithGCRoots(types []machineType, gcRoots []bool) {
 		f.maxSpill = slot
 	}
 	f.s.canonicalSlots = canonical
-	for i := range f.regUser {
-		f.regUser[i] = nil
-		f.fregUser[i] = nil
-	}
+	clear(f.regUser[:])
+	clear(f.fregUser[:])
 	f.pinned = 0
 	// A straight-line GC address survives stack canonicalization. Its register
 	// remains owned by the cache until an effect or source assignment clears it.
@@ -1765,8 +1763,12 @@ func (f *fn) keepBlockOperands() bool {
 }
 
 func (f *fn) opBlock(r *wasm.Reader, op byte) error {
+	if op == 0x03 {
+		f.localConstMask = 0
+	}
 	if buildfeatures.TailCall != 0 && op == 0x04 {
 		if done, err := f.tryInlineTailConstantIf(r); done || err != nil {
+			f.localConstMask = 0
 			return err
 		}
 	}
@@ -1799,16 +1801,19 @@ func (f *fn) opBlockPlain(r *wasm.Reader, op byte) error {
 	}
 	if kind == cfIf && !f.unreachable && pN == 0 && rN == 1 {
 		if done, err := f.tryPureIntegerIfSelect(r, res0); done || err != nil {
+			f.localConstMask = 0
 			return err
 		}
 	}
 	if kind == cfIf && !f.unreachable && pN == 0 && rN == 2 {
 		if done, err := f.tryTupleIfSelect(r, signature, resultTypes); done || err != nil {
+			f.localConstMask = 0
 			return err
 		}
 	}
 	if buildfeatures.TailCall != 0 && kind == cfIf && !f.unreachable && pN == 0 {
 		if done, err := f.tryTailArgumentSelect(r); done || err != nil {
+			f.localConstMask = 0
 			return err
 		}
 	}
@@ -2086,6 +2091,7 @@ func moduleTagType(m *wasm.Module, index uint32) (wasm.TagType, bool) {
 }
 
 func (f *fn) opTryTable(r *wasm.Reader) error {
+	f.localConstMask = 0
 	paramTypes, resultTypes, frameTypes, res0, err := f.blockType(r)
 	if err != nil {
 		return err
@@ -2443,6 +2449,7 @@ func (f *fn) markEHReferenceResults(fr *ctrlFrame) {
 
 func (f *fn) opElse() error {
 	f.minBoundLocal = 0
+	f.localConstMask = 0
 	f.inlineTailCompare.reuseResume = -1
 	fr := &f.ctrl[len(f.ctrl)-1]
 	if fr.has(ctrlEntryUnreachable) {
@@ -2490,6 +2497,9 @@ func (f *fn) opElse() error {
 
 func (f *fn) opEnd() error {
 	f.minBoundLocal = 0
+	if last := len(f.ctrl) - 1; last < 0 || !f.ctrl[last].isStraightLineBlock() {
+		f.localConstMask = 0
+	}
 	f.inlineTailCompare.reuseResume = -1
 	last := len(f.ctrl) - 1
 	if f.ctrl[last].has(ctrlInlineFallthrough) && !f.unreachable {

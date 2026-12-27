@@ -80,6 +80,9 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	if f.gcDisableLegacyHandleCast && (f.m == nil || f.m.MemCount() == 0) && !f.opaqueFragments && f.a.IndexedReuseCount() == 0 && !compact {
 		return nil
 	}
+	if !f.hasLoop && !f.scopedConstHints.flags.has(hintHasInlineLoopCall) && !compact && !f.opaqueFragments && f.a.IndexedReuseCount() == 0 && f.m != nil && len(f.m.Code) >= 512 {
+		return nil
+	}
 	sc := f.scratchState()
 	validateReuse := f.a.IndexedReuseCount() != 0
 	if validateReuse && len(sc.reuseData) != 0 {
@@ -103,6 +106,14 @@ func (f *fn) finalizePeepholes(entryOffsets ...int) error {
 	if words <= len(sc.branchTargetInline) {
 		targets = sc.branchTargetInline[:words]
 		clear(targets)
+	} else if words <= 4096 {
+		if cap(sc.branchTargetOverflow) < words {
+			sc.branchTargetOverflow = make([]uint64, words)
+		} else {
+			sc.branchTargetOverflow = sc.branchTargetOverflow[:words]
+			clear(sc.branchTargetOverflow)
+		}
+		targets = sc.branchTargetOverflow
 	} else {
 		// A giant function gets exact ephemeral backing. Do not retain its
 		// high-water in module or parallel-worker scratch.

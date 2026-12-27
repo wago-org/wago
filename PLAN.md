@@ -323,3 +323,35 @@ All numbers below are measured in **100% eager, 1-worker default mode** (Remote 
 - **Module-shared cold trap stubs:** **KEPT** — active (`shared-trap-body`).
 - **Constant-range & runtime-checked aliasing:** **KEPT** — active in `t2/vecplan.go` and backend SIMD lowerers with exact runtime non-overlap guards (zero UB assumptions).
 - **T1 outer shell + T3 hot-loop region bridge:** **DROPPED for v1** per kill criterion — the byte-budgeted inner-loop-density router already beats both Phase 0 eager and lazy steady exec on `arm64` and `amd64` without adding ~1,500 LOC of register-shuffle bridge and trap/GC-root state complexity.
+
+---
+
+## 9. Commit 9 — Deep T1 Optimization, Direct Wave Emission, `analysis/` & Further Consolidation
+
+Building on Commit 8 (`302de2aca`), Commit 9 eliminates the remaining T1 compile-time & RSS bottlenecks, upgrades T1 codegen quality, adds sound straight-line SLP + bottom-up IPA return facts, and consolidates another ~1,700+ duplicated lines across `arm64/` and `amd64/` (bringing total net deletion vs `origin/main` to **`-56,170` LOC**):
+
+- **Direct wave-order SCC emission & zero-copy relocation spans (`arm64/` + `amd64/`):** Replaced `arm64`'s 128 MB `wave0Code` + 54k `wave0Results` heap staging with direct emission into `codeBuffer` and per-function `callRelocSpan`s (preserving function-index order whenever `GCFrameRoots`, `Profile`, `SourceMaps`, or `UnwindMaps` require monotonic PC tables); raised `shared/grow_calls.go` edge cap to `1<<20`; pooled `callIndirect`, `branchTargetOverflow`, and `localSlot`/`locals`/`globalReg` scratch; added $O(1)$ sparse `globalPinIndices` and `amd64/stack.go` inlined `s.first` single-index fast path (`node`/`child0`/`child1` now inline).
+- **T1 speed & capability upgrades (`arm64/` + `amd64/` + `shared/`):**
+  - Intra-block integer `local.set`/`local.tee` -> `local.get` constant propagation (`localConstMask` + pooled `sc.localConstVal`) with airtight invalidation across `markLocalDirty`, calls, control joins, and inline splices.
+  - $O(1)$ precomputed `calleeSavedLocalMask` bitmask (inlines `isCalleeSavedLocalIndex` across both architectures).
+  - `local-set-get-tee` folding (`i32`/`f32`/`f64`) added to `arm64` and expanded on `amd64`; direct `StoreImm32Mem` for unpinned `i32` constant `local.set` on `amd64`.
+  - Cold loop-free large-module fast-skip for `ReuseIndexedBase` + `finalizePeepholes` on `arm64`, identity fast-exit in `amd64/finalize.go`, pointer-passed `shared.IsFallthroughBlock` with inline immediate fast-skip, and `clear(f.regUser[:])` on `amd64`.
+- **Shared `railshot/analysis/`, loop-aware `shared.T1LocalLiveness`, `t2/` SLP + IPA, & cross-arch deduplication:**
+  - Extracted `railshot/analysis/` (`BuildSCCWaves`, `ScanLeafWrittenGlobals`, `ReturnFact`), cutting ~765 duplicated lines from `arm64` and `amd64`.
+  - Replaced `arm64/gc_abi.go`'s 215-line `computeV6LocalLastGet` with zero-alloc loop-aware `shared.T1LocalLiveness` (preserving all enclosing block-exit liveness across loop backedges).
+  - Added sound straight-line arithmetic SLP (`t2/opt_slp.go`, gated to never introduce `HasV128` on functions with loops or calls) and bottom-up SCC IPA return-fact propagation (`t2/opt_ipa.go`).
+  - Consolidated `fold.go`, `tail_inline_zero.go`, `tail_constant_table.go`, `eh_rootmap.go` (giving `amd64` the `hasTryTable` fast-exit too), `gc_telemetry.go`, and `gc_{array_fill,array,struct}_reduction.go` into `shared/`.
+
+### Commit 9 Measured Deltas (vs Commit 8 `302de2aca` & `main` `f7b9600fc`)
+| Platform / Benchmark | `main` Eager (1w) | Commit 8 (`302de2aca`) | Commit 9 (Final) | Delta vs Commit 8 | Delta vs `main` Eager |
+|---|---:|---:|---:|---:|---:|
+| Mac `arm64` `ruby` | 561.8 ms / 48.8 MB | 389.3 ms / 42.8 MB | **367.7 ms / 40.9 MB** | **-5.5% ms / -4.4% RSS** | **-34.5% ms / -16.2% RSS** |
+| Mac `arm64` `esbuild` | 1,608.7 ms / 89.4 MB | 800.0 ms / 81.0 MB | **805.3 ms / 78.6 MB** | +0.7% ms / **-3.0% RSS** | **-49.9% ms / -12.1% RSS** |
+| Mac `arm64` `clang` | 4,747.8 ms / 166.8 MB | 2,190.6 ms / 129.9 MB | **1,687.3 ms / 115.6 MB** | **-23.0% ms / -11.0% RSS** | **-64.5% ms / -30.7% RSS** |
+| Mac `arm64` `sqlite3` | 183.3 ms / 26.2 MB | 147.7 ms / 23.8 MB | **153.2 ms / 23.4 MB** | +3.7% ms / **-1.7% RSS** | **-16.4% ms / -10.7% RSS** |
+| Remote `amd64` `ruby` | 1,038.2 ms / 79.5 MB | 728.9 ms / 54.0 MB | **651.6 ms / 53.8 MB** | **-10.6% ms / -0.4% RSS** | **-37.2% ms / -32.3% RSS** |
+| Remote `amd64` `esbuild` | 2,771.9 ms / 183.0 MB | 1,237.7 ms / 101.2 MB | **1,163.5 ms / 101.0 MB** | **-6.0% ms / -0.2% RSS** | **-58.0% ms / -44.8% RSS** |
+| Remote `amd64` `clang` | 8,007.6 ms / 237.9 MB | 3,044.7 ms / 183.8 MB | **2,828.7 ms / 176.6 MB** | **-7.1% ms / -3.9% RSS** | **-64.7% ms / -25.8% RSS** |
+| Corpora (`pub` + `scorp`) | Mac `wt` 0.7369 ms | Mac `wt` 0.706 ms | **Mac `wt` 0.706 ms; AMD64 beats `main` & Commit 8** | parity / faster | **faster on both ISAs** |
+| Full GLORP v1/v2/v3 | — | 14,703 + 13,034 | **Mac 14,703/14,703 + Remote 13,034/13,034 (0 fail)** | 100.00% | 100.00% |
+| Wasm 3.0 Spec `v3-signals` | — | 2,226 / 58,238 | **2,226/2,226 modules, 58,238/58,238 assertions, 0 gaps** | 100.00% | 100.00% |

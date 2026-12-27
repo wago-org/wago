@@ -280,6 +280,7 @@ func (e *elem) isDeferred() bool { return e.st.kind == deferredStorageKind }
 // pointers remain stable until the function finishes.
 type stack struct {
 	arena              *operandArena
+	first              []elem // full capacity of chunks[0] for single-index node/id fast path
 	chunks             [][]elem
 	activeChunk        *[]elem // points into chunks; refreshed after header-array growth
 	cold               []elemCold
@@ -343,6 +344,7 @@ func stackArenaGrowthCaps(firstCap int) (next, geometric int) {
 func (s *stack) initSentinel() {
 	s.cur = 0
 	chunk := &s.chunks[0]
+	s.first = (*chunk)[:cap(*chunk)]
 	s.activeChunk = chunk
 	*chunk = append((*chunk)[:0], elem{})
 	s.head = &(*chunk)[0]
@@ -497,6 +499,14 @@ func (s *stack) allocNextChunk() *elem {
 }
 
 func (s *stack) node(id nodeID) *elem {
+	index := int(id - 1)
+	if index < len(s.first) {
+		return &s.first[index]
+	}
+	return s.overflowNode(id)
+}
+
+func (s *stack) overflowNode(id nodeID) *elem {
 	if id == 0 {
 		return nil
 	}
@@ -509,7 +519,17 @@ func (s *stack) id(e *elem) nodeID {
 	}
 	const nodeBytes = unsafe.Sizeof(elem{})
 	address := uintptr(unsafe.Pointer(e))
-	for i, chunk := range s.chunks[:s.cur+1] {
+	if offset := address - uintptr(unsafe.Pointer(unsafe.SliceData(s.first))); offset < uintptr(len(s.first))*nodeBytes {
+		return nodeID(offset/nodeBytes + 1)
+	}
+	return s.overflowID(address)
+}
+
+//go:noinline
+func (s *stack) overflowID(address uintptr) nodeID {
+	const nodeBytes = unsafe.Sizeof(elem{})
+	for i := 1; i <= int(s.cur); i++ {
+		chunk := s.chunks[i]
 		offset := address - uintptr(unsafe.Pointer(unsafe.SliceData(chunk)))
 		if offset < uintptr(len(chunk))*nodeBytes {
 			return shared.NewOperandID(i, int(offset/nodeBytes))

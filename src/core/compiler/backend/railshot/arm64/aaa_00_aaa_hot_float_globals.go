@@ -53,6 +53,7 @@ func (f *fn) assignPinnedFloatGlobals(hints []shared.GlobalHint, hasCall bool, l
 		reg := fpPool[pos]
 		pos++
 		f.globalReg[global.idx] = reg | globalRegFloat
+		f.recordGlobalPin(global.idx)
 		f.fpinnedLocalMask = f.fpinnedLocalMask.add(reg)
 		f.stats.addPinnedGlobalValue()
 		f.stats.peep("float-global-value-pin")

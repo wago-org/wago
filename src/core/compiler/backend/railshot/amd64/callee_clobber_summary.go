@@ -10,11 +10,10 @@
 package amd64
 
 import (
-	"bytes"
-	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	"os"
 
-	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -41,398 +40,29 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 	if !waveClobberSummaryEnabledAMD64 || n <= 1 {
 		return nil, nil, nil, nil
 	}
-	hasLeaf, hasCaller := false, false
-	for i := 0; i < n; i++ {
-		if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
-			continue
-		}
-		if isWave0LeafAMD64(allHints[i]) {
-			hasLeaf = true
-		} else {
-			hasCaller = true
-		}
-		if hasLeaf && hasCaller {
-			break
-		}
-	}
-	if !hasLeaf || !hasCaller {
-		return nil, nil, nil, nil
-	}
-	if n >= 24 {
-		var w0, w1 []int
-		funcWave = make([]uint32, n)
-		callsImport = make([]bool, n)
-		for i := 0; i < n; i++ {
-			if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
-				continue
-			}
-			if isWave0LeafAMD64(allHints[i]) {
-				w0 = append(w0, i)
-				funcWave[i] = 0
-			} else {
-				w1 = append(w1, i)
-				funcWave[i] = 1
-				callsImport[i] = true
-			}
-		}
-		if len(w0) == 0 || len(w1) == 0 {
-			return nil, nil, nil, nil
-		}
-		if n <= 512 {
-			initClobbers = make([]irCalleeClobber, n)
-			imported := m.ImportedFuncCount()
-			classifier := wasm.NewModuleInstructionClassifier(m, true)
-			edges := make([][]int, n)
-			ownWG := make([]uint64, n)
-			ownWH := make([]bool, n)
-			failed := make([]bool, n)
-			for i := 0; i < n; i++ {
-				h := allHints[i]
-				if h.flags.has(hintModuleEH|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall() {
-					failed[i] = true
-					continue
-				}
-				body := m.Code[i].BodyBytes
-				if len(body) == 0 {
-					continue
-				}
-				needCalls := h.flags.has(hintHasCall)
-				needGlobals := bytes.IndexByte(body, 0x24) >= 0
-				if !needCalls && !needGlobals {
-					continue
-				}
-				r := wasm.NewReader(body)
-				var imm wasm.InstructionImmediate
-				var callees []int
-				for r.HasNext() {
-					op, err := r.Byte()
-					if err != nil {
-						failed[i] = true
-						break
-					}
-					if op == 0x24 {
-						g, err := r.U32()
-						if err != nil {
-							failed[i] = true
-							break
-						}
-						if g < 64 {
-							ownWG[i] |= 1 << g
-						} else {
-							ownWH[i] = true
-						}
-						continue
-					}
-					if op == 0x10 {
-						idx, err := r.U32()
-						if err != nil {
-							failed[i] = true
-							break
-						}
-						local := int(idx) - imported
-						if local < 0 || local >= n {
-							failed[i] = true
-							break
-						}
-						dup := false
-						for _, prev := range callees {
-							if prev == local {
-								dup = true
-								break
-							}
-						}
-						if !dup {
-							callees = append(callees, local)
-						}
-						continue
-					}
-					if classifier.ClassifyInto(r, op, &imm) != nil {
-						failed[i] = true
-						break
-					}
-				}
-				if !failed[i] {
-					edges[i] = callees
-				}
-			}
-			gWaves, gNumWaves := shared.ComputeSCCWaves(n, edges)
-			gLists := make([][]int, gNumWaves)
-			for i := 0; i < n; i++ {
-				gLists[gWaves[i]] = append(gLists[gWaves[i]], i)
-			}
-			wgArr := make([]uint64, n)
-			whArr := make([]bool, n)
-			okArr := make([]bool, n)
-			for w := uint32(0); w < gNumWaves; w++ {
-				wl := gLists[w]
-				hasIntra := false
-				for _, i := range wl {
-					if failed[i] {
-						continue
-					}
-					wg, wh, ok := ownWG[i], ownWH[i], true
-					for _, tgt := range edges[i] {
-						if gWaves[tgt] > w {
-							ok = false
-							break
-						}
-						if gWaves[tgt] == w {
-							hasIntra = true
-							continue
-						}
-						if !initClobbers[tgt].GlobalsValid {
-							ok = false
-							break
-						}
-						wg |= initClobbers[tgt].WrittenGlobals
-						wh = wh || initClobbers[tgt].WritesHighGlobal
-					}
-					if ok {
-						wgArr[i], whArr[i], okArr[i] = wg, wh, true
-					}
-				}
-				if hasIntra {
-					converged := false
-					for iter := 0; iter < 16; iter++ {
-						changed := false
-						for _, i := range wl {
-							if !okArr[i] {
-								continue
-							}
-							for _, tgt := range edges[i] {
-								if gWaves[tgt] != w {
-									continue
-								}
-								if !okArr[tgt] {
-									okArr[i] = false
-									changed = true
-									break
-								}
-								nwg, nwh := wgArr[i]|wgArr[tgt], whArr[i] || whArr[tgt]
-								if nwg != wgArr[i] || nwh != whArr[i] {
-									wgArr[i], whArr[i], changed = nwg, nwh, true
-								}
-							}
-						}
-						if !changed {
-							converged = true
-							break
-						}
-					}
-					if !converged {
-						for _, i := range wl {
-							okArr[i] = false
-						}
-					}
-				}
-				for _, i := range wl {
-					if okArr[i] {
-						initClobbers[i].WrittenGlobals = wgArr[i]
-						initClobbers[i].WritesHighGlobal = whArr[i]
-						initClobbers[i].GlobalsValid = true
-					}
-				}
-			}
-			return [][]int{w0, w1}, funcWave, callsImport, initClobbers
-		}
-		return [][]int{w0, w1}, funcWave, callsImport, nil
-	}
-	imported := m.ImportedFuncCount()
-	classifier := wasm.NewModuleInstructionClassifier(m, true)
-	edges := make([][]int, n)
-	callsImport = make([]bool, n)
-	ownWrittenGlobals := make([]uint64, n)
-	ownWritesHigh := make([]bool, n)
-	scanFailed := make([]bool, n)
+	infos := make([]analysis.SCCFuncInfo, n)
 	for i := 0; i < n; i++ {
 		h := allHints[i]
-		needCalls := h.flags.has(hintHasCall) && !h.flags.has(hintModuleEH|hintHasTailCall) && !h.hasNonDirectCall() && !h.hasUnsupportedDynamicCall()
-		body := m.Code[i].BodyBytes
-		if len(body) == 0 {
-			continue
-		}
-		needGlobals := bytes.IndexByte(body, 0x24) >= 0
-		if !needCalls && !needGlobals {
-			continue
-		}
-		r := wasm.NewReader(body)
-		var imm wasm.InstructionImmediate
-		var callees []int
-		for r.HasNext() {
-			op, err := r.Byte()
-			if err != nil {
-				scanFailed[i] = true
-				break
-			}
-			if op == 0x24 { // global.set
-				g, err := r.U32()
-				if err != nil {
-					scanFailed[i] = true
-					break
-				}
-				if g < 64 {
-					ownWrittenGlobals[i] |= 1 << g
-				} else {
-					ownWritesHigh[i] = true
-				}
-				continue
-			}
-			if op == 0x10 { // call
-				idx, err := r.U32()
-				if err != nil {
-					scanFailed[i] = true
-					break
-				}
-				local := int(idx) - imported
-				if local < 0 {
-					callsImport[i] = true
-				} else if local < n {
-					dup := false
-					for _, prev := range callees {
-						if prev == local {
-							dup = true
-							break
-						}
-					}
-					if !dup {
-						callees = append(callees, local)
-					}
-				}
-				continue
-			}
-			if classifier.ClassifyInto(r, op, &imm) != nil {
-				scanFailed[i] = true
-				break
-			}
-		}
-		if !callsImport[i] {
-			edges[i] = callees
+		infos[i] = analysis.SCCFuncInfo{
+			OmitStandalone: inlineTargets.omitStandaloneBody(i, hostAdapters[i]),
+			IsWave0Leaf:    isWave0LeafAMD64(h),
+			HasDirectCall:  h.flags.has(hintHasCall),
+			OpaqueGlobals:  h.flags.has(hintModuleEH|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall(),
 		}
 	}
-	waves, numWaves := shared.ComputeSCCWaves(n, edges)
-	if numWaves <= 1 {
+	plan := analysis.BuildSCCWaves(m, infos, true)
+	if len(plan.WaveGroups) <= 1 {
 		return nil, nil, nil, nil
 	}
-	// Compute exact transitive writtenGlobals (including recursive SCCs) from
-	// the Wasm call graph in topological wave order.
 	initClobbers = make([]irCalleeClobber, n)
-	waveLists := make([][]int, numWaves)
-	for i := 0; i < n; i++ {
-		waveLists[waves[i]] = append(waveLists[waves[i]], i)
-	}
-	wgArr := make([]uint64, n)
-	whArr := make([]bool, n)
-	okArr := make([]bool, n)
-	for w := uint32(0); w < numWaves; w++ {
-		wl := waveLists[w]
-		hasIntra := false
-		for _, i := range wl {
-			h := allHints[i]
-			if scanFailed[i] || callsImport[i] || h.flags.has(hintModuleEH|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall() {
-				continue
-			}
-			wg := ownWrittenGlobals[i]
-			wh := ownWritesHigh[i]
-			ok := true
-			for _, tgt := range edges[i] {
-				if waves[tgt] > w {
-					ok = false
-					break
-				}
-				if waves[tgt] == w {
-					hasIntra = true
-					continue
-				}
-				if !initClobbers[tgt].GlobalsValid {
-					ok = false
-					break
-				}
-				wg |= initClobbers[tgt].WrittenGlobals
-				if initClobbers[tgt].WritesHighGlobal {
-					wh = true
-				}
-			}
-			if ok {
-				wgArr[i] = wg
-				whArr[i] = wh
-				okArr[i] = true
-			}
-		}
-		if hasIntra {
-			const maxFixedPoint = 16
-			converged := false
-			for iter := 0; iter < maxFixedPoint; iter++ {
-				changed := false
-				for _, i := range wl {
-					if !okArr[i] {
-						continue
-					}
-					for _, tgt := range edges[i] {
-						if waves[tgt] != w {
-							continue
-						}
-						if !okArr[tgt] {
-							okArr[i] = false
-							changed = true
-							break
-						}
-						nwg := wgArr[i] | wgArr[tgt]
-						nwh := whArr[i] || whArr[tgt]
-						if nwg != wgArr[i] || nwh != whArr[i] {
-							wgArr[i] = nwg
-							whArr[i] = nwh
-							changed = true
-						}
-					}
-				}
-				if !changed {
-					converged = true
-					break
-				}
-			}
-			if !converged {
-				for _, i := range wl {
-					okArr[i] = false
-				}
-			}
-		}
-		for _, i := range wl {
-			if okArr[i] {
-				initClobbers[i].WrittenGlobals = wgArr[i]
-				initClobbers[i].WritesHighGlobal = whArr[i]
-				initClobbers[i].GlobalsValid = true
-			}
+	for i, gw := range plan.GlobalWrites {
+		if gw.Valid {
+			initClobbers[i].WrittenGlobals = gw.WrittenGlobals
+			initClobbers[i].WritesHighGlobal = gw.WritesHighGlobal
+			initClobbers[i].GlobalsValid = true
 		}
 	}
-	const maxWaves = 8
-	if numWaves > maxWaves {
-		for i := range waves {
-			if waves[i] >= maxWaves {
-				waves[i] = maxWaves - 1
-			}
-		}
-		numWaves = maxWaves
-	}
-	counts := make([]int, numWaves)
-	for i := 0; i < n; i++ {
-		if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
-			continue
-		}
-		counts[waves[i]]++
-	}
-	groups := make([][]int, numWaves)
-	for w := uint32(0); w < numWaves; w++ {
-		if counts[w] > 0 {
-			groups[w] = make([]int, 0, counts[w])
-		}
-	}
-	for i := 0; i < n; i++ {
-		if inlineTargets.omitStandaloneBody(i, hostAdapters[i]) {
-			continue
-		}
-		groups[waves[i]] = append(groups[waves[i]], i)
-	}
-	return groups, waves, callsImport, initClobbers
+	return plan.WaveGroups, plan.FuncWave, plan.CallsImport, initClobbers
 }
 
 // computeAMD64RailIRClobbers computes the exact conservative GP and FP register
@@ -459,13 +89,13 @@ func computeAMD64RailIRClobbers(ir *irFunc, calleeSavedGP, calleeSavedFP regMask
 			continue
 		}
 		if Reg(nd.PhysReg) != regNone {
-			if nd.Typ.IsFloat() {
+			if nd.Typ.IsFPBank() {
 				fp = fp.add(Reg(nd.PhysReg))
 			} else {
 				gp = gp.add(Reg(nd.PhysReg))
 			}
 		}
-		if nd.Typ.IsFloat() {
+		if nd.Typ.IsFPBank() {
 			fp |= regMask(1<<0 | 1<<1)
 		}
 		switch nd.Op {

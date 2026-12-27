@@ -70,6 +70,7 @@ const (
 	irMemI16U          = t2.MemI16U
 	irMemI32S          = t2.MemI32S
 	irMemI32U          = t2.MemI32U
+	irMemV128          = t2.MemV128
 	irMemHostBaseFlag  = t2.MemHostBaseFlag
 	irMemConstBaseFlag = t2.MemConstBaseFlag
 	irMemScaledIdxFlag = t2.MemScaledIdxFlag
@@ -124,6 +125,9 @@ const (
 	irConstI64          = t2.OpConstI64
 	irConstF32          = t2.OpConstF32
 	irConstF64          = t2.OpConstF64
+	irConstV128         = t2.OpConstV128
+	irV128Unary         = t2.OpV128Unary
+	irV128Binary        = t2.OpV128Binary
 	irI32Eqz            = t2.OpI32Eqz
 	irI64Eqz            = t2.OpI64Eqz
 	irI32Clz            = t2.OpI32Clz

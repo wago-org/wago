@@ -3977,20 +3977,23 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		// wrapper/cross-instance lowering and defer canonical/context loads into
 		// the cold wrapper arm.
 		roots := f.rootsBottomToTop()
-		types := make([]machineType, len(roots))
-		for i, root := range roots {
-			types[i] = root.st.typ
+		types := f.tmpCallTypes[:0]
+		for _, root := range roots {
+			t := root.st.typ
 			if root.isDeferred() && root.valueType() != mtNone {
-				types[i] = root.valueType()
+				t = root.valueType()
 			}
+			types = append(types, t)
 		}
+		f.tmpCallTypes = types
 		rootGCRoots := f.gcFramePrefixRoots(roots, len(roots))
 		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		f.flush()
 		// flush() clears f.pinned via setDepthTypesWithGCRoots; restore pins for
 		// the live descriptor registers used below.
 		f.pinned = f.pinned.add(code).add(home).add(idxReg)
-		savedLocals := append([]localDef(nil), f.locals...)
+		savedLocals := append(f.tmpSavedLocals[:0], f.locals...)
+		f.tmpSavedLocals = savedLocals
 		kind := f.descriptorEntryKind(home, maskOf(code, home, idxReg))
 		f.a.AluRI(cmpDigit, kind, int32(abi.FuncRefInternalTagValue), true)
 		wrapper := f.a.JccPlaceholder(condNE)
@@ -4011,12 +4014,13 @@ func (f *fn) callIndirect(r *wasm.Reader) error {
 		}
 		f.pinned = f.pinned.remove(code)
 		f.release(code)
-		fastLocals := append([]localDef(nil), f.locals...)
+		fastLocals := append(f.tmpFastLocals[:0], f.locals...)
+		f.tmpFastLocals = fastLocals
 		done := f.a.JmpPlaceholder()
 
 		f.a.PatchRel32(wrapper, f.a.Len())
 		f.a.PatchRel32(wrapperForeign, f.a.Len())
-		f.locals = savedLocals
+		f.locals = append(f.locals[:0], savedLocals...)
 		f.setDepthTypesWithGCRoots(types, rootGCRoots)
 		f.pinned = f.pinned.add(code).add(home).add(idxReg)
 		targetContext := idxReg

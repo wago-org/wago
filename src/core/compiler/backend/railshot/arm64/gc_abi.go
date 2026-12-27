@@ -5381,17 +5381,11 @@ func (f *fn) v6ArrayAllocFixedPreFlushShortcut(typeIndex uint32, args []v6Struct
 	return done
 }
 
-type v6LiveEntry struct {
-	off  uint32
-	live uint64
-}
-
-// computeV6LocalLastGet records the exact backward-liveness bitmask after every
-// call and end in a loop-free calling v6 GC function, enabling dead local spill
-// and merge-reload elision without enabling full interval pinning.
-func (f *fn) computeV6LocalLastGet(body []byte, _ *funcHintView) {
-	f.v6LiveAtPC = f.v6LiveAtPC[:0]
-	if f.nLocals <= 0 || f.nLocals > 64 || len(body) == 0 {
+// computeT1LocalLiveness runs the shared O(N) loop-aware backward liveness
+// pass over body (locals 0..63), enabling dead local call-spill, merge-reload,
+// and entry zero-init elision across all Tier 1 functions.
+func (f *fn) computeT1LocalLiveness(body []byte) {
+	if f.sc == nil || f.nLocals <= 0 || f.nLocals > 64 || len(body) == 0 {
 		return
 	}
 	var conservativeMask uint64
@@ -5402,220 +5396,16 @@ func (f *fn) computeV6LocalLastGet(body []byte, _ *funcHintView) {
 			}
 		}
 	}
-	// Decode body once using f.classifier (handles all WasmGC/ref blocktypes & ops).
-	type liveOp struct {
-		off      uint32
-		op       byte
-		imm      uint32 // local index or branch label
-		tabStart uint32 // for br_table
-		tabCount uint32
+	if f.sc.t1Live.Compute(body, f.nParams, f.nLocals, conservativeMask, &f.classifier) {
+		f.t1Live = &f.sc.t1Live
 	}
-	var opsBuf [128]liveOp
-	ops := opsBuf[:0]
-	var brBuf [32]uint32
-	brTargets := brBuf[:0]
-	scan := wasm.NewReader(body)
-	var clsImm wasm.InstructionImmediate
-	for scan.HasNext() {
-		off := uint32(scan.Offset())
-		op, err := scan.Byte()
-		if err != nil {
-			return
-		}
-		switch op {
-		case 0x03, 0x06, 0x1F: // loop, try, try_table -> decline
-			return
-		case 0x02, 0x04, 0x05, 0x0B, 0x00, 0x0F, 0x10, 0x12, 0x13, 0x15:
-			if err := f.classifier.ClassifyInto(scan, op, &clsImm); err != nil {
-				return
-			}
-			ops = append(ops, liveOp{off: off, op: op})
-		case 0x0C, 0x0D, 0xD5, 0xD6: // br, br_if, br_on_null, br_on_non_null
-			lbl, err := scan.U32()
-			if err != nil {
-				return
-			}
-			ops = append(ops, liveOp{off: off, op: op, imm: lbl})
-		case 0x0E: // br_table
-			cnt, err := scan.U32()
-			if err != nil {
-				return
-			}
-			tStart := uint32(len(brTargets))
-			for j := uint32(0); j <= cnt; j++ {
-				lbl, err := scan.U32()
-				if err != nil {
-					return
-				}
-				brTargets = append(brTargets, lbl)
-			}
-			ops = append(ops, liveOp{off: off, op: op, tabStart: tStart, tabCount: cnt + 1})
-		case 0x20, 0x21, 0x22: // local.get, local.set, local.tee
-			idx, err := scan.U32()
-			if err != nil {
-				return
-			}
-			ops = append(ops, liveOp{off: off, op: op, imm: idx})
-		case 0xFB:
-			sub, err := scan.U32()
-			if err != nil {
-				return
-			}
-			if sub == 24 || sub == 25 { // br_on_cast / br_on_cast_fail
-				if _, err := scan.Byte(); err != nil {
-					return
-				}
-				lbl, err := scan.U32()
-				if err != nil {
-					return
-				}
-				if _, _, err := scan.RefHeapType(); err != nil {
-					return
-				}
-				if _, _, err := scan.RefHeapType(); err != nil {
-					return
-				}
-				ops = append(ops, liveOp{off: off, op: 0x0D, imm: lbl}) // conditional branch to lbl
-			} else {
-				// Re-skip other 0xFB subop immediates safely.
-				switch sub {
-				case 0, 1, 6, 7, 11, 12, 13, 14, 16:
-					if _, err := scan.U32(); err != nil {
-						return
-					}
-				case 2, 3, 4, 5, 8, 9, 10, 17, 18, 19:
-					if _, err := scan.U32(); err != nil {
-						return
-					}
-					if _, err := scan.U32(); err != nil {
-						return
-					}
-				case 20, 21, 22, 23:
-					if _, _, err := scan.RefHeapType(); err != nil {
-						return
-					}
-				case 15, 26, 27, 28, 29, 30:
-				default:
-					return
-				}
-			}
-		default:
-			if err := f.classifier.ClassifyInto(scan, op, &clsImm); err != nil {
-				return
-			}
-		}
-	}
-	if len(ops) == 0 {
-		return
-	}
-
-	// Single O(N) backward pass over the loop-free structured Wasm body.
-	type liveFrame struct {
-		afterLive uint64
-		elseLive  uint64
-		hasElse   bool
-	}
-	var ctrlBuf [16]liveFrame
-	ctrl := ctrlBuf[:0]
-	var live uint64
-	for i := len(ops) - 1; i >= 0; i-- {
-		o := ops[i]
-		switch o.op {
-		case 0x0B: // end
-			f.v6LiveAtPC = append(f.v6LiveAtPC, v6LiveEntry{off: o.off, live: live | conservativeMask})
-			ctrl = append(ctrl, liveFrame{afterLive: live})
-		case 0x05: // else
-			if len(ctrl) == 0 {
-				f.v6LiveAtPC = f.v6LiveAtPC[:0]
-				return
-			}
-			top := &ctrl[len(ctrl)-1]
-			top.elseLive = live
-			top.hasElse = true
-			live = top.afterLive
-		case 0x04: // if
-			if len(ctrl) == 0 {
-				f.v6LiveAtPC = f.v6LiveAtPC[:0]
-				return
-			}
-			top := ctrl[len(ctrl)-1]
-			ctrl = ctrl[:len(ctrl)-1]
-			if top.hasElse {
-				live |= top.elseLive
-			} else {
-				live |= top.afterLive
-			}
-		case 0x02: // block
-			if len(ctrl) == 0 {
-				f.v6LiveAtPC = f.v6LiveAtPC[:0]
-				return
-			}
-			ctrl = ctrl[:len(ctrl)-1]
-		case 0x00, 0x0F, 0x12, 0x13, 0x15: // unreachable, return, return_call*
-			live = 0
-		case 0x0C: // br L
-			idx := len(ctrl) - 1 - int(o.imm)
-			if idx < 0 {
-				f.v6LiveAtPC = f.v6LiveAtPC[:0]
-				return
-			}
-			live = ctrl[idx].afterLive
-		case 0x0D, 0xD5, 0xD6: // br_if, br_on_null, br_on_non_null, br_on_cast*
-			idx := len(ctrl) - 1 - int(o.imm)
-			if idx < 0 {
-				f.v6LiveAtPC = f.v6LiveAtPC[:0]
-				return
-			}
-			live |= ctrl[idx].afterLive
-		case 0x0E: // br_table
-			var u uint64
-			for j := uint32(0); j < o.tabCount; j++ {
-				idx := len(ctrl) - 1 - int(brTargets[o.tabStart+j])
-				if idx < 0 {
-					f.v6LiveAtPC = f.v6LiveAtPC[:0]
-					return
-				}
-				u |= ctrl[idx].afterLive
-			}
-			live = u
-		case 0x10: // call
-			f.v6LiveAtPC = append(f.v6LiveAtPC, v6LiveEntry{off: o.off, live: live | conservativeMask})
-		case 0x20: // local.get
-			if o.imm < 64 {
-				live |= 1 << o.imm
-			}
-		case 0x21, 0x22: // local.set, local.tee
-			if o.imm < 64 {
-				live &^= 1 << o.imm
-			}
-		}
-	}
-	f.v6HasLocalLastGet = true
 }
 
 func (f *fn) v6IsLocalDeadAtCurPC(x int) bool {
-	if !f.v6HasLocalLastGet || f.hasLoop || f.moduleEH || f.inlineDepth != 0 || f.wasmPC < f.tracePCBase || x < 0 || x >= 64 {
+	if f.t1Live == nil || f.moduleEH || f.inlineDepth != 0 || f.wasmPC < f.tracePCBase || x < 0 || x >= 64 {
 		return false
 	}
-	off := uint32(f.wasmPC - f.tracePCBase)
-	entries := f.v6LiveAtPC
-	if len(entries) > 0 {
-		// entries is sorted descending by off (produced by backward pass).
-		lo, hi := 0, len(entries)
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			if entries[mid].off > off {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		if lo < len(entries) && entries[lo].off == off {
-			return entries[lo].live&(1<<uint(x)) == 0
-		}
-		return false
-	}
-	return f.v6LocalLastGet[x] == 0 || f.v6LocalLastGet[x] <= off
+	return f.t1Live.IsDeadAfter(uint32(f.wasmPC-f.tracePCBase), x)
 }
 
 // v6StructAllocDefaultShortcut emits the v6 inline bump-pointer nursery

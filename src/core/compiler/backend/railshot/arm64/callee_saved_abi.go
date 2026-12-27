@@ -87,6 +87,13 @@ func (f *fn) isCalleeSavedLocal(d localDef) bool {
 }
 
 func (f *fn) isCalleeSavedLocalIndex(x int) bool {
+	if uint(x) < 64 {
+		return f.calleeSavedLocalMask&(uint64(1)<<uint(x)) != 0
+	}
+	return f.isCalleeSavedLocalIndexSlow(x)
+}
+
+func (f *fn) isCalleeSavedLocalIndexSlow(x int) bool {
 	if !f.calleeSavedABI || x < 0 || x >= len(f.locals) {
 		return false
 	}
@@ -101,6 +108,30 @@ func (f *fn) isCalleeSavedLocalIndex(x int) bool {
 		return false
 	}
 	return f.calleeSavedGPMask.has(d.reg)
+}
+
+func (f *fn) refreshCalleeSavedLocalMask() {
+	if !f.calleeSavedABI {
+		f.calleeSavedLocalMask = 0
+		return
+	}
+	var mask uint64
+	limit := min(len(f.locals), 64)
+	tracksGC := f.tracksGCFrameRoots()
+	for x := 0; x < limit; x++ {
+		d := f.locals[x]
+		if d.reg == regNone {
+			continue
+		}
+		if d.isFloat {
+			if f.calleeSavedFPMask.has(d.reg) {
+				mask |= uint64(1) << uint(x)
+			}
+		} else if (!tracksGC || !f.gcFrameRoots.TracksLocal(uint32(x))) && f.calleeSavedGPMask.has(d.reg) {
+			mask |= uint64(1) << uint(x)
+		}
+	}
+	f.calleeSavedLocalMask = mask
 }
 
 // publishCalleeSavedLocalsForEH writes any dirty callee-saved pinned locals to
@@ -186,6 +217,7 @@ func (f *fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codegen.
 	if totalRegs > 0 {
 		f.calleeSaveBytes = align16(8 * totalRegs)
 	}
+	f.refreshCalleeSavedLocalMask()
 }
 
 func (f *fn) calleeSaveBaseOff() int32 {

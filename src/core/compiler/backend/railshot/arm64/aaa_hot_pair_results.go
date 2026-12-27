@@ -25,5 +25,5 @@ func (f *fn) directIntegerPairCandidate(c *wasm.Func) bool {
 	}
 	// Every normal exit is the final function end; explicit returns, branches,
 	// calls, loops and conditional control retain canonical result slots.
-	return shared.IsStraightLineBlock(wasm.NewReader(c.BodyBytes), f.classifier)
+	return shared.IsStraightLineBlock(wasm.NewReader(c.BodyBytes), &f.classifier)
 }
