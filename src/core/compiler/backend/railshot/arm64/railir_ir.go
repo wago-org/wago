@@ -250,7 +250,6 @@ const (
 	irV128Unary   // arg0, imm32 = Wasm 0xfd sub-opcode, sub = lane (for extract_lane) (1 arg)
 	irV128Binary  // arg0, arg1, imm32 = Wasm 0xfd sub-opcode, sub = lane or flags (2 args)
 	irV128Ternary // arg0, arg1, arg2, imm32 = Wasm 0xfd sub-opcode (3 args)
-	irConstLUT32  // PC-relative constant i32 lookup table: arg0=idx, imm32=lutIdx (clamps >=count to count)
 )
 
 // Load/store sub-kinds encoded in irNode.sub.
@@ -358,7 +357,7 @@ func (f *irFunc) visitNodeArgs(nd *irNode, fn func(*uint16)) {
 		if nd.sub&irMemConstBaseFlag != 0 {
 			fn(&nd.arg2)
 		}
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -417,7 +416,7 @@ func (f *irFunc) nodeArgs(nd *irNode) (args [3]uint16, n int, extra []uint16) {
 			return args, 3, nil
 		}
 		return args, 2, nil
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -476,7 +475,7 @@ func (f *irFunc) forEachNodeArg(nd *irNode, fn func(uint16)) {
 		if nd.sub&irMemConstBaseFlag != 0 {
 			fn(nd.arg2)
 		}
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -529,7 +528,7 @@ func (f *irFunc) remapNodeArgs(nd *irNode, fn func(uint16) uint16) {
 		if nd.sub&irMemConstBaseFlag != 0 {
 			nd.arg2 = fn(nd.arg2)
 		}
-	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+	case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 		irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 		irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -643,11 +642,6 @@ type irInterval struct {
 	hintReg   Reg
 }
 
-type irConstLUT struct {
-	start uint32 // start in fn.constLUTVals (length is count+1; entry count is default)
-	count uint32 // number of table entries (clamped at count)
-}
-
 type irOpFlags uint16
 
 const (
@@ -720,8 +714,6 @@ type irFunc struct {
 	phiInputs      []irPhiInput
 	extraArgs      []uint16
 	tableTargets   []uint16
-	constLUTs      []irConstLUT
-	constLUTVals   []int32
 	rpo            []uint16 // blocks in RPO order
 	intervals      []irInterval
 	callSites      []irCallSitePos
@@ -968,8 +960,6 @@ func resetIRFunc(f *irFunc) *irFunc {
 		f.tmpArena.Reset()
 	}
 	f.blocks = f.blocks[:0]
-	f.constLUTs = f.constLUTs[:0]
-	f.constLUTVals = f.constLUTVals[:0]
 	f.raCtrl = f.raCtrl[:0]
 	f.nParams = 0
 	f.nLocals = 0
@@ -1028,8 +1018,6 @@ func releaseIRFunc(f *irFunc) {
 		*f.builder = irBuilder{}
 	}
 	f.blocks = f.blocks[:0]
-	f.constLUTs = f.constLUTs[:0]
-	f.constLUTVals = f.constLUTVals[:0]
 	if cap(f.raCtrl) > 256 {
 		f.raCtrl = nil
 	} else {

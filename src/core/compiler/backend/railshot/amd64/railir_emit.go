@@ -98,11 +98,6 @@ type irOutTable struct {
 	tableCount uint32
 }
 
-type irConstLUTPatch struct {
-	leaPatch int
-	lutIdx   uint32
-}
-
 type irColdEdgeStub struct {
 	pred   uint16
 	succ   uint16
@@ -168,7 +163,6 @@ type irEmitter struct {
 	branchPatches     []irBranchPatch
 	tablePatches      []irTablePatch
 	outTables         []irOutTable
-	constLUTPatches   []irConstLUTPatch
 	coldStubs         []irColdEdgeStub
 	gpMoves0          []irParMove
 	fpMoves0          []irParMove
@@ -3039,20 +3033,6 @@ func (e *irEmitter) emitNode(nid uint16) {
 		d := e.destGP(nd, RAX)
 		a.Popcnt(d, r0, w)
 		a.BitCountState |= shared.BitCountPOPCNT << 4
-		e.commitGP(nd, d)
-
-	case irConstLUT32:
-		r0 := e.loadGP(nd.arg0, RAX)
-		d := e.destGP(nd, RAX)
-		lut := e.ir.constLUTs[nd.imm32]
-		a.MovImm32(RDX, int32(lut.count))
-		a.AluRI(7, r0, int32(lut.count), false)
-		a.Cmovcc(condB, RDX, r0, false)
-		leaPatch := a.LeaRipPlaceholder(RAX)
-		e.constLUTPatches = append(e.constLUTPatches, irConstLUTPatch{leaPatch: leaPatch, lutIdx: nd.imm32})
-		a.LoadIdxScaled(d, RAX, RDX, 2, 0, 4, false, false)
-		e.raxVal = railIRNoVal
-		e.rdxVal = railIRNoVal
 		e.commitGP(nd, d)
 
 	case irI32Eqz, irI64Eqz,
@@ -6575,29 +6555,6 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			e.tablePatches = append(e.tablePatches, irTablePatch{
 				tableOff: tableOff, entryIdx: int(i), target: tgt, stubIdx: stub,
 			})
-		}
-	}
-	if len(e.constLUTPatches) > 0 {
-		lutOffs := make([]int, len(e.ir.constLUTs))
-		for i := range lutOffs {
-			lutOffs[i] = -1
-		}
-		for _, p := range e.constLUTPatches {
-			off := lutOffs[p.lutIdx]
-			if off < 0 {
-				for a.Len()&3 != 0 {
-					a.B = append(a.B, 0xCC)
-				}
-				off = a.Len()
-				lutOffs[p.lutIdx] = off
-				lut := e.ir.constLUTs[p.lutIdx]
-				vals := e.ir.constLUTVals[lut.start : lut.start+lut.count+1]
-				for _, v := range vals {
-					u := uint32(v)
-					a.B = append(a.B, byte(u), byte(u>>8), byte(u>>16), byte(u>>24))
-				}
-			}
-			a.PatchRel32(p.leaPatch, off)
 		}
 	}
 

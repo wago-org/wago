@@ -557,7 +557,7 @@ func (f *irFunc) runDCE() {
 			if nd.sub&irMemConstBaseFlag != 0 {
 				mark(nd.arg2)
 			}
-		case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+		case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 			irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 			irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 			irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -12661,7 +12661,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 					if nd.sub&irMemConstBaseFlag != 0 {
 						scanCrossUse(bid, nd.arg2)
 					}
-				case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+				case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 					irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 					irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 					irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -13280,7 +13280,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				if nd.sub&irMemConstBaseFlag != 0 {
 					useOp(nd.arg2, usePos, w)
 				}
-			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 				irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -13629,7 +13629,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 						if nd.sub&irMemConstBaseFlag != 0 {
 							setCur(nd.arg2)
 						}
-					case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+					case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 						irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 						irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 						irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -15666,6 +15666,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 			return true
 		}
 	}
+	type bypassCoalescePair struct{ mPhi, hPhi uint16 }
 	runBypassCoalesce := func(spills []shared.HomeHull, spillVals []uint16) ([]shared.HomeHull, []uint16, []bypassCoalescePair) {
 		var pairs []bypassCoalescePair
 		if !f.hasAnyLoop || len(spills) == 0 || len(f.phis) == 0 {
@@ -16230,7 +16231,7 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		f.usedCSFP = realCSFP
 	}
 	if f.numSpillGP > 0 && (len(f.rpo) <= 256 || (f.lazyCompile && len(f.rpo) <= 2048)) {
-		f.assignAltSpillHomes(rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, excludeGP, rematBaseGP, lentBlkGP, fpSpills, fpSpillVals, bypassPairsGP, bypassPairsFP, packCoalesced)
+		f.assignAltSpillHomes(rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, excludeGP, rematBaseGP, fpSpills, fpSpillVals, packCoalesced)
 	}
 	return nil
 }
@@ -18655,7 +18656,7 @@ func (f *irFunc) elimRedundantZeroExt() {
 			irI32Add, irI32Sub, irI32Mul,
 			irI32And, irI32Or, irI32Xor,
 			irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
-			irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+			irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 			irI32WrapI64, irI32Extend8S, irI32Extend16S,
 			irI32Eqz, irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
 			irI64Eqz, irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,

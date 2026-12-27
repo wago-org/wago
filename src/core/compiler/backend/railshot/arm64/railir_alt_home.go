@@ -88,7 +88,7 @@ func parseAltHomeConfig(v string) altHomeConfig {
 			enableTierB2: true,
 			enableTierC:  true,
 		}
-	default: // "" -> off: hi32 BFI creates false 64-bit RAW dependencies on Apple Silicon (hurts spill-heavy loops by up to -20% and adds compile time)
+	default: // "" -> off: hi32 BFI creates false 64-bit RAW dependencies on Apple Silicon
 		return altHomeConfig{}
 	}
 }
@@ -224,21 +224,13 @@ type altCand struct {
 //	Tier B2 : multi-lane NEON V-register overflow (INS/UMOV, 4x i32 or 2x i64)
 //	Tier C  : cost-guarded lo32/hi32 symmetric halves (recurrence-vetoed)
 //	Tier D  : re-compact remaining GP stack spill slots
-type bypassCoalescePair struct {
-	mPhi uint16
-	hPhi uint16
-}
-
 func (f *irFunc) assignAltSpillHomes(
 	rpoIdx []int,
 	effDepth []uint8,
 	gpCallerRegs, csGP, fpCallerRegs, csFP []Reg,
 	calleeSavedGP, calleeSavedFP, excludeGP, rematBaseGP regMask,
-	lentBlkGP []regMask,
 	fpSpills []shared.HomeHull,
 	fpSpillVals []uint16,
-	bypassPairsGP []bypassCoalescePair,
-	bypassPairsFP []bypassCoalescePair,
 	packCoalesced func([]shared.HomeHull, []uint16, int) int,
 ) {
 	if f.numSpillGP == 0 {
@@ -250,8 +242,6 @@ func (f *irFunc) assignAltSpillHomes(
 		return
 	}
 
-	altMark := f.tmpArena.Mark()
-	defer f.tmpArena.Rewind(altMark)
 	nNodes := len(f.nodes)
 	nStart := len(f.raStart)
 
@@ -314,36 +304,8 @@ func (f *irFunc) assignAltSpillHomes(
 		candIdx[i] = -1
 	}
 
-	var bypassNoAlt, bypassMergedM []bool
-	var bypassExtEnd []int32
-	if len(bypassPairsGP) > 0 {
-		bypassNoAlt = irArenaMake[bool](f.tmpArena, nNodes)
-		bypassMergedM = irArenaMake[bool](f.tmpArena, nNodes)
-		bypassExtEnd = irArenaMake[int32](f.tmpArena, nNodes)
-		for _, bp := range bypassPairsGP {
-			if int(bp.hPhi) < nNodes && int(bp.mPhi) < nNodes {
-				hnd, mnd := &f.nodes[bp.hPhi], &f.nodes[bp.mPhi]
-				// Only keep the pair coalesced if BOTH are still stack-spilled after
-				// post-RA passes (lendLoopRegisters/fillBlockHoleRegisters/coalesceEdgePhiDefs
-				// may have promoted hPhi or mPhi into a physical register!).
-				if hnd.physReg == regNone && hnd.homeSlot != railIRNoSlot &&
-					mnd.physReg == regNone && mnd.homeSlot != railIRNoSlot {
-					bypassNoAlt[bp.hPhi] = true
-					bypassNoAlt[bp.mPhi] = true
-					bypassMergedM[bp.mPhi] = true
-					if nodeEnd[bp.mPhi] > bypassExtEnd[bp.hPhi] {
-						bypassExtEnd[bp.hPhi] = nodeEnd[bp.mPhi]
-					}
-				}
-			}
-		}
-	}
-
 	var spillFuncCounted bool
 	for i := 0; i < nNodes; i++ {
-		if bypassNoAlt != nil && bypassNoAlt[i] {
-			continue
-		}
 		nd := &f.nodes[i]
 		if nd.dead || nd.remat || nd.op.isConst() || irIsFPBank(nd.typ) {
 			continue
@@ -565,7 +527,7 @@ func (f *irFunc) assignAltSpillHomes(
 					continue
 				}
 				switch nd.op {
-				case irI64Add, irI64Sub, irI64Mul, irI64DivS, irI64DivU, irI64RemS, irI64RemU, irI64MulDivCheck,
+				case irI64Add, irI64Sub, irI64Mul, irI64DivS, irI64DivU, irI64RemS, irI64RemU,
 					irI64And, irI64Or, irI64Xor, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
 					irI64Clz, irI64Ctz, irI64Popcnt, irI64Eqz,
 					irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,
@@ -596,85 +558,6 @@ func (f *irFunc) assignAltSpillHomes(
 	}
 	var gpWrites [32][]gpWriteSite
 	var hi32Busy [32][]irPosRange
-
-	// Pre-count occupancy slices so all backing storage lives in f.tmpArena (0 Go heap allocs).
-	var fpBusyCnt, gpNonI32Cnt, gpWriteCnt [32]int
-	for i := 0; i < nNodes; i++ {
-		nd := &f.nodes[i]
-		if nd.dead || nd.remat || nd.physReg == regNone {
-			continue
-		}
-		r := nd.physReg
-		if r >= 32 {
-			continue
-		}
-		if irIsFPBank(nd.typ) {
-			if hasColdFPCand {
-				fpBusyCnt[r]++
-			}
-			continue
-		}
-		if !hasI32Cand {
-			continue
-		}
-		if nd.typ != mtI32 || nd.isGCRef || nd.op == irHostBase || nd.op == irHostConstBase {
-			gpNonI32Cnt[r]++
-		}
-		if nd.op == irPhi {
-			gpWriteCnt[r] += 1 + int(f.phis[nd.arg0].inCount)
-		} else {
-			gpWriteCnt[r]++
-		}
-	}
-	if hasI32Cand {
-		for ci := range f.callSites {
-			for m := f.callSites[ci].clobGP; m != 0; m &= m - 1 {
-				r := Reg(bits.TrailingZeros64(uint64(m)))
-				if r < 32 {
-					gpWriteCnt[r]++
-				}
-			}
-		}
-	}
-	totFP, totNonI32, totGW := 0, 0, 0
-	for r := 0; r < 32; r++ {
-		totFP += fpBusyCnt[r]
-		totNonI32 += gpNonI32Cnt[r] + len(gpNonI32Busy[r])
-		totGW += gpWriteCnt[r]
-	}
-	if totFP > 0 {
-		pool := irArenaMakeNoZero[irPosRange](f.tmpArena, totFP)
-		off := 0
-		for r := 0; r < 32; r++ {
-			if c := fpBusyCnt[r]; c > 0 {
-				fpBusy[r] = pool[off : off : off+c]
-				off += c
-			}
-		}
-	}
-	if totNonI32 > 0 {
-		pool := irArenaMakeNoZero[irPosRange](f.tmpArena, totNonI32)
-		off := 0
-		for r := 0; r < 32; r++ {
-			old := gpNonI32Busy[r]
-			c := gpNonI32Cnt[r] + len(old)
-			if c > 0 {
-				copy(pool[off:], old)
-				gpNonI32Busy[r] = pool[off : off+len(old) : off+c]
-				off += c
-			}
-		}
-	}
-	if totGW > 0 {
-		pool := irArenaMakeNoZero[gpWriteSite](f.tmpArena, totGW)
-		off := 0
-		for r := 0; r < 32; r++ {
-			if c := gpWriteCnt[r]; c > 0 {
-				gpWrites[r] = pool[off : off : off+c]
-				off += c
-			}
-		}
-	}
 
 	for i := 0; i < nNodes; i++ {
 		nd := &f.nodes[i]
@@ -735,46 +618,6 @@ func (f *irFunc) assignAltSpillHomes(
 			r := Reg(bits.TrailingZeros64(uint64(m)))
 			if r < 32 {
 				gpWrites[r] = append(gpWrites[r], gpWriteSite{pos: cs.pos, weight: 1000, inLoop: true})
-			}
-		}
-	}
-	// Mark registers lent by promoteSpilledLoopValues/lendLoopRegisters as busy
-	// across their lent blocks, and mark bulk-mem / memory.grow clobbers.
-	if hasI32Cand && lentBlkGP != nil {
-		for _, bid := range f.rpo {
-			m := lentBlkGP[bid]
-			if m == 0 {
-				continue
-			}
-			b := &f.blocks[bid]
-			for ; m != 0; m &= m - 1 {
-				r := Reg(bits.TrailingZeros64(uint64(m)))
-				if r < 32 {
-					gpNonI32Busy[r] = append(gpNonI32Busy[r], irPosRange{b.startPos, b.endPos})
-				}
-			}
-		}
-	}
-	if hasI32Cand {
-		for _, bid := range f.rpo {
-			b := &f.blocks[bid]
-			for _, nid := range b.nodes {
-				nd := &f.nodes[nid]
-				if nd.dead {
-					continue
-				}
-				switch nd.op {
-				case irMemGrow:
-					for _, r := range gpCallerRegs {
-						if r < 32 {
-							gpWrites[r] = append(gpWrites[r], gpWriteSite{pos: nd.pos, weight: 1000, inLoop: true})
-						}
-					}
-				case irMemCopy, irMemFill:
-					for _, r := range [...]Reg{X0, X1, X2, X3} {
-						gpWrites[r] = append(gpWrites[r], gpWriteSite{pos: nd.pos, weight: 1000, inLoop: true})
-					}
-				}
 			}
 		}
 	}
@@ -843,17 +686,6 @@ func (f *irFunc) assignAltSpillHomes(
 
 		// --- Tier A: hi32 of a read-only i32 GP host (zero host overhead) ---
 		if cfg.enableTierA && c.isI32 && c.inLoop {
-			cNd := &f.nodes[c.v]
-			var phiPredEnds []int32
-			if cNd.op == irPhi && int(cNd.block) < len(f.blocks) {
-				p := &f.phis[cNd.arg0]
-				for k := uint16(0); k < p.inCount; k++ {
-					pr := f.phiInputs[p.inStart+uint32(k)].pred
-					if int(pr) < len(f.blocks) {
-						phiPredEnds = append(phiPredEnds, f.blocks[pr].endPos)
-					}
-				}
-			}
 			bestHost := regNone
 			for hi := 0; hi < nGPHost; hi++ {
 				r := gpHostPool[hi]
@@ -872,29 +704,12 @@ func (f *irFunc) assignAltSpillHomes(
 				if listOverlaps(gpNonI32Busy[r], c.start, c.end) {
 					continue
 				}
-				// Check zero writes to r inside [c.start, c.end] and at every Phi pred edge.
+				// Check zero writes to r inside [c.start, c.end].
 				hasWrite := false
 				for _, ws := range gpWrites[r] {
 					if ws.pos >= c.start && ws.pos <= c.end {
 						hasWrite = true
 						break
-					}
-					for _, pe := range phiPredEnds {
-						if ws.pos == pe {
-							hasWrite = true
-							break
-						}
-					}
-					if hasWrite {
-						break
-					}
-				}
-				if !hasWrite {
-					for _, pe := range phiPredEnds {
-						if listOverlaps(hi32Busy[r], pe, pe) || listOverlaps(gpNonI32Busy[r], pe, pe) {
-							hasWrite = true
-							break
-						}
 					}
 				}
 				if hasWrite {
@@ -913,9 +728,6 @@ func (f *irFunc) assignAltSpillHomes(
 				f.altHomes[c.v] = irAltHome{kind: irAltHi32, reg: bestHost}
 				f.nodes[c.v].homeSlot = railIRNoSlot
 				hi32Busy[bestHost] = append(hi32Busy[bestHost], irPosRange{c.start, c.end})
-				for _, pe := range phiPredEnds {
-					hi32Busy[bestHost] = append(hi32Busy[bestHost], irPosRange{pe, pe})
-				}
 				if calleeSavedGP.has(bestHost) {
 					f.usedCSGP = f.usedCSGP.add(bestHost)
 				}
@@ -1137,9 +949,6 @@ func (f *irFunc) assignAltSpillHomes(
 		remGPSpills := irArenaCap[shared.HomeHull](f.tmpArena, len(cands))
 		remGPValIDs := irArenaCap[uint16](f.tmpArena, len(cands))
 		for i := 0; i < nNodes; i++ {
-			if bypassMergedM != nil && bypassMergedM[i] {
-				continue
-			}
 			nd := &f.nodes[i]
 			if nd.dead || nd.remat || nd.op.isConst() || irIsFPBank(nd.typ) {
 				continue
@@ -1148,9 +957,6 @@ func (f *irFunc) assignAltSpillHomes(
 				continue
 			}
 			st, en := nodeStart[i], nodeEnd[i]
-			if bypassExtEnd != nil && bypassExtEnd[i] > en {
-				en = bypassExtEnd[i]
-			}
 			if en < st {
 				en = st
 			}
@@ -1163,26 +969,8 @@ func (f *irFunc) assignAltSpillHomes(
 			remGPValIDs = append(remGPValIDs, uint16(i))
 		}
 		f.numSpillGP = packCoalesced(remGPSpills, remGPValIDs, 0)
-		for _, bp := range bypassPairsGP {
-			if bypassMergedM != nil && bypassMergedM[bp.mPhi] {
-				f.nodes[bp.mPhi].homeSlot = f.nodes[bp.hPhi].homeSlot
-			}
-		}
 		// Re-base still-spilled FP slots after the compacted GP spill slots.
 		if len(fpSpillVals) > 0 {
-			var fpBypassMerged []bool
-			if len(bypassPairsFP) > 0 {
-				fpBypassMerged = irArenaMake[bool](f.tmpArena, nNodes)
-				for _, bp := range bypassPairsFP {
-					if int(bp.hPhi) < nNodes && int(bp.mPhi) < nNodes {
-						hnd, mnd := &f.nodes[bp.hPhi], &f.nodes[bp.mPhi]
-						if hnd.physReg == regNone && hnd.homeSlot != railIRNoSlot &&
-							mnd.physReg == regNone && mnd.homeSlot != railIRNoSlot {
-							fpBypassMerged[bp.mPhi] = true
-						}
-					}
-				}
-			}
 			var remFPSpills []shared.HomeHull
 			var remFPValIDs []uint16
 			for idx, fv := range fpSpillVals {
@@ -1196,32 +984,7 @@ func (f *irFunc) assignAltSpillHomes(
 					}
 				}
 			}
-			// Any FP bypass mPhi whose hPhi was promoted to a reg by a post-RA pass
-			// was dropped from fpSpillVals by runBypassCoalesce; re-include it if still spilled.
-			for _, bp := range bypassPairsFP {
-				if int(bp.mPhi) < nNodes && (fpBypassMerged == nil || !fpBypassMerged[bp.mPhi]) {
-					mnd := &f.nodes[bp.mPhi]
-					if !mnd.dead && mnd.physReg == regNone && mnd.homeSlot != railIRNoSlot {
-						st, en := nodeStart[bp.mPhi], nodeEnd[bp.mPhi]
-						if en < st {
-							en = st
-						}
-						remFPSpills = append(remFPSpills, shared.HomeHull{
-							HomeID:    uint16(len(remFPValIDs)),
-							StartInst: uint32(st),
-							EndInst:   uint32(en + 1),
-							Width:     8,
-						})
-						remFPValIDs = append(remFPValIDs, bp.mPhi)
-					}
-				}
-			}
 			f.numSpillFP = packCoalesced(remFPSpills, remFPValIDs, f.numSpillGP)
-			for _, bp := range bypassPairsFP {
-				if fpBypassMerged != nil && fpBypassMerged[bp.mPhi] {
-					f.nodes[bp.mPhi].homeSlot = f.nodes[bp.hPhi].homeSlot
-				}
-			}
 		}
 	}
 

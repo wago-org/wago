@@ -163,11 +163,6 @@ type irJumpTable struct {
 	tableOff   int
 }
 
-type irConstLUTPatch struct {
-	adrAt  int
-	lutIdx uint32
-}
-
 type irEmitter struct {
 	f                  *fn
 	ir                 *irFunc
@@ -194,7 +189,6 @@ type irEmitter struct {
 	x16DecodeVal       uint16 // ValueID whose Decode(val) is currently cached in X16 (railIRNoVal if none)
 	jumpTables         []irJumpTable
 	tablePatches       []irTablePatch
-	constLUTPatches    []irConstLUTPatch
 	gpMoves0           []irParMove
 	fpMoves0           []irParMove
 	gpMoves1           []irParMove
@@ -3251,20 +3245,6 @@ func (e *irEmitter) emitNode(nid uint16) {
 		a.Addv8b(31, 31)
 		a.FmovToGpr(d, 31, false)
 		e.commitGP(nd, d)
-	case irConstLUT32:
-		e.clobberX16()
-		e.clobberGP(X17)
-		e.clobberFlags()
-		r0 := e.loadGP(nd.arg0, X1)
-		d := e.destGP(nd, X1)
-		lut := e.ir.constLUTs[nd.imm32]
-		a.CmpImm32(r0, lut.count)
-		a.MovImm32(X17, int32(lut.count))
-		a.Csel32(X17, r0, X17, a64.CondCC)
-		adrAt := a.Adr(X16)
-		e.constLUTPatches = append(e.constLUTPatches, irConstLUTPatch{adrAt: adrAt, lutIdx: nd.imm32})
-		a.LdrIdxUXTWScaled(d, X16, X17, 4, false, false)
-		e.commitGP(nd, d)
 	case irI64Popcnt:
 		r0 := e.loadGP(nd.arg0, X1)
 		d := e.destGP(nd, X1)
@@ -5869,7 +5849,7 @@ func (e *irEmitter) collectGCRootsAtPos(blk uint16, pos int32, regToOff *[32]int
 				if nodeUsesVal(nd.arg0, target) || nodeUsesVal(nd.arg1, target) || (nd.sub&irMemConstBaseFlag != 0 && nodeUsesVal(nd.arg2, target)) {
 					return true
 				}
-			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+			case irCopy, irHostBase, irGlobalSet, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 				irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -9959,27 +9939,6 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 		}
 		for k := uint32(0); k < jt.tableCount; k++ {
 			a.B = binary.LittleEndian.AppendUint32(a.B, 0)
-		}
-	}
-	if len(e.constLUTPatches) > 0 {
-		lutOffs := make([]int, len(e.ir.constLUTs))
-		for i := range lutOffs {
-			lutOffs[i] = -1
-		}
-		for _, p := range e.constLUTPatches {
-			off := lutOffs[p.lutIdx]
-			if off < 0 {
-				off = a.Len()
-				lutOffs[p.lutIdx] = off
-				lut := e.ir.constLUTs[p.lutIdx]
-				vals := e.ir.constLUTVals[lut.start : lut.start+lut.count+1]
-				for _, v := range vals {
-					a.B = binary.LittleEndian.AppendUint32(a.B, uint32(v))
-				}
-			}
-			if !a.PatchAdr(p.adrAt, off) {
-				return 0, errRailIRFallback
-			}
 		}
 	}
 

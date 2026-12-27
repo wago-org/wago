@@ -43,16 +43,6 @@ type neonMapPlan struct {
 	trapGuards  [4]neonTrapGuard
 	ops         []neonMapOp // topological order of DAG ops
 }
-
-func (p *neonMapPlan) inLoop(blk uint16) bool {
-	for i := 0; i < p.nLoopBlks; i++ {
-		if p.loopBlks[i] == blk {
-			return true
-		}
-	}
-	return false
-}
-
 type neonMapStepPhi struct {
 	id     uint16
 	nextID uint16

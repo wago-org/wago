@@ -1742,31 +1742,6 @@ func evalI32CmpConst(op irOp, a, b uint32) bool {
 	}
 	return false
 }
-
-func swapI32CmpConstOp(op irOp) irOp {
-	switch op {
-	case irI32Eq, irI32Ne:
-		return op
-	case irI32LtS:
-		return irI32GtS
-	case irI32LeS:
-		return irI32GeS
-	case irI32LtU:
-		return irI32GtU
-	case irI32LeU:
-		return irI32GeU
-	case irI32GtS:
-		return irI32LtS
-	case irI32GeS:
-		return irI32LeS
-	case irI32GtU:
-		return irI32LtU
-	case irI32GeU:
-		return irI32LeU
-	}
-	return irNop
-}
-
 func (f *irFunc) foldConstCmpSelectAndBranches() bool {
 	resolve := func(v uint16) uint16 {
 		for steps := 0; steps < 8 && v != railIRNoVal && int(v) < len(f.nodes); steps++ {

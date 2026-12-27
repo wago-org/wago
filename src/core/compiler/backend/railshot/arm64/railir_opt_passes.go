@@ -3145,7 +3145,7 @@ func (f *irFunc) scheduleTermCondEarly() {
 					markCone(nd.arg2)
 				}
 			case irCall, irCallIndirect, irStore, irMemCopy, irMemFill, irMemGrow, irGlobalGet, irGlobalSet, irMemSize, irHostConstBase, irConstV128, irConstI32, irConstI64, irConstF32, irConstF64, irReloadGap, irUnreachable, irNop:
-			case irCopy, irHostBase, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irConstLUT32,
+			case irCopy, irHostBase, irSpillGap, irI32Eqz, irI64Eqz, irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
 				irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
 				irF32Abs, irF32Neg, irF32Ceil, irF32Floor, irF32Trunc, irF32Nearest, irF32Sqrt,
 				irF64Abs, irF64Neg, irF64Ceil, irF64Floor, irF64Trunc, irF64Nearest, irF64Sqrt,
@@ -4796,31 +4796,6 @@ func evalI32CmpConst(op irOp, a, b uint32) bool {
 	}
 	return false
 }
-
-func swapI32CmpConstOp(op irOp) irOp {
-	switch op {
-	case irI32Eq, irI32Ne:
-		return op
-	case irI32LtS:
-		return irI32GtS
-	case irI32LeS:
-		return irI32GeS
-	case irI32LtU:
-		return irI32GtU
-	case irI32LeU:
-		return irI32GeU
-	case irI32GtS:
-		return irI32LtS
-	case irI32GeS:
-		return irI32LeS
-	case irI32GtU:
-		return irI32LtU
-	case irI32GeU:
-		return irI32LeU
-	}
-	return irNop
-}
-
 func (f *irFunc) foldConstCmpSelectAndBranches() bool {
 	resolve := func(v uint16) uint16 {
 		for steps := 0; steps < 8 && v != railIRNoVal && int(v) < len(f.nodes); steps++ {
