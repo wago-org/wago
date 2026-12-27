@@ -7833,13 +7833,126 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 		}
 	}
 
+	// Identify cold-trap leaf blocks sunk after all their hot predecessors whose
+	// only non-const instruction is at most one terminal panic/abort call before
+	// unreachable. Because control jumps directly from a hot predecessor P -> T
+	// without executing any intervening block in (P.endPos, T.startPos) and never
+	// returns from T, values live into T do not need their linear-scan intervals
+	// stretched from P.endPos all the way to the end of the function!
+	var trimColdTrap []bool
+	var coldTrapPredEnd []int32
+	if denseLiveness && len(f.rpo) >= 4 {
+		coldTrap := irArenaMake[bool](f.tmpArena, nBlocks)
+		for ri := len(f.rpo) - 1; ri >= 0; ri-- {
+			bid := f.rpo[ri]
+			b := &f.blocks[bid]
+			switch b.term {
+			case irTermTrap:
+				coldTrap[bid] = true
+			case irTermJump:
+				if b.succ0 != railIRNoBlock && coldTrap[b.succ0] {
+					coldTrap[bid] = true
+				}
+			case irTermBranch:
+				if b.succ0 != railIRNoBlock && b.succ1 != railIRNoBlock && coldTrap[b.succ0] && coldTrap[b.succ1] {
+					coldTrap[bid] = true
+				}
+			}
+		}
+		isEmptyTrap := func(uid uint16) bool {
+			if uid == railIRNoBlock || int(uid) >= nBlocks {
+				return false
+			}
+			ub := &f.blocks[uid]
+			if ub.term != irTermTrap || len(ub.phis) != 0 {
+				return false
+			}
+			for _, nid := range ub.nodes {
+				op := f.nodes[nid].op
+				if !f.nodes[nid].dead && op != irNop && op != irUnreachable {
+					return false
+				}
+			}
+			return true
+		}
+		for _, bid := range f.rpo {
+			if !coldTrap[bid] {
+				continue
+			}
+			b := &f.blocks[bid]
+			if b.isLoopHdr || effDepth[bid] != 0 || len(b.phis) != 0 || len(b.preds) == 0 {
+				continue
+			}
+			if b.term != irTermTrap && !(b.term == irTermJump && isEmptyTrap(b.succ0)) {
+				continue
+			}
+			bRPO := rpoIdx[bid]
+			predsOK := true
+			maxPredEnd := int32(-1)
+			for _, pr := range b.preds {
+				if pr == railIRNoBlock || int(pr) >= nBlocks || rpoIdx[pr] < 0 || rpoIdx[pr] >= bRPO || coldTrap[pr] {
+					predsOK = false
+					break
+				}
+				if f.blocks[pr].endPos > maxPredEnd {
+					maxPredEnd = f.blocks[pr].endPos
+				}
+			}
+			if !predsOK || maxPredEnd < 0 {
+				continue
+			}
+			nodesOK := true
+			seenCall := false
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if nd.dead || nd.op == irNop || nd.op == irUnreachable {
+					continue
+				}
+				if seenCall {
+					nodesOK = false
+					break
+				}
+				switch nd.op {
+				case irConstI32, irConstI64, irConstF32, irConstF64:
+					// Can be forced remat so it never claims a physReg inside T.
+				case irCall, irCallIndirect:
+					seenCall = true
+				default:
+					nodesOK = false
+				}
+				if !nodesOK {
+					break
+				}
+			}
+			if !nodesOK {
+				continue
+			}
+			if trimColdTrap == nil {
+				trimColdTrap = irArenaMake[bool](f.tmpArena, nBlocks)
+				coldTrapPredEnd = irArenaMake[int32](f.tmpArena, nBlocks)
+			}
+			trimColdTrap[bid] = true
+			coldTrapPredEnd[bid] = maxPredEnd
+			// Force all scalar constants defined inside T to remat so linear scan
+			// never assigns them a register that could alias a trimmed live-in reg.
+			for _, nid := range b.nodes {
+				nd := &f.nodes[nid]
+				if !nd.dead && (nd.op == irConstI32 || nd.op == irConstI64 || nd.op == irConstF32 || nd.op == irConstF64) {
+					nd.remat = true
+					ivStart[nid] = -1
+				}
+			}
+		}
+	}
+
 	for _, bid := range f.rpo {
 		b := &f.blocks[bid]
+		isTrimmedCold := trimColdTrap != nil && trimColdTrap[bid]
 		w := depthWeight(effDepth[bid])
 		if b.isLoopHdr && effDepth[bid] > 0 {
 			w *= 4
 		}
-		if denseLiveness {
+		if denseLiveness && !isTrimmedCold {
 			bo := int(bid) * crossWords
 			bEnd := b.endPos
 			bStart := b.startPos
@@ -7924,10 +8037,18 @@ func (f *irFunc) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP regMask, ca
 				continue
 			}
 			usePos := nd.pos
+			useW := w
+			if isTrimmedCold {
+				usePos = coldTrapPredEnd[bid]
+				useW = 1
+			}
 			switch nd.op {
 			case irCall, irCallIndirect:
 				for i := uint16(0); i < nd.arg1; i++ {
-					useOp(f.extraArgs[nd.arg0+i], usePos, w)
+					useOp(f.extraArgs[nd.arg0+i], usePos, useW)
+				}
+				if isTrimmedCold {
+					continue
 				}
 				nArgs := nd.arg1
 				if nd.op == irCallIndirect {
