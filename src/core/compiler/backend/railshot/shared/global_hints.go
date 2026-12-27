@@ -33,6 +33,7 @@ type GlobalHint struct {
 	Index    uint32
 	Score    uint32
 	Eligible bool
+	Written  bool
 }
 
 // GlobalHintAccumulator provides dense O(globals) scratch while retaining only
@@ -49,7 +50,8 @@ type GlobalHintAccumulator struct {
 
 const (
 	globalHintEligible  = uint32(1 << 31)
-	globalHintEpochMask = globalHintEligible - 1
+	globalHintWritten   = uint32(1 << 30)
+	globalHintEpochMask = globalHintWritten - 1
 )
 
 // ResetWithScratch accepts caller-owned, exclusive scratch for initial dense
@@ -115,6 +117,12 @@ func (a *GlobalHintAccumulator) MarkEligible(index uint32) {
 	}
 }
 
+func (a *GlobalHintAccumulator) MarkWritten(index uint32) {
+	if a.touch(index) {
+		a.marks[index] |= globalHintWritten
+	}
+}
+
 // AppendTo appends deterministic index-sorted records to dst. Callers can keep
 // offset ranges while dst grows, then publish slices after the final append.
 func (a *GlobalHintAccumulator) AppendTo(dst []GlobalHint) []GlobalHint {
@@ -150,5 +158,6 @@ func (a *GlobalHintAccumulator) AppendTo(dst []GlobalHint) []GlobalHint {
 }
 
 func (a *GlobalHintAccumulator) hintAt(index uint32) GlobalHint {
-	return GlobalHint{Index: index, Score: a.scores[index], Eligible: a.marks[index]&globalHintEligible != 0}
+	m := a.marks[index]
+	return GlobalHint{Index: index, Score: a.scores[index], Eligible: m&globalHintEligible != 0, Written: m&globalHintWritten != 0}
 }

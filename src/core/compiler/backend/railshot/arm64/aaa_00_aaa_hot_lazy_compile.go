@@ -53,32 +53,38 @@ type LazyCompiler struct {
 	usedARM64Features atomic.Uint32
 
 	// Mutex-guarded compilation, reachability, and batch-analysis state.
-	mu                  sync.Mutex
-	modGlobals          []moduleGlobalPin
-	privateGlobalOwner  []int32
-	modGlobalsReady     bool
-	compact             compactLazyCode
-	entry               []int
-	internalEntry       []int
-	hostAdapters        []bool
-	hostAdaptersReady   bool
-	calleeHints         []funcHints
-	calleeClobbers      []calleeClobberSummary
-	funcWave            []uint32
-	tableTargetsQueued  bool
-	classifierReady     bool
-	classifier          wasm.ModuleInstructionClassifier
-	moduleTypesReady    bool
-	moduleTypes         moduleTypeCache
-	gcHelperUses        uint64
-	atomicHelperUses    uint8
-	directPrepared      []uint64
-	directPreparedLight []uint64
-	directPreparedBound []uint64
-	boundedSafe         []uint64
-	boundedWork         []uint16
-	boundedDepth        []uint8
-	closed              bool
+	mu                   sync.Mutex
+	modGlobals           []moduleGlobalPin
+	privateGlobalOwner   []int32
+	globalInitOnlyWriter []int32
+	startGlobalConsts    []shared.StartGlobalConst
+	startReachable       []bool
+	startFuncIdx         int
+	modGlobalsReady      bool
+	compact              compactLazyCode
+	entry                []int
+	internalEntry        []int
+	hostAdapters         []bool
+	hostAdaptersReady    bool
+	calleeHints          []funcHints
+	calleeHintsReady     []bool
+	calleeClobbers       []calleeClobberSummary
+	funcWave             []uint32
+	nextBatchWave        uint32
+	tableTargetsQueued   bool
+	classifierReady      bool
+	classifier           wasm.ModuleInstructionClassifier
+	moduleTypesReady     bool
+	moduleTypes          moduleTypeCache
+	gcHelperUses         uint64
+	atomicHelperUses     uint8
+	directPrepared       []uint64
+	directPreparedLight  []uint64
+	directPreparedBound  []uint64
+	boundedSafe          []uint64
+	boundedWork          []uint16
+	boundedDepth         []uint8
+	closed               bool
 }
 
 var lazyScratchPool struct {
@@ -423,10 +429,11 @@ func (lc *LazyCompiler) ensureReachable(roots []int, isStart bool) (int, error) 
 	}
 
 	var skipRailIR []bool
+	var exportLoopCalled []bool
 	if isStart && len(roots) == 1 {
-		skipRailIR = lc.startOnlySkipSetLocked(roots[0], batch)
+		skipRailIR, exportLoopCalled = lc.startOnlySkipAndLoopSetsLocked(roots[0], batch)
 	}
-	if err := lc.compileAndPublishBatchLocked(batch, skipRailIR); err != nil {
+	if err := lc.compileAndPublishBatchLocked(batch, skipRailIR, exportLoopCalled); err != nil {
 		return 0, err
 	}
 	return len(batch), nil
@@ -487,18 +494,24 @@ func (lc *LazyCompiler) isNoreturnFuncLocked(fIdx int) bool {
 
 //go:noinline
 func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) []bool {
+	skip, _ := lc.startOnlySkipAndLoopSetsLocked(startLocalIdx, batch)
+	return skip
+}
+
+//go:noinline
+func (lc *LazyCompiler) startOnlySkipAndLoopSetsLocked(startLocalIdx int, batch []int) ([]bool, []bool) {
 	n := len(lc.m.Code)
 	if startLocalIdx < 0 || startLocalIdx >= n || n > 256 {
-		return nil
+		return nil, nil
 	}
 	for i := range lc.m.Globals {
 		if wasm.GlobalValueType(lc.m.Globals[i].Type).Kind() == wasm.ValRef {
-			return nil
+			return nil, nil
 		}
 	}
 	for i := range lc.m.Tables {
 		if lc.m.Tables[i].Init != nil {
-			return nil
+			return nil, nil
 		}
 	}
 	exportReachable := make([]bool, n)
@@ -517,7 +530,7 @@ func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) [
 	for i := range lc.m.Elements {
 		e := &lc.m.Elements[i]
 		if e.Kind.Kind != wasm.ElemFuncs {
-			return nil
+			return nil, nil
 		}
 		for _, fidx := range e.Kind.Funcs {
 			mark(int(fidx) - lc.importedFuncs)
@@ -527,9 +540,11 @@ func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) [
 	for i := 0; i < n; i++ {
 		noreturn[i] = lc.isNoreturnFuncLocked(i)
 	}
+	exportLoopCalled := make([]bool, n)
 	hasAnalysis := lc.analysis != nil && lc.analysis.ValidFor(lc.m)
 	const callMask = wasm.ValidatedFuncHasDirectCall | wasm.ValidatedFuncHasTailCall | wasm.ValidatedFuncHasIndirectCall | wasm.ValidatedFuncHasCallRef | wasm.ValidatedFuncUsesRefFunc
 	var imm wasm.InstructionImmediate
+	var loopStack [64]bool
 	for head := 0; head < len(queue); head++ {
 		fIdx := queue[head]
 		if noreturn[fIdx] {
@@ -543,20 +558,46 @@ func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) [
 			continue
 		}
 		r := wasm.NewReader(body)
+		depth := 0
+		loopDepth := 0
 		for r.HasNext() {
 			op, err := r.Byte()
 			if err != nil {
-				return nil
+				return nil, nil
 			}
-			if op == 0x0b || op == 0x05 {
+			if op == 0x0b {
+				if depth > 0 {
+					depth--
+					if depth < len(loopStack) && loopStack[depth] {
+						loopDepth--
+					}
+				}
+				continue
+			}
+			if op == 0x05 {
 				continue
 			}
 			if lc.classifier.ClassifyInto(r, op, &imm) != nil {
-				return nil
+				return nil, nil
 			}
 			switch imm.Kind {
+			case wasm.InstrLoop:
+				if depth < len(loopStack) {
+					loopStack[depth] = true
+				}
+				depth++
+				loopDepth++
+			case wasm.InstrBlock, wasm.InstrIf, wasm.InstrTryTable:
+				if depth < len(loopStack) {
+					loopStack[depth] = false
+				}
+				depth++
 			case wasm.InstrCall, wasm.InstrReturnCall, wasm.InstrRefFunc:
-				mark(int(imm.Index) - lc.importedFuncs)
+				callee := int(imm.Index) - lc.importedFuncs
+				mark(callee)
+				if loopDepth > 0 && imm.Kind != wasm.InstrRefFunc && callee >= 0 && callee < n {
+					exportLoopCalled[callee] = true
+				}
 			}
 		}
 	}
@@ -569,9 +610,9 @@ func (lc *LazyCompiler) startOnlySkipSetLocked(startLocalIdx int, batch []int) [
 		}
 	}
 	if !anySkip {
-		return nil
+		return nil, exportLoopCalled
 	}
-	return skip
+	return skip, exportLoopCalled
 }
 
 func (lc *LazyCompiler) collectReachableUncompiledLocked(roots []int) []int {
@@ -693,7 +734,7 @@ type lazyCompiledFunc struct {
 	directPreparedBounded bool
 }
 
-func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []bool) error {
+func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR, exportLoopCalled []bool) error {
 	owner := takeSerialCompileScratch()
 	defer releaseSerialCompileScratch(owner)
 
@@ -727,10 +768,19 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 	sc.calleeSavedGP = lc.calleeSavedGP
 	sc.calleeSavedFP = lc.calleeSavedFP
 	sc.calleeClobbers = nil
+	sc.globalInitOnlyWriter = nil
+	sc.startGlobalConsts = nil
+	sc.startReachable = nil
+	sc.startFuncIdx = -1
 	defer func() {
 		sc.calleeSavedGP = 0
 		sc.calleeSavedFP = 0
 		sc.calleeClobbers = nil
+		sc.globalInitOnlyWriter = nil
+		sc.startGlobalConsts = nil
+		sc.startReachable = nil
+		sc.startFuncIdx = -1
+		sc.lazyCompile = false
 		sc.skipRailIR = false
 		if sc.railIR != nil {
 			releaseIRFunc(sc.railIR)
@@ -772,6 +822,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 	if hasAnyCall && (len(batch) > 1 || n == 1 || lc.calleeHints != nil) {
 		if lc.calleeHints == nil {
 			lc.calleeHints = make([]funcHints, n)
+			lc.calleeHintsReady = make([]bool, n)
 		}
 		calleeHints = lc.calleeHints
 		var globalScores []int64
@@ -832,9 +883,10 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 			calleeHints[fIdx].immediateFreeOps &^= calleePreservesFPHintMask
 			calleeHints[fIdx].inlineCallSites = prevSites
 			calleeHints[fIdx].directCallRefs = prevRefs
-			if prevLoopCall {
+			if prevLoopCall || (exportLoopCalled != nil && exportLoopCalled[fIdx]) {
 				calleeHints[fIdx].flags.set(hintHasInlineLoopCall)
 			}
+			lc.calleeHintsReady[fIdx] = true
 			if moduleEH {
 				calleeHints[fIdx].flags.assign(hintModuleEH, true)
 			}
@@ -846,6 +898,51 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 					calleeHints[fIdx].flags.assign(hintPreservesCallerPins, proveSelfTailCallerPins(lc.m, ft, fIdx, &lc.opts, th, lc.policy, lc.classifier, lc.immutableTable))
 				}
 			}
+		}
+		// Propagate hintHasInlineLoopCall through small loop-called wrappers (e.g.
+		// operator/method wrappers calling core runtime helpers like add/cmp/alloc).
+		if len(batch) > 1 {
+			var imm wasm.InstructionImmediate
+			propHop := func(maxCallerBytes, maxCalleeBytes int) {
+				var newlyMarked []int
+				for _, fIdx := range batch {
+					if !calleeHints[fIdx].flags.has(hintHasInlineLoopCall) || !calleeHints[fIdx].flags.has(hintHasCall) {
+						continue
+					}
+					body := lc.m.Code[fIdx].BodyBytes
+					if len(body) == 0 || len(body) > maxCallerBytes || bytes.IndexByte(body, 0x10) < 0 {
+						continue
+					}
+					r := wasm.NewReader(body)
+					for r.HasNext() {
+						op, err := r.Byte()
+						if err != nil {
+							break
+						}
+						if op == 0x10 {
+							idx, err := r.U32()
+							if err != nil {
+								break
+							}
+							li := int(idx) - lc.importedFuncs
+							if li >= 0 && li < n && !calleeHints[li].flags.has(hintHasInlineLoopCall) {
+								if maxCalleeBytes <= 0 || len(lc.compact.bodyBytes(lc.m, li)) <= maxCalleeBytes {
+									newlyMarked = append(newlyMarked, li)
+								}
+							}
+							continue
+						}
+						if lc.classifier.ClassifyInto(r, op, &imm) != nil {
+							break
+						}
+					}
+				}
+				for _, li := range newlyMarked {
+					calleeHints[li].flags.set(hintHasInlineLoopCall)
+				}
+			}
+			propHop(512, 4096)
+			propHop(2048, 512)
 		}
 		if !lc.modGlobalsReady {
 			if lc.nGlobals > 0 && lc.totalBodyBytes <= 512<<10 && len(batch)*2 < lc.numFuncs {
@@ -862,12 +959,26 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 				}
 				sc.calleeSavedGP = lc.calleeSavedGP
 			}
+			lc.globalInitOnlyWriter = computeReadOnlyMutableGlobalsLazy(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
+			lc.startGlobalConsts, lc.startReachable, lc.startFuncIdx = shared.ComputeStartGlobalConstsWithBodies(lc.m, lc.globalInitOnlyWriter, lc.numFuncs, func(i int) []byte {
+				return lc.compact.bodyBytes(lc.m, i)
+			})
 			lc.modGlobalsReady = true
 		}
 		allowTail := buildfeatures.TailCall != 0 && lc.policy.EnabledOption(optTailLoopInline) &&
 			!profileEnabled && !lc.opts.Interruptible && lc.opts.GCFrameRoots == nil &&
 			len(lc.opts.CustomInstructions) == 0 && !lc.opts.SourceMaps && !lc.opts.UnwindMaps
-		inlineTargets = buildInlineTargetsForBatch(lc.m, calleeHints, batch, lc.policy, lc.classifier, allowTail)
+		inlineCandidates := batch
+		if lc.compiledCount.Load() > 0 && lc.calleeHintsReady != nil {
+			inlineCandidates = make([]int, 0, len(batch)+int(lc.compiledCount.Load()))
+			inlineCandidates = append(inlineCandidates, batch...)
+			for i := 0; i < n; i++ {
+				if lc.compiled[i].Load() != 0 && lc.calleeHintsReady[i] && len(lc.m.Code[i].BodyBytes) > 0 {
+					inlineCandidates = append(inlineCandidates, i)
+				}
+			}
+		}
+		inlineTargets = buildInlineTargetsForBatch(lc.m, calleeHints, batch, inlineCandidates, lc.policy, lc.classifier, allowTail)
 	} else if !lc.modGlobalsReady {
 		if lc.nGlobals > 0 && lc.totalBodyBytes <= 512<<10 && len(batch)*2 < lc.numFuncs {
 			globalScores, owner := scanModuleGlobalScoresFast(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
@@ -882,9 +993,17 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 		} else if lc.nGlobals > 0 && lc.numFuncs == 1 {
 			lc.privateGlobalOwner = singleFuncPrivateGlobalOwner(lc.m, lc.nGlobals)
 		}
+		lc.globalInitOnlyWriter = computeReadOnlyMutableGlobalsLazy(lc.m, &lc.compact, &lc.classifier, lc.numFuncs, lc.nGlobals)
+		lc.startGlobalConsts, lc.startReachable, lc.startFuncIdx = shared.ComputeStartGlobalConstsWithBodies(lc.m, lc.globalInitOnlyWriter, lc.numFuncs, func(i int) []byte {
+			return lc.compact.bodyBytes(lc.m, i)
+		})
 		lc.modGlobalsReady = true
 	}
 	sc.privateGlobalOwner = lc.privateGlobalOwner
+	sc.globalInitOnlyWriter = lc.globalInitOnlyWriter
+	sc.startGlobalConsts = lc.startGlobalConsts
+	sc.startReachable = lc.startReachable
+	sc.startFuncIdx = lc.startFuncIdx
 	sc.adapterBacklinkKnown = true
 	sc.adapterBacklink = moduleHasTailCall
 
@@ -893,14 +1012,17 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 	// global-write facts deterministically without touching dead functions.
 	useWaveClobbers := waveClobberSummaryEnabled && hasAnyCall && calleeHints != nil && (len(batch) > 1 || lc.calleeClobbers != nil)
 	leafCount := 0
+	batchWave := uint32(1)
 	if useWaveClobbers {
 		if lc.calleeClobbers == nil {
 			lc.calleeClobbers = make([]calleeClobberSummary, n)
 			lc.funcWave = make([]uint32, n)
 			for i := range lc.funcWave {
-				lc.funcWave[i] = 1
+				lc.funcWave[i] = ^uint32(0)
 			}
 		}
+		lc.nextBatchWave++
+		batchWave = lc.nextBatchWave
 		if len(batch) > 1 {
 			ordered := make([]int, 0, len(batch))
 			for _, fIdx := range batch {
@@ -918,7 +1040,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 			for _, fIdx := range batch {
 				if !isWave0Leaf(calleeHints[fIdx], false) {
 					ordered = append(ordered, fIdx)
-					lc.funcWave[fIdx] = 1
+					lc.funcWave[fIdx] = batchWave
 				}
 			}
 			batch = ordered
@@ -931,6 +1053,8 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 				lc.calleeClobbers[f0].writesHighGlobal = wh
 				lc.calleeClobbers[f0].globalsValid = true
 			}
+		} else if len(batch) == 1 {
+			lc.funcWave[batch[0]] = batchWave
 		}
 	}
 
@@ -1051,12 +1175,16 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int, skipRailIR []b
 				scratchArena.Rewind(arenaStart)
 			}
 		}
-		if useWaveClobbers && bi < leafCount {
+		if useWaveClobbers {
 			scanCode := fnCode
 			if tail := sc.codeTailDataBytes; tail > 0 && len(fnCode)-tail >= internalOff {
 				scanCode = fnCode[:len(fnCode)-tail]
 			}
-			recordClobberSummary(fIdx, scanCode, internalOff, rl, calleeHints[fIdx], lc.calleeClobbers, 0, lc.funcWave)
+			myWave := batchWave
+			if bi < leafCount {
+				myWave = 0
+			}
+			recordClobberSummary(fIdx, scanCode, internalOff, rl, calleeHints[fIdx], lc.calleeClobbers, myWave, lc.funcWave)
 		}
 		if sc.fnState.requiresLSE {
 			lc.requiresLSE.Store(true)
@@ -1273,6 +1401,171 @@ func singleFuncPrivateGlobalOwner(m *wasm.Module, nGlobals int) []int32 {
 		return nil
 	}
 	return owner
+}
+
+func computeReadOnlyMutableGlobalsLazy(m *wasm.Module, compact *compactLazyCode, classifier *wasm.ModuleInstructionClassifier, numFuncs, nGlobals int) []int32 {
+	if m == nil || nGlobals <= 0 || numFuncs <= 0 || len(m.Globals) == 0 {
+		return nil
+	}
+	imported := m.ImportedGlobalCount()
+	anyCand := false
+	for i, gl := range m.Globals {
+		if gl.Type.Mutable && imported+i < nGlobals {
+			anyCand = true
+			break
+		}
+	}
+	if !anyCand {
+		return nil
+	}
+	writer := make([]int32, nGlobals)
+	for i := range writer {
+		writer[i] = -2
+	}
+	rem := 0
+	for i, gl := range m.Globals {
+		g := imported + i
+		if g >= nGlobals {
+			break
+		}
+		if gl.Type.Mutable {
+			writer[g] = -1
+			rem++
+		}
+	}
+	for _, ex := range m.Exports {
+		if ex.Index.Kind == wasm.ExternGlobal && int(ex.Index.Index) < nGlobals {
+			if writer[ex.Index.Index] == -1 {
+				writer[ex.Index.Index] = -2
+				rem--
+			}
+		}
+	}
+	if rem <= 0 {
+		return nil
+	}
+	startLocal := -1
+	if m.Start != nil && m.ImportedFuncCount() == 0 {
+		sl := int(*m.Start)
+		if sl >= 0 && sl < numFuncs {
+			startOK := true
+			for _, ex := range m.Exports {
+				if ex.Index.Kind == wasm.ExternFunc && ex.Index.Index == uint32(sl) {
+					startOK = false
+					break
+				}
+			}
+			for _, elem := range m.Elements {
+				if elem.Kind.Kind != wasm.ElemFuncs {
+					startOK = false
+					break
+				}
+				for _, fIdx := range elem.Kind.Funcs {
+					if uint32(fIdx) == uint32(sl) {
+						startOK = false
+						break
+					}
+				}
+				if !startOK {
+					break
+				}
+			}
+			if startOK {
+				exprHasRefFunc := func(e wasm.Expr) bool {
+					if bytes.IndexByte(e.BodyBytes, 0xd2) >= 0 {
+						return true
+					}
+					for _, in := range e.Instrs {
+						if in.Kind == wasm.InstrRefFunc {
+							return true
+						}
+					}
+					return false
+				}
+				for i := range m.Globals {
+					if exprHasRefFunc(m.Globals[i].Init) {
+						startOK = false
+						break
+					}
+				}
+				if startOK {
+					for i := range m.Tables {
+						if m.Tables[i].Init != nil && exprHasRefFunc(*m.Tables[i].Init) {
+							startOK = false
+							break
+						}
+					}
+				}
+			}
+			if startOK {
+				startLocal = sl
+			}
+		}
+	}
+	startCalled := false
+	var imm wasm.InstructionImmediate
+	for i := 0; i < numFuncs; i++ {
+		body := compact.bodyBytes(m, i)
+		if len(body) == 0 {
+			continue
+		}
+		hasSet := bytes.IndexByte(body, 0x24) >= 0
+		if !hasSet && (startLocal < 0 || startCalled || (bytes.IndexByte(body, 0x10) < 0 && bytes.IndexByte(body, 0x12) < 0 && bytes.IndexByte(body, 0xd2) < 0)) {
+			continue
+		}
+		r := wasm.NewReader(body)
+		for r.HasNext() {
+			op, err := r.Byte()
+			if err != nil {
+				return nil
+			}
+			if op == 0x24 {
+				g, err := r.U32()
+				if err != nil {
+					return nil
+				}
+				if int(g) < nGlobals && writer[g] != -2 {
+					if startLocal >= 0 && !startCalled && i == startLocal {
+						if writer[g] == -1 {
+							writer[g] = int32(startLocal)
+						}
+					} else {
+						writer[g] = -2
+						rem--
+						if rem <= 0 {
+							return nil
+						}
+					}
+				}
+				continue
+			}
+			if startLocal >= 0 && !startCalled && (op == 0x10 || op == 0x12 || op == 0xd2) {
+				idx, err := r.U32()
+				if err != nil {
+					return nil
+				}
+				if idx == uint32(startLocal) {
+					startCalled = true
+				}
+				continue
+			}
+			if classifier.ClassifyInto(r, op, &imm) != nil {
+				return nil
+			}
+		}
+	}
+	if startCalled && startLocal >= 0 {
+		for g := range writer {
+			if writer[g] == int32(startLocal) {
+				writer[g] = -2
+				rem--
+			}
+		}
+	}
+	if rem <= 0 {
+		return nil
+	}
+	return writer
 }
 
 func scanModuleGlobalScoresFast(m *wasm.Module, compact *compactLazyCode, classifier *wasm.ModuleInstructionClassifier, numFuncs, nGlobals int) ([]int64, []int32) {

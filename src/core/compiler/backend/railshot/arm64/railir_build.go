@@ -15,6 +15,7 @@ import (
 	"math/bits"
 
 	v6types "github.com/wago-org/wago/internal/gc/types"
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
@@ -103,57 +104,139 @@ type irGlobalCacheEntry struct {
 }
 
 type irBuilder struct {
-	fn                 *irFunc
-	m                  *wasm.Module
-	funcIdx            int
-	classifier         wasm.ModuleInstructionClassifier
-	inlineTargets      inlineTargetTable
-	allowInline        bool
-	regABIEnabled      bool
-	inHotCaller        bool
-	calleeClobbers     []calleeClobberSummary
-	immutableTable     immutableTableHint
-	gcTypeLayouts      []codegen.GCTypeLayout
-	v6GCMode           bool
-	v6AllocMode        bool
-	v6NoRefRegABI      bool
-	lazyCompile        bool
-	nonNullParams      uint64
-	nonI31Blk          uint16
-	nonI31Val          uint16
-	noExternRefChecked bool
-	noExternRef        bool
-	structFwd          [8]irStructFieldFwd
-	structFwdLen       uint8
-	structFwdBlk       uint16
-	structFwdEpoch     uint32
-	localIsGCRef       []bool
-	importedFuncs      int
-	localTypes         []machineType
-	curBlk             uint16
-	curDefs            []uint16
-	valStack           []uint16
-	ctrl               []irCtrlFrame
-	loopDepth          uint8
-	unreachable        bool
-	memEpoch           uint32
-	globalEpoch        uint32
-	gcEpoch            uint32
-	inlineDepth        int
-	inlineNodes        int
-	inliningStack      [4]int // local func indices currently being inlined (prevents recursion)
-	gvn                [1024]irGVNEntry
-	gvnUndo            []irGVNUndo
-	defPool            []uint16 // flat backing pool for frame def snapshots
-	memCache           [8]irMemCacheEntry
-	memCacheBlk        uint16
-	memCacheLen        uint8
-	globalCache        [16]irGlobalCacheEntry
-	globalCacheBlk     uint16
-	globalCacheLen     uint8
-	ifCacheStack       [8]irCacheSnap
-	ifCacheDepth       int
-	inlineCache        [256]int8 // 0=unknown, -1=no, 1=leaf, 2=1-call
+	fn                   *irFunc
+	m                    *wasm.Module
+	funcIdx              int
+	classifier           wasm.ModuleInstructionClassifier
+	inlineTargets        inlineTargetTable
+	allowInline          bool
+	regABIEnabled        bool
+	inHotCaller          bool
+	calleeClobbers       []calleeClobberSummary
+	globalInitOnlyWriter []int32
+	startGlobalConsts    []shared.StartGlobalConst
+	startReachable       []bool
+	startFuncIdx         int
+	immutableTable       immutableTableHint
+	gcTypeLayouts        []codegen.GCTypeLayout
+	v6GCMode             bool
+	v6AllocMode          bool
+	v6NoRefRegABI        bool
+	lazyCompile          bool
+	nonNullParams        uint64
+	nonI31Blk            uint16
+	nonI31Val            uint16
+	noExternRefChecked   bool
+	noExternRef          bool
+	structFwd            [8]irStructFieldFwd
+	structFwdLen         uint8
+	structFwdBlk         uint16
+	structFwdEpoch       uint32
+	localIsGCRef         []bool
+	importedFuncs        int
+	localTypes           []machineType
+	curBlk               uint16
+	curDefs              []uint16
+	valStack             []uint16
+	ctrl                 []irCtrlFrame
+	loopDepth            uint8
+	unreachable          bool
+	memEpoch             uint32
+	globalEpoch          uint32
+	gcEpoch              uint32
+	inlineDepth          int
+	inlineNodes          int
+	inliningStack        [8]int // local func indices currently being inlined (prevents recursion)
+	gvn                  [1024]irGVNEntry
+	gvnUndo              []irGVNUndo
+	defPool              []uint16 // flat backing pool for frame def snapshots
+	memCache             [8]irMemCacheEntry
+	memCacheBlk          uint16
+	memCacheLen          uint8
+	globalCache          [16]irGlobalCacheEntry
+	globalCacheBlk       uint16
+	globalCacheLen       uint8
+	ifCacheStack         [8]irCacheSnap
+	ifCacheDepth         int
+	inlineCache          []int8           // 0=unknown, -1=no, 1=leaf, 2=1-call (reused per module)
+	typeKeyCache         []uint64         // cached StructuralTypeKeyChecked(typeIdx) per module
+	typeKeyState         []uint8          // 0=unknown, 1=valid, 2=invalid
+	monoTableBuilt       bool             // true once monoByTypeKey is populated for b.m
+	monoTableValid       bool             // false if table targets could not be statically scanned
+	monoByTypeKey        map[uint64]int32 // canon typeKey -> unique local funcIdx, or -1 if polymorphic
+}
+
+func (b *irBuilder) cachedTypeKey(typeIdx uint32) (uint64, bool) {
+	if int(typeIdx) < len(b.typeKeyState) {
+		switch b.typeKeyState[typeIdx] {
+		case 1:
+			return b.typeKeyCache[typeIdx], true
+		case 2:
+			return 0, false
+		}
+	}
+	canon, ok := b.m.StructuralTypeKeyChecked(typeIdx)
+	if int(typeIdx) < 16384 {
+		if int(typeIdx) >= len(b.typeKeyState) {
+			need := int(typeIdx) + 1
+			if need < len(b.m.Types) {
+				need = len(b.m.Types)
+			}
+			if need > 16384 {
+				need = 16384
+			}
+			nk := make([]uint64, need)
+			ns := make([]uint8, need)
+			copy(nk, b.typeKeyCache)
+			copy(ns, b.typeKeyState)
+			b.typeKeyCache = nk
+			b.typeKeyState = ns
+		}
+		if ok {
+			b.typeKeyCache[typeIdx] = canon
+			b.typeKeyState[typeIdx] = 1
+		} else {
+			b.typeKeyState[typeIdx] = 2
+		}
+	}
+	return canon, ok
+}
+
+func (b *irBuilder) cachedMonoIndirectTarget(canon uint64) int64 {
+	if !b.monoTableBuilt {
+		b.monoTableBuilt = true
+		b.monoTableValid = true
+		m := make(map[uint64]int32, 32)
+		for local := range b.m.Code {
+			if !directPreparedMarked(b.immutableTable.preparedTargets, local) {
+				continue
+			}
+			declared, valid := b.m.FuncTypeIndex(uint32(local))
+			if !valid {
+				b.monoTableValid = false
+				break
+			}
+			cand, valid := b.cachedTypeKey(declared.Index)
+			if !valid {
+				continue
+			}
+			if prev, exists := m[cand]; !exists {
+				m[cand] = int32(local)
+			} else if prev != int32(local) {
+				m[cand] = -1
+			}
+		}
+		if b.monoTableValid {
+			b.monoByTypeKey = m
+		}
+	}
+	if !b.monoTableValid || b.monoByTypeKey == nil {
+		return -1
+	}
+	if v, ok := b.monoByTypeKey[canon]; ok && v >= 0 {
+		return int64(v)
+	}
+	return -1
 }
 
 func (b *irBuilder) carryCaches(fromBlk, toBlk uint16) {
@@ -362,7 +445,7 @@ func (b *irBuilder) newBlock(loopDepth uint8) (uint16, error) {
 	}
 	id := uint16(len(b.fn.blocks))
 	preds := irArenaCap[uint16](b.fn.arena, 2)
-	nodes := irArenaCap[uint16](b.fn.arena, 8)
+	nodes := irArenaCap[uint16](b.fn.arena, 16)
 	if int(id) < cap(b.fn.blocks) {
 		b.fn.blocks = b.fn.blocks[:id+1]
 		b.fn.blocks[id] = irBlock{
@@ -401,6 +484,11 @@ func (b *irBuilder) addNode(n irNode) (uint16, error) {
 	n.physReg = regNone
 	n.homeSlot = railIRNoSlot
 	b.fn.nodes = append(b.fn.nodes, n)
+	flags := irOpFlagTable[n.op]
+	if n.typ == mtF32 || n.typ == mtF64 {
+		flags |= irFlagFloat
+	}
+	b.fn.opFlags |= flags
 	if n.op == irPhi {
 		b.fn.blocks[b.curBlk].phis = append(b.fn.blocks[b.curBlk].phis, id)
 	} else {
@@ -747,6 +835,10 @@ func buildRailIR(
 	regABIEnabled bool,
 	inHotCaller bool,
 	calleeClobbers []calleeClobberSummary,
+	globalInitOnlyWriter []int32,
+	startGlobalConsts []shared.StartGlobalConst,
+	startReachable []bool,
+	startFuncIdx int,
 	immutableTable immutableTableHint,
 	gcTypeLayouts []codegen.GCTypeLayout,
 	v6GCMode bool,
@@ -809,36 +901,74 @@ func buildRailIR(
 	defer irf.tmpArena.Rewind(buildMark)
 	irf.raCurDefs = irArenaMake[uint16](irf.tmpArena, len(localTypes))
 	irf.raValStack = irArenaCap[uint16](irf.tmpArena, 128)
-	irf.raGVNUndo = irArenaCap[irGVNUndo](irf.tmpArena, 256)
+	irf.raGVNUndo = irArenaCap[irGVNUndo](irf.tmpArena, 1024)
 	irf.raDefPool = irArenaCap[uint16](irf.tmpArena, max(1024, len(localTypes)*32))
 
 	if irf.builder == nil {
 		irf.builder = &irBuilder{}
 	}
 	b := irf.builder
+	var cachedCls wasm.ModuleInstructionClassifier
+	var cachedIC []int8
+	var cachedTK []uint64
+	var cachedTKS []uint8
+	var cachedMonoBuilt, cachedMonoValid bool
+	var cachedMonoMap map[uint64]int32
+	if b.m == m {
+		cachedCls = b.classifier
+		cachedIC = b.inlineCache
+		cachedTK = b.typeKeyCache
+		cachedTKS = b.typeKeyState
+		if !lazyCompile && len(b.immutableTable.preparedTargets) == len(immutableTable.preparedTargets) &&
+			(len(immutableTable.preparedTargets) == 0 || &b.immutableTable.preparedTargets[0] == &immutableTable.preparedTargets[0]) {
+			cachedMonoBuilt = b.monoTableBuilt
+			cachedMonoValid = b.monoTableValid
+			cachedMonoMap = b.monoByTypeKey
+		}
+	} else {
+		cachedCls = wasm.NewModuleInstructionClassifier(m, true)
+		if nCode := len(m.Code); nCode <= 8192 {
+			if cap(b.inlineCache) >= nCode {
+				cachedIC = b.inlineCache[:nCode]
+				clear(cachedIC)
+			} else {
+				cachedIC = make([]int8, nCode)
+			}
+		}
+	}
 	*b = irBuilder{
-		fn:             irf,
-		m:              m,
-		funcIdx:        funcIdx,
-		classifier:     wasm.NewModuleInstructionClassifier(m, true),
-		inlineTargets:  inlineTargets,
-		allowInline:    allowInline,
-		regABIEnabled:  regABIEnabled,
-		inHotCaller:    inHotCaller,
-		calleeClobbers: calleeClobbers,
-		immutableTable: immutableTable,
-		gcTypeLayouts:  gcTypeLayouts,
-		v6GCMode:       v6GCMode,
-		v6AllocMode:    v6AllocMode,
-		v6NoRefRegABI:  v6NoRefRegABI,
-		lazyCompile:    lazyCompile,
-		importedFuncs:  m.ImportedFuncCount(),
-		localTypes:     localTypes,
-		curDefs:        irf.raCurDefs,
-		valStack:       irf.raValStack,
-		ctrl:           irf.raCtrl[:0],
-		gvnUndo:        irf.raGVNUndo,
-		defPool:        irf.raDefPool,
+		fn:                   irf,
+		m:                    m,
+		funcIdx:              funcIdx,
+		classifier:           cachedCls,
+		inlineTargets:        inlineTargets,
+		allowInline:          allowInline,
+		regABIEnabled:        regABIEnabled,
+		inHotCaller:          inHotCaller,
+		calleeClobbers:       calleeClobbers,
+		globalInitOnlyWriter: globalInitOnlyWriter,
+		startGlobalConsts:    startGlobalConsts,
+		startReachable:       startReachable,
+		startFuncIdx:         startFuncIdx,
+		immutableTable:       immutableTable,
+		gcTypeLayouts:        gcTypeLayouts,
+		v6GCMode:             v6GCMode,
+		v6AllocMode:          v6AllocMode,
+		v6NoRefRegABI:        v6NoRefRegABI,
+		lazyCompile:          lazyCompile,
+		importedFuncs:        m.ImportedFuncCount(),
+		localTypes:           localTypes,
+		curDefs:              irf.raCurDefs,
+		valStack:             irf.raValStack,
+		ctrl:                 irf.raCtrl[:0],
+		gvnUndo:              irf.raGVNUndo,
+		defPool:              irf.raDefPool,
+		inlineCache:          cachedIC,
+		typeKeyCache:         cachedTK,
+		typeKeyState:         cachedTKS,
+		monoTableBuilt:       cachedMonoBuilt,
+		monoTableValid:       cachedMonoValid,
+		monoByTypeKey:        cachedMonoMap,
 	}
 	defer func() {
 		if cap(b.ctrl) <= 1024 {
@@ -1192,6 +1322,35 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if err != nil {
 				return err
 			}
+			// Build-time constant folding for `if (const)`: skip dead arm without
+			// emitting blocks, nodes, or inlining calls inside dead code.
+			if cnd := &b.fn.nodes[cond]; cnd.op == irConstI32 {
+				if uint32(cnd.imm64) == 0 {
+					hitElse, err := b.skipConstIfArm(r, true)
+					if err != nil {
+						return err
+					}
+					if !hitElse {
+						break
+					}
+					mergeBlk, err := b.newBlock(b.loopDepth)
+					if err != nil {
+						return err
+					}
+					b.pushCtrl(irCtrlFrame{
+						kind: 1, resType: rt, stackBase: len(b.valStack), hdrBlk: mergeBlk, gvnMark: len(b.gvnUndo),
+					})
+					break
+				}
+				mergeBlk, err := b.newBlock(b.loopDepth)
+				if err != nil {
+					return err
+				}
+				b.pushCtrl(irCtrlFrame{
+					kind: 6, resType: rt, stackBase: len(b.valStack), hdrBlk: mergeBlk, gvnMark: len(b.gvnUndo),
+				})
+				break
+			}
 			thenBlk, err := b.newBlock(b.loopDepth)
 			if err != nil {
 				return err
@@ -1229,6 +1388,19 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 
 		case 0x05: // else
 			fr := &b.ctrl[len(b.ctrl)-1]
+			if fr.kind == 6 {
+				// Const-true `if`: skip dead `else` arm up to matching `end` and close frame.
+				if _, err := b.skipConstIfArm(r, false); err != nil {
+					return err
+				}
+				if err := b.handleEnd(); err != nil {
+					return err
+				}
+				if inlined && len(b.ctrl) == 0 {
+					return nil
+				}
+				break
+			}
 			if fr.kind != 3 || fr.hasElse {
 				return errRailIRFallback
 			}
@@ -1402,6 +1574,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			}
 			b.recordBranchWithParams(defIdx, cur, v, pSlice)
 			b.fn.blocks[cur].term = irTermBrTable
+			b.fn.opFlags |= irFlagBrTable
 			b.fn.blocks[cur].termCond = cond
 			b.fn.blocks[cur].succ0 = defFr.hdrBlk
 			b.fn.blocks[cur].tableStart = tStart
@@ -1436,7 +1609,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			if err != nil {
 				return errRailIRFallback
 			}
-			if err := b.lowerCall(int(idx)); err != nil {
+			if err := b.lowerCall(int(idx), b.isColdCallSite(r)); err != nil {
 				return err
 			}
 
@@ -1500,6 +1673,18 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				}
 				continue
 			}
+			if ones, _ := b.knownBits32(cond, 4); ones != 0 {
+				b.pushVal(valTrue)
+				continue
+			}
+			// Fold redundant IEEE-754 quiet-NaN canonicalization emitted by LLVM/SIMDe:
+			//   select(f32.reinterpret_i32(i32.reinterpret_f32(y) | 0x7FC00000), y, y != y) -> y
+			// (and the f64 / y == y equivalents) when y is produced by an op whose hardware
+			// instruction already quiets any signaling NaN (FRINT*/FSQRT/FADD/FSUB/FMUL/FDIV).
+			if folded, ok := b.tryFoldQuietNaNSelect(valTrue, valFalse, cond); ok {
+				b.pushVal(folded)
+				continue
+			}
 			typ := b.fn.nodes[valTrue].typ
 			selGC := b.fn.nodes[valTrue].isGCRef || b.fn.nodes[valFalse].isGCRef
 			id, err := b.addNode(irNode{op: irSelect, typ: typ, arg0: valTrue, arg1: valFalse, arg2: cond, isGCRef: selGC})
@@ -1551,6 +1736,40 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			mt := mtOf(wasm.GlobalValueType(gt))
 			if mt != mtI32 && mt != mtI64 && mt != mtF32 && mt != mtF64 {
 				return errRailIRFallback
+			}
+			if !gt.Mutable || (int(g) < len(b.globalInitOnlyWriter) && b.globalInitOnlyWriter[g] == -1) {
+				if cop, cbits, ok := b.immutableGlobalConst(g, mt); ok {
+					id, err := b.addConst(cop, mt, cbits)
+					if err != nil {
+						return err
+					}
+					b.pushVal(id)
+					break
+				}
+			}
+			if int(g) < len(b.startGlobalConsts) && b.startGlobalConsts[g].Valid && b.funcIdx != b.startFuncIdx {
+				sc := b.startGlobalConsts[g]
+				if sc.BeforeFirstCall || (b.startReachable != nil && b.funcIdx >= 0 && b.funcIdx < len(b.startReachable) && !b.startReachable[b.funcIdx]) {
+					var cop irOp
+					switch mt {
+					case mtI32:
+						cop = irConstI32
+					case mtI64:
+						cop = irConstI64
+					case mtF32:
+						cop = irConstF32
+					case mtF64:
+						cop = irConstF64
+					}
+					if cop != 0 {
+						id, err := b.addConst(cop, mt, sc.Bits)
+						if err != nil {
+							return err
+						}
+						b.pushVal(id)
+						break
+					}
+				}
 			}
 			if hit, ok := b.globalCacheLookup(g, mt); ok {
 				b.pushVal(hit)
@@ -1903,6 +2122,79 @@ func (b *irBuilder) globalType(g uint32) (wasm.GlobalType, bool) {
 	return b.m.GlobalTypeByIndex(g)
 }
 
+func (b *irBuilder) immutableGlobalConst(g uint32, mt machineType) (irOp, uint64, bool) {
+	imported := b.m.ImportedGlobalCount()
+	if int(g) < imported {
+		return 0, 0, false
+	}
+	local := int(g) - imported
+	if local >= len(b.m.Globals) {
+		return 0, 0, false
+	}
+	gl := b.m.Globals[local]
+	if gl.Type.Mutable && (int(g) >= len(b.globalInitOnlyWriter) || b.globalInitOnlyWriter[g] != -1) {
+		return 0, 0, false
+	}
+	if len(gl.Init.BodyBytes) != 0 {
+		r := wasm.ReaderFrom(gl.Init.BodyBytes)
+		op, err := r.Byte()
+		if err != nil {
+			return 0, 0, false
+		}
+		var cop irOp
+		var bits uint64
+		switch {
+		case mt == mtI32 && op == 0x41:
+			v, e := r.I32()
+			if e != nil {
+				return 0, 0, false
+			}
+			cop, bits = irConstI32, uint64(uint32(v))
+		case mt == mtI64 && op == 0x42:
+			v, e := r.I64()
+			if e != nil {
+				return 0, 0, false
+			}
+			cop, bits = irConstI64, uint64(v)
+		case mt == mtF32 && op == 0x43:
+			bs, e := r.Bytes(4)
+			if e != nil {
+				return 0, 0, false
+			}
+			cop, bits = irConstF32, uint64(binary.LittleEndian.Uint32(bs))
+		case mt == mtF64 && op == 0x44:
+			bs, e := r.Bytes(8)
+			if e != nil {
+				return 0, 0, false
+			}
+			cop, bits = irConstF64, binary.LittleEndian.Uint64(bs)
+		default:
+			return 0, 0, false
+		}
+		end, e := r.Byte()
+		if e != nil || end != 0x0b || r.HasNext() {
+			return 0, 0, false
+		}
+		return cop, bits, true
+	}
+	if len(gl.Init.Instrs) != 1 {
+		return 0, 0, false
+	}
+	ins := gl.Init.Instrs[0]
+	switch {
+	case mt == mtI32 && ins.Kind == wasm.InstrI32Const:
+		return irConstI32, uint64(uint32(ins.I32)), true
+	case mt == mtI64 && ins.Kind == wasm.InstrI64Const:
+		return irConstI64, uint64(ins.I64), true
+	case mt == mtF32 && ins.Kind == wasm.InstrF32Const:
+		return irConstF32, uint64(ins.F32Bits), true
+	case mt == mtF64 && ins.Kind == wasm.InstrF64Const:
+		return irConstF64, ins.F64Bits, true
+	default:
+		return 0, 0, false
+	}
+}
+
 func (b *irBuilder) handleEnd() error {
 	idx := len(b.ctrl) - 1
 	fr := b.ctrl[idx]
@@ -2034,7 +2326,27 @@ func (b *irBuilder) handleEnd() error {
 		return nil
 	}
 
-	// block (1) or if (3)
+	// block (1), const-true if (6), or if (3)
+	if (fr.kind == 1 || fr.kind == 6) && !b.unreachable && len(fr.incoming) == 0 {
+		// Straight-line block/const-if with no early `br`: stay in b.curBlk and
+		// reclaim the unused mergeBlk if it was the last allocated block.
+		if int(fr.hdrBlk) == len(b.fn.blocks)-1 && len(b.fn.blocks[fr.hdrBlk].preds) == 0 && len(b.fn.blocks[fr.hdrBlk].nodes) == 0 {
+			b.fn.blocks = b.fn.blocks[:len(b.fn.blocks)-1]
+		}
+		var v uint16 = railIRNoVal
+		if fr.resType != mtNone {
+			var err error
+			v, err = b.popVal()
+			if err != nil {
+				return err
+			}
+		}
+		b.valStack = b.valStack[:fr.stackBase]
+		if fr.resType != mtNone {
+			b.pushVal(v)
+		}
+		return nil
+	}
 	b.gvnUnwind(fr.gvnMark)
 	if fr.kind == 3 && !fr.hasElse {
 		// Implicit empty else arm from elseBlk -> mergeBlk.
@@ -2141,6 +2453,52 @@ func (b *irBuilder) handleEnd() error {
 	return nil
 }
 
+func (b *irBuilder) skipConstIfArm(r *wasm.Reader, stopAtElse bool) (bool, error) {
+	depth := 0
+	var imm wasm.InstructionImmediate
+	for r.HasNext() {
+		op, err := r.Byte()
+		if err != nil {
+			return false, errRailIRFallback
+		}
+		switch op {
+		case 0x02, 0x03, 0x04:
+			if b.v6GCMode {
+				if next, ok := r.Peek(); ok && (next == 0x63 || next == 0x64) {
+					if _, err := r.Byte(); err != nil {
+						return false, errRailIRFallback
+					}
+					if _, _, err := r.RefHeapType(); err != nil {
+						return false, errRailIRFallback
+					}
+					depth++
+					continue
+				}
+			}
+			if _, err := r.I64(); err != nil {
+				return false, errRailIRFallback
+			}
+			depth++
+			continue
+		case 0x05:
+			if depth == 0 && stopAtElse {
+				return true, nil
+			}
+			continue
+		case 0x0b:
+			if depth == 0 {
+				return false, nil
+			}
+			depth--
+			continue
+		}
+		if b.classifier.ClassifyInto(r, op, &imm) != nil {
+			return false, errRailIRFallback
+		}
+	}
+	return false, errRailIRFallback
+}
+
 func (b *irBuilder) skipUnreachableOp(r *wasm.Reader, op byte, inlined bool) error {
 	switch op {
 	case 0x02, 0x04: // nested block/if
@@ -2161,6 +2519,12 @@ func (b *irBuilder) skipUnreachableOp(r *wasm.Reader, op byte, inlined bool) err
 		fr := &b.ctrl[len(b.ctrl)-1]
 		if fr.unreachable {
 			return nil
+		}
+		if fr.kind == 6 {
+			if _, err := b.skipConstIfArm(r, false); err != nil {
+				return err
+			}
+			return b.handleEnd()
 		}
 		if fr.kind != 3 || fr.hasElse {
 			return errRailIRFallback
@@ -2208,8 +2572,19 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			return false, 0, 0
 		}
 		switch op {
-		case 0x0e, 0x11, 0x12, 0x13, 0x14, 0x15, 0x40, 0xfd, 0xfe:
+		case 0x11, 0x12, 0x13, 0x14, 0x15, 0x40, 0xfd, 0xfe:
 			return false, 0, 0
+		case 0x0e: // br_table: allow compact switches (<= 32 targets) in inlined callees
+			cnt, err := r.U32()
+			if err != nil || cnt > 32 {
+				return false, 0, 0
+			}
+			for j := uint32(0); j <= cnt; j++ {
+				if _, err := r.U32(); err != nil {
+					return false, 0, 0
+				}
+			}
+			continue
 		case 0xfb:
 			if !b.v6GCMode {
 				return false, 0, 0
@@ -2249,7 +2624,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			peek := *r
 			if nextOp, err := peek.Byte(); err == nil && nextOp == 0x00 {
 				coldTraps++
-				if coldTraps > 2 {
+				if coldTraps > 8 {
 					return false, 0, 0
 				}
 				continue
@@ -2258,6 +2633,8 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			maxCalls := 2
 			if b.v6GCMode && !b.v6AllocMode {
 				maxCalls = 4
+			} else if len(body) <= 160 {
+				maxCalls = 8
 			}
 			if calls > maxCalls {
 				return false, 0, 0
@@ -2292,7 +2669,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 		return true, 0, loops
 	}
 	if coldTraps > 0 && calls == 0 && loops == 0 {
-		if len(body) > 384 {
+		if len(body) > 512 {
 			return false, 0, 0
 		}
 		return true, -1, 0 // -1 = cold-trap-only leaf (no live calls)
@@ -2301,7 +2678,7 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 }
 
 func sigFitsRailIRWrapperABI(ft *wasm.CompType) bool {
-	if ft == nil || len(ft.Results) > 1 || len(ft.Params) > 64 {
+	if ft == nil || len(ft.Results) > 1 || len(ft.Params) > 256 {
 		return false
 	}
 	for _, pt := range ft.Params {
@@ -2317,7 +2694,45 @@ func sigFitsRailIRWrapperABI(ft *wasm.CompType) bool {
 	return true
 }
 
-func (b *irBuilder) lowerCall(globalIdx int) error {
+// isColdCallSite peeks at the opcode immediately following a `call` to detect
+// cold exception/panic/loop-exiting call sites (unreachable, return inside a
+// loop, or br exiting an enclosing loop). Avoids bloating callers with 30x
+// inlined copies of multi-call throw/panic handlers.
+func (b *irBuilder) isColdCallSite(r *wasm.Reader) bool {
+	if r == nil {
+		return false
+	}
+	next, ok := r.Peek()
+	if !ok {
+		return false
+	}
+	switch next {
+	case 0x00: // unreachable
+		return true
+	case 0x0f: // return inside a loop
+		return b.loopDepth > 0
+	case 0x0c: // br <depth> exiting an enclosing loop
+		if b.loopDepth == 0 {
+			return false
+		}
+		saved := r.Offset()
+		_, _ = r.Byte()
+		depth, err := r.U32()
+		_ = r.JumpTo(saved)
+		if err != nil || int(depth) >= len(b.ctrl) {
+			return false
+		}
+		targetIdx := len(b.ctrl) - 1 - int(depth)
+		for i := len(b.ctrl) - 1; i > targetIdx; i-- {
+			if b.ctrl[i].kind == 2 { // loop
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	localIdx := globalIdx - b.importedFuncs
 	if localIdx < 0 || localIdx >= len(b.m.Code) {
 		return errRailIRFallback // imports fall back to Level 1
@@ -2331,11 +2746,27 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 	// Leaf callees inline up to 512..640B in loops; callees with 1..2 calls
 	// (e.g. fast-path check + cold panic/grow) use a tighter size cap so we
 	// don't multiply call sites, code size, and compile time.
-	maxInlineNodes := 6144
-	if len(b.m.Code[b.funcIdx].BodyBytes) > 16384 {
-		maxInlineNodes = 2048
+	// Reserve inlining budget for hot loops: cold top-level setup code (loopDepth == 0)
+	// caps out at 2048..3072 inline nodes so it cannot starve hot inner loops later in
+	// the same function (which get up to 10240 inline nodes).
+	maxInlineNodes := 3072
+	if b.loopDepth > 0 {
+		if !b.lazyCompile && len(b.m.Code) >= 64 && len(b.m.Code[b.funcIdx].BodyBytes) > 8192 {
+			maxInlineNodes = 3072
+		} else {
+			maxInlineNodes = 10240
+		}
+	} else if !b.lazyCompile && (len(b.m.Code[b.funcIdx].BodyBytes) > 16384 || len(b.m.Code) >= 32) {
+		maxInlineNodes = 1024
 	}
-	if b.inlineDepth < 3 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < railIRMaxBlocks-16 {
+	maxInlineBlocks := railIRMaxBlocks - 16
+	if !b.v6GCMode && !b.lazyCompile {
+		maxInlineBlocks = 2560
+		if len(b.m.Code) >= 64 && (b.loopDepth == 0 || len(b.m.Code[b.funcIdx].BodyBytes) > 8192) {
+			maxInlineBlocks = 512
+		}
+	}
+	if b.inlineDepth < 6 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.nodes) < railIRMaxNodes-512 && len(b.fn.blocks) < maxInlineBlocks {
 		c := &b.m.Code[localIdx]
 		isSelfRec := localIdx == b.funcIdx
 		isRec := isSelfRec
@@ -2350,7 +2781,17 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 			isRec = false
 		}
 		maxInlineBytes := 256
-		if b.loopDepth >= 2 {
+		if b.inlineDepth >= 3 {
+			maxInlineBytes = 96
+		} else if b.loopDepth == 0 && !b.inHotCaller && !b.lazyCompile && len(b.m.Code) >= 32 {
+			if b.inlineDepth == 0 {
+				maxInlineBytes = 64
+			} else {
+				maxInlineBytes = 0
+			}
+		} else if !regABI && b.loopDepth > 0 && b.inlineDepth == 0 {
+			maxInlineBytes = 2048
+		} else if b.loopDepth >= 2 {
 			maxInlineBytes = 640
 		} else if b.loopDepth > 0 || b.inHotCaller {
 			maxInlineBytes = 512
@@ -2367,6 +2808,8 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 					calleeLoops = 1
 				} else if st == 4 {
 					calleeCalls = -1
+				} else if st == 5 {
+					calleeCalls = 3
 				}
 			} else {
 				okInline, calleeCalls, calleeLoops = b.canInlineCallee(c.BodyBytes)
@@ -2379,23 +2822,36 @@ func (b *irBuilder) lowerCall(globalIdx int) error {
 						b.inlineCache[localIdx] = 1
 					} else if calleeCalls < 0 {
 						b.inlineCache[localIdx] = 4
-					} else {
+					} else if calleeCalls <= 2 {
 						b.inlineCache[localIdx] = 2
+					} else {
+						b.inlineCache[localIdx] = 5
 					}
 				}
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
+				(!regABI && b.loopDepth > 0 && b.inlineDepth == 0 && calleeCalls == 0 && len(c.BodyBytes) <= 2048) ||
 				(allowSelfOnce && calleeLoops == 0 && calleeCalls <= 4) ||
+				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && len(c.BodyBytes) <= 48) ||
 				(calleeCalls < 0 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 512) || (b.inHotCaller && len(c.BodyBytes) <= 256))) ||
 				(calleeLoops > 0 && calleeCalls == 0 && b.inlineDepth == 0 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 256) || len(c.BodyBytes) <= 160)) ||
-				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && b.inlineDepth < 2 && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 224))
+				(calleeCalls > 0 && calleeCalls <= 2 && calleeLoops == 0 && (b.inlineDepth < 2 || (b.inlineDepth < 3 && len(c.BodyBytes) <= 96)) && (b.loopDepth > 0 || b.inHotCaller) && len(c.BodyBytes) <= 224) ||
+				(calleeCalls == 1 && calleeLoops == 0 && b.inlineDepth == 0 && b.loopDepth >= 2 && len(c.BodyBytes) <= 640) ||
+				(calleeCalls > 2 && calleeCalls <= 8 && calleeLoops == 0 && b.inlineDepth < 2 && ((b.loopDepth > 0 && len(c.BodyBytes) <= 224) || (b.inHotCaller && len(c.BodyBytes) <= 160))))
+			if coldSite && (calleeCalls != 0 || calleeLoops != 0 || len(c.BodyBytes) > 32) {
+				allowThis = false
+			}
 			if allowThis {
 				p := len(ft.Params)
 				nLoc := p
 				for _, lr := range c.Locals.Runs {
 					nLoc += int(lr.Count)
 				}
-				if nLoc <= 48 && len(b.valStack) >= p {
+				maxLoc := 48
+				if !regABI && b.loopDepth > 0 && b.inlineDepth == 0 {
+					maxLoc = 96
+				}
+				if nLoc <= maxLoc && len(b.valStack) >= p {
 					lTypes := irArenaCap[machineType](b.fn.tmpArena, nLoc)
 					typesOK := true
 					for _, pt := range ft.Params {
@@ -2587,7 +3043,10 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	if !ok || !sigFitsRegABI(ft) || len(ft.Results) > 1 {
 		return errRailIRFallback
 	}
-	canon, ok := b.m.StructuralTypeKeyChecked(typeIdx)
+	if target, tok := b.m.TypeSubType(typeIdx); !tok || !target.Final {
+		return errRailIRFallback
+	}
+	canon, ok := b.cachedTypeKey(typeIdx)
 	if !ok {
 		return errRailIRFallback
 	}
@@ -2597,27 +3056,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 			if b.immutableTable.typed && b.immutableTable.typeKey == canon && b.immutableTable.monomorphicTarget >= 0 {
 				monoLocal = int64(b.immutableTable.monomorphicTarget)
 			} else {
-				found := -1
-				for local := range b.m.Code {
-					if !directPreparedMarked(b.immutableTable.preparedTargets, local) {
-						continue
-					}
-					declared, valid := b.m.FuncTypeIndex(uint32(local))
-					if !valid {
-						found = -1
-						break
-					}
-					cand, valid := b.m.StructuralTypeKeyChecked(declared.Index)
-					if !valid || cand != canon {
-						continue
-					}
-					if found >= 0 && found != local {
-						found = -1
-						break
-					}
-					found = local
-				}
-				monoLocal = int64(found)
+				monoLocal = b.cachedMonoIndirectTarget(canon)
 			}
 		}
 	}
@@ -2735,7 +3174,7 @@ func (b *irBuilder) lowerCallRef(r *wasm.Reader) error {
 						return err
 					}
 				}
-				return b.lowerCall(b.importedFuncs + targets[0])
+				return b.lowerCall(b.importedFuncs+targets[0], false)
 			}
 			// Bimorphic: both targets must be small call-free, loop-free leaves.
 			t0, t1 := targets[0], targets[1]
@@ -2800,7 +3239,7 @@ func (b *irBuilder) lowerCallRef(r *wasm.Reader) error {
 					for _, a := range args {
 						b.pushVal(a)
 					}
-					if err := b.lowerCall(b.importedFuncs + t0); err != nil {
+					if err := b.lowerCall(b.importedFuncs+t0, false); err != nil {
 						return err
 					}
 					var res0 uint16 = railIRNoVal
@@ -2826,7 +3265,7 @@ func (b *irBuilder) lowerCallRef(r *wasm.Reader) error {
 					for _, a := range args {
 						b.pushVal(a)
 					}
-					if err := b.lowerCall(b.importedFuncs + t1); err != nil {
+					if err := b.lowerCall(b.importedFuncs+t1, false); err != nil {
 						return err
 					}
 					var res1 uint16 = railIRNoVal
@@ -3251,29 +3690,100 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 		if err != nil {
 			return err
 		}
-		if uop == irI32Eqz && b.fn.nodes[a].op == irConstI32 {
-			var res uint64
-			if uint32(b.fn.nodes[a].imm64) == 0 {
-				res = 1
+		if uop == irI32Eqz {
+			an := &b.fn.nodes[a]
+			if an.op == irConstI32 {
+				var res uint64
+				if uint32(an.imm64) == 0 {
+					res = 1
+				}
+				id, err := b.addConst(irConstI32, mtI32, res)
+				if err != nil {
+					return err
+				}
+				b.pushVal(id)
+				return nil
 			}
-			id, err := b.addConst(irConstI32, mtI32, res)
-			if err != nil {
-				return err
+			if ones, _ := b.knownBits32(a, 4); ones != 0 {
+				id, err := b.addConst(irConstI32, mtI32, 0)
+				if err != nil {
+					return err
+				}
+				b.pushVal(id)
+				return nil
 			}
-			b.pushVal(id)
-			return nil
+			// Fold i32.eqz(intCmp(x, y)) -> invertIntCmp(intCmp)(x, y).
+			if inv := invertIntCmpOp(an.op); inv != irNop {
+				id, err := b.addGVNNode(irNode{op: inv, typ: mtI32, arg0: an.arg0, arg1: an.arg1}, false)
+				if err != nil {
+					return err
+				}
+				b.pushVal(id)
+				return nil
+			}
+			// Fold i32.eqz(x %s 2^k) -> i32.eqz(x & (2^k - 1)) for positive pow2.
+			if an.op == irI32RemS && an.arg1 != railIRNoVal && b.fn.nodes[an.arg1].op == irConstI32 {
+				if d := int32(b.fn.nodes[an.arg1].imm64); d > 0 && (d&(d-1)) == 0 {
+					mask, err := b.addConst(irConstI32, mtI32, uint64(d-1))
+					if err != nil {
+						return err
+					}
+					a, err = b.addGVNNode(irNode{op: irI32And, typ: mtI32, arg0: an.arg0, arg1: mask}, false)
+					if err != nil {
+						return err
+					}
+				}
+			}
 		}
-		if uop == irI64Eqz && b.fn.nodes[a].op == irConstI64 {
-			var res uint64
-			if b.fn.nodes[a].imm64 == 0 {
-				res = 1
+		if uop == irI64Eqz {
+			an := &b.fn.nodes[a]
+			if an.op == irConstI64 {
+				var res uint64
+				if an.imm64 == 0 {
+					res = 1
+				}
+				id, err := b.addConst(irConstI32, mtI32, res)
+				if err != nil {
+					return err
+				}
+				b.pushVal(id)
+				return nil
 			}
-			id, err := b.addConst(irConstI32, mtI32, res)
-			if err != nil {
-				return err
+			// Fold i64.eqz(x %s 2^k) -> i64.eqz(x & (2^k - 1)) for positive pow2.
+			if an.op == irI64RemS && an.arg1 != railIRNoVal && b.fn.nodes[an.arg1].op == irConstI64 {
+				if d := int64(b.fn.nodes[an.arg1].imm64); d > 0 && (d&(d-1)) == 0 {
+					mask, err := b.addConst(irConstI64, mtI64, uint64(d-1))
+					if err != nil {
+						return err
+					}
+					a, err = b.addGVNNode(irNode{op: irI64And, typ: mtI64, arg0: an.arg0, arg1: mask}, false)
+					if err != nil {
+						return err
+					}
+				}
 			}
-			b.pushVal(id)
-			return nil
+		}
+		if an := &b.fn.nodes[a]; an.op.isConst() {
+			var cop irOp
+			var cbits uint64
+			switch {
+			case uop == irI32ReinterpretF32 && an.op == irConstF32:
+				cop, cbits = irConstI32, uint64(uint32(an.imm64))
+			case uop == irI64ReinterpretF64 && an.op == irConstF64:
+				cop, cbits = irConstI64, an.imm64
+			case uop == irF32ReinterpretI32 && an.op == irConstI32:
+				cop, cbits = irConstF32, uint64(uint32(an.imm64))
+			case uop == irF64ReinterpretI64 && an.op == irConstI64:
+				cop, cbits = irConstF64, an.imm64
+			}
+			if cop != 0 {
+				id, err := b.addConst(cop, utyp, cbits)
+				if err != nil {
+					return err
+				}
+				b.pushVal(id)
+				return nil
+			}
 		}
 		var id uint16
 		if uop.isPure() {
@@ -3516,9 +4026,140 @@ func (b *irBuilder) lowerScalarOp(r *wasm.Reader, op byte) error {
 	return nil
 }
 
+// knownBits32 conservatively computes bitmasks of bits provably 1 (ones) and
+// provably 0 (zeros) in the 32-bit value v.
+func (b *irBuilder) knownBits32(v uint16, depth int) (ones, zeros uint32) {
+	if depth <= 0 || v == railIRNoVal || int(v) >= len(b.fn.nodes) {
+		return 0, 0
+	}
+	nd := &b.fn.nodes[v]
+	if nd.dead {
+		return 0, 0
+	}
+	switch nd.op {
+	case irConstI32:
+		c := uint32(nd.imm64)
+		return c, ^c
+	case irCopy:
+		return b.knownBits32(nd.arg0, depth-1)
+	case irI32Or:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		return o0 | o1, z0 & z1
+	case irI32And:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		return o0 & o1, z0 | z1
+	case irI32Xor:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		return (o0 & z1) | (z0 & o1), (o0 & o1) | (z0 & z1)
+	case irI32Shl:
+		if nd.arg1 != railIRNoVal && b.fn.nodes[nd.arg1].op == irConstI32 {
+			k := uint32(b.fn.nodes[nd.arg1].imm64) & 31
+			o0, z0 := b.knownBits32(nd.arg0, depth-1)
+			return o0 << k, (z0 << k) | ((uint32(1) << k) - 1)
+		}
+	case irI32ShrU:
+		if nd.arg1 != railIRNoVal && b.fn.nodes[nd.arg1].op == irConstI32 {
+			k := uint32(b.fn.nodes[nd.arg1].imm64) & 31
+			o0, z0 := b.knownBits32(nd.arg0, depth-1)
+			return o0 >> k, (z0 >> k) | ^(^uint32(0) >> k)
+		}
+	case irSelect:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		return o0 & o1, z0 & z1
+	case irI32Add, irI32Sub:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		return ((o0 & z1) | (z0 & o1)) & 1, ((o0 & o1) | (z0 & z1)) & 1
+	case irI32Mul:
+		o0, z0 := b.knownBits32(nd.arg0, depth-1)
+		o1, z1 := b.knownBits32(nd.arg1, depth-1)
+		var ones uint32
+		if o0&o1&1 != 0 {
+			ones = 1
+		}
+		tz := bits.TrailingZeros32(^z0) + bits.TrailingZeros32(^z1)
+		var zeros uint32
+		if tz >= 32 {
+			zeros = 0xFFFFFFFF
+		} else if tz > 0 {
+			zeros = (uint32(1) << uint(tz)) - 1
+		}
+		return ones, zeros
+	case irI32Eqz, irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
+		irI64Eqz, irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:
+		return 0, 0xFFFFFFFE
+	}
+	return 0, 0
+}
+
 func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (uint16, bool, error) {
 	ln := &b.fn.nodes[lhs]
 	rn := &b.fn.nodes[rhs]
+	// f32/f64 comparison constant folding (returns exact 0/1 i32).
+	if ln.op == irConstF32 && rn.op == irConstF32 {
+		a := math.Float32frombits(uint32(ln.imm64))
+		c := math.Float32frombits(uint32(rn.imm64))
+		var cond bool
+		folded := true
+		switch op {
+		case irF32Eq:
+			cond = a == c
+		case irF32Ne:
+			cond = a != c
+		case irF32Lt:
+			cond = a < c
+		case irF32Gt:
+			cond = a > c
+		case irF32Le:
+			cond = a <= c
+		case irF32Ge:
+			cond = a >= c
+		default:
+			folded = false
+		}
+		if folded {
+			var res uint64
+			if cond {
+				res = 1
+			}
+			id, err := b.addConst(irConstI32, mtI32, res)
+			return id, true, err
+		}
+	}
+	if ln.op == irConstF64 && rn.op == irConstF64 {
+		a := math.Float64frombits(ln.imm64)
+		c := math.Float64frombits(rn.imm64)
+		var cond bool
+		folded := true
+		switch op {
+		case irF64Eq:
+			cond = a == c
+		case irF64Ne:
+			cond = a != c
+		case irF64Lt:
+			cond = a < c
+		case irF64Gt:
+			cond = a > c
+		case irF64Le:
+			cond = a <= c
+		case irF64Ge:
+			cond = a >= c
+		default:
+			folded = false
+		}
+		if folded {
+			var res uint64
+			if cond {
+				res = 1
+			}
+			id, err := b.addConst(irConstI32, mtI32, res)
+			return id, true, err
+		}
+	}
 	// i32 algebraic & constant folding
 	if rn.op == irConstI32 {
 		c := uint32(rn.imm64)
@@ -3606,6 +4247,14 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 			}
 		}
 		switch op {
+		case irI32LtS, irI32GeS:
+			// Sign-bit test: (x ^ c) < 0  <=>  x < 0 when int32(c) >= 0 (bit 31 == 0).
+			if c == 0 && ln.op == irI32Xor && ln.arg0 != railIRNoVal && ln.arg1 != railIRNoVal {
+				if xn := &b.fn.nodes[ln.arg1]; xn.op == irConstI32 && int32(xn.imm64) >= 0 {
+					id, err := b.addGVNNode(irNode{op: op, typ: mtI32, arg0: ln.arg0, arg1: rhs}, false)
+					return id, true, err
+				}
+			}
 		case irI32Add, irI32Sub, irI32Or, irI32Xor:
 			if c == 0 {
 				return lhs, true, nil
@@ -3626,12 +4275,113 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 			if (c & 31) == 0 {
 				return lhs, true, nil
 			}
+			// Distribute shr_u(select(c0, c1, cond), k) -> cond!=0 / cond==0 / const
+			// when both select arms are constants yielding 0/1 (or equal) results,
+			// and distribute shr_u(..., 31) across nested selects and sign-bit xors.
+			if op == irI32ShrU && (c&31) == 31 && ln.op == irI32Xor && ln.arg0 != railIRNoVal && ln.arg1 != railIRNoVal {
+				var other uint16 = railIRNoVal
+				if b.fn.nodes[ln.arg1].op == irConstI32 && uint32(b.fn.nodes[ln.arg1].imm64) == 0x80000000 {
+					other = ln.arg0
+				} else if b.fn.nodes[ln.arg0].op == irConstI32 && uint32(b.fn.nodes[ln.arg0].imm64) == 0x80000000 {
+					other = ln.arg1
+				}
+				if other != railIRNoVal {
+					if s, okS, errS := b.tryFoldBinary(irI32ShrU, mtI32, other, rhs); errS != nil {
+						return railIRNoVal, false, errS
+					} else if okS {
+						sn := &b.fn.nodes[s]
+						if sn.op == irConstI32 {
+							id, err := b.addConst(irConstI32, mtI32, uint64(uint32(sn.imm64)^1))
+							return id, true, err
+						}
+						id, err := b.addGVNNode(irNode{op: irI32Eqz, typ: mtI32, arg0: s}, false)
+						return id, true, err
+					}
+				}
+			}
+			if op == irI32ShrU && ln.op == irSelect {
+				a0 := &b.fn.nodes[ln.arg0]
+				a1 := &b.fn.nodes[ln.arg1]
+				sh := c & 31
+				if a0.op == irConstI32 && a1.op == irConstI32 {
+					r0 := uint32(a0.imm64) >> sh
+					r1 := uint32(a1.imm64) >> sh
+					if r0 == r1 {
+						id, err := b.addConst(irConstI32, mtI32, uint64(r0))
+						return id, true, err
+					}
+					if r0 == 1 && r1 == 0 {
+						cnd := &b.fn.nodes[ln.arg2]
+						if cnd.op == irI32Eqz || (cnd.op >= irI32Eq && cnd.op <= irI32GeU) || (cnd.op >= irI64Eq && cnd.op <= irI64GeU) {
+							return ln.arg2, true, nil
+						}
+						z, err := b.addConst(irConstI32, mtI32, 0)
+						if err != nil {
+							return railIRNoVal, false, err
+						}
+						id, err := b.addGVNNode(irNode{op: irI32Ne, typ: mtI32, arg0: ln.arg2, arg1: z}, false)
+						return id, true, err
+					}
+					if r0 == 0 && r1 == 1 {
+						id, err := b.addGVNNode(irNode{op: irI32Eqz, typ: mtI32, arg0: ln.arg2}, false)
+						return id, true, err
+					}
+				} else if sh == 31 && (a0.op == irSelect || a0.op == irConstI32 || a0.op == irI32Xor) &&
+					(a1.op == irSelect || a1.op == irConstI32 || a1.op == irI32Xor) {
+					r0, ok0, err0 := b.tryFoldBinary(irI32ShrU, mtI32, ln.arg0, rhs)
+					if err0 != nil {
+						return railIRNoVal, false, err0
+					}
+					r1, ok1, err1 := b.tryFoldBinary(irI32ShrU, mtI32, ln.arg1, rhs)
+					if err1 != nil {
+						return railIRNoVal, false, err1
+					}
+					if ok0 && ok1 {
+						if r0 == r1 {
+							return r0, true, nil
+						}
+						cond := ln.arg2
+						if r1 == cond {
+							// select(r0, cond, cond) == r0 & cond (both in {0, 1})
+							if b.fn.nodes[r0].op == irConstI32 {
+								if uint32(b.fn.nodes[r0].imm64) == 0 {
+									return r0, true, nil
+								}
+								return cond, true, nil
+							}
+							id, err := b.addGVNNode(irNode{op: irI32And, typ: mtI32, arg0: r0, arg1: cond}, true)
+							return id, true, err
+						}
+						if r0 == cond {
+							// select(cond, r1, cond) == cond | r1 (both in {0, 1})
+							if b.fn.nodes[r1].op == irConstI32 {
+								if uint32(b.fn.nodes[r1].imm64) != 0 {
+									return r1, true, nil
+								}
+								return cond, true, nil
+							}
+							id, err := b.addGVNNode(irNode{op: irI32Or, typ: mtI32, arg0: cond, arg1: r1}, true)
+							return id, true, err
+						}
+						id, err := b.addNode(irNode{op: irSelect, typ: mtI32, arg0: r0, arg1: r1, arg2: cond})
+						return id, true, err
+					}
+				}
+			}
 		case irI32Mul:
 			if c == 1 {
 				return lhs, true, nil
 			}
 			if c == 0 {
 				return rhs, true, nil
+			}
+			if c == ^uint32(0) {
+				zero, err := b.addConst(irConstI32, mtI32, 0)
+				if err != nil {
+					return railIRNoVal, false, err
+				}
+				id, err := b.addGVNNode(irNode{op: irI32Sub, typ: mtI32, arg0: zero, arg1: lhs}, false)
+				return id, true, err
 			}
 			if bits.OnesCount32(c) == 1 {
 				sh, err := b.addConst(irConstI32, mtI32, uint64(bits.TrailingZeros32(c)))
@@ -3658,6 +4408,47 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 				}
 				id, err := b.addGVNNode(irNode{op: irI32And, typ: mtI32, arg0: lhs, arg1: mask}, false)
 				return id, true, err
+			}
+		case irI32Eq:
+			if c == 0 {
+				if inv := invertIntCmpOp(ln.op); inv != irNop {
+					id, err := b.addGVNNode(irNode{op: inv, typ: mtI32, arg0: ln.arg0, arg1: ln.arg1}, false)
+					return id, true, err
+				}
+				if ln.op == irI32RemS && ln.arg1 != railIRNoVal && b.fn.nodes[ln.arg1].op == irConstI32 {
+					if d := int32(b.fn.nodes[ln.arg1].imm64); d > 0 && (d&(d-1)) == 0 {
+						mask, err := b.addConst(irConstI32, mtI32, uint64(d-1))
+						if err != nil {
+							return railIRNoVal, false, err
+						}
+						lhs, err = b.addGVNNode(irNode{op: irI32And, typ: mtI32, arg0: ln.arg0, arg1: mask}, false)
+						if err != nil {
+							return railIRNoVal, false, err
+						}
+					}
+				}
+				id, err := b.addGVNNode(irNode{op: irI32Eqz, typ: mtI32, arg0: lhs}, false)
+				return id, true, err
+			}
+		case irI32Ne:
+			if c == 0 {
+				if ln.op == irI32Eqz || ln.op == irI64Eqz || (ln.op >= irI32Eq && ln.op <= irI64GeU) {
+					return lhs, true, nil
+				}
+				if ln.op == irI32RemS && ln.arg1 != railIRNoVal && b.fn.nodes[ln.arg1].op == irConstI32 {
+					if d := int32(b.fn.nodes[ln.arg1].imm64); d > 0 && (d&(d-1)) == 0 {
+						mask, err := b.addConst(irConstI32, mtI32, uint64(d-1))
+						if err != nil {
+							return railIRNoVal, false, err
+						}
+						andID, err := b.addGVNNode(irNode{op: irI32And, typ: mtI32, arg0: ln.arg0, arg1: mask}, false)
+						if err != nil {
+							return railIRNoVal, false, err
+						}
+						id, err := b.addGVNNode(irNode{op: irI32Ne, typ: mtI32, arg0: andID, arg1: rhs}, false)
+						return id, true, err
+					}
+				}
 			}
 		case irI32And:
 			if c == 0 {
@@ -3713,6 +4504,14 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 			}
 			if c == 0 {
 				return rhs, true, nil
+			}
+			if c == ^uint64(0) {
+				zero, err := b.addConst(irConstI64, mtI64, 0)
+				if err != nil {
+					return railIRNoVal, false, err
+				}
+				id, err := b.addGVNNode(irNode{op: irI64Sub, typ: mtI64, arg0: zero, arg1: lhs}, false)
+				return id, true, err
 			}
 			if bits.OnesCount64(c) == 1 {
 				sh, err := b.addConst(irConstI64, mtI64, uint64(bits.TrailingZeros64(c)))
@@ -3787,39 +4586,66 @@ func (b *irBuilder) tryFoldBinary(op irOp, typ machineType, lhs, rhs uint16) (ui
 	return railIRNoVal, false, nil
 }
 
-// hasNewtonSqrtChain detects an unrolled fixed-point Newton-Raphson sqrt step
-// immediately following `local.tee rawY`, so RailIR defers to Level 1's bit-exact
-// tryFoldNewtonSqrt (which folds the chain into a single hardware FSQRT).
+// hasNewtonSqrtChain detects a long (>= 23 step) unrolled fixed-point
+// Newton-Raphson sqrt chain immediately following `local.tee rawY`, where
+// Level 1's bit-exact tryFoldNewtonSqrt replaces the entire chain with a
+// single hardware FSQRT. Shorter chains (< 23 steps) do not qualify for the
+// FSQRT fast path and are much better kept in RailIR so the surrounding
+// function retains SSA register allocation, LICM, GVN, and BCE.
 func hasNewtonSqrtChain(r *wasm.Reader, rawY uint32) bool {
 	scan := *r
-	op, err := scan.Byte()
-	if err != nil || op != 0x20 {
-		return false
+	var rawX uint32
+	for step := 0; step < 23; step++ {
+		if step > 0 {
+			op, err := scan.Byte()
+			if err != nil || op != 0x22 {
+				return false
+			}
+			y, err := scan.U32()
+			if err != nil || y != rawY {
+				return false
+			}
+		}
+		op, err := scan.Byte()
+		if err != nil || op != 0x20 {
+			return false
+		}
+		x, err := scan.U32()
+		if err != nil {
+			return false
+		}
+		if step == 0 {
+			if x == rawY {
+				return false
+			}
+			rawX = x
+		} else if x != rawX {
+			return false
+		}
+		op, err = scan.Byte()
+		if err != nil || op != 0x20 {
+			return false
+		}
+		y, err := scan.U32()
+		if err != nil || y != rawY {
+			return false
+		}
+		op1, err1 := scan.Byte()
+		op2, err2 := scan.Byte()
+		op3, err3 := scan.Byte()
+		if err1 != nil || err2 != nil || err3 != nil || op1 != 0xa3 || op2 != 0xa0 || op3 != 0x44 {
+			return false
+		}
+		bs, err := scan.Bytes(8)
+		if err != nil || binary.LittleEndian.Uint64(bs) != 0x3fe0000000000000 {
+			return false
+		}
+		op4, err := scan.Byte()
+		if err != nil || op4 != 0xa2 {
+			return false
+		}
 	}
-	rawX, err := scan.U32()
-	if err != nil || rawX == rawY {
-		return false
-	}
-	op, err = scan.Byte()
-	if err != nil || op != 0x20 {
-		return false
-	}
-	y, err := scan.U32()
-	if err != nil || y != rawY {
-		return false
-	}
-	op1, err1 := scan.Byte()
-	op2, err2 := scan.Byte()
-	op3, err3 := scan.Byte()
-	if err1 != nil || err2 != nil || err3 != nil || op1 != 0xa3 || op2 != 0xa0 || op3 != 0x44 {
-		return false
-	}
-	bs, err := scan.Bytes(8)
-	if err != nil || binary.LittleEndian.Uint64(bs) != 0x3fe0000000000000 {
-		return false
-	}
-	op4, err := scan.Byte()
-	return err == nil && op4 == 0xa2
+	return true
 }
 
 func v6StorageToIRMem(sk v6types.StorageKind, signed bool) (uint8, machineType, uint8, bool) {
@@ -4800,7 +5626,7 @@ func (b *irBuilder) closedWorldCallRefTargets(typeIdx uint32) ([]int, bool) {
 	if b.m == nil || b.m.ImportedFuncCount() != 0 || len(b.m.Imports) != 0 || len(b.m.Tables) != 0 {
 		return nil, false
 	}
-	canon, ok := b.m.StructuralTypeKeyChecked(typeIdx)
+	canon, ok := b.cachedTypeKey(typeIdx)
 	if !ok {
 		return nil, false
 	}
@@ -4810,7 +5636,7 @@ func (b *irBuilder) closedWorldCallRefTargets(typeIdx uint32) ([]int, bool) {
 			return nil, false
 		}
 		ftIdx := b.m.FuncTypes[i].Index
-		fc, ok := b.m.StructuralTypeKeyChecked(ftIdx)
+		fc, ok := b.cachedTypeKey(ftIdx)
 		if !ok {
 			return nil, false
 		}
@@ -4876,4 +5702,100 @@ func (b *irBuilder) moduleHasNoExternRef() bool {
 	}
 	b.noExternRef = true
 	return true
+}
+
+func (b *irBuilder) tryFoldQuietNaNSelect(valTrue, valFalse, cond uint16) (uint16, bool) {
+	if cond == railIRNoVal || valTrue == railIRNoVal || valFalse == railIRNoVal {
+		return 0, false
+	}
+	cnd := &b.fn.nodes[cond]
+	var yID, qID uint16
+	var isF64 bool
+	switch cnd.op {
+	case irF32Ne:
+		if cnd.arg0 != cnd.arg1 || cnd.arg0 != valFalse {
+			return 0, false
+		}
+		yID, qID, isF64 = valFalse, valTrue, false
+	case irF32Eq:
+		if cnd.arg0 != cnd.arg1 || cnd.arg0 != valTrue {
+			return 0, false
+		}
+		yID, qID, isF64 = valTrue, valFalse, false
+	case irF64Ne:
+		if cnd.arg0 != cnd.arg1 || cnd.arg0 != valFalse {
+			return 0, false
+		}
+		yID, qID, isF64 = valFalse, valTrue, true
+	case irF64Eq:
+		if cnd.arg0 != cnd.arg1 || cnd.arg0 != valTrue {
+			return 0, false
+		}
+		yID, qID, isF64 = valTrue, valFalse, true
+	default:
+		return 0, false
+	}
+	yn := &b.fn.nodes[yID]
+	if isF64 {
+		switch yn.op {
+		case irF64Nearest, irF64Floor, irF64Ceil, irF64Trunc, irF64Sqrt, irF64Add, irF64Sub, irF64Mul, irF64Div:
+		default:
+			return 0, false
+		}
+		qn := &b.fn.nodes[qID]
+		if qn.op != irF64ReinterpretI64 || qn.arg0 == railIRNoVal {
+			return 0, false
+		}
+		orn := &b.fn.nodes[qn.arg0]
+		if orn.op != irI64Or || orn.arg0 == railIRNoVal || orn.arg1 == railIRNoVal {
+			return 0, false
+		}
+		var bitsID, maskID uint16
+		if b.fn.nodes[orn.arg1].op == irConstI64 {
+			bitsID, maskID = orn.arg0, orn.arg1
+		} else if b.fn.nodes[orn.arg0].op == irConstI64 {
+			bitsID, maskID = orn.arg1, orn.arg0
+		} else {
+			return 0, false
+		}
+		mask := b.fn.nodes[maskID].imm64
+		if mask != 0x7FF8000000000000 && mask != 0x0008000000000000 {
+			return 0, false
+		}
+		bn := &b.fn.nodes[bitsID]
+		if bn.op == irI64ReinterpretF64 && bn.arg0 == yID {
+			return yID, true
+		}
+		return 0, false
+	}
+	switch yn.op {
+	case irF32Nearest, irF32Floor, irF32Ceil, irF32Trunc, irF32Sqrt, irF32Add, irF32Sub, irF32Mul, irF32Div:
+	default:
+		return 0, false
+	}
+	qn := &b.fn.nodes[qID]
+	if qn.op != irF32ReinterpretI32 || qn.arg0 == railIRNoVal {
+		return 0, false
+	}
+	orn := &b.fn.nodes[qn.arg0]
+	if orn.op != irI32Or || orn.arg0 == railIRNoVal || orn.arg1 == railIRNoVal {
+		return 0, false
+	}
+	var bitsID, maskID uint16
+	if b.fn.nodes[orn.arg1].op == irConstI32 {
+		bitsID, maskID = orn.arg0, orn.arg1
+	} else if b.fn.nodes[orn.arg0].op == irConstI32 {
+		bitsID, maskID = orn.arg1, orn.arg0
+	} else {
+		return 0, false
+	}
+	mask := uint32(b.fn.nodes[maskID].imm64)
+	if mask != 0x7FC00000 && mask != 0x00400000 {
+		return 0, false
+	}
+	bn := &b.fn.nodes[bitsID]
+	if bn.op == irI32ReinterpretF32 && bn.arg0 == yID {
+		return yID, true
+	}
+	return 0, false
 }

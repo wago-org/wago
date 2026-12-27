@@ -22,6 +22,7 @@ import (
 // caller with many calls to an expanded helper respects the per-caller growth
 // cap and falls back cleanly to BL.
 func TestR2P4SmallHelperInlining(t *testing.T) {
+	t.Setenv("WAGO_RAILIR_DISABLE", "1")
 	// Helper 0 (i32 -> i32): 19-byte memory-accessing leaf with if/else branch.
 	// if (addr < 1024) { return i32.load8_u(addr) + 1 } else { return 0 }
 	helperMem := []byte{

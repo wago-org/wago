@@ -10,6 +10,7 @@
 package amd64
 
 import (
+	"bytes"
 	"math/bits"
 	"os"
 
@@ -92,8 +93,57 @@ func buildAMD64CalleeClobbers(m *wasm.Module, allHints []funcHints, calleeSavedG
 	// exclude registers actually preserved by the module's callee-saved mask.
 	const allGP = regMask(1<<RAX | 1<<RCX | 1<<RDX | 1<<RSI | 1<<RDI | 1<<RBP | 1<<R8 | 1<<R9 | 1<<R10 | 1<<R11 | 1<<R12 | 1<<R13 | 1<<R14 | 1<<R15)
 	allCallerGP := allGP &^ calleeSavedGP
+	var classifier wasm.ModuleInstructionClassifier
+	classifierInit := false
 	for i := 0; i < n; i++ {
 		h := allHints[i]
+		// Record exact writtenGlobals for every call-free function (fast-path when no 0x24 byte).
+		if !h.flags.has(hintHasCall|hintModuleEH|hintHasTailCall) && !h.hasNonDirectCall() && !h.hasUnsupportedDynamicCall() {
+			body := m.Code[i].BodyBytes
+			var wg uint64
+			var wh bool
+			gOK := true
+			if len(body) > 0 && bytes.IndexByte(body, 0x24) >= 0 {
+				if !classifierInit {
+					classifier = wasm.NewModuleInstructionClassifier(m, true)
+					classifierInit = true
+				}
+				r := wasm.NewReader(body)
+				var imm wasm.InstructionImmediate
+				for r.HasNext() {
+					op, err := r.Byte()
+					if err != nil {
+						gOK = false
+						break
+					}
+					if op == 0x24 { // global.set
+						g, err := r.U32()
+						if err != nil {
+							gOK = false
+							break
+						}
+						if g < 64 {
+							wg |= 1 << g
+						} else {
+							wh = true
+						}
+						continue
+					}
+					if classifier.ClassifyInto(r, op, &imm) != nil {
+						gOK = false
+						break
+					}
+				}
+			}
+			if gOK {
+				if out == nil {
+					out = make([]irCalleeClobber, n)
+				}
+				out[i].writtenGlobals = wg
+				out[i].writesHighGlobal = wh
+				out[i].globalsValid = true
+			}
+		}
 		if h.flags.has(hintHasCall|hintModuleEH|hintHasSIMD|hintUsesBulkMem|hintHasFloatConst|hintHasLoop|hintHasTailCall) || h.hasNonDirectCall() || h.hasUnsupportedDynamicCall() {
 			continue
 		}
@@ -130,7 +180,9 @@ func buildAMD64CalleeClobbers(m *wasm.Module, allHints []funcHints, calleeSavedG
 		if out == nil {
 			out = make([]irCalleeClobber, n)
 		}
-		out[i] = irCalleeClobber{gp: allCallerGP, fp: 0, valid: true}
+		out[i].gp = allCallerGP
+		out[i].fp = 0
+		out[i].valid = true
 	}
 	return out
 }

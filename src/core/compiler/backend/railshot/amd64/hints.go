@@ -104,8 +104,9 @@ type funcHints struct {
 	// modules populate it during the existing one-pass hint scan. The byte uses
 	// existing alignment padding; 255 is a saturated fallback sentinel.
 	maxControlDepth uint8
-	// inlineCallSites packs a saturated 7-bit ordinary-call count plus a high
-	// bit recording any return_call reference to this local function.
+	// inlineCallSites packs a saturated 6-bit ordinary-call count (0..63), bit 6
+	// recording any call from inside a loop, and bit 7 recording any return_call
+	// reference to this local function.
 	inlineCallSites uint8
 	// Saturated sizing hint only; stable arena growth handles underestimates.
 	// Uses the final two padding bytes, without widening the retained header.
@@ -185,14 +186,18 @@ type loopIntConstHintEntry struct {
 }
 
 type funcHintSidecar struct {
-	inlineCaller       *inlineCallerHints
-	localScore         []uint32
-	localLastGet       []uint32
-	localEventMeta     []uint32 // ordered localStart, packed event summary pairs
-	sparseGlobals      []shared.GlobalHint
-	residencyShadow    []shared.ResidencyShadowEntry
-	loopIntConsts      []loopIntConstHintEntry
-	privateGlobalOwner []int32
+	inlineCaller         *inlineCallerHints
+	localScore           []uint32
+	localLastGet         []uint32
+	localEventMeta       []uint32 // ordered localStart, packed event summary pairs
+	sparseGlobals        []shared.GlobalHint
+	residencyShadow      []shared.ResidencyShadowEntry
+	loopIntConsts        []loopIntConstHintEntry
+	privateGlobalOwner   []int32
+	globalInitOnlyWriter []int32
+	startGlobalConsts    []shared.StartGlobalConst
+	startReachable       []bool
+	startFuncIdx         int
 }
 
 const maxScoredLocals = 512
@@ -667,6 +672,7 @@ func scanBodyInto(body wasm.Expr, nLocals, nGlobals int, selfIdx uint32, h funcH
 				if int(in.Index) < nGlobals {
 					if in.Kind == wasm.InstrGlobalSet {
 						addGlobalHotness(globalHints, in.Index, 2*w)
+						globalHints.MarkWritten(in.Index)
 					} else {
 						addGlobalHotness(globalHints, in.Index, w)
 					}
@@ -1214,7 +1220,7 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 					tape.blocked = true
 				}
 			}
-			s.noteDirectCallRef(idx, op == 0x10)
+			s.noteDirectCallRef(idx, op == 0x10, loopDepth > 0)
 		case 0x11, 0x13: // indirect calls
 			if tape := s.h.inlineCaller; tape != nil {
 				tape.blocked = true
@@ -1285,6 +1291,7 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 			if int(idx) < s.nGlobals {
 				if op == 0x24 {
 					addGlobalHotness(s.globalHints, idx, 2*weight)
+					s.globalHints.MarkWritten(idx)
 				} else {
 					addGlobalHotness(s.globalHints, idx, weight)
 				}
@@ -1485,7 +1492,7 @@ func variableShiftOpcode(op byte) bool {
 	return op >= 0x74 && op <= 0x78 || op >= 0x86 && op <= 0x8a
 }
 
-func (s *byteBodyScanner) noteDirectCallRef(globalIdx uint32, inline bool) {
+func (s *byteBodyScanner) noteDirectCallRef(globalIdx uint32, inline bool, inLoop bool) {
 	local := int(globalIdx) - s.importedFuncs
 	if local < 0 || local >= len(s.moduleHints) && local >= len(s.parallelCalls) {
 		return
@@ -1495,6 +1502,9 @@ func (s *byteBodyScanner) noteDirectCallRef(globalIdx uint32, inline bool) {
 		target := &s.parallelCalls[local]
 		if inline {
 			target.inline.Add(1)
+			if inLoop {
+				target.loop.Store(true)
+			}
 		} else {
 			target.tail.Store(true)
 		}
@@ -1505,13 +1515,18 @@ func (s *byteBodyScanner) noteDirectCallRef(globalIdx uint32, inline bool) {
 		target.inlineCallSites |= 0x80
 		return
 	}
-	count := target.inlineCallSites & 0x7f
-	if count != 0x7f {
-		target.inlineCallSites = target.inlineCallSites&0x80 | count + 1
+	if inLoop {
+		target.inlineCallSites |= 0x40
+	}
+	count := target.inlineCallSites & 0x3f
+	if count != 0x3f {
+		target.inlineCallSites = target.inlineCallSites&0xc0 | count + 1
 	}
 }
 
-func (h funcHints) inlineCallSiteCount() uint8 { return h.inlineCallSites & 0x7f }
+func (h funcHints) inlineCallSiteCount() uint8 { return h.inlineCallSites & 0x3f }
+
+func (h funcHints) calledInLoop() bool { return h.inlineCallSites&0x40 != 0 }
 
 // tailWrapperRequired reports incoming tails and eligible reference tail sources.
 func (h funcHints) tailWrapperRequired() bool { return h.inlineCallSites&0x80 != 0 }

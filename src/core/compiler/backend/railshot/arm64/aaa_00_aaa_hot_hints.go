@@ -726,6 +726,7 @@ func (s *byteBodyScanner) scanExpr() (bool, byte, error) {
 			if int(idx) < s.nGlobals {
 				if op == 0x24 {
 					addGlobalHotness(s.globalHints, idx, 2*hotnessWeight)
+					s.globalHints.MarkWritten(idx)
 				} else {
 					addGlobalHotness(s.globalHints, idx, hotnessWeight)
 				}

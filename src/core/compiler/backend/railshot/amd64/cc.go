@@ -34,6 +34,8 @@ type Reg = amd64.Reg
 type Cond = amd64.Cond
 
 const (
+	condO  = amd64.CondO
+	condNO = amd64.CondNO
 	condE  = amd64.CondE
 	condNE = amd64.CondNE
 	condB  = amd64.CondB

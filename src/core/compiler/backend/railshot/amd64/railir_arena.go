@@ -10,6 +10,7 @@
 package amd64
 
 import (
+	goruntime "runtime"
 	"sync"
 	"unsafe"
 
@@ -18,18 +19,35 @@ import (
 
 const irScratchArenaBytes = 16 << 20 // 16 MiB virtual reservation (0 RSS until touched)
 
+type irArenaPair struct {
+	main *coreruntime.ScratchArena
+	tmp  *coreruntime.ScratchArena
+}
+
 var irArenaPool struct {
 	mu    sync.Mutex
-	arena *coreruntime.ScratchArena
-	tmp   *coreruntime.ScratchArena
+	pairs []irArenaPair
+}
+
+func irArenaPoolMax() int {
+	n := goruntime.GOMAXPROCS(0)
+	if n < 4 {
+		return 4
+	}
+	if n > 32 {
+		return 32
+	}
+	return n
 }
 
 func acquireIRPair() (main, tmp *coreruntime.ScratchArena) {
 	irArenaPool.mu.Lock()
-	main = irArenaPool.arena
-	tmp = irArenaPool.tmp
-	irArenaPool.arena = nil
-	irArenaPool.tmp = nil
+	if n := len(irArenaPool.pairs); n > 0 {
+		p := irArenaPool.pairs[n-1]
+		irArenaPool.pairs[n-1] = irArenaPair{}
+		irArenaPool.pairs = irArenaPool.pairs[:n-1]
+		main, tmp = p.main, p.tmp
+	}
 	irArenaPool.mu.Unlock()
 	if main != nil {
 		main.Reset()
@@ -49,7 +67,7 @@ func releaseIRPair(main, tmp *coreruntime.ScratchArena) {
 		if a == nil {
 			return
 		}
-		if a.HighWater() >= 128<<10 {
+		if a.HighWater() >= 8<<20 {
 			a.Reclaim()
 		} else {
 			a.Reset()
@@ -57,14 +75,16 @@ func releaseIRPair(main, tmp *coreruntime.ScratchArena) {
 	}
 	reclaim(main)
 	reclaim(tmp)
-	irArenaPool.mu.Lock()
-	if irArenaPool.arena == nil && irArenaPool.tmp == nil && main != nil && tmp != nil {
-		irArenaPool.arena = main
-		irArenaPool.tmp = tmp
+	if main != nil && tmp != nil {
+		maxKeep := irArenaPoolMax()
+		irArenaPool.mu.Lock()
+		if len(irArenaPool.pairs) < maxKeep {
+			irArenaPool.pairs = append(irArenaPool.pairs, irArenaPair{main: main, tmp: tmp})
+			irArenaPool.mu.Unlock()
+			return
+		}
 		irArenaPool.mu.Unlock()
-		return
 	}
-	irArenaPool.mu.Unlock()
 	if main != nil {
 		_ = main.Close()
 	}

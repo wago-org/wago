@@ -24,7 +24,7 @@ var errRailIRFallback = errors.New("railir: fallback to level 1")
 const (
 	railIRMaxNodes  = 60000
 	railIRMaxBlocks = 8192
-	railIRMaxLocals = 256
+	railIRMaxLocals = 1024
 	railIRNoVal     = uint16(0xFFFF)
 	railIRNoBlock   = uint16(0xFFFF)
 	railIRNoSlot    = int16(-1)
@@ -63,10 +63,12 @@ const (
 	irI32Sub
 	irI32Mul
 	irI32Umulh // (uint64(uint32(arg0)) * uint64(uint32(arg1))) >> (32 + sub)
+	irI32Smulh // int32((int64(int32(arg0)) * int64(int32(arg1))) >> (32 + sub))
 	irI32DivS
 	irI32DivU
 	irI32RemS
 	irI32RemU
+	irI32MulDivCheck // i32.eq/ne(i32.div_s(i32.mul(arg0, arg1), arg0), arg1); sub: bit0=invert, bit1=divisorNonZero
 	irI32And
 	irI32Or
 	irI32Xor
@@ -80,10 +82,12 @@ const (
 	irI64Sub
 	irI64Mul
 	irI64Umulh
+	irI64Smulh
 	irI64DivS
 	irI64DivU
 	irI64RemS
 	irI64RemU
+	irI64MulDivCheck // i64.eq/ne(i64.div_s(i64.mul(arg0, arg1), arg0), arg1); sub: bit0=invert, bit1=divisorNonZero
 	irI64And
 	irI64Or
 	irI64Xor
@@ -279,6 +283,7 @@ const (
 	irMemScaledIdxFlag  uint8 = 0x20 // arg0 is unshifted index (KnownLZ >= log2(size)), use UXTW #s
 	irMemRefBarrierFlag uint8 = 0x20 // irGCV6StructSet stores a traced WasmRef (emit SATB + dual-bit card barrier)
 	irMemFlagMask       uint8 = 0xE0
+	irAluNeedOF         uint8 = 1 // on irI32Add/Sub/irI64Add/Sub: must set NZCV overflow flag (ADDS/SUBS) for termOvf
 )
 
 func irIsFPBank(t machineType) bool {
@@ -300,8 +305,8 @@ func (op irOp) isPure() bool {
 	switch op {
 	case irGlobalSet, irStore, irMemCopy, irMemFill, irCall, irCallIndirect, irUnreachable,
 		irSpillGap, irReloadGap,
-		irI32DivS, irI32DivU, irI32RemS, irI32RemU,
-		irI64DivS, irI64DivU, irI64RemS, irI64RemU,
+		irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI32MulDivCheck,
+		irI64DivS, irI64DivU, irI64RemS, irI64RemU, irI64MulDivCheck,
 		irI32TruncF32S, irI32TruncF32U, irI32TruncF64S, irI32TruncF64U,
 		irI64TruncF32S, irI64TruncF32U, irI64TruncF64S, irI64TruncF64U,
 		irLoad, irGlobalGet, irMemSize, irMemGrow,
@@ -613,6 +618,7 @@ type irBlock struct {
 	nodes      []uint16 // ordered ValueIDs emitted in this block
 	phis       []uint16 // ordered ValueIDs of irPhi nodes in this block
 	term       irTermKind
+	termOvf    bool   // if true on irTermBranch: branch on NZCV.V (B.VS/B.VC) set by termCond
 	termCond   uint16 // ValueID for irTermBranch / irTermBrTable / irTermReturn
 	succ0      uint16 // true target / jump target / br_table default
 	succ1      uint16 // false target (for irTermBranch)
@@ -634,6 +640,71 @@ type irInterval struct {
 	clobGP    regMask // union of clobbered GP regs across calls inside [start, end]
 	clobFP    regMask // union of clobbered FP regs across calls inside [start, end]
 	hintReg   Reg
+}
+
+type irOpFlags uint16
+
+const (
+	irFlagMem irOpFlags = 1 << iota
+	irFlagDivRem
+	irFlagSelect
+	irFlagGlobal
+	irFlagFloat
+	irFlagI64Mul
+	irFlagIntMul
+	irFlagShift
+	irFlagBitwise
+	irFlagBrTable
+)
+
+var irOpFlagTable [256]irOpFlags
+var irCSEOpKind [256]uint8 // 0=not CSE, 1=non-commutative, 2=commutative
+
+func init() {
+	for _, op := range []irOp{irLoad, irStore, irMemCopy, irMemFill} {
+		irOpFlagTable[op] |= irFlagMem
+	}
+	for _, op := range []irOp{irI32DivS, irI32DivU, irI32RemS, irI32RemU, irI64DivS, irI64DivU, irI64RemS, irI64RemU} {
+		irOpFlagTable[op] |= irFlagDivRem
+	}
+	irOpFlagTable[irSelect] |= irFlagSelect
+	for _, op := range []irOp{irGlobalGet, irGlobalSet} {
+		irOpFlagTable[op] |= irFlagGlobal
+	}
+	for op := irF32Abs; op <= irF64ReinterpretI64; op++ {
+		irOpFlagTable[op] |= irFlagFloat
+	}
+	irOpFlagTable[irConstF32] |= irFlagFloat
+	irOpFlagTable[irConstF64] |= irFlagFloat
+	irOpFlagTable[irI64Mul] |= irFlagI64Mul | irFlagIntMul
+	irOpFlagTable[irI32Mul] |= irFlagIntMul
+	for _, op := range []irOp{irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr} {
+		irOpFlagTable[op] |= irFlagShift
+	}
+	for _, op := range []irOp{irI32And, irI32Or, irI32Xor, irI64And, irI64Or, irI64Xor} {
+		irOpFlagTable[op] |= irFlagBitwise
+	}
+	for _, op := range []irOp{
+		irI32Add, irI32And, irI32Or, irI32Xor,
+		irI64Add, irI64And, irI64Or, irI64Xor,
+		irF32Add, irF32Mul, irF64Add, irF64Mul,
+	} {
+		irCSEOpKind[op] = 2
+	}
+	for _, op := range []irOp{
+		irI32Sub, irI32Rotl, irI32Rotr,
+		irI64Sub, irI64Rotl, irI64Rotr,
+		irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+		irI32Umulh, irI32Smulh, irI64Umulh, irI64Smulh,
+		irI64Clz, irI64Ctz, irI64Popcnt,
+		irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
+		irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
+		irF32Sub, irF32Div, irF64Sub, irF64Div,
+		irF32Abs, irF32Neg, irF32Sqrt, irF64Abs, irF64Neg, irF64Sqrt,
+		irHostBase, irHostConstBase, irSelect,
+	} {
+		irCSEOpKind[op] = 1
+	}
 }
 
 type irFunc struct {
@@ -661,6 +732,9 @@ type irFunc struct {
 	lo32Ranges     *[32][]irPosRange
 	hasAnyCall     bool
 	hasAnyLoop     bool
+	lazyCompile    bool
+	opFlags        irOpFlags
+	memMinBytes    uint64
 	hasGCAlloc     bool
 	hasAllocCall   bool
 	hasV128        bool
@@ -775,8 +849,8 @@ var railIRScratchPool = sync.Pool{
 }
 
 var railIRFastSlot struct {
-	mu sync.Mutex
-	f  *irFunc
+	mu    sync.Mutex
+	funcs []*irFunc
 }
 
 func clearIRArenaSlices(f *irFunc) {
@@ -907,6 +981,9 @@ func resetIRFunc(f *irFunc) *irFunc {
 	}
 	f.hasAnyCall = false
 	f.hasAnyLoop = false
+	f.lazyCompile = false
+	f.opFlags = 0
+	f.memMinBytes = 0
 	f.hasGCAlloc = false
 	f.hasAllocCall = false
 	f.hasV128 = false
@@ -916,8 +993,12 @@ func resetIRFunc(f *irFunc) *irFunc {
 
 func acquireIRFunc() *irFunc {
 	railIRFastSlot.mu.Lock()
-	f := railIRFastSlot.f
-	railIRFastSlot.f = nil
+	var f *irFunc
+	if n := len(railIRFastSlot.funcs); n > 0 {
+		f = railIRFastSlot.funcs[n-1]
+		railIRFastSlot.funcs[n-1] = nil
+		railIRFastSlot.funcs = railIRFastSlot.funcs[:n-1]
+	}
 	railIRFastSlot.mu.Unlock()
 	if f == nil {
 		f = railIRScratchPool.Get().(*irFunc)
@@ -953,9 +1034,10 @@ func releaseIRFunc(f *irFunc) {
 	if cap(f.blocks) > 1024 {
 		f.blocks = nil
 	}
+	maxKeep := irArenaPoolMax()
 	railIRFastSlot.mu.Lock()
-	if railIRFastSlot.f == nil {
-		railIRFastSlot.f = f
+	if len(railIRFastSlot.funcs) < maxKeep {
+		railIRFastSlot.funcs = append(railIRFastSlot.funcs, f)
 		railIRFastSlot.mu.Unlock()
 		return
 	}

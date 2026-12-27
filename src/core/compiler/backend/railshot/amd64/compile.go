@@ -920,6 +920,7 @@ type scratch struct {
 	stackCap              int    // deferred initial reservation for function-level fallback
 	mappedOperands        bool   // amortize mapping setup across a nontrivial module
 	taskDirectCalls       bool   // local direct calls cannot yield to a TinyGo task
+	lazyCompile           bool   // on-demand compilation of invoked functions only
 	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
 	skipRailIR            bool
 	railIR                *irFunc
@@ -927,6 +928,10 @@ type scratch struct {
 	calleeSavedFP         regMask
 	calleeClobbers        []irCalleeClobber
 	privateGlobalOwner    []int32
+	globalInitOnlyWriter  []int32
+	startGlobalConsts     []shared.StartGlobalConst
+	startReachable        []bool
+	startFuncIdx          int
 	lastRailIRClobber     irCalleeClobber
 	guardVectorCache      bool
 	controlCap            int        // target control frames, reserved with the first fallback
@@ -2199,6 +2204,10 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode, guardVectorCache)
 		sc.calleeClobbers = buildAMD64CalleeClobbers(m, allHints, sc.calleeSavedGP)
 		sc.privateGlobalOwner = hintSidecar.privateGlobalOwner
+		sc.globalInitOnlyWriter = hintSidecar.globalInitOnlyWriter
+		sc.startGlobalConsts = hintSidecar.startGlobalConsts
+		sc.startReachable = hintSidecar.startReachable
+		sc.startFuncIdx = hintSidecar.startFuncIdx
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2480,9 +2489,17 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	var funcWave []uint32
 	var callsImport []bool
 	if waveClobberSummaryEnabledAMD64 && !policy.CompactNative {
-		waveGroups, funcWave, callsImport = buildModuleSCCWavesAMD64(m, allHints, hostAdapters, inlineTargets)
+		var initClobbers []irCalleeClobber
+		waveGroups, funcWave, callsImport, initClobbers = buildModuleSCCWavesAMD64(m, allHints, hostAdapters, inlineTargets)
 		if len(waveGroups) > 1 && calleeClobbers == nil {
 			calleeClobbers = make([]irCalleeClobber, n)
+		}
+		for i := range initClobbers {
+			if initClobbers[i].globalsValid && !calleeClobbers[i].globalsValid {
+				calleeClobbers[i].writtenGlobals = initClobbers[i].writtenGlobals
+				calleeClobbers[i].writesHighGlobal = initClobbers[i].writesHighGlobal
+				calleeClobbers[i].globalsValid = true
+			}
 		}
 	}
 	var waveClobberOut []irCalleeClobber
@@ -2500,6 +2517,10 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.calleeSavedFP = calleeSavedFP
 		states[i].scratch.calleeClobbers = calleeClobbers
 		states[i].scratch.privateGlobalOwner = hintSidecar.privateGlobalOwner
+		states[i].scratch.globalInitOnlyWriter = hintSidecar.globalInitOnlyWriter
+		states[i].scratch.startGlobalConsts = hintSidecar.startGlobalConsts
+		states[i].scratch.startReachable = hintSidecar.startReachable
+		states[i].scratch.startFuncIdx = hintSidecar.startFuncIdx
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}
@@ -3254,6 +3275,54 @@ func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, impo
 			}
 		}
 	}
+	// Propagate calledInLoop through small loop-called wrappers (e.g.
+	// operator/method wrappers calling core runtime helpers like add/mul/cmp).
+	// In eager compilation, cap at < 64 functions so large multi-function modules
+	// do not pull dozens of cold non-loop helpers out of Level 1.
+	if len(allHints) > 1 && len(allHints) < 64 {
+		propClassifier := wasm.NewModuleInstructionClassifier(m, true)
+		var propImm wasm.InstructionImmediate
+		propHop := func(maxCallerBytes, maxCalleeBytes int) {
+			var newlyMarked []int
+			for i := range allHints {
+				if !allHints[i].calledInLoop() || !allHints[i].flags.has(hintHasCall) {
+					continue
+				}
+				body := m.Code[i].BodyBytes
+				if len(body) == 0 || len(body) > maxCallerBytes || bytes.IndexByte(body, 0x10) < 0 {
+					continue
+				}
+				r := wasm.NewReader(body)
+				for r.HasNext() {
+					op, err := r.Byte()
+					if err != nil {
+						break
+					}
+					if op == 0x10 {
+						idx, err := r.U32()
+						if err != nil {
+							break
+						}
+						li := int(idx) - importedFuncs
+						if li >= 0 && li < len(allHints) && !allHints[li].calledInLoop() {
+							if maxCalleeBytes <= 0 || len(m.Code[li].BodyBytes) <= maxCalleeBytes {
+								newlyMarked = append(newlyMarked, li)
+							}
+						}
+						continue
+					}
+					if propClassifier.ClassifyInto(r, op, &propImm) != nil {
+						break
+					}
+				}
+			}
+			for _, li := range newlyMarked {
+				allHints[li].inlineCallSites |= 0x40
+			}
+		}
+		propHop(512, 4096)
+		propHop(2048, 512)
+	}
 	for i := range allHints {
 		// Preserve only source tails that could otherwise gain the reference ABI.
 		// Numeric and unsupported signatures retain their existing adapter policy.
@@ -3275,7 +3344,9 @@ func computeModuleHintsWithWorkersResidencyPolicy(m *wasm.Module, nGlobals, impo
 		inlineCaller = nil
 	}
 	privateGlobalOwner := computePrivateGlobalOwners(m, nGlobals, allHints, sparseGlobals)
-	return allHints, funcHintSidecar{inlineCaller: inlineCaller, localScore: localScores, localLastGet: localLastGets, localEventMeta: localEventMeta, sparseGlobals: sparseGlobals, residencyShadow: residencyShadow, loopIntConsts: loopIntConsts, privateGlobalOwner: privateGlobalOwner}, agg, nil
+	globalInitOnlyWriter := computeGlobalInitOnlyWriters(m, nGlobals, allHints, sparseGlobals)
+	startGlobalConsts, startReachable, startFuncIdx := shared.ComputeStartGlobalConsts(m, globalInitOnlyWriter)
+	return allHints, funcHintSidecar{inlineCaller: inlineCaller, localScore: localScores, localLastGet: localLastGets, localEventMeta: localEventMeta, sparseGlobals: sparseGlobals, residencyShadow: residencyShadow, loopIntConsts: loopIntConsts, privateGlobalOwner: privateGlobalOwner, globalInitOnlyWriter: globalInitOnlyWriter, startGlobalConsts: startGlobalConsts, startReachable: startReachable, startFuncIdx: startFuncIdx}, agg, nil
 }
 
 // summarizeHintResidency uses the same bounded event tape and planner for
@@ -3306,6 +3377,7 @@ func parallelHintScanEligible(m *wasm.Module, nGlobals, workers int) bool {
 
 type parallelCalleeHints struct {
 	inline atomic.Uint32
+	loop   atomic.Bool
 	tail   atomic.Bool
 }
 
@@ -3475,7 +3547,10 @@ func scanModuleHintsParallel(m *wasm.Module, nGlobals, importedFuncs, workers in
 	}
 	for i := range allHints {
 		calls := &calleeHints[i]
-		count := uint8(min(calls.inline.Load(), uint32(0x7f)))
+		count := uint8(min(calls.inline.Load(), uint32(0x3f)))
+		if calls.loop.Load() {
+			count |= 0x40
+		}
 		if calls.tail.Load() {
 			count |= 0x80
 		}

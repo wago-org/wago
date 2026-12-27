@@ -807,7 +807,7 @@ func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPoli
 			touchesMem:     flags&touchesMemory != 0,
 			hasCtrl:        flags&hasControl != 0,
 			omitStandalone: policy.CompactNative &&
-				h.inlineCallSites == 1,
+				h.inlineCallSiteCount() == 1 && !h.tailWrapperRequired() && !h.calledInLoop(),
 		})
 		data.slots[i] = uint32(len(data.targets))
 	}
@@ -817,10 +817,11 @@ func buildInlineTargets(m *wasm.Module, allHints []funcHints, policy CodegenPoli
 	return targets
 }
 
-// buildInlineTargetsForBatch mirrors buildInlineTargets over a single lazy batch
-// in O(len(batch)) time while preserving standalone bodies for future batches.
-func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []int, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, allowTail bool) inlineTargetTable {
-	if !policy.EnabledOption(optInline) || len(batch) == 0 {
+// buildInlineTargetsForBatch mirrors buildInlineTargets over a lazy batch
+// (plus previously-compiled batch callees in candidates) in O(len(candidates))
+// time while preserving standalone bodies for future batches.
+func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch, candidates []int, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, allowTail bool) inlineTargetTable {
+	if !policy.EnabledOption(optInline) || len(batch) == 0 || len(candidates) == 0 {
 		return inlineTargetTable{}
 	}
 	hasCall := false
@@ -847,7 +848,7 @@ func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []in
 	)
 	var slots []uint32
 	candidateCount, typeCount := 0, 0
-	for _, i := range batch {
+	for _, i := range candidates {
 		ft, facts, ok := inlineTargetFacts(m, allHints, i, policy, classifier, allowTail)
 		if !ok {
 			continue
@@ -888,7 +889,7 @@ func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []in
 		types:   make([]machineType, 0, typeCount),
 	}
 	targets := inlineTargetTable{first: importedFuncs, data: data, classifier: classifier}
-	for _, i := range batch {
+	for _, i := range candidates {
 		flags := slots[i]
 		if flags == 0 {
 			continue

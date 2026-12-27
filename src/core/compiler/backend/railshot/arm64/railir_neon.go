@@ -27,6 +27,18 @@ func (e *irEmitter) tryEmitNeonPreLoop(bid uint16) int {
 	if off := e.tryEmitNeonMultiWordCopyPreLoop(bid); off >= 0 {
 		return off
 	}
+	if off := e.tryEmitNeonIndexedCopyPreLoop(bid); off >= 0 {
+		return off
+	}
+	if off := e.tryEmitNeonConstFillPreLoop(bid); off >= 0 {
+		return off
+	}
+	if off := e.tryEmitNeonReduceDAGPreLoop(bid); off >= 0 {
+		return off
+	}
+	if off := e.tryEmitNeonMapPreLoop(bid); off >= 0 {
+		return off
+	}
 	if off := e.tryEmitNeonArrayPreLoop(bid); off >= 0 {
 		return off
 	}

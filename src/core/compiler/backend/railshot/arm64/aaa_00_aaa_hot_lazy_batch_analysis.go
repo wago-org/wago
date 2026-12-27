@@ -11,10 +11,11 @@ package arm64
 
 import "github.com/wago-org/wago/src/core/compiler/wasm"
 
-// buildInlineTargetsForBatch mirrors buildInlineTargets over a single lazy batch
-// in O(len(batch)) time, keeping standalone bodies available for future batches.
-func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []int, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, allowTail bool) inlineTargetTable {
-	if !policy.EnabledOption(optInline) || len(batch) == 0 {
+// buildInlineTargetsForBatch mirrors buildInlineTargets over a lazy batch
+// (plus previously-compiled batch callees in candidates) in O(len(candidates))
+// time, keeping standalone bodies available for future batches.
+func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch, candidates []int, policy CodegenPolicy, classifier wasm.ModuleInstructionClassifier, allowTail bool) inlineTargetTable {
+	if !policy.EnabledOption(optInline) || len(batch) == 0 || len(candidates) == 0 {
 		return inlineTargetTable{}
 	}
 	hasCall := false
@@ -33,7 +34,7 @@ func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []in
 	}
 	candidateCount, typeCount := 0, 0
 	var slots []uint32
-	for _, i := range batch {
+	for _, i := range candidates {
 		ft, facts, ok := inlineTargetFacts(m, allHints, i, policy, classifier, allowTail)
 		if !ok {
 			continue
@@ -61,7 +62,7 @@ func buildInlineTargetsForBatch(m *wasm.Module, allHints []funcHints, batch []in
 		types:   make([]machineType, 0, typeCount),
 	}
 	targets := inlineTargetTable{first: importedFuncs, data: data, classifier: classifier}
-	for _, i := range batch {
+	for _, i := range candidates {
 		if candidate := slots[i]; candidate != 0 {
 			appendInlineTargetEntry(m, allHints, i, candidate, importedFuncs, policy, targets.classifier, allowTail, false, data)
 		}
