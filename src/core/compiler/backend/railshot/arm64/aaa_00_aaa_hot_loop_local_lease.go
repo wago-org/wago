@@ -19,7 +19,6 @@ func (f *fn) planLoopLocalLease(r *wasm.Reader) (loopLocalLease, bool) {
 	var plan loopLocalLease
 	if !loopLocalLeaseEnabled || !temporaryLoopLeaseEnabled || !callFreeLoopRegionEnabled ||
 		f.intervalActive != 0 || f.depth() != 0 || int(f.loopLocalLeaseN) >= maxLoopLeaseDepth ||
-		f.pureReduce != nil || f.dotLoop != nil || f.byteReduceLoop != nil ||
 		f.loopInterruptible() || f.threadedMemory0 || f.moduleEH || f.preserveCallerPins ||
 		len(f.customInstructions) != 0 ||
 		f.inlineDepth != 0 || f.localBase != 0 ||

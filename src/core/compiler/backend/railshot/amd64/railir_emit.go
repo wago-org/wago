@@ -6848,10 +6848,7 @@ func tryCompileRailIR(
 	} else {
 		// Unlock RCX as a 12th allocatable GP register whenever no op in this
 		// function requires RCX as an architectural or scratch register.
-		// Also unlock R15 in guardMode leaf functions (saving/restoring R15 if
-		// sc.guardVectorCache is active in a multi-function module).
 		needsRCX := false
-		hasMemGrow := false
 		for _, bid := range ir.RPO {
 			b := &ir.Blocks[bid]
 			for _, nid := range b.Nodes {
@@ -6870,18 +6867,9 @@ func tryCompileRailIR(
 					}
 				case irMemGrow:
 					needsRCX = true
-					hasMemGrow = true
 				case irMemCopy, irMemFill, irCallIndirect:
 					needsRCX = true
 				}
-			}
-		}
-		if sc != nil && sc.guardVectorCache && len(m.Memories) > 0 {
-			if ir.HasAnyCall || hasMemGrow {
-				memSizeReserved = true
-				excludeGP = excludeGP.add(R15)
-			} else if len(m.Code) > 1 {
-				guardVecCalleeSaveR15 = true
 			}
 		}
 		if needsRCX {

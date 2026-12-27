@@ -25,6 +25,10 @@ var (
 	optimizationBindings     *optimization.Bindings
 	optBindingsInitialized   atomic.Bool
 	hasWagoEnv               = detectWagoEnv()
+	// Retired L1 loop-superoptimizer catalog knobs retained as no-ops for API compatibility.
+	byteReduceLoopEnabled = true
+	dotLoopEnabled        = true
+	pureReduceEnabled     = true
 )
 
 func detectWagoEnv() bool {

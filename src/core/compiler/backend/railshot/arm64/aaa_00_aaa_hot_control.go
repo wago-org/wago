@@ -1286,61 +1286,8 @@ func (f *fn) opBlock(r *wasm.Reader, op byte) error {
 		if kind == cfLoop {
 			f.settleByteBoundsPhase()
 			if pN == 0 && rN == 0 {
-				if !f.gcStructHelpers && !f.gcArrayHelpers && (!recipeFacts.complete || recipeFacts.hasAndOrPopcnt) && f.emitPopcountLoopSummary(r) {
-					fr.controlSite = f.a.Len()
-					f.pushCtrl(&fr)
-					return nil
-				}
 				if f.gcArrayHelpers && recipeFacts.mayHaveEffect(shared.SourceGC) {
 					f.emitGCArrayCopyPrefix(r)
-				}
-				f.emitPureReduce(r)
-				if f.loopMemory {
-					if !recipeFacts.complete {
-						_, _ = scanLoopSetLocalsFacts(r, f.classifier, nil, nil, &recipeFacts)
-					}
-					// These prerequisites are shared by all dot-loop vector recipes.
-					// Byte reduction has a separate policy and keeps its original order.
-					vectorRecipes := f.opt(optDotLoopVector) && !f.loopInterruptible() && !f.moduleEH &&
-						f.localBase == 0 && len(f.customInstructions) == 0 && !f.memoryAddr64(0) && !f.threadedMemory0
-					if vectorRecipes && (!recipeFacts.complete || recipeFacts.anyLoads) {
-						f.emitMaxSumLoop(r)
-					}
-					if !recipeFacts.complete || recipeFacts.anyLoads {
-						f.emitByteReduceLoop(r)
-					}
-					if vectorRecipes {
-						if !recipeFacts.complete || recipeFacts.anyLoads {
-							f.emitDotLoop(r)
-						}
-						if !recipeFacts.complete || recipeFacts.loads >= 6 && recipeFacts.stores >= 2 {
-							f.emitMinPlusLoop(r)
-						}
-						if !recipeFacts.complete || recipeFacts.hasFloatMem {
-							f.emitFloatMapLoop(r)
-						}
-						if !recipeFacts.complete || recipeFacts.anyLoads {
-							f.emitIntegerLoadMap(r)
-						}
-						if !recipeFacts.complete || recipeFacts.anyStores {
-							f.emitIntegerWordMap(r)
-						}
-						if !recipeFacts.complete || (recipeFacts.hasXor && recipeFacts.hasByteMem) {
-							f.emitByteXorMaskLoop(r)
-						}
-						if !recipeFacts.complete || recipeFacts.anyStores {
-							f.emitConstFillLoop(r)
-						}
-						if !recipeFacts.complete || recipeFacts.hasFloatMem {
-							f.emitFloatDotLoop(r)
-						}
-						if !recipeFacts.complete || (recipeFacts.anyLoads && recipeFacts.anyStores) {
-							f.emitMinPlusBranchLoop(r)
-						}
-						if !recipeFacts.complete || recipeFacts.signedShift {
-							f.emitAbsReduceLoop(r)
-						}
-					}
 				}
 			}
 			if savedFreshNursery != 0 && f.gcDisableLegacyHandleCast && !f.loopInterruptible() {
@@ -1692,9 +1639,6 @@ func (f *fn) opEndInner(r *wasm.Reader, last int, fr ctrlFrame) error {
 		}
 		f.v6AllocLoopDepth = 0
 	}
-	f.finishDotLoop(last + 1)
-	f.finishByteReduceLoop(last + 1)
-	f.finishPureReduce(last + 1)
 	f.finishLoopLocalLease(last + 1)
 	f.releaseCtrlMerge(&fr)
 	f.freeEndsBuf(ends)

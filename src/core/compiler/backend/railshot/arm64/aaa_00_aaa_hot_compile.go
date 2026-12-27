@@ -284,10 +284,6 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 		clear(merges[:capacity])
 	}
 	var endsPool [][]uint32
-	var floatPlan *floatMapPlan
-	var wordPlan *integerWordMapPlan
-	var pureLanePlan *pureLaneScratch
-	var symbolicPlan *symbolicLoopScratch
 	trapSites := owner.scratch.trapSites
 	var tmpRoots []nodeID
 	var tmpTypes []machineType
@@ -325,24 +321,16 @@ func releaseSerialCompileScratch(owner *compileScratchOwner) {
 		// recognizer resets its plan before inspecting another function.
 		// Each entry owns at most maxRetainedEndsBufSites branch offsets.
 		endsPool = owner.scratch.endsPool
-		floatPlan = owner.scratch.floatMapScratch
-		wordPlan = owner.scratch.wordMapScratch
-		pureLanePlan = owner.scratch.pureLane
-		symbolicPlan = owner.scratch.symbolicLoop
 	}
 	if owner.scratch.railIR != nil {
 		releaseIRFunc(owner.scratch.railIR)
 	}
 	*owner = compileScratchOwner{scratch: scratch{
-		ctrl:            frames,
-		transient:       transient{endsPool: endsPool, tmpRoots: tmpRoots, tmpTypes: tmpTypes, tmpGCOffsets: tmpGCOffsets},
-		ctrlMerges:      merges,
-		trapSites:       trapSites,
-		fnState:         fn{localType: localType, localSlot: localSlot, locals: locals},
-		floatMapScratch: floatPlan,
-		wordMapScratch:  wordPlan,
-		pureLane:        pureLanePlan,
-		symbolicLoop:    symbolicPlan,
+		ctrl:       frames,
+		transient:  transient{endsPool: endsPool, tmpRoots: tmpRoots, tmpTypes: tmpTypes, tmpGCOffsets: tmpGCOffsets},
+		ctrlMerges: merges,
+		trapSites:  trapSites,
+		fnState:    fn{localType: localType, localSlot: localSlot, locals: locals},
 	}}
 	if isStatic {
 		staticSerialCompileScratchInUse.Store(false)

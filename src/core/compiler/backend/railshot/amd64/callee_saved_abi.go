@@ -33,7 +33,7 @@ const (
 
 var calleeSavedABIEnabled = os.Getenv("WAGO_AMD64_CALLEE_SAVED_ABI") != "0"
 
-func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode, guardVectorCache bool) (regMask, regMask) {
+func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode bool) (regMask, regMask) {
 	if !calleeSavedABIEnabled || profileEnabled || len(opts.CustomInstructions) != 0 || opts.Interruptible || policy.CompactNative {
 		return 0, 0
 	}
@@ -62,7 +62,7 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 	if mt, ok := m.MemoryType(0); ok && mt.Shared {
 		threadedMem0 = true
 	}
-	if guardMode && !guardVectorCache && !threadedMem0 {
+	if guardMode && !threadedMem0 {
 		gp = calleeSavedGPGuardMask
 	}
 	if hasModuleEH {

@@ -190,21 +190,13 @@ type fn struct {
 	requiresLSE             bool // selected optional instructions in this function
 	usedARM64Features       shared.ARM64Features
 	scalarSummary           shared.ScalarSummary
-	dotLoop                 *dotLoopState
-	byteReduceLoop          *byteReduceState
 	filledCopyEnd           uint32
 	filledCopyByte          byte
-	popcountLoopWork        uint16
 	shiftedALUShortEnd      int
 	shiftedALUAddressLocals uint64
 	shiftedALUAddress       bool
-	floatMapScatterWork     uint16
 	scopedConstWork         uint16
 	loopLocalLeaseWork      uint16
-	integerWordMapWork      uint16
-	integerLoadMapWork      uint16
-	maxSumWork              uint16
-	pureReduce              *pureReduceJoin
 	// Physical frame access emitted by the shared lowerer, not logical state.
 	scalarFrameUsed bool
 
@@ -747,10 +739,6 @@ type scratch struct {
 	fnState               fn          // per-function compiler state, reused across the module
 	bodyReader            wasm.Reader // outer body cursor; inlined bodies have their own readers
 	gpPinPool             [24]Reg     // rebuilt before pin assignment
-	floatMapScratch       *floatMapPlan
-	wordMapScratch        *integerWordMapPlan
-	pureLane              *pureLaneScratch
-	symbolicLoop          *symbolicLoopScratch
 	linearTreePlan        *linearIntegerTree
 	compareAndPlan        *compareAndPlan
 	railIR                *irFunc

@@ -16,6 +16,11 @@ import (
 	"runtime"
 )
 
+type regionEntryLocal struct {
+	reg   Reg
+	state locState
+}
+
 // Linux uses the qualified packet by default. Zero disables it; one permits
 // explicit qualification on other amd64 operating systems. The CPU gate stays.
 var integerReductionLoopEnabled = integerReductionLoopDefault(runtime.GOOS, os.Getenv("WAGO_AMD64_INTEGER_REDUCTION_LOOP"))
