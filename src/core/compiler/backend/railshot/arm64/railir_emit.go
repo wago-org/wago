@@ -9986,31 +9986,44 @@ func tryCompileRailIR(
 	}
 	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
 	lazyCompile := sc != nil && sc.lazyCompile
+	routedTier := t2.TierT3
+	smallMod := false
+	hasRoute := !lazyCompile && sc != nil && sc.tierPlan != nil && funcIdx >= 0 && funcIdx < len(sc.tierPlan.Tiers)
+	if hasRoute {
+		routedTier = sc.tierPlan.Tiers[funcIdx]
+		smallMod = sc.tierPlan.SmallModule
+	}
 	if !forceAll && !v6GCMode {
-		hasLoop := hints.flags.has(hintHasLoop)
-		if hints.flags.has(hintModuleEH) || hints.hasTailTransfer() ||
-			(!lazyCompile && hints.flags.has(hintCallsImport) && len(m.Code) >= 32) ||
-			len(body) > 98304 || nLocals > railIRMaxLocals {
-			return nil, nil, 0, errRailIRFallback
-		}
-		// Keep tiny leaf non-loop functions and (in eager compilation) cold
-		// single-shot acyclic helpers in large multi-function modules on Level 1
-		// (hot tiny leaves are still inlined directly into RailIR loop callers).
-		if !hasLoop {
-			hotLeaf := hints.flags.has(hintHasInlineLoopCall) && sc != nil && len(sc.startGlobalConsts) > 0 && hints.flags.has(hintHasControlFlow)
-			if !lazyCompile {
-				if !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 80 && nLocals <= 10 && !hotLeaf {
-					return nil, nil, 0, errRailIRFallback
-				}
-				if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
-					((!hints.flags.has(hintHasInlineLoopCall) && (!hostAdapter || len(body) < 512)) ||
-						(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && !hotLeaf && len(body) < 160 && nLocals < 10) ||
-						(len(m.Code) >= 256 && ((len(body) < 160 && nLocals < 10 && !hotLeaf) ||
-							(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && !hotLeaf && len(body) < 256 && nLocals < 14)))) {
-					return nil, nil, 0, errRailIRFallback
-				}
-			} else if !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 48 && nLocals <= 8 && !hotLeaf {
+		if hasRoute {
+			if routedTier == t2.TierT1 {
 				return nil, nil, 0, errRailIRFallback
+			}
+		} else {
+			hasLoop := hints.flags.has(hintHasLoop)
+			if hints.flags.has(hintModuleEH) || hints.hasTailTransfer() ||
+				(!lazyCompile && hints.flags.has(hintCallsImport) && len(m.Code) >= 32) ||
+				len(body) > 98304 || nLocals > railIRMaxLocals {
+				return nil, nil, 0, errRailIRFallback
+			}
+			// Keep tiny leaf non-loop functions and (in eager compilation) cold
+			// single-shot acyclic helpers in large multi-function modules on Level 1
+			// (hot tiny leaves are still inlined directly into RailIR loop callers).
+			if !hasLoop {
+				hotLeaf := hints.flags.has(hintHasInlineLoopCall) && sc != nil && len(sc.startGlobalConsts) > 0 && hints.flags.has(hintHasControlFlow)
+				if !lazyCompile {
+					if !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 80 && nLocals <= 10 && !hotLeaf {
+						return nil, nil, 0, errRailIRFallback
+					}
+					if len(m.Code) >= 32 && !hints.flags.has(hintCallsSelf) &&
+						((!hints.flags.has(hintHasInlineLoopCall) && (!hostAdapter || len(body) < 512)) ||
+							(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && !hotLeaf && len(body) < 160 && nLocals < 10) ||
+							(len(m.Code) >= 256 && ((len(body) < 160 && nLocals < 10 && !hotLeaf) ||
+								(!hints.flags.has(hintHasCall|hintHasNonDirectCall) && !hotLeaf && len(body) < 256 && nLocals < 14)))) {
+						return nil, nil, 0, errRailIRFallback
+					}
+				} else if !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 48 && nLocals <= 8 && !hotLeaf {
+					return nil, nil, 0, errRailIRFallback
+				}
 			}
 		}
 	} else if v6GCMode {
@@ -10057,7 +10070,7 @@ func tryCompileRailIR(
 		}
 		reuseIR = sc.railIR
 	}
-	inHotCaller := hints.flags.has(hintHasInlineLoopCall) || ((lazyCompile || len(m.Code) <= 32) && hints.directCallRefs > 0 && len(body) <= 8192)
+	inHotCaller := hints.flags.has(hintHasInlineLoopCall) || ((lazyCompile || smallMod || len(m.Code) <= 32) && hints.directCallRefs > 0 && len(body) <= 8192)
 	var t2LocalsBuf [32]t2.MachineType
 	var t2Locals []t2.MachineType
 	if len(localTypes) <= len(t2LocalsBuf) {
@@ -10115,10 +10128,10 @@ func tryCompileRailIR(
 	}
 
 	rpoCap := 2048
-	if (len(m.Code) < 32 || lazyCompile) && ir.HasAnyLoop && len(ir.TableTargets) >= 32 {
+	if (len(m.Code) < 32 || lazyCompile || hasRoute) && ir.HasAnyLoop && len(ir.TableTargets) >= 32 {
 		rpoCap = railIRMaxBlocks
 	}
-	if !lazyCompile && len(m.Code) >= 32 && !(ir.HasAnyLoop && len(ir.TableTargets) >= 32) {
+	if !lazyCompile && !hasRoute && len(m.Code) >= 32 && !(ir.HasAnyLoop && len(ir.TableTargets) >= 32) {
 		if len(m.Code) >= 256 && ir.HasAnyCall && (!ir.HasAnyLoop || len(body) > 4096) {
 			rpoCap = 256
 		} else if !ir.HasAnyLoop || len(body) > 8192 {
@@ -10132,8 +10145,9 @@ func tryCompileRailIR(
 	if len(m.Code) < 32 {
 		fastRPOCap = 256
 	}
-	fastTier := !forceAll && ((lazyCompile && (len(ir.RPO) > 2048 || len(ir.Nodes) > 32768)) ||
-		(!lazyCompile && (len(ir.RPO) > fastRPOCap || len(ir.Nodes) > 4096 ||
+	fastTier := !forceAll && (routedTier == t2.TierT2 ||
+		((lazyCompile || hasRoute) && (len(ir.RPO) > 2048 || len(ir.Nodes) > 32768)) ||
+		(!lazyCompile && !hasRoute && (len(ir.RPO) > fastRPOCap || len(ir.Nodes) > 4096 ||
 			(len(m.Code) >= 32 && len(ir.Nodes) > 1536 && len(ir.RPO) > 96) ||
 			(ir.HasAnyCall && len(m.Code) >= 32 && (len(ir.RPO) > 64 || len(ir.Nodes) > 1024)))))
 
@@ -10241,6 +10255,7 @@ func tryCompileRailIR(
 		FastTier:             fastTier,
 		ForceAll:             forceAll,
 		LazyCompile:          lazyCompile,
+		SmallModule:          smallMod,
 		AllowPMULL:           allowPMULL,
 		V6GCMode:             v6GCMode,
 		V6ReadOnly:           v6ReadOnly,

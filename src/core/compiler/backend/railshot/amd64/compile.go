@@ -924,6 +924,7 @@ type scratch struct {
 	v6GCABI               bool   // cached WAGO_GC_PROFILE != "" per module compile
 	skipRailIR            bool
 	railIR                *irFunc
+	tierPlan              *moduleTierPlan
 	calleeSavedGP         regMask
 	calleeSavedFP         regMask
 	calleeClobbers        []irCalleeClobber
@@ -2208,6 +2209,8 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.startGlobalConsts = hintSidecar.startGlobalConsts
 		sc.startReachable = hintSidecar.startReachable
 		sc.startFuncIdx = hintSidecar.startFuncIdx
+		tierPlan := planAMD64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0)
+		sc.tierPlan = &tierPlan
 		sc.amd64Features = opts.AMD64Features
 		sc.guardVectorCache = guardVectorCache
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2507,6 +2510,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		waveClobberOut = make([]irCalleeClobber, n)
 	}
 	var pressureBytes atomic.Int64
+	tierPlan := planAMD64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0)
 	var pressureOnce sync.Once
 	for i := range states {
 		states[i] = workerState{scratch: newCompileScratch(stackCap), arena: make([]byte, 0, arenaCap)}
@@ -2521,6 +2525,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.startGlobalConsts = hintSidecar.startGlobalConsts
 		states[i].scratch.startReachable = hintSidecar.startReachable
 		states[i].scratch.startFuncIdx = hintSidecar.startFuncIdx
+		states[i].scratch.tierPlan = &tierPlan
 		if regallocCheckEnabled {
 			shared.PrepareSourceWorker(&states[i].scratch.scalar, i, workers)
 		}

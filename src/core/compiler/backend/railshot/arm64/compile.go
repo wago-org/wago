@@ -754,6 +754,7 @@ type scratch struct {
 	linearTreePlan        *linearIntegerTree
 	compareAndPlan        *compareAndPlan
 	railIR                *irFunc
+	tierPlan              *moduleTierPlan
 	classifier            wasm.ModuleInstructionClassifier
 	moduleTypes           moduleTypeCache
 	hostSegmentProofs     *shared.HostSegmentProofs
@@ -1348,6 +1349,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 	pressureAt := shared.PressureThreshold(opts.MemoryPressureAt, codeCap)
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	var pressureBytes atomic.Int64
+	tierPlan := planARM64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0)
 	var pressureOnce sync.Once
 	taskDirectCalls := taskDirectCallModule(m, opts, allHints, immutableTable)
 	v6GCABI := opts.GCV6ABI
@@ -1385,6 +1387,7 @@ func compileModuleParallel(m *wasm.Module, opts CompileOptions, workers, codeCap
 		states[i].scratch.startGlobalConsts = hintSidecar.startGlobalConsts
 		states[i].scratch.startReachable = hintSidecar.startReachable
 		states[i].scratch.startFuncIdx = hintSidecar.startFuncIdx
+		states[i].scratch.tierPlan = &tierPlan
 		states[i].scratch.moduleTypes = moduleTypes
 		states[i].scratch.hostSegmentProofs = opts.HostSegmentProofs
 		states[i].scratch.reserveLocalScratch(localCap)

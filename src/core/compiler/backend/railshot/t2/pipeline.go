@@ -21,6 +21,7 @@ type OptimizeConfig struct {
 	FastTier             bool // Tier 2 fast O(N) vs Tier 3 full optimization
 	ForceAll             bool // disable size/fast-tier cutoffs (tests/fuzzing)
 	LazyCompile          bool
+	SmallModule          bool // module fits in eager small-module T3 budget
 	AllowPMULL           bool
 	V6GCMode             bool
 	V6ReadOnly           bool
@@ -99,7 +100,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		if cfg.ForceAll {
 			return false
 		}
-		if cfg.LazyCompile {
+		if cfg.LazyCompile || cfg.SmallModule {
 			return len(f.RPO) > 2048 || len(f.Nodes) > 32768
 		}
 		if tgt.Arch == ArchAMD64 {
@@ -369,7 +370,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		if f.VecLoopMatcher == nil {
 			f.MatchVecPlans()
 		}
-		eagerHeavyOK := cfg.LazyCompile || nCode < 32 || len(f.RPO) <= 64
+		eagerHeavyOK := cfg.LazyCompile || cfg.SmallModule || nCode < 32 || len(f.RPO) <= 64
 		unrolled := false
 		if f.unrollCountedLoops() {
 			unrolled = true

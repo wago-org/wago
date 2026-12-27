@@ -1028,6 +1028,8 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc.startGlobalConsts = hintSidecar.startGlobalConsts
 		sc.startReachable = hintSidecar.startReachable
 		sc.startFuncIdx = hintSidecar.startFuncIdx
+		tierPlan := planARM64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0)
+		sc.tierPlan = &tierPlan
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {

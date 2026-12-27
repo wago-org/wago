@@ -1129,6 +1129,7 @@ func Build(cfg *BuildConfig) (*Func, error) {
 	irf.RAValStack = nil
 	irf.raGVNUndo = nil
 	irf.RADefPool = nil
+	irf.ComputeRPO()
 	succeeded = true
 	return irf, nil
 }
@@ -3075,7 +3076,7 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 	if err != nil {
 		return ErrFallback
 	}
-	if tableIdx != 0 || (!b.immutableTable.PreparedLocal && !b.immutableTable.InternalEntries) {
+	if tableIdx != 0 || b.m.ImportedFuncCount() != 0 || !b.immutableTable.InternalEntries {
 		return ErrFallback
 	}
 	if tt, ok := b.m.TableType(0); !ok || tt.Limits.Addr64 {

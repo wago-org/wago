@@ -13,6 +13,7 @@ import (
 	"os"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 var railIREnabled = os.Getenv("WAGO_ARM64_NO_RAILIR") != "1"
@@ -102,6 +103,41 @@ func (*AltHomeAuditStats) Reset()          {}
 func (*AltHomeAuditStats) Summary() string { return "alt-home=off" }
 
 var GlobalAltHomeAudit AltHomeAuditStats
+
+type moduleTierPlan = t2.ModuleTierPlan
+
+func planARM64ModuleTiers(m *wasm.Module, allHints []funcHints, hostAdapters []bool, hasStartConsts bool) moduleTierPlan {
+	n := len(m.Code)
+	infos := make([]t2.FuncRouteInfo, n)
+	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
+	for i := 0; i < n; i++ {
+		h := &allHints[i]
+		bl := len(m.Code[i].BodyBytes)
+		disq := h.flags.has(hintModuleEH|hintPreservesCallerPins) || h.hasTailTransfer() ||
+			bl > 98304 || int(h.localCount) > railIRMaxLocals
+		hotLeaf := hasStartConsts && h.flags.has(hintHasInlineLoopCall) && h.flags.has(hintHasControlFlow)
+		infos[i] = t2.FuncRouteInfo{
+			BodyLen:          bl,
+			NLocals:          int(h.localCount),
+			ImmFreeOps:       int(h.immediateFreeOps & immediateFreeOpCountMask),
+			CallSites:        int(h.callRelocSites & callRelocSiteCountMask),
+			HasLoop:          h.flags.has(hintHasLoop),
+			HasLoopMem:       h.memOps&(1<<31) != 0,
+			HasCall:          h.flags.has(hintHasCall),
+			HasNonDirectCall: h.flags.has(hintHasNonDirectCall),
+			CallsImport:      h.flags.has(hintCallsImport),
+			CallsSelf:        h.flags.has(hintCallsSelf),
+			CalledInLoop:     h.flags.has(hintHasInlineLoopCall),
+			HasSIMD:          h.flags.has(hintModuleSIMD),
+			HasFloat:         h.flags.has(hintHasFloatConst),
+			HasControlFlow:   h.flags.has(hintHasControlFlow),
+			HostAdapter:      i < len(hostAdapters) && hostAdapters[i],
+			HotLeaf:          hotLeaf,
+			Disqualified:     disq,
+		}
+	}
+	return t2.PlanModuleTiers(infos, forceAll)
+}
 
 const (
 	irNop               = t2.OpNop
