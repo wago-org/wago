@@ -1,6 +1,6 @@
 # These are supported funding model platforms
 
-github: [JairusSW]
+github: [JairusSW,wago-org]
 patreon: # Replace with a single Patreon username
 open_collective: # Replace with a single Open Collective username
 ko_fi: # Replace with a single Ko-fi username
@@ -11,6 +11,6 @@ issuehunt: # Replace with a single IssueHunt username
 lfx_crowdfunding: # Replace with a single LFX Crowdfunding project-name e.g., cloud-foundry
 polar: # Replace with a single Polar username
 buy_me_a_coffee: jairussw
-thanks_dev: # Replace with a single thanks.dev username
+thanks_dev: jairussw
 custom:
 
