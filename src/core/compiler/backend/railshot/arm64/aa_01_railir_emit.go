@@ -5165,6 +5165,29 @@ func (e *irEmitter) emitNode(nid uint16) {
 				e.commitGP(nd, d)
 				return
 			}
+			isConstOne := func(n *irNode) bool {
+				if !n.Op.IsConst() {
+					return false
+				}
+				if nd.Typ == t2.MtI64 {
+					return n.Imm64 == 1
+				}
+				return uint32(n.Imm64) == 1
+			}
+			if isConstOne(tNd) && !fNd.Op.IsConst() {
+				rF := e.loadGP(nd.Arg1, X1)
+				d := e.destGP(nd, X1)
+				a.Csinc(d, rF, a64.XZR, cc^1, nd.Typ == t2.MtI64)
+				e.commitGP(nd, d)
+				return
+			}
+			if isConstOne(fNd) && !tNd.Op.IsConst() {
+				rT := e.loadGP(nd.Arg0, X1)
+				d := e.destGP(nd, X1)
+				a.Csinc(d, rT, a64.XZR, cc, nd.Typ == t2.MtI64)
+				e.commitGP(nd, d)
+				return
+			}
 			loadSelGP := func(valID uint16, scratch Reg) Reg {
 				vn := &e.ir.Nodes[valID]
 				if vn.Op.IsConst() && vn.Imm64 == 0 {
