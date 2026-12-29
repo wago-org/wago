@@ -2037,6 +2037,13 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 					if nGP <= len(intArgRegs) && nFP <= len(fpArgRegs) {
 						cgp = calleeClobbers[tgt].GP | argGP
 						cfp = calleeClobbers[tgt].FP | argFP
+						if f.HasCrossCallV128 {
+							// Callee clobber summaries strip calleeSavedFP assuming 64-bit
+							// preservation; when a callee saves only the low 64 bits (e.g.
+							// Wasm 1.0 module with SLP V128 in caller), the upper 64 bits
+							// of calleeSavedFP are clobbered across the call.
+							cfp |= calleeSavedFP
+						}
 					}
 				}
 				if calleeSavedABI {
