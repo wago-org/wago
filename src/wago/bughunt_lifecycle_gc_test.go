@@ -703,7 +703,7 @@ func TestBugHuntLifecycleGC(t *testing.T) {
 			t.Fatalf("instantiate: %v", err)
 		}
 		defer in.Close()
-		ext, err := rt.NewExternRef("foreign-host-obj")
+		ext, err := in.NewExternRef("foreign-host-obj")
 		if err != nil {
 			t.Fatalf("NewExternRef: %v", err)
 		}

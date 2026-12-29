@@ -10,6 +10,7 @@ package cache
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -63,6 +64,9 @@ func TestPruneRemovesOldModuleArtifactsAcrossInstalledVersions(t *testing.T) {
 }
 
 func TestPrunePropagatesReadDirErrorsOnVersionsDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows maps file-as-directory ReadDir to ErrNotExist rather than POSIX ENOTDIR")
+	}
 	root := t.TempDir()
 	orig, err := os.Getwd()
 	if err != nil {

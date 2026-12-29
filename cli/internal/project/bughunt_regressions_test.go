@@ -10,6 +10,7 @@ package project
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -65,6 +66,9 @@ func TestDeleteRequirementTrimsPluginID(t *testing.T) {
 }
 
 func TestResolveScopeDoesNotSwallowNonENOENTStatError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows maps file-as-directory stat to ERROR_PATH_NOT_FOUND (ErrNotExist) rather than ENOTDIR")
+	}
 	t.Setenv(BareEnv, "")
 	t.Setenv(GlobalEnv, "")
 	t.Setenv(LocalEnv, "")
