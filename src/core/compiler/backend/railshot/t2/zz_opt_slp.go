@@ -316,6 +316,13 @@ func slpConvertSubOp(dstKind slpLaneKind, op Op) (slpLaneKind, uint32, bool) {
 		case OpI32TruncSatF32U:
 			return slpF32x4, 249, true
 		}
+	case slpI64x2:
+		switch op {
+		case OpI64ExtendI32S:
+			return slpI32x2, 199, true // i64x2.extend_low_i32x4_s
+		case OpI64ExtendI32U:
+			return slpI32x2, 201, true // i64x2.extend_low_i32x4_u
+		}
 	case slpI32x2:
 		switch op {
 		case OpI32TruncSatF32S:

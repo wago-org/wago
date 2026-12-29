@@ -1729,8 +1729,8 @@ func (f *Func) markPreRegAllocFusions() {
 				} else if nd.Arg1 != NoVal && nd.Arg0 != NoVal && !f.Nodes[nd.Arg0].Op.IsConst() && f.Nodes[nd.Arg1].Block == bid && defEpoch[nd.Arg1] == epoch && isNearNode(nd.Arg1, ni) && isFusableMul(nd.Arg1, true, false) {
 					f.Fused[nd.Arg1] = true
 				}
-			case OpI32ShrU:
-				// UBFX fusion: (x << s1) >>u s2 when s2 >= s1 && s2 > 0 -> UBFX d, x, #(s2-s1), #(32-s2).
+			case OpI32ShrU, OpI32ShrS:
+				// UBFX/SBFX fusion: (x << s1) >>{u,s} s2 when s2 >= s1 && s2 > 0 -> {U,S}BFX d, x, #(s2-s1), #(32-s2).
 				if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 &&
 					f.Nodes[nd.Arg0].Block == bid && defEpoch[nd.Arg0] == epoch && isConstShift(nd.Arg0, false) {
 					s0 := &f.Nodes[nd.Arg0]
@@ -1742,8 +1742,8 @@ func (f *Func) markPreRegAllocFusions() {
 						}
 					}
 				}
-			case OpI64ShrU:
-				// UBFX fusion: (x << s1) >>u s2 when s2 >= s1 && s2 > 0 -> UBFX d, x, #(s2-s1), #(64-s2).
+			case OpI64ShrU, OpI64ShrS:
+				// UBFX/SBFX fusion: (x << s1) >>{u,s} s2 when s2 >= s1 && s2 > 0 -> {U,S}BFX d, x, #(s2-s1), #(64-s2).
 				if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 &&
 					f.Nodes[nd.Arg0].Block == bid && defEpoch[nd.Arg0] == epoch && isConstShift(nd.Arg0, true) {
 					s0 := &f.Nodes[nd.Arg0]

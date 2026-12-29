@@ -261,6 +261,10 @@ func (a *Asm) Ubfx(rd, rn Reg, lsb, width uint8, w bool) {
 	a.bfm(0x53000000, 0xD3400000, rd, rn, uint32(lsb), uint32(lsb+width-1), w)
 }
 
+func (a *Asm) Sbfx(rd, rn Reg, lsb, width uint8, w bool) {
+	a.bfm(0x13000000, 0x93400000, rd, rn, uint32(lsb), uint32(lsb+width-1), w)
+}
+
 // Bfi64 emits BFI Xd, Xn, #lsb, #width (64-bit BFM alias: inserts low `width`
 // bits of Xn into bits [lsb, lsb+width-1] of Xd, preserving all other bits).
 func (a *Asm) Bfi64(rd, rn Reg, lsb, width uint8) {

@@ -4543,6 +4543,16 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitGP(nd, d)
 
 	case irI32ShrS:
+		if int(nd.Arg0) < len(e.fused) && e.fused[nd.Arg0] && e.ir.Nodes[nd.Arg0].Op == irI32Shl {
+			s0 := &e.ir.Nodes[nd.Arg0]
+			r0 := e.loadGP(s0.Arg0, X1)
+			d := e.destGP(nd, X1)
+			sh1 := uint8(e.ir.Nodes[s0.Arg1].Imm64) & 31
+			sh2 := uint8(e.ir.Nodes[nd.Arg1].Imm64) & 31
+			a.Sbfx(d, r0, sh2-sh1, 32-sh2, true)
+			e.commitGP(nd, d)
+			return
+		}
 		r0 := e.loadGP(nd.Arg0, X1)
 		d := e.destGP(nd, X1)
 		if bNd := &e.ir.Nodes[nd.Arg1]; bNd.Op == irConstI32 {
@@ -4559,6 +4569,16 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitGP(nd, d)
 
 	case irI64ShrS:
+		if int(nd.Arg0) < len(e.fused) && e.fused[nd.Arg0] && e.ir.Nodes[nd.Arg0].Op == irI64Shl {
+			s0 := &e.ir.Nodes[nd.Arg0]
+			r0 := e.loadGP(s0.Arg0, X1)
+			d := e.destGP(nd, X1)
+			sh1 := uint8(e.ir.Nodes[s0.Arg1].Imm64) & 63
+			sh2 := uint8(e.ir.Nodes[nd.Arg1].Imm64) & 63
+			a.Sbfx(d, r0, sh2-sh1, 64-sh2, false)
+			e.commitGP(nd, d)
+			return
+		}
 		r0 := e.loadGP(nd.Arg0, X1)
 		d := e.destGP(nd, X1)
 		if bNd := &e.ir.Nodes[nd.Arg1]; bNd.Op == irConstI64 {

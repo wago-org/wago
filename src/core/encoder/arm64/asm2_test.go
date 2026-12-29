@@ -21,6 +21,8 @@ func TestPortIntEncodings(t *testing.T) {
 		{"sub x0,x1,w2,uxtw", func(a *Asm) { a.SubExtUXTW(X0, X1, X2) }, 0xcb224020},
 		{"sub x0,x1,w2,sxtw", func(a *Asm) { a.SubExtSXTW(X0, X1, X2) }, 0xcb22c020},
 		{"cmp x1,w2,uxtw", func(a *Asm) { a.CmpExtUXTW(X1, X2) }, 0xeb22403f},
+		{"sbfx w0,w1,#8,#20", func(a *Asm) { a.Sbfx(X0, X1, 8, 20, true) }, 0x13086c20},
+		{"sbfx x0,x1,#8,#20", func(a *Asm) { a.Sbfx(X0, X1, 8, 20, false) }, 0x93486c20},
 		{"add x0,x1,w2,uxtw#2", func(a *Asm) { a.AddExtUXTWShift(X0, X1, X2, 2) }, 0x8b224820},
 		{"add x0,x1,w2,uxtw#4", func(a *Asm) { a.AddExtUXTWShift(X0, X1, X2, 4) }, 0x8b225020},
 		{"add x17,x16,w9,uxtw#2", func(a *Asm) { a.AddExtUXTWShift(X17, X16, X9, 2) }, 0x8b294a11},
