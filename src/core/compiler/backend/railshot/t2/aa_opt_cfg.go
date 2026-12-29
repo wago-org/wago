@@ -4013,10 +4013,11 @@ func (zr *zColdFunc) foldSwitchChainsToBrTable() bool {
 			nxt = n2
 		}
 
-		if len(cases) < 5 || defaultBlk == NoBlock || inChain(defaultBlk) {
+		if len(cases) < 4 || defaultBlk == NoBlock || inChain(defaultBlk) {
 			continue
 		}
 		minC, maxC := int64(cases[0].val), int64(cases[0].val)
+		allSameMatch := cases[0].tgt != NoBlock && !inChain(cases[0].tgt) && cases[0].tgt != defaultBlk
 		for _, cs := range cases[1:] {
 			if int64(cs.val) < minC {
 				minC = int64(cs.val)
@@ -4024,26 +4025,36 @@ func (zr *zColdFunc) foldSwitchChainsToBrTable() bool {
 			if int64(cs.val) > maxC {
 				maxC = int64(cs.val)
 			}
-		}
-		var orDiff uint32
-		for _, cs := range cases {
-			orDiff |= uint32(int64(cs.val) - minC)
-		}
-		shift := 0
-		if orDiff != 0 {
-			if tz := bits.TrailingZeros32(orDiff); tz >= 1 && tz <= 3 {
-				shift = tz
+			if cs.tgt != cases[0].tgt {
+				allSameMatch = false
 			}
 		}
-		scaledSpan := ((maxC - minC) >> uint(shift)) + 1
-		maxSpan := int64(128)
-		maxInvDensity := int64(2)
-		if len(cases) >= 10 {
-			maxSpan = 256
-			maxInvDensity = 4
-		}
-		if scaledSpan < 5 || scaledSpan > maxSpan || int64(len(cases))*maxInvDensity < scaledSpan {
-			continue
+		useBitmask := allSameMatch && (maxC-minC) >= 0 && (maxC-minC) < 64 && len(f.Nodes) < MaxNodes-16 && (len(cases) >= 5 || (int(head.TermCond) < len(useCnt) && useCnt[head.TermCond] == 1))
+		var orDiff uint32
+		shift := 0
+		var scaledSpan int64
+		if !useBitmask {
+			if len(cases) < 5 {
+				continue
+			}
+			for _, cs := range cases {
+				orDiff |= uint32(int64(cs.val) - minC)
+			}
+			if orDiff != 0 {
+				if tz := bits.TrailingZeros32(orDiff); tz >= 1 && tz <= 3 {
+					shift = tz
+				}
+			}
+			scaledSpan = ((maxC - minC) >> uint(shift)) + 1
+			maxSpan := int64(128)
+			maxInvDensity := int64(2)
+			if len(cases) >= 10 {
+				maxSpan = 256
+				maxInvDensity = 4
+			}
+			if scaledSpan < 5 || scaledSpan > maxSpan || int64(len(cases))*maxInvDensity < scaledSpan {
+				continue
+			}
 		}
 		// Never target an intermediate chain block.
 		badTgt := false
@@ -4136,64 +4147,160 @@ func (zr *zColdFunc) foldSwitchChainsToBrTable() bool {
 			}
 		}
 
-		// Compute index = key - minC (if minC != 0).
-		idxVal := key
-		if minC != 0 {
-			cMinID := uint16(len(f.Nodes))
-			f.Nodes = SlabAppendOne(f.Slab,
-
-				f.Nodes, Node{
-					Op: OpConstI32, Typ: MtI32, Imm64: uint64(uint32(int32(minC))), Block: headID,
+		if useBitmask {
+			// Single-branch bitmask dispatch:
+			//   diff = key (if 0 <= minC && maxC < width) else key - minC
+			//   cond = (diff <=u hi) & ((mask >> diff) & 1)
+			//   br_if cond -> matchBlk else defaultBlk
+			matchBlk := cases[0].tgt
+			use64 := (maxC - minC) >= 32
+			base := minC
+			hi := maxC - minC
+			if minC >= 0 && ((!use64 && maxC < 32) || (use64 && maxC < 64)) {
+				base = 0
+				hi = maxC
+			}
+			diffVal := key
+			if base != 0 {
+				cBaseID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: OpConstI32, Typ: MtI32, Imm64: uint64(uint32(int32(base))), Block: headID,
 					PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
 				})
-			subID := uint16(len(f.Nodes))
-			f.Nodes = SlabAppendOne(f.Slab,
-
-				f.Nodes, Node{
-					Op: OpI32Sub, Typ: MtI32, Arg0: key, Arg1: cMinID, Arg2: NoVal, Block: headID,
+				subID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: OpI32Sub, Typ: MtI32, Arg0: key, Arg1: cBaseID, Arg2: NoVal, Block: headID,
 					PhysReg: RegNone, HomeSlot: NoSlot,
 				})
-			head.Nodes = SlabAppend(f.Slab,
-
-				head.Nodes, cMinID, subID)
-			idxVal = subID
-		}
-
-		if shift > 0 {
-			cShID := uint16(len(f.Nodes))
-			f.Nodes = SlabAppendOne(f.Slab,
-
-				f.Nodes, Node{
-					Op: OpConstI32, Typ: MtI32, Imm64: uint64(shift), Block: headID,
+				head.Nodes = SlabAppend(f.Slab, head.Nodes, cBaseID, subID)
+				diffVal = subID
+			}
+			cHiID := uint16(len(f.Nodes))
+			f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+				Op: OpConstI32, Typ: MtI32, Imm64: uint64(uint32(hi)), Block: headID,
+				PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+			})
+			inRangeID := uint16(len(f.Nodes))
+			f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+				Op: OpI32LeU, Typ: MtI32, Arg0: diffVal, Arg1: cHiID, Arg2: NoVal, Block: headID,
+				PhysReg: RegNone, HomeSlot: NoSlot,
+			})
+			var mask uint64
+			for _, cs := range cases {
+				mask |= uint64(1) << uint(int64(cs.val)-base)
+			}
+			var bitID uint16
+			if !use64 {
+				cMaskID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: OpConstI32, Typ: MtI32, Imm64: mask & 0xFFFFFFFF, Block: headID,
 					PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
 				})
-			rotID := uint16(len(f.Nodes))
-			f.Nodes = SlabAppendOne(f.Slab,
-
-				f.Nodes, Node{
-					Op: OpI32Rotr, Typ: MtI32, Arg0: idxVal, Arg1: cShID, Arg2: NoVal, Block: headID,
+				shrID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: OpI32ShrU, Typ: MtI32, Arg0: cMaskID, Arg1: diffVal, Arg2: NoVal, Block: headID,
 					PhysReg: RegNone, HomeSlot: NoSlot,
 				})
-			head.Nodes = SlabAppend(f.Slab,
+				head.Nodes = SlabAppend(f.Slab, head.Nodes, cHiID, inRangeID, cMaskID, shrID)
+				bitID = shrID
+			} else {
+				cMaskID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: OpConstI64, Typ: MtI64, Imm64: mask, Block: headID,
+					PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+				})
+				extID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: OpI64ExtendI32U, Typ: MtI64, Arg0: diffVal, Arg1: NoVal, Arg2: NoVal, Block: headID,
+					PhysReg: RegNone, HomeSlot: NoSlot,
+				})
+				shrID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: OpI64ShrU, Typ: MtI64, Arg0: cMaskID, Arg1: extID, Arg2: NoVal, Block: headID,
+					PhysReg: RegNone, HomeSlot: NoSlot,
+				})
+				wrapID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: OpI32WrapI64, Typ: MtI32, Arg0: shrID, Arg1: NoVal, Arg2: NoVal, Block: headID,
+					PhysReg: RegNone, HomeSlot: NoSlot,
+				})
+				head.Nodes = SlabAppend(f.Slab, head.Nodes, cHiID, inRangeID, cMaskID, extID, shrID, wrapID)
+				bitID = wrapID
+			}
+			// Since inRangeID is 0 or 1, (inRangeID & bitID) extracts bit 0 AND gates by range in 1 op!
+			condID := uint16(len(f.Nodes))
+			f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+				Op: OpI32And, Typ: MtI32, Arg0: inRangeID, Arg1: bitID, Arg2: NoVal, Block: headID,
+				PhysReg: RegNone, HomeSlot: NoSlot,
+			})
+			head.Nodes = SlabAppendOne(f.Slab, head.Nodes, condID)
+			head.Term = TermBranch
+			head.TermCond = condID
+			head.Succ0 = matchBlk
+			head.Succ1 = defaultBlk
+			head.TableStart = 0
+			head.TableCount = 0
+			f.OpFlags |= FlagShift | FlagBitwise
+		} else {
+			// Compute index = key - minC (if minC != 0).
+			idxVal := key
+			if minC != 0 {
+				cMinID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab,
 
-				head.Nodes, cShID, rotID)
-			idxVal = rotID
-		}
+					f.Nodes, Node{
+						Op: OpConstI32, Typ: MtI32, Imm64: uint64(uint32(int32(minC))), Block: headID,
+						PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+					})
+				subID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab,
 
-		// Rewrite head into TermBrTable.
-		tStart := uint32(len(f.TableTargets))
-		for i := int64(0); i < scaledSpan; i++ {
-			f.TableTargets = SlabAppendOne(f.Slab, f.TableTargets, defaultBlk)
+					f.Nodes, Node{
+						Op: OpI32Sub, Typ: MtI32, Arg0: key, Arg1: cMinID, Arg2: NoVal, Block: headID,
+						PhysReg: RegNone, HomeSlot: NoSlot,
+					})
+				head.Nodes = SlabAppend(f.Slab,
+
+					head.Nodes, cMinID, subID)
+				idxVal = subID
+			}
+
+			if shift > 0 {
+				cShID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab,
+
+					f.Nodes, Node{
+						Op: OpConstI32, Typ: MtI32, Imm64: uint64(shift), Block: headID,
+						PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+					})
+				rotID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab,
+
+					f.Nodes, Node{
+						Op: OpI32Rotr, Typ: MtI32, Arg0: idxVal, Arg1: cShID, Arg2: NoVal, Block: headID,
+						PhysReg: RegNone, HomeSlot: NoSlot,
+					})
+				head.Nodes = SlabAppend(f.Slab,
+
+					head.Nodes, cShID, rotID)
+				idxVal = rotID
+			}
+
+			// Rewrite head into TermBrTable.
+			tStart := uint32(len(f.TableTargets))
+			for i := int64(0); i < scaledSpan; i++ {
+				f.TableTargets = SlabAppendOne(f.Slab, f.TableTargets, defaultBlk)
+			}
+			for _, cs := range cases {
+				f.TableTargets[tStart+uint32((int64(cs.val)-minC)>>uint(shift))] = cs.tgt
+			}
+			head.Term = TermBrTable
+			head.TermCond = idxVal
+			head.Succ0 = defaultBlk
+			head.Succ1 = NoBlock
+			head.TableStart = tStart
+			head.TableCount = uint32(scaledSpan)
 		}
-		for _, cs := range cases {
-			f.TableTargets[tStart+uint32((int64(cs.val)-minC)>>uint(shift))] = cs.tgt
-		}
-		head.Term = TermBrTable
-		head.TermCond = idxVal
-		head.Succ0 = defaultBlk
-		head.Succ1 = NoBlock
-		head.TableStart = tStart
-		head.TableCount = uint32(scaledSpan)
 
 		// Rewrite preds and Phi inputs on every outgoing target block.
 		for _, t := range uniqTgts {

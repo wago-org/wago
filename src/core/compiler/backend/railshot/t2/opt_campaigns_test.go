@@ -306,3 +306,96 @@ func TestSLPBalancedTreeF32Dot4(t *testing.T) {
 		t.Fatalf("expected f32x4.mul + f32x4.add, sawVecMul=%v sawVecAdd=%v\n%s", sawVecMul, sawVecAdd, f.String())
 	}
 }
+
+func TestFoldAlgebraicCampaigns(t *testing.T) {
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 2
+	f.ResultType = MtI32
+	// Build:
+	// v2 = (p0 * 3) * 5       -> p0 * 15
+	// v5 = eqz(v2 ^ p1)       -> eq(v2, p1)
+	// v7 = (p0 & 0xFF) << 24  -> p0 << 24
+	// v9 = (v7 >>u 24) & 0xFF -> v7 >>u 24
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                         // 0: p0
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                         // 1: p1
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 3, Remat: true, HomeSlot: NoSlot},  // 2
+		{Op: OpI32Mul, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                   // 3: p0*3
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 5, Remat: true, HomeSlot: NoSlot},  // 4
+		{Op: OpI32Mul, Typ: MtI32, Block: 0, Arg0: 3, Arg1: 4, Arg2: NoVal, HomeSlot: NoSlot},                                   // 5: (p0*3)*5
+		{Op: OpI32Xor, Typ: MtI32, Block: 0, Arg0: 5, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                   // 6
+		{Op: OpI32Eqz, Typ: MtI32, Block: 0, Arg0: 6, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                               // 7: eqz(v5^p1)
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xFF, Remat: true, HomeSlot: NoSlot}, // 8
+		{Op: OpI32And, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 8, Arg2: NoVal, HomeSlot: NoSlot},                                   // 9: p0&0xFF
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 24, Remat: true, HomeSlot: NoSlot}, // 10
+		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 9, Arg1: 10, Arg2: NoVal, HomeSlot: NoSlot},                                  // 11: (p0&0xFF)<<24
+		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 11, Arg1: 10, Arg2: NoVal, HomeSlot: NoSlot},                                // 12: v11>>u24
+		{Op: OpI32And, Typ: MtI32, Block: 0, Arg0: 12, Arg1: 8, Arg2: NoVal, HomeSlot: NoSlot},                                  // 13: (v11>>u24)&0xFF
+		{Op: OpI32Add, Typ: MtI32, Block: 0, Arg0: 7, Arg1: 13, Arg2: NoVal, HomeSlot: NoSlot},                                  // 14
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, Term: TermReturn, TermCond: 14, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+
+	f.runLocalCSE()
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	if f.Nodes[5].Op != OpI32Mul || f.Nodes[5].Arg0 != 0 || f.Nodes[f.Nodes[5].Arg1].Imm64 != 15 {
+		t.Fatalf("expected (p0*3)*5 -> p0*15, got %v\n%s", f.Nodes[5], f.String())
+	}
+	if f.Nodes[7].Op != OpI32Eq || f.Nodes[7].Arg0 != 5 || f.Nodes[7].Arg1 != 1 {
+		t.Fatalf("expected eqz(v5^p1) -> eq(v5,p1), got %v\n%s", f.Nodes[7], f.String())
+	}
+	if f.Nodes[11].Arg0 != 0 {
+		t.Fatalf("expected (p0&0xFF)<<24 -> p0<<24, got %v\n%s", f.Nodes[11], f.String())
+	}
+	if !f.Nodes[13].Dead {
+		t.Fatalf("expected redundant (v11>>u24)&0xFF to be eliminated\n%s", f.String())
+	}
+}
+
+func TestFoldSwitchChainBitmask(t *testing.T) {
+	// Whitespace chain: c == 9 || c == 10 || c == 13 || c == 32 -> single-branch 64-bit bitmask.
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 1
+	f.ResultType = MtI32
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                         // 0: c
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 9, Remat: true, HomeSlot: NoSlot},  // 1
+		{Op: OpI32Eq, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                    // 2
+		{Op: OpConstI32, Typ: MtI32, Block: 1, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 10, Remat: true, HomeSlot: NoSlot}, // 3
+		{Op: OpI32Eq, Typ: MtI32, Block: 1, Arg0: 0, Arg1: 3, Arg2: NoVal, HomeSlot: NoSlot},                                    // 4
+		{Op: OpConstI32, Typ: MtI32, Block: 2, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 13, Remat: true, HomeSlot: NoSlot}, // 5
+		{Op: OpI32Eq, Typ: MtI32, Block: 2, Arg0: 0, Arg1: 5, Arg2: NoVal, HomeSlot: NoSlot},                                    // 6
+		{Op: OpConstI32, Typ: MtI32, Block: 3, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 32, Remat: true, HomeSlot: NoSlot}, // 7
+		{Op: OpI32Eq, Typ: MtI32, Block: 3, Arg0: 0, Arg1: 7, Arg2: NoVal, HomeSlot: NoSlot},                                    // 8
+		{Op: OpConstI32, Typ: MtI32, Block: 4, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 1, Remat: true, HomeSlot: NoSlot},  // 9
+		{Op: OpConstI32, Typ: MtI32, Block: 5, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0, Remat: true, HomeSlot: NoSlot},  // 10
+	}
+	f.Blocks = []Block{
+		{ID: 0, Nodes: []uint16{0, 1, 2}, Term: TermBranch, TermCond: 2, Succ0: 4, Succ1: 1},
+		{ID: 1, Preds: []uint16{0}, Nodes: []uint16{3, 4}, Term: TermBranch, TermCond: 4, Succ0: 4, Succ1: 2},
+		{ID: 2, Preds: []uint16{1}, Nodes: []uint16{5, 6}, Term: TermBranch, TermCond: 6, Succ0: 4, Succ1: 3},
+		{ID: 3, Preds: []uint16{2}, Nodes: []uint16{7, 8}, Term: TermBranch, TermCond: 8, Succ0: 4, Succ1: 5},
+		{ID: 4, Preds: []uint16{0, 1, 2, 3}, Nodes: []uint16{9}, Term: TermReturn, TermCond: 9, Succ0: NoBlock, Succ1: NoBlock},
+		{ID: 5, Preds: []uint16{3}, Nodes: []uint16{10}, Term: TermReturn, TermCond: 10, Succ0: NoBlock, Succ1: NoBlock},
+	}
+	f.ComputeRPO()
+
+	if !(&zColdFunc{f}).foldSwitchChainsToBrTable() {
+		t.Fatalf("expected foldSwitchChainsToBrTable to fold 4-case whitespace chain to bitmask")
+	}
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	if f.Blocks[0].Term != TermBranch || f.Blocks[0].Succ0 != 4 || f.Blocks[0].Succ1 != 5 {
+		t.Fatalf("expected single branch 0 -> {4, 5}, got term=%v succ0=%d succ1=%d\n%s",
+			f.Blocks[0].Term, f.Blocks[0].Succ0, f.Blocks[0].Succ1, f.String())
+	}
+}

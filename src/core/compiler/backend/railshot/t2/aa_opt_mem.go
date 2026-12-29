@@ -3790,9 +3790,10 @@ func (zr *zRareFunc) combineAdjacentByteStores() bool {
 		narrowStoreCnt := 0
 		for _, nid := range b.Nodes {
 			nd := &f.Nodes[nid]
-			if !nd.Dead && nd.Op == OpStore {
+			if !nd.Dead && nd.Op == OpStore && nd.Arg1 != NoVal {
 				raw := nd.Sub &^ MemFlagMask
-				if raw == MemI8U || raw == MemI8S || raw == MemI16U || raw == MemI16S || raw == MemI32 || raw == MemI32U || raw == MemI32S {
+				if raw == MemI8U || raw == MemI8S || raw == MemI16U || raw == MemI16S ||
+					((raw == MemI32 || raw == MemI32U || raw == MemI32S) && f.Nodes[nd.Arg1].Op == OpI32WrapI64) {
 					narrowStoreCnt++
 				}
 			}
@@ -3827,6 +3828,9 @@ func (zr *zRareFunc) combineAdjacentByteStores() bool {
 			case MemI16U, MemI16S:
 				elemBytes = 2
 			case MemI32, MemI32U, MemI32S:
+				if f.Nodes[n0.Arg1].Op != OpI32WrapI64 {
+					continue
+				}
 				elemBytes = 4
 			default:
 				continue
