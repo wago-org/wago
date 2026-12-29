@@ -1688,6 +1688,29 @@ func (zr *zColdFunc) peepholeKnownBits() bool {
 						folded = true
 					}
 				}
+			case OpI32Extend8S:
+				if nd.Arg0 != NoVal && vis[nd.Arg0] != 0 && (ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (zeros[nd.Arg0]&0xFFFFFF80) == 0xFFFFFF80 {
+					nd.Op = OpCopy
+					nd.Arg1 = NoVal
+					folded = true
+				}
+			case OpI32Extend16S:
+				if nd.Arg0 != NoVal && vis[nd.Arg0] != 0 && (ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (zeros[nd.Arg0]&0xFFFF8000) == 0xFFFF8000 {
+					nd.Op = OpCopy
+					nd.Arg1 = NoVal
+					folded = true
+				}
+			case OpI32DivS, OpI32RemS:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal && vis[nd.Arg0] != 0 && vis[nd.Arg1] != 0 &&
+					(ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (ones[nd.Arg1]&zeros[nd.Arg1]) == 0 &&
+					(zeros[nd.Arg0]&0x80000000) != 0 && (zeros[nd.Arg1]&0x80000000) != 0 {
+					if nd.Op == OpI32DivS {
+						nd.Op = OpI32DivU
+					} else {
+						nd.Op = OpI32RemU
+					}
+					folded = true
+				}
 			}
 		}
 		if b.Term == TermBranch && b.TermCond != NoVal && int(b.TermCond) < nNodes &&
