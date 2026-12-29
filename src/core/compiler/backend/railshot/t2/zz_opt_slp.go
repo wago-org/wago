@@ -306,6 +306,30 @@ func slpUnarySubOp(k slpLaneKind, op Op) (uint32, bool) {
 	return 0, false
 }
 
+func slpShiftSubOp(k slpLaneKind, op Op) (uint32, bool) {
+	switch k {
+	case slpI32x4:
+		switch op {
+		case OpI32Shl:
+			return 171, true
+		case OpI32ShrS:
+			return 172, true
+		case OpI32ShrU:
+			return 173, true
+		}
+	case slpI64x2:
+		switch op {
+		case OpI64Shl:
+			return 203, true
+		case OpI64ShrS:
+			return 204, true
+		case OpI64ShrU:
+			return 205, true
+		}
+	}
+	return 0, false
+}
+
 func slpOpMayBarrier(op Op) bool {
 	switch op {
 	case OpStore, OpCall, OpCallIndirect, OpMemCopy, OpMemFill, OpMemGrow, OpGlobalSet, OpUnreachable:
@@ -490,6 +514,22 @@ func (f *zRareFunc) slpEmitSpecs(bid uint16, specs []slpOpSpec) ([]uint16, [16]u
 			nd = Node{
 				Op: OpV128Binary, Typ: MtV128, Block: bid,
 				Arg0: specID[sp.arg0], Arg1: specID[sp.arg1], Arg2: NoVal,
+				Imm32: sp.subOp, HomeSlot: NoSlot,
+			}
+		case 5: // OpV128Binary(shift) with scalar i32 shift count
+			shVal := sp.scalar
+			if shVal == NoVal {
+				shVal = uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: OpConstI32, Typ: MtI32, Block: bid,
+					Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+					Imm64: uint64(sp.off), HomeSlot: NoSlot, Remat: true,
+				})
+				emitted = append(emitted, shVal)
+			}
+			nd = Node{
+				Op: OpV128Binary, Typ: MtV128, Block: bid,
+				Arg0: specID[sp.arg0], Arg1: shVal, Arg2: NoVal,
 				Imm32: sp.subOp, HomeSlot: NoSlot,
 			}
 		}
@@ -885,6 +925,75 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					nSpecs++
 					hasArith = true
 					return idx, true
+				}
+
+				// 6. Vectorizable uniform-count integer shift (i32x4 / i64x2).
+				if allowFullSIMD {
+					if sSub, ok := slpShiftSubOp(kind, op0); ok {
+						var a0 [4]uint16
+						for i := 0; i < w; i++ {
+							a0[i] = f.Nodes[lanes[i]].Arg0
+						}
+						sh0 := f.Nodes[lanes[0]].Arg1
+						if sh0 != NoVal && int(sh0) < len(f.Nodes) {
+							shScalar := NoVal
+							var shConst uint32
+							shOK := false
+							if kind == slpI32x4 {
+								sameNode := true
+								for i := 1; i < w; i++ {
+									if f.Nodes[lanes[i]].Arg1 != sh0 {
+										sameNode = false
+										break
+									}
+								}
+								if sameNode {
+									if f.Nodes[sh0].Block != bid || (int(sh0) < len(posInBlk) && posInBlk[sh0] >= 0 && posInBlk[sh0] <= lastStPos) {
+										shScalar = sh0
+										shOK = true
+									}
+								} else if f.Nodes[sh0].Op == OpConstI32 {
+									amt := uint32(f.Nodes[sh0].Imm64) & 31
+									sameConst := true
+									for i := 1; i < w; i++ {
+										shi := f.Nodes[lanes[i]].Arg1
+										if shi == NoVal || int(shi) >= len(f.Nodes) || f.Nodes[shi].Op != OpConstI32 || (uint32(f.Nodes[shi].Imm64)&31) != amt {
+											sameConst = false
+											break
+										}
+									}
+									if sameConst {
+										shConst = amt
+										shOK = true
+									}
+								}
+							} else if kind == slpI64x2 && f.Nodes[sh0].Op == OpConstI64 {
+								amt := uint32(f.Nodes[sh0].Imm64) & 63
+								sameConst := true
+								for i := 1; i < w; i++ {
+									shi := f.Nodes[lanes[i]].Arg1
+									if shi == NoVal || int(shi) >= len(f.Nodes) || f.Nodes[shi].Op != OpConstI64 || (uint32(f.Nodes[shi].Imm64)&63) != amt {
+										sameConst = false
+										break
+									}
+								}
+								if sameConst {
+									shConst = amt
+									shOK = true
+								}
+							}
+							if shOK {
+								r0, ok0 := matchTree(a0, depth+1)
+								if ok0 && nSpecs < len(specs) {
+									idx := nSpecs
+									specs[idx] = slpOpSpec{kind: 5, subOp: sSub, arg0: r0, scalar: shScalar, off: shConst}
+									nSpecs++
+									hasArith = true
+									return idx, true
+								}
+							}
+						}
+					}
 				}
 
 				return -1, false

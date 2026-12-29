@@ -288,6 +288,19 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 				continue
 			}
 
+			unwrapGCRef := func(arg uint16) (uint16, bool) {
+				if arg == NoVal || int(arg) >= len(f.Nodes) || f.Nodes[arg].Op != OpGCV6Decode {
+					return NoVal, false
+				}
+				ref := f.Nodes[arg].Arg0
+				if ref != NoVal && int(ref) < len(f.Nodes) && f.Nodes[ref].Op == OpGCV6AsNonNull {
+					ref = f.Nodes[ref].Arg0
+				}
+				if ref == NoVal {
+					return NoVal, false
+				}
+				return ref, true
+			}
 			var keyOp Op
 			var keyArg uint16
 			var keyOff uint32
@@ -360,21 +373,31 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 				// arrays are disjoint WasmGC heap types, so track their epochs
 				// separately via FlagGCArrayAccess.
 				isArr := nd.Flags&FlagGCArrayAccess != 0
+				keyOp = nd.Op
+				keyArg = nd.Arg0
+				keyOff = nd.Imm32
+				keySub = (nd.Sub &^ MemFlagMask) | (nd.Flags & FlagGCArrayAccess)
 				if isArr {
 					wantMemEpoch = arrayEpoch
 					if f.HasGCAlloc || funcHasArraySet || f.HasAnyCall {
 						checkMemEpoch = true
 					}
+				} else if nd.Sub&MemConstBaseFlag != 0 {
+					// Immutable struct fields never change for the lifetime of the object.
+					// Key on the underlying GC ref (unwrapping the volatile OpGCV6Decode)
+					// so CSE succeeds across GC allocations and calls.
+					if rawRef, ok := unwrapGCRef(nd.Arg0); ok {
+						keyArg = rawRef
+					} else if f.HasGCAlloc {
+						checkMemEpoch = true
+						wantMemEpoch = structEpoch
+					}
 				} else {
 					wantMemEpoch = structEpoch
-					if f.HasGCAlloc || (nd.Sub&MemConstBaseFlag == 0 && (funcHasStructSet || f.HasAnyCall)) {
+					if f.HasGCAlloc || funcHasStructSet || f.HasAnyCall {
 						checkMemEpoch = true
 					}
 				}
-				keyOp = nd.Op
-				keyArg = nd.Arg0
-				keyOff = nd.Imm32
-				keySub = (nd.Sub &^ MemFlagMask) | (nd.Flags & FlagGCArrayAccess)
 			case OpGCV6ArrayLen:
 				// Array length is immutable: if decoding a known OpGCV6ArrayAlloc,
 				// fold directly to the allocation's length operand (enabling BCE!).
@@ -398,11 +421,17 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 						}
 					}
 				}
-				if f.HasGCAlloc {
-					checkGCPath = true
-				}
 				keyOp = nd.Op
-				keyArg = nd.Arg0
+				if rawRef, ok := unwrapGCRef(nd.Arg0); ok {
+					// Array length is immutable: key on the underlying GC ref so CSE
+					// succeeds across GC allocations and calls.
+					keyArg = rawRef
+				} else {
+					if f.HasGCAlloc {
+						checkGCPath = true
+					}
+					keyArg = nd.Arg0
+				}
 			case OpI64Add:
 				if f.HasGCAlloc {
 					checkGCPath = true
@@ -423,8 +452,11 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 			for _, e := range seen {
 				subMatch := e.sub == keySub || (keyOp == OpGCV6RefCast && e.sub == 0 && keySub == 1)
 				if e.op == keyOp && e.arg0 == keyArg && e.off == keyOff && subMatch {
-					if keyOp == OpGCV6StructGet && f.Nodes[e.val].Typ != nd.Typ {
-						continue
+					if keyOp == OpGCV6StructGet {
+						ev := &f.Nodes[e.val]
+						if ev.Typ != nd.Typ || ev.IsGCRef != nd.IsGCRef || ev.RefKind < nd.RefKind {
+							continue
+						}
 					}
 					if checkMemEpoch {
 						if e.blk == bid && e.stEpoch == wantMemEpoch {
