@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	goruntime "runtime"
 	"sync"
 	"testing"
 	"time"
@@ -649,9 +650,6 @@ func TestBugHuntLifecycleGC(t *testing.T) {
 			t.Fatalf("instantiate: %v", err)
 		}
 		defer in.Close()
-		if in.gc == nil || in.gc.V6Store() == nil {
-			t.Skip("requires v6 GC ExternVal store")
-		}
 		if _, err := in.Invoke("init"); err != nil {
 			t.Fatalf("init: %v", err)
 		}
@@ -676,6 +674,9 @@ func TestBugHuntLifecycleGC(t *testing.T) {
 	})
 
 	t.Run("WAGO2_1_ForeignExternValCastTrap", func(t *testing.T) {
+		if goruntime.GOARCH == "riscv64" {
+			t.Skip("riscv64 uses compactExternCollector rather than v6 ExternVal store")
+		}
 		bhlRequireFeatures(t, CoreFeatureGC|CoreFeatureReferenceTypes|CoreFeatureTypedFunctionReferences)
 		typeSec := wasmtest.Section(1, wasmtest.Vec(
 			[]byte{0x5f, 0x01, 0x7f, 0x00},       // 0: struct { i32 }
@@ -706,9 +707,6 @@ func TestBugHuntLifecycleGC(t *testing.T) {
 			t.Fatalf("instantiate: %v", err)
 		}
 		defer in.Close()
-		if in.gc == nil || in.gc.V6Store() == nil {
-			t.Skip("requires v6 GC ExternVal store")
-		}
 		ext, err := in.NewExternRef("foreign-host-obj")
 		if err != nil {
 			t.Fatalf("NewExternRef: %v", err)
