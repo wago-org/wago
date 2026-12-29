@@ -157,6 +157,8 @@ type irBuilder struct {
 	nonI31Val            uint16
 	noExternRefChecked   bool
 	noExternRef          bool
+	noDataDropChecked    bool
+	noDataDrop           bool
 	structFwd            [8]irStructFieldFwd
 	structFwdLen         uint8
 	structFwdBlk         uint16

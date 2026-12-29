@@ -282,6 +282,69 @@ func slpBinarySubOp(arch Arch, allowFullSIMD bool, k slpLaneKind, op Op) (uint32
 	return 0, false
 }
 
+func slpConvertSubOp(dstKind slpLaneKind, op Op) (slpLaneKind, uint32, bool) {
+	switch dstKind {
+	case slpF32x4:
+		switch op {
+		case OpF32ConvertI32S:
+			return slpI32x4, 250, true
+		case OpF32ConvertI32U:
+			return slpI32x4, 251, true
+		}
+	case slpF32x2:
+		switch op {
+		case OpF32ConvertI32S:
+			return slpI32x2, 250, true
+		case OpF32ConvertI32U:
+			return slpI32x2, 251, true
+		case OpF32DemoteF64:
+			return slpF64x2, 94, true
+		}
+	case slpF64x2:
+		switch op {
+		case OpF64PromoteF32:
+			return slpF32x2, 95, true
+		case OpF64ConvertI32S:
+			return slpI32x2, 254, true
+		case OpF64ConvertI32U:
+			return slpI32x2, 255, true
+		}
+	case slpI32x4:
+		switch op {
+		case OpI32TruncSatF32S:
+			return slpF32x4, 248, true
+		case OpI32TruncSatF32U:
+			return slpF32x4, 249, true
+		}
+	case slpI32x2:
+		switch op {
+		case OpI32TruncSatF32S:
+			return slpF32x2, 248, true
+		case OpI32TruncSatF32U:
+			return slpF32x2, 249, true
+		}
+	}
+	return slpNone, 0, false
+}
+
+func slpKindProps(k slpLaneKind) (elemSz uint32, memSub uint8, vecLoadSub uint8) {
+	switch k {
+	case slpF32x4:
+		return 4, MemF32, MemV128
+	case slpF32x2:
+		return 4, MemF32, MemV128Load64Zero
+	case slpF64x2:
+		return 8, MemF64, MemV128
+	case slpI32x4:
+		return 4, MemI32, MemV128
+	case slpI32x2:
+		return 4, MemI32, MemV128Load64Zero
+	case slpI64x2:
+		return 8, MemI64, MemV128
+	}
+	return 0, 0, 0
+}
+
 func slpUnarySubOp(k slpLaneKind, op Op) (uint32, bool) {
 	switch k {
 	case slpF32x4, slpF32x2:
@@ -716,10 +779,8 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 
 		tryPack := func(kind slpLaneKind, w int, elemSz uint32) bool {
 			packBytes := uint64(w) * uint64(elemSz)
-			loadMemSub := MemV128
 			storeMemSub := MemV128
 			if packBytes == 8 {
-				loadMemSub = MemV128Load64Zero
 				storeMemSub = MemV128Store64
 			}
 
@@ -879,11 +940,13 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 				return true
 			}
 
-			var matchTree func(lanes [4]uint16, depth int) (int, bool)
-			matchTree = func(lanes [4]uint16, depth int) (int, bool) {
+			var matchTree func(lanes [4]uint16, curKind slpLaneKind, depth int) (int, bool)
+			matchTree = func(lanes [4]uint16, curKind slpLaneKind, depth int) (int, bool) {
 				if depth > 4 || nSpecs >= len(specs) {
 					return -1, false
 				}
+				curElemSz, curBaseSub, curLoadSub := slpKindProps(curKind)
+				curPackBytes := uint64(w) * uint64(curElemSz)
 				for i := 0; i < w; i++ {
 					if lanes[i] == NoVal || int(lanes[i]) >= len(f.Nodes) || f.Nodes[lanes[i]].Dead {
 						return -1, false
@@ -901,7 +964,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					n0 := &f.Nodes[lanes[0]]
 					if n0.Op == OpConstF32 || n0.Op == OpConstI32 || n0.Op == OpConstF64 || n0.Op == OpConstI64 {
 						var lo, hi uint64
-						if elemSz == 4 {
+						if curElemSz == 4 {
 							v32 := uint64(uint32(n0.Imm64))
 							lo = v32 | (v32 << 32)
 							hi = lo
@@ -921,7 +984,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 						return -1, false
 					}
 					idx := nSpecs
-					specs[idx] = slpOpSpec{kind: 2, subOp: slpSplatSubOp(kind), scalar: lanes[0]}
+					specs[idx] = slpOpSpec{kind: 2, subOp: slpSplatSubOp(curKind), scalar: lanes[0]}
 					nSpecs++
 					if depth == 0 && w == 4 {
 						isConstOrSplat = true
@@ -932,7 +995,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 				// 2. Pack of distinct scalar constants -> OpConstV128.
 				allConst := true
 				wantConstOp := OpConstF32
-				switch kind {
+				switch curKind {
 				case slpF64x2:
 					wantConstOp = OpConstF64
 				case slpI32x4, slpI32x2:
@@ -951,7 +1014,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					if w == 4 {
 						lo = uint64(uint32(f.Nodes[lanes[0]].Imm64)) | (uint64(uint32(f.Nodes[lanes[1]].Imm64)) << 32)
 						hi = uint64(uint32(f.Nodes[lanes[2]].Imm64)) | (uint64(uint32(f.Nodes[lanes[3]].Imm64)) << 32)
-					} else if elemSz == 4 {
+					} else if curElemSz == 4 {
 						lo = uint64(uint32(f.Nodes[lanes[0]].Imm64)) | (uint64(uint32(f.Nodes[lanes[1]].Imm64)) << 32)
 						hi = lo
 					} else {
@@ -988,11 +1051,11 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 
 				if op0 == OpLoad {
 					ld0 := &f.Nodes[lanes[0]]
-					if (ld0.Sub &^ MemFlagMask) != stBaseSub {
+					if (ld0.Sub &^ MemFlagMask) != curBaseSub {
 						return -1, false
 					}
 					ld0Addr, okLd0 := f.slpDecomposeAddr(ld0)
-					if !okLd0 || ld0Addr.off+packBytes > math.MaxUint32 {
+					if !okLd0 || ld0Addr.off+curPackBytes > math.MaxUint32 {
 						return -1, false
 					}
 					if ld0Addr.emitArg0 != NoVal && f.Nodes[ld0Addr.emitArg0].Block == bid {
@@ -1009,11 +1072,11 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					maxLdPos := minLdPos
 					for i := 0; i < w; i++ {
 						ld := &f.Nodes[lanes[i]]
-						if (ld.Sub &^ MemFlagMask) != stBaseSub {
+						if (ld.Sub &^ MemFlagMask) != curBaseSub {
 							return -1, false
 						}
 						la, okLa := f.slpDecomposeAddr(ld)
-						if !okLa || !la.sameBase(ld0Addr) || la.off != ld0Addr.off+uint64(i)*uint64(elemSz) {
+						if !okLa || !la.sameBase(ld0Addr) || la.off != ld0Addr.off+uint64(i)*uint64(curElemSz) {
 							return -1, false
 						}
 						p := posInBlk[lanes[i]]
@@ -1035,8 +1098,8 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 						if !ld0Addr.sameBase(dst0) {
 							return -1, false
 						}
-						disjoint := ld0Addr.off+packBytes <= dst0.off || dst0.off+packBytes <= ld0Addr.off
-						inPlace := ld0Addr.off == dst0.off
+						disjoint := ld0Addr.off+curPackBytes <= dst0.off || dst0.off+packBytes <= ld0Addr.off
+						inPlace := curPackBytes == packBytes && ld0Addr.off == dst0.off
 						if inPlace {
 							for i := 0; i < w; i++ {
 								if posInBlk[lanes[i]] >= candPos[i] {
@@ -1055,7 +1118,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					idx := nSpecs
 					specs[idx] = slpOpSpec{
 						kind:     0,
-						memSub:   loadMemSub,
+						memSub:   curLoadSub,
 						memFlags: ld0Addr.flags,
 						base:     ld0Addr.emitArg0,
 						arg2:     ld0Addr.emitArg2,
@@ -1066,13 +1129,13 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					return idx, true
 				}
 
-				// 4. Vectorizable unary op.
-				if uSub, ok := slpUnarySubOp(kind, op0); ok {
+				// 4. Vectorizable unary op (same-kind or cross-kind conversion).
+				if uSub, ok := slpUnarySubOp(curKind, op0); ok {
 					var a0 [4]uint16
 					for i := 0; i < w; i++ {
 						a0[i] = f.Nodes[lanes[i]].Arg0
 					}
-					r0, ok0 := matchTree(a0, depth+1)
+					r0, ok0 := matchTree(a0, curKind, depth+1)
 					if !ok0 || nSpecs >= len(specs) {
 						return -1, false
 					}
@@ -1082,19 +1145,36 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					hasArith = true
 					return idx, true
 				}
+				if allowFullSIMD {
+					if srcKind, cSub, okC := slpConvertSubOp(curKind, op0); okC {
+						var a0 [4]uint16
+						for i := 0; i < w; i++ {
+							a0[i] = f.Nodes[lanes[i]].Arg0
+						}
+						r0, ok0 := matchTree(a0, srcKind, depth+1)
+						if !ok0 || nSpecs >= len(specs) {
+							return -1, false
+						}
+						idx := nSpecs
+						specs[idx] = slpOpSpec{kind: 3, subOp: cSub, arg0: r0}
+						nSpecs++
+						hasArith = true
+						return idx, true
+					}
+				}
 
 				// 5. Vectorizable binary op.
-				if bSub, ok := slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, op0); ok {
+				if bSub, ok := slpBinarySubOp(f.target().Arch, allowFullSIMD, curKind, op0); ok {
 					var a0, a1 [4]uint16
 					for i := 0; i < w; i++ {
 						a0[i] = f.Nodes[lanes[i]].Arg0
 						a1[i] = f.Nodes[lanes[i]].Arg1
 					}
-					r0, ok0 := matchTree(a0, depth+1)
+					r0, ok0 := matchTree(a0, curKind, depth+1)
 					if !ok0 {
 						return -1, false
 					}
-					r1, ok1 := matchTree(a1, depth+1)
+					r1, ok1 := matchTree(a1, curKind, depth+1)
 					if !ok1 || nSpecs >= len(specs) {
 						return -1, false
 					}
@@ -1107,7 +1187,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 
 				// 6. Vectorizable uniform-count integer shift (i32x4 / i64x2).
 				if allowFullSIMD {
-					if sSub, ok := slpShiftSubOp(kind, op0); ok {
+					if sSub, ok := slpShiftSubOp(curKind, op0); ok {
 						var a0 [4]uint16
 						for i := 0; i < w; i++ {
 							a0[i] = f.Nodes[lanes[i]].Arg0
@@ -1117,7 +1197,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 							shScalar := NoVal
 							var shConst uint32
 							shOK := false
-							if kind == slpI32x4 {
+							if curKind == slpI32x4 {
 								sameNode := true
 								for i := 1; i < w; i++ {
 									if f.Nodes[lanes[i]].Arg1 != sh0 {
@@ -1145,7 +1225,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 										shOK = true
 									}
 								}
-							} else if kind == slpI64x2 && f.Nodes[sh0].Op == OpConstI64 {
+							} else if curKind == slpI64x2 && f.Nodes[sh0].Op == OpConstI64 {
 								amt := uint32(f.Nodes[sh0].Imm64) & 63
 								sameConst := true
 								for i := 1; i < w; i++ {
@@ -1161,7 +1241,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 								}
 							}
 							if shOK {
-								r0, ok0 := matchTree(a0, depth+1)
+								r0, ok0 := matchTree(a0, curKind, depth+1)
 								if ok0 && nSpecs < len(specs) {
 									idx := nSpecs
 									specs[idx] = slpOpSpec{kind: 5, subOp: sSub, arg0: r0, scalar: shScalar, off: shConst}
@@ -1176,7 +1256,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 
 				// 7. Vectorizable OpSelect: i32x4 min/max fast-path or general cmp + v128.bitselect.
 				if allowFullSIMD && op0 == OpSelect {
-					if kind == slpI32x4 || kind == slpI32x2 {
+					if curKind == slpI32x4 || curKind == slpI32x2 {
 						if mmSub, okMM := slpI32SelectMinMax(f.Func, lanes[0]); okMM {
 							allMM := true
 							var a0, a1 [4]uint16
@@ -1192,9 +1272,9 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 								a1[i] = f.Nodes[lanes[i]].Arg1
 							}
 							if allMM {
-								r0, ok0 := matchTree(a0, depth+1)
+								r0, ok0 := matchTree(a0, curKind, depth+1)
 								if ok0 {
-									r1, ok1 := matchTree(a1, depth+1)
+									r1, ok1 := matchTree(a1, curKind, depth+1)
 									if ok1 && nSpecs < len(specs) {
 										idx := nSpecs
 										specs[idx] = slpOpSpec{kind: 4, subOp: mmSub, arg0: r0, arg1: r1}
@@ -1209,7 +1289,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					c0 := f.Nodes[lanes[0]].Arg2
 					if c0 != NoVal && int(c0) < len(f.Nodes) {
 						cmpOp := f.Nodes[c0].Op
-						if cmpSub, okCmp := slpCmpSubOp(kind, cmpOp); okCmp {
+						if cmpSub, okCmp := slpCmpSubOp(curKind, cmpOp); okCmp {
 							allCmp := true
 							var ca0, ca1, tVals, fVals [4]uint16
 							for i := 0; i < w; i++ {
@@ -1225,16 +1305,16 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 							}
 							if allCmp && nSpecs+2 <= len(specs) {
 								savedSpecs := nSpecs
-								rC0, okC0 := matchTree(ca0, depth+1)
+								rC0, okC0 := matchTree(ca0, curKind, depth+1)
 								if okC0 {
-									rC1, okC1 := matchTree(ca1, depth+1)
+									rC1, okC1 := matchTree(ca1, curKind, depth+1)
 									if okC1 && nSpecs+2 <= len(specs) {
 										maskIdx := nSpecs
 										specs[maskIdx] = slpOpSpec{kind: 4, subOp: cmpSub, arg0: rC0, arg1: rC1}
 										nSpecs++
-										rT, okT := matchTree(tVals, depth+1)
+										rT, okT := matchTree(tVals, curKind, depth+1)
 										if okT {
-											rF, okF := matchTree(fVals, depth+1)
+											rF, okF := matchTree(fVals, curKind, depth+1)
 											if okF && nSpecs < len(specs) {
 												idx := nSpecs
 												specs[idx] = slpOpSpec{kind: 6, subOp: 82, arg0: rT, arg1: rF, arg2Spec: maskIdx}
@@ -1254,7 +1334,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 				return -1, false
 			}
 
-			rootSpec, ok := matchTree(valLanes, 0)
+			rootSpec, ok := matchTree(valLanes, kind, 0)
 			if !ok || (!hasArith && !hasLoad && !isConstOrSplat) {
 				return false
 			}
