@@ -600,7 +600,7 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 		}
 	}
 	if nd.Typ == t2.MtV128 {
-		e.f.a.MovdquLoadDisp(scratch, RSP, e.spillOff(nd.HomeSlot))
+		e.emitV128LoadDisp(scratch, RSP, e.spillOff(nd.HomeSlot))
 	} else {
 		e.f.a.FLoadDisp(scratch, RSP, e.spillOff(nd.HomeSlot), nd.Typ == t2.MtF64)
 	}
@@ -611,6 +611,22 @@ func (e *irEmitter) loadFP(v uint16, scratch Reg) Reg {
 		e.xmm1Mask = 0
 	}
 	return scratch
+}
+
+func (e *irEmitter) emitV128LoadDisp(dst, base Reg, disp int32) {
+	if e.f.cpuHas(shared.AMD64AVX) {
+		e.f.a.VMovdquLoadDisp(dst, base, disp)
+	} else {
+		e.f.a.MovdquLoadDisp(dst, base, disp)
+	}
+}
+
+func (e *irEmitter) emitV128StoreDisp(base Reg, disp int32, src Reg) {
+	if e.f.cpuHas(shared.AMD64AVX) {
+		e.f.a.VMovdquStoreDisp(base, disp, src)
+	} else {
+		e.f.a.MovdquStoreDisp(base, disp, src)
+	}
 }
 
 func (e *irEmitter) destGP(nd *irNode, scratch Reg) Reg {
@@ -658,7 +674,7 @@ func (e *irEmitter) commitFP(nd *irNode, r Reg) {
 			return
 		}
 		if nd.Typ == t2.MtV128 {
-			e.f.a.MovdquStoreDisp(RSP, e.spillOff(nd.HomeSlot), r)
+			e.emitV128StoreDisp(RSP, e.spillOff(nd.HomeSlot), r)
 		} else {
 			e.f.a.FStoreDisp(RSP, e.spillOff(nd.HomeSlot), r, nd.Typ == t2.MtF64)
 		}
@@ -735,7 +751,7 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 		}
 	case dst.kind == irLocReg && src.kind == irLocSlot:
 		if isV128 {
-			a.MovdquLoadDisp(dst.reg, RSP, e.spillOff(src.slot))
+			e.emitV128LoadDisp(dst.reg, RSP, e.spillOff(src.slot))
 		} else {
 			a.FLoadDisp(dst.reg, RSP, e.spillOff(src.slot), src.typ == machineType(t2.MtF64))
 		}
@@ -748,15 +764,15 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 		}
 	case dst.kind == irLocSlot && src.kind == irLocReg:
 		if isV128 {
-			a.MovdquStoreDisp(RSP, e.spillOff(dst.slot), src.reg)
+			e.emitV128StoreDisp(RSP, e.spillOff(dst.slot), src.reg)
 		} else {
 			a.FStoreDisp(RSP, e.spillOff(dst.slot), src.reg, dst.typ == machineType(t2.MtF64))
 		}
 	case dst.kind == irLocSlot && src.kind == irLocSlot:
 		// Use XMM1 (not XMM0!) so we never clobber emitParallelMoves's tmpReg (XMM0)!
 		if isV128 {
-			a.MovdquLoadDisp(1, RSP, e.spillOff(src.slot))
-			a.MovdquStoreDisp(RSP, e.spillOff(dst.slot), 1)
+			e.emitV128LoadDisp(1, RSP, e.spillOff(src.slot))
+			e.emitV128StoreDisp(RSP, e.spillOff(dst.slot), 1)
 		} else {
 			f64 := src.typ == machineType(t2.MtF64) || dst.typ == machineType(t2.MtF64)
 			a.FLoadDisp(1, RSP, e.spillOff(src.slot), f64)
@@ -766,7 +782,7 @@ func (e *irEmitter) emitSingleMove(dst, src irMoveLoc, isFloat bool) {
 		if isV128 {
 			c := e.ir.V128Consts[uint32(src.imm64)]
 			coldEmitV128BitsHook(e, 1, c[0], c[1])
-			a.MovdquStoreDisp(RSP, e.spillOff(dst.slot), 1)
+			e.emitV128StoreDisp(RSP, e.spillOff(dst.slot), 1)
 		} else {
 			e.loadImmFP(1, src.imm64, src.typ == machineType(t2.MtF64))
 			a.FStoreDisp(RSP, e.spillOff(dst.slot), 1, dst.typ == machineType(t2.MtF64))
@@ -5466,7 +5482,7 @@ func (e *irEmitter) emitStore(nd *irNode) {
 		if hasIdx {
 			a.MovdquStoreIdxScaled(base, idx, v, scale, disp)
 		} else {
-			a.MovdquStoreDisp(base, disp, v)
+			e.emitV128StoreDisp(base, disp, v)
 		}
 		return
 	}
@@ -5625,7 +5641,7 @@ func (e *irEmitter) emitCallerSave(saveGP, saveFP regMask) {
 		}
 		for m := saveFP; m != 0; m &= m - 1 {
 			r := Reg(bits.TrailingZeros64(uint64(m)))
-			a.MovdquStoreDisp(RSP, off, r)
+			e.emitV128StoreDisp(RSP, off, r)
 			off += 16
 		}
 		return
@@ -5654,7 +5670,7 @@ func (e *irEmitter) emitCallerRestore(saveGP, saveFP regMask) {
 		}
 		for m := saveFP; m != 0; m &= m - 1 {
 			r := Reg(bits.TrailingZeros64(uint64(m)))
-			a.MovdquLoadDisp(r, RSP, off)
+			e.emitV128LoadDisp(r, RSP, off)
 			off += 16
 		}
 		return
@@ -7622,12 +7638,17 @@ func (e *irEmitter) emitBlockNodes(ri int, bid uint16, b *irBlock, lastEmittedBi
 					}
 					noFused := (nx.Arg0 == railIRNoVal || !e.fused[nx.Arg0]) && (nx.Arg1 == railIRNoVal || !e.fused[nx.Arg1])
 					switch nx.Op {
-					case irF32Add, irF64Add, irF32Sub, irF64Sub, irF64Mul, irF32Div, irF64Div:
+					case irF32Add, irF64Add, irF32Sub, irF64Sub, irF32Mul, irF64Mul, irF32Div, irF64Div:
 						if noFused && (nx.Arg0 == nid || nx.Arg1 == nid) {
 							e.skipSpillStore = true
 						}
 					case irF32Abs, irF64Abs, irF32Neg, irF64Neg, irF32Sqrt, irF64Sqrt, irF32DemoteF64, irF64PromoteF32:
 						if nx.Arg0 == nid {
+							e.skipSpillStore = true
+						}
+					case irStore:
+						stSub := nx.Sub &^ irMemFlagMask
+						if nx.Arg1 == nid && (stSub == irMemF32 || stSub == irMemF64) {
 							e.skipSpillStore = true
 						}
 					}

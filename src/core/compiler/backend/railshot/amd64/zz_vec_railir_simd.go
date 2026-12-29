@@ -49,7 +49,7 @@ func (e *zColdEmitter) withSimdTemps(avoid regMask, n int, body func(t [3]Reg)) 
 		t[i] = found
 		used = used.add(found)
 		if found >= 2 {
-			e.f.a.MovdquStoreDisp(RSP, e.simdTmpOff+int32(i)*16, found)
+			e.emitV128StoreDisp(RSP, e.simdTmpOff+int32(i)*16, found)
 			saved[i] = true
 		} else if found == 0 {
 			e.xmm0Val = railIRNoVal
@@ -60,7 +60,7 @@ func (e *zColdEmitter) withSimdTemps(avoid regMask, n int, body func(t [3]Reg)) 
 	body(t)
 	for i := n - 1; i >= 0; i-- {
 		if saved[i] {
-			e.f.a.MovdquLoadDisp(t[i], RSP, e.simdTmpOff+int32(i)*16)
+			e.emitV128LoadDisp(t[i], RSP, e.simdTmpOff+int32(i)*16)
 		}
 	}
 }
@@ -102,7 +102,7 @@ func (e *zColdEmitter) emitV128Load(nd *irNode, sub uint8, base, idx Reg, scale 
 		if hasIdx {
 			a.MovdquLoadIdxScaled(d, base, idx, scale, disp)
 		} else {
-			a.MovdquLoadDisp(d, base, disp)
+			e.emitV128LoadDisp(d, base, disp)
 		}
 	case irMemV128Load8x8S, irMemV128Load8x8U,
 		irMemV128Load16x4S, irMemV128Load16x4U,

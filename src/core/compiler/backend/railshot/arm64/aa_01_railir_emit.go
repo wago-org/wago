@@ -8993,6 +8993,12 @@ func (e *irEmitter) emitBlockNodes(b *irBlock) {
 						if nx.Arg0 == nid {
 							e.skipSpillStoreGP = true
 						}
+					case irStore:
+						if noFused && nx.Arg1 == nid && nx.Arg0 != railIRNoVal && nx.Arg0 != nid &&
+							ir.Nodes[nx.Arg0].PhysReg != t2.RegNone &&
+							(nx.Sub&irMemFlagMask == 0 || nx.Sub&irMemFlagMask == irMemHostBaseFlag) {
+							e.skipSpillStoreGP = true
+						}
 					}
 					break
 				}
@@ -9016,6 +9022,11 @@ func (e *irEmitter) emitBlockNodes(b *irBlock) {
 						}
 					case irF32Abs, irF64Abs, irF32Neg, irF64Neg, irF32Sqrt, irF64Sqrt, irF32DemoteF64, irF64PromoteF32:
 						if nx.Arg0 == nid {
+							e.skipSpillStoreFP = true
+						}
+					case irStore:
+						stSub := nx.Sub &^ irMemFlagMask
+						if nx.Arg1 == nid && (stSub == irMemF32 || stSub == irMemF64) {
 							e.skipSpillStoreFP = true
 						}
 					}
