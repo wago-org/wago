@@ -1191,8 +1191,7 @@ func (u *scopedLoopConstUses) consume(op byte, immediate *wasm.Reader) (wasm.Ins
 	if !ok {
 		return kind, nil
 	}
-	value, typ, ok = value, typ, loopIntConstNeedsRegister(consumer, value, typ)
-	if !ok {
+	if !loopIntConstNeedsRegister(consumer, value, typ) {
 		return kind, nil
 	}
 	var matches uint8
