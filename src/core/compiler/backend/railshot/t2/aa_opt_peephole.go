@@ -1711,6 +1711,36 @@ func (zr *zColdFunc) peepholeKnownBits() bool {
 					}
 					folded = true
 				}
+			case OpI64ExtendI32S:
+				// When the i32 operand's sign bit (bit 31) is known 0,
+				// signed extension == zero extension (often 0 instructions!).
+				if nd.Arg0 != NoVal && vis[nd.Arg0] != 0 && (ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (zeros[nd.Arg0]&0x80000000) != 0 {
+					nd.Op = OpI64ExtendI32U
+					folded = true
+				}
+			case OpI32ShrS:
+				// When bit 31 is known 0, arithmetic right shift == logical right shift.
+				if nd.Arg0 != NoVal && vis[nd.Arg0] != 0 && (ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (zeros[nd.Arg0]&0x80000000) != 0 {
+					nd.Op = OpI32ShrU
+					folded = true
+				}
+			case OpI32LtS, OpI32LeS, OpI32GtS, OpI32GeS:
+				// When both operands have bit 31 known 0, signed compare == unsigned compare.
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal && vis[nd.Arg0] != 0 && vis[nd.Arg1] != 0 &&
+					(ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (ones[nd.Arg1]&zeros[nd.Arg1]) == 0 &&
+					(zeros[nd.Arg0]&0x80000000) != 0 && (zeros[nd.Arg1]&0x80000000) != 0 {
+					switch nd.Op {
+					case OpI32LtS:
+						nd.Op = OpI32LtU
+					case OpI32LeS:
+						nd.Op = OpI32LeU
+					case OpI32GtS:
+						nd.Op = OpI32GtU
+					case OpI32GeS:
+						nd.Op = OpI32GeU
+					}
+					folded = true
+				}
 			}
 		}
 		if b.Term == TermBranch && b.TermCond != NoVal && int(b.TermCond) < nNodes &&

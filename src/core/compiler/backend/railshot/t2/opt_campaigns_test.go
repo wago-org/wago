@@ -399,3 +399,37 @@ func TestFoldSwitchChainBitmask(t *testing.T) {
 			f.Blocks[0].Term, f.Blocks[0].Succ0, f.Blocks[0].Succ1, f.String())
 	}
 }
+
+func TestRotateAndKnownBitsCampaigns(t *testing.T) {
+	// (x << 7) | (x >>u 25) -> OpI32Rotl(x, 7), and i64.extend_i32_s(x & 0xFF) -> OpI64ExtendI32U
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 1
+	f.ResultType = MtI64
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                            // 0: x
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 7, Remat: true, HomeSlot: NoSlot},     // 1: 7
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 25, Remat: true, HomeSlot: NoSlot},    // 2: 25
+		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                      // 3
+		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                     // 4
+		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 3, Arg1: 4, Arg2: NoVal, HomeSlot: NoSlot},                                       // 5 -> rotl(0, 1)
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xFF, Remat: true, HomeSlot: NoSlot},  // 6
+		{Op: OpI32And, Typ: MtI32, Block: 0, Arg0: 5, Arg1: 6, Arg2: NoVal, HomeSlot: NoSlot},                                      // 7
+		{Op: OpI64ExtendI32S, Typ: MtI64, Block: 0, Arg0: 7, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                           // 8 -> OpI64ExtendI32U
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8}, Term: TermReturn, TermCond: 8, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+	f.runLocalCSE()
+	(&zColdFunc{f}).peepholeKnownBits()
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	if f.Nodes[5].Op != OpI32Rotl {
+		t.Fatalf("expected node 5 to fold to OpI32Rotl, got %v", f.Nodes[5].Op)
+	}
+	if f.Nodes[8].Op != OpI64ExtendI32U {
+		t.Fatalf("expected node 8 to fold to OpI64ExtendI32U, got %v", f.Nodes[8].Op)
+	}
+}
