@@ -7,10 +7,10 @@ trap 'rm -rf "$test_root"' EXIT
 
 mkdir -p "$test_root/bin" "$test_root/staged" "$test_root/out"
 
-cat >"$test_root/bin/gape" <<'EOF'
+cat >"$test_root/bin/go-ape" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'gape %s\n' "$*" >>"$CAPTURE_GAPE"
+printf 'go-ape %s\n' "$*" >>"$CAPTURE_GO_APE"
 if [[ "$1" == "pack" ]]; then
   output=""
   shift
@@ -32,14 +32,14 @@ if [[ "$1" == "verify" ]]; then
 fi
 exit 1
 EOF
-chmod +x "$test_root/bin/gape"
+chmod +x "$test_root/bin/go-ape"
 
-for target in windows-amd64 linux-amd64 linux-arm64 linux-riscv64 darwin-amd64 darwin-arm64; do
+for target in windows-amd64 windows-arm64 linux-amd64 linux-arm64 linux-riscv64 darwin-amd64 darwin-arm64; do
   printf 'installer-%s\n' "$target" >"$test_root/staged/wago-installer-$target"
 done
 
-CAPTURE_GAPE="$test_root/gape.log" \
-  GAPE_BIN="$test_root/bin/gape" \
+CAPTURE_GO_APE="$test_root/go-ape.log" \
+  GO_APE_BIN="$test_root/bin/go-ape" \
   WAGO_VERSION="v0.0.0-test" \
   INPUT_DIR="$test_root/staged" \
   OUT_DIR="$test_root/out" \
@@ -47,11 +47,11 @@ CAPTURE_GAPE="$test_root/gape.log" \
 
 [[ -x "$test_root/out/wago-installer.com" ]]
 [[ -s "$test_root/out/wago-installer.com.sha256" ]]
-grep -F -- "pack -o $test_root/out/wago-installer.com --compress zstd --metadata component=wago-installer --metadata version=v0.0.0-test" "$test_root/gape.log" >/dev/null
-for target in windows-amd64 linux-amd64 linux-arm64 linux-riscv64 darwin-amd64 darwin-arm64; do
-  grep -F -- "--${target} $test_root/staged/wago-installer-${target}" "$test_root/gape.log" >/dev/null
+grep -F -- "pack -o $test_root/out/wago-installer.com --compress cape --metadata component=wago-installer --metadata version=v0.0.0-test" "$test_root/go-ape.log" >/dev/null
+for target in windows-amd64 windows-arm64 linux-amd64 linux-arm64 linux-riscv64 darwin-amd64 darwin-arm64; do
+  grep -F -- "--${target} $test_root/staged/wago-installer-${target}" "$test_root/go-ape.log" >/dev/null
 done
-grep -F -- "verify $test_root/out/wago-installer.com" "$test_root/gape.log" >/dev/null
+grep -F -- "verify $test_root/out/wago-installer.com" "$test_root/go-ape.log" >/dev/null
 
 # Verify channel asset checker accepts wago-installer.com and enforces REQUIRE_INSTALLER_APE=1.
 mkdir -p "$test_root/release"

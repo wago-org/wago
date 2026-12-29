@@ -301,10 +301,9 @@ jobs:
             bench/go.mod
             bench/go.sum
             cli/wago-installer/go.mod
-      - name: Install gape CLI
+      - name: Install go-ape CLI
         run: |
-          # Keep the gape command used by APE packing. Newer releases renamed it.
-          go install github.com/JairusSW/gape/cmd/gape@v0.0.0-20261218204426-456673c55900
+          go install github.com/JairusSW/go-ape/cmd/go-ape@v0.5.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Download prebuilt platform installers
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

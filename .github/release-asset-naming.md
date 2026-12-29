@@ -48,7 +48,7 @@ Start with the Wago CLI that matches your operating system and CPU architecture:
 `wago-<os>-<arch>`
 
 The bootstrap scripts prefer the universal [Actually Portable Executable (APE)](https://jart.dev/ape.html)
-installer packed with [`gape`](https://github.com/JairusSW/gape) (`go install github.com/JairusSW/gape/cmd/gape@latest`)
+installer packed with [`go-ape`](https://github.com/JairusSW/go-ape) (`go install github.com/JairusSW/go-ape/cmd/go-ape@latest`)
 and fall back to the per-platform installer executable for older releases. The
 installer manages the cross-platform installation flow. After installation, the
 bootstrap script only refreshes `PATH` in its own shell when requested:

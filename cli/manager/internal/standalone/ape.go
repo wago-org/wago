@@ -27,14 +27,15 @@ import (
 	"github.com/wago-org/wago/internal/wagopaths"
 )
 
-// GapeInstallPackage is the go install target used to install the gape CLI.
-const GapeInstallPackage = "github.com/JairusSW/gape/cmd/gape@latest"
+// GoApeInstallPackage is the go install target used to install the go-ape CLI.
+const GoApeInstallPackage = "github.com/JairusSW/go-ape/cmd/go-ape@latest"
 
 // DefaultAPETargets returns the default multi-platform target matrix for APE
 // standalone executables.
 func DefaultAPETargets() []Target {
 	return []Target{
 		{OS: "windows", Arch: "amd64"},
+		{OS: "windows", Arch: "arm64"},
 		{OS: "linux", Arch: "amd64"},
 		{OS: "linux", Arch: "arm64"},
 		{OS: "darwin", Arch: "amd64"},
@@ -54,32 +55,39 @@ func ResolveAPETargets(osSpec, archSpec, targetsSpec string, tinygo bool) ([]Tar
 
 func parseAPECompression(spec string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(spec)) {
-	case "", "zstd":
-		return "zstd", nil
-	case "gzip", "none":
+	case "", "cape":
+		return "cape", nil
+	case "zstd", "lzma", "gzip", "none":
 		return strings.ToLower(strings.TrimSpace(spec)), nil
 	default:
-		return "", fmt.Errorf("unsupported APE compression %q (supported: zstd, gzip, none)", spec)
+		return "", fmt.Errorf("unsupported APE compression %q (supported: cape, zstd, lzma, gzip, none)", spec)
 	}
 }
 
-// FindGape locates an installed gape binary via WAGO_GAPE_BIN, PATH, GOBIN, or GOPATH/bin.
-func FindGape() (string, bool) {
-	if explicit := strings.TrimSpace(os.Getenv("WAGO_GAPE_BIN")); explicit != "" {
+// FindGoApe locates an installed go-ape binary via WAGO_GO_APE_BIN, PATH,
+// ~/.go-ape/bin, GOBIN, or GOPATH/bin.
+func FindGoApe() (string, bool) {
+	if explicit := strings.TrimSpace(os.Getenv("WAGO_GO_APE_BIN")); explicit != "" {
 		if info, err := os.Stat(explicit); err == nil && !info.IsDir() {
 			return explicit, true
 		}
 		return "", false
 	}
-	if path, err := findTool("gape"); err == nil {
+	if path, err := findTool("go-ape"); err == nil {
 		return path, true
+	}
+	exeName := "go-ape"
+	if runtime.GOOS == "windows" {
+		exeName = "go-ape.exe"
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidate := filepath.Join(home, ".go-ape", "bin", exeName)
+		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+			return candidate, true
+		}
 	}
 	// Check `go env GOBIN` and `go env GOPATH`/bin in case `go install` was run
 	// without adding Go's bin directory to PATH.
-	exeName := "gape"
-	if runtime.GOOS == "windows" {
-		exeName = "gape.exe"
-	}
 	for _, envKey := range []string{"GOBIN", "GOPATH"} {
 		out, err := exec.Command("go", "env", envKey).Output()
 		if err != nil {
@@ -101,38 +109,38 @@ func FindGape() (string, bool) {
 	return "", false
 }
 
-// InstallGape installs the gape CLI via `go install github.com/JairusSW/gape/cmd/gape@latest`
+// InstallGoApe installs the go-ape CLI via `go install github.com/JairusSW/go-ape/cmd/go-ape@latest`
 // and returns the installed binary path.
-func InstallGape(verbose bool) (string, error) {
-	if err := automation.RequireOnline("install gape"); err != nil {
+func InstallGoApe(verbose bool) (string, error) {
+	if err := automation.RequireOnline("install go-ape"); err != nil {
 		return "", err
 	}
 	if err := requireToolchain("go"); err != nil {
 		return "", err
 	}
-	cmd := exec.Command("go", "install", GapeInstallPackage)
+	cmd := exec.Command("go", "install", GoApeInstallPackage)
 	automation.ConfigureCommand(cmd)
 	if verbose {
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("go install %s: %w", GapeInstallPackage, err)
+			return "", fmt.Errorf("go install %s: %w", GoApeInstallPackage, err)
 		}
 	} else if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("go install %s: %w\n%s", GapeInstallPackage, err, bytes.TrimSpace(out))
+		return "", fmt.Errorf("go install %s: %w\n%s", GoApeInstallPackage, err, bytes.TrimSpace(out))
 	}
-	path, ok := FindGape()
+	path, ok := FindGoApe()
 	if !ok {
-		return "", fmt.Errorf("gape was installed with `go install %s` but could not be found in PATH, GOBIN, or GOPATH/bin", GapeInstallPackage)
+		return "", fmt.Errorf("go-ape was installed with `go install %s` but could not be found in PATH, ~/.go-ape/bin, GOBIN, or GOPATH/bin", GoApeInstallPackage)
 	}
 	return path, nil
 }
 
-func resolveGapeBinary() (string, error) {
-	if path, ok := FindGape(); ok {
+func resolveGoApeBinary() (string, error) {
+	if path, ok := FindGoApe(); ok {
 		return path, nil
 	}
-	return "", fmt.Errorf("gape is required for APE builds; install it with: go install %s", GapeInstallPackage)
+	return "", fmt.Errorf("go-ape is required for APE builds; install it with: go install %s", GoApeInstallPackage)
 }
 
 // ParseAPETargets parses a comma-separated list (or preset: default, unix, all)
@@ -524,7 +532,7 @@ func buildAPE(request Request, source []byte) (Result, error) {
 	if err := validateTargetToolchainsAndCore(request, targets, "APE"); err != nil {
 		return Result{}, err
 	}
-	gapeBin, err := resolveGapeBinary()
+	goApeBin, err := resolveGoApeBinary()
 	if err != nil {
 		return Result{}, err
 	}
@@ -615,16 +623,16 @@ func buildAPE(request Request, source []byte) (Result, error) {
 		packArgs = append(packArgs, "--target", t.String()+"="+compiled.builtPaths[i])
 	}
 
-	packCmd := exec.Command(gapeBin, packArgs...)
+	packCmd := exec.Command(goApeBin, packArgs...)
 	packCmd.Env = envWithOverrides(os.Environ(), "GOWORK=off")
 	if request.Verbose {
 		packCmd.Stdout = os.Stdout
 		packCmd.Stderr = os.Stderr
 		if err := packCmd.Run(); err != nil {
-			return Result{}, fmt.Errorf("gape pack: %w", err)
+			return Result{}, fmt.Errorf("go-ape pack: %w", err)
 		}
 	} else if packOut, err := packCmd.CombinedOutput(); err != nil {
-		return Result{}, fmt.Errorf("gape pack: %w\n%s", err, bytes.TrimSpace(packOut))
+		return Result{}, fmt.Errorf("go-ape pack: %w\n%s", err, bytes.TrimSpace(packOut))
 	}
 
 	if warn := APEWindowsExtensionWarning(output, targets); warn != "" {

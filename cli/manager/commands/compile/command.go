@@ -47,11 +47,11 @@ func Command(environment Environment) *command.Cmd {
 	knobs := compileKnobFlags()
 	flags := []command.Flag{
 		{Name: "output", Short: "o", Arg: "<path>", Help: "output file (or directory for multi-target builds)"},
-		{Name: "target", Arg: "<os/arch,...|ape>", Help: "target platform(s) or 'ape'/'gape' (default: current platform)"},
+		{Name: "target", Arg: "<os/arch,...|ape>", Help: "target platform(s) or 'ape'/'go-ape' (default: current platform)"},
 		{Name: "os", Arg: "<list>", Help: "target OS(es): windows, darwin, linux, bios (presets: default, unix, all)"},
 		{Name: "arch", Arg: "<list>", Help: "target architecture(s): amd64, arm64, riscv64 (presets: default, all)"},
 		{Name: "ape", Bool: true, Help: "pack selected targets into one Actually Portable Executable (.com)"},
-		{Name: "compress", Arg: "<mode>", Help: "payload compression for --ape: zstd (default) | gzip | none"},
+		{Name: "compress", Arg: "<mode>", Help: "payload compression for --ape: cape (default) | zstd | lzma | gzip | none"},
 		{Name: "preinit", Bool: true, Help: "run module startup at compile time and bake post-init memory/globals into the build"},
 		{Name: "preinit-func", Arg: "<name>", Help: "optional exported initializer function to run during --preinit"},
 		{Name: "invoke", Short: "e", Arg: "<name>", Help: "exported function to call"},

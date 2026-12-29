@@ -423,7 +423,7 @@ func compileAPE(options compilecmd.Options, targetSel managerstandalone.TargetSe
 		}
 		compression := options.Compression
 		if compression == "" {
-			compression = "zstd"
+			compression = "cape"
 		}
 		plan := map[string]any{
 			"input": options.Input, "output": output, "format": "ape", "targets": targetStrings,
@@ -449,7 +449,7 @@ func compileAPE(options compilecmd.Options, targetSel managerstandalone.TargetSe
 		return
 	}
 
-	if err := ensureGapeInstalled(options.Verbose); err != nil {
+	if err := ensureGoApeInstalled(options.Verbose); err != nil {
 		fatal("compile: %v", err)
 	}
 
@@ -477,44 +477,44 @@ func compileAPE(options compilecmd.Options, targetSel managerstandalone.TargetSe
 }
 
 var (
-	findGapeTool      = managerstandalone.FindGape
-	installGapeTool   = managerstandalone.InstallGape
-	gapeStdinIsTTY    = tui.StdinIsTTY
-	promptInstallGape = func() bool {
-		p := gapeInstallPicker()
+	findGoApeTool      = managerstandalone.FindGoApe
+	installGoApeTool   = managerstandalone.InstallGoApe
+	goApeStdinIsTTY    = tui.StdinIsTTY
+	promptInstallGoApe = func() bool {
+		p := goApeInstallPicker()
 		submitted, cancelled := tui.Run(p)
 		return submitted && !cancelled && p.Selected() == "yes"
 	}
 )
 
-func gapeInstallPicker() *tui.Picker {
-	return tui.NewPicker("gape is required for APE builds. Install it now?", []tui.Item{
-		{Label: "Yes", Value: "yes", Description: "go install " + managerstandalone.GapeInstallPackage},
+func goApeInstallPicker() *tui.Picker {
+	return tui.NewPicker("go-ape is required for APE builds. Install it now?", []tui.Item{
+		{Label: "Yes", Value: "yes", Description: "go install " + managerstandalone.GoApeInstallPackage},
 		{Label: "No", Value: "no"},
 	})
 }
 
-func ensureGapeInstalled(verbose bool) error {
-	if _, ok := findGapeTool(); ok {
+func ensureGoApeInstalled(verbose bool) error {
+	if _, ok := findGoApeTool(); ok {
 		return nil
 	}
-	if automation.NoInput() || automation.JSON() || !gapeStdinIsTTY() {
-		return fmt.Errorf("gape is not installed; install it with: go install %s", managerstandalone.GapeInstallPackage)
+	if automation.NoInput() || automation.JSON() || !goApeStdinIsTTY() {
+		return fmt.Errorf("go-ape is not installed; install it with: go install %s", managerstandalone.GoApeInstallPackage)
 	}
-	if !promptInstallGape() {
-		return fmt.Errorf("gape is required for APE builds; install it anytime with: go install %s", managerstandalone.GapeInstallPackage)
+	if !promptInstallGoApe() {
+		return fmt.Errorf("go-ape is required for APE builds; install it anytime with: go install %s", managerstandalone.GoApeInstallPackage)
 	}
 	progress := managerprogress.NewProgress(os.Stderr)
 	if verbose {
 		progress.DisableAnimation()
 	}
-	progress.Title("Installing gape")
-	progress.Begin("Running go install " + managerstandalone.GapeInstallPackage)
-	if _, err := installGapeTool(verbose); err != nil {
-		progress.Fail("Failed to install gape")
+	progress.Title("Installing go-ape")
+	progress.Begin("Running go install " + managerstandalone.GoApeInstallPackage)
+	if _, err := installGoApeTool(verbose); err != nil {
+		progress.Fail("Failed to install go-ape")
 		return err
 	}
-	progress.Finish("Installed gape")
+	progress.Finish("Installed go-ape")
 	return nil
 }
 

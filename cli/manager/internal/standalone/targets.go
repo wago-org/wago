@@ -59,7 +59,7 @@ func ResolveTargets(osSpec, archSpec, targetSpec string, apeFlag, tinygo bool) (
 	targetSpec = strings.TrimSpace(targetSpec)
 
 	isAPE := apeFlag
-	if strings.EqualFold(targetSpec, "ape") || strings.EqualFold(targetSpec, "gape") {
+	if strings.EqualFold(targetSpec, "ape") || strings.EqualFold(targetSpec, "go-ape") || strings.EqualFold(targetSpec, "gape") {
 		isAPE = true
 		targetSpec = ""
 	}
@@ -110,13 +110,6 @@ func ResolveTargets(osSpec, archSpec, targetSpec string, apeFlag, tinygo bool) (
 	var targets []Target
 	for _, osName := range oses {
 		for _, archName := range arches {
-			// In APE os x arch matrix selection, Windows uses windows/amd64 PE32+
-			// at offset 0 (which runs natively on x64 and via Prism on ARM64 Windows).
-			if isAPE && osName == "windows" && archName != "amd64" {
-				if skipUnsupportedMatrixPairs {
-					continue
-				}
-			}
 			t, parseErr := ParseTarget(osName + "/" + archName)
 			if parseErr != nil {
 				if skipUnsupportedMatrixPairs {
@@ -158,6 +151,7 @@ func parseTargetList(spec string, isAPE bool) ([]Target, bool, error) {
 		if isAPE {
 			return []Target{
 				{OS: "windows", Arch: "amd64"},
+				{OS: "windows", Arch: "arm64"},
 				{OS: "linux", Arch: "amd64"},
 				{OS: "linux", Arch: "arm64"},
 				{OS: "linux", Arch: "riscv64"},
