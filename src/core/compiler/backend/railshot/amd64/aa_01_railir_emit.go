@@ -8554,7 +8554,7 @@ func tryCompileRailIR(
 		traceFuncIdx:              uint32(m.ImportedFuncCount() + funcIdx),
 	}
 	if !ir.HasGCAlloc {
-		if !(v6AllocMode && !ir.HasAnyCall && !ir.HasAllocCall) && gcFrameRoots != nil && gcFrameRoots.Candidate && (!v6NoGC || gcFrameRoots.AllocationMaskCount() > 0) {
+		if !(v6AllocMode && !ir.HasAnyCall && !ir.HasAllocCall && !ir.HasTailCall && !ir.HasThrow && !hints.hasNonDirectCall() && !hints.flags.has(hintHasTailCall)) && gcFrameRoots != nil && gcFrameRoots.Candidate && (!v6NoGC || gcFrameRoots.AllocationMaskCount() > 0) {
 			if sc != nil {
 				sc.fnState.gcHelperUses = prevGCHelperUses
 			}
