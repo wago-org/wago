@@ -37,7 +37,7 @@ runtime profile='standard' compiler='go' version=env('WAGO_VERSION', '0.0.0') sc
 release version=env('WAGO_VERSION', '0.0.0'):
     GOOS="$(go env GOOS)" GOARCH="$(go env GOARCH)" WAGO_VERSION='{{ version }}' scripts/build-release-assets.sh
 
-# Build the universal APE installer (wago-installer.com) using gape.
+# Build the universal APE installer (wago-installer.com) using go-ape.
 installer-ape version=env('WAGO_VERSION', '0.0.0'):
     WAGO_VERSION='{{ version }}' scripts/build-installer-ape.sh
 

@@ -5,23 +5,27 @@ set -euo pipefail
 
 out_dir="${OUT_DIR:-.}"
 input_dir="${INPUT_DIR:-}"
-compression="${APE_COMPRESSION:-zstd}"
-gape_pkg="${GAPE_INSTALL_PKG:-github.com/JairusSW/gape/cmd/gape@latest}"
+compression="${APE_COMPRESSION:-cape}"
+go_ape_pkg="${GO_APE_INSTALL_PKG:-github.com/JairusSW/go-ape/cmd/go-ape@latest}"
 
 mkdir -p "$out_dir"
 
-resolve_gape() {
-  if [[ -n "${GAPE_BIN:-}" ]]; then
-    printf '%s\n' "$GAPE_BIN"
+resolve_go_ape() {
+  if [[ -n "${GO_APE_BIN:-}" ]]; then
+    printf '%s\n' "$GO_APE_BIN"
     return 0
   fi
-  if command -v gape >/dev/null 2>&1; then
-    command -v gape
+  if command -v go-ape >/dev/null 2>&1; then
+    command -v go-ape
     return 0
   fi
-  local gobin gopath exe="gape"
+  local gobin gopath exe="go-ape"
   if [[ "$(go env GOOS)" == "windows" ]]; then
-    exe="gape.exe"
+    exe="go-ape.exe"
+  fi
+  if [[ -n "${HOME:-}" && -x "$HOME/.go-ape/bin/$exe" ]]; then
+    printf '%s\n' "$HOME/.go-ape/bin/$exe"
+    return 0
   fi
   gobin="$(go env GOBIN)"
   if [[ -n "$gobin" && -x "$gobin/$exe" ]]; then
@@ -33,7 +37,7 @@ resolve_gape() {
     printf '%s\n' "$gopath/bin/$exe"
     return 0
   fi
-  go install "$gape_pkg" >&2
+  go install "$go_ape_pkg" >&2
   if [[ -n "$gobin" && -x "$gobin/$exe" ]]; then
     printf '%s\n' "$gobin/$exe"
     return 0
@@ -42,17 +46,17 @@ resolve_gape() {
     printf '%s\n' "$gopath/bin/$exe"
     return 0
   fi
-  command -v gape
+  command -v go-ape
 }
 
-gape_bin="$(resolve_gape)"
+go_ape_bin="$(resolve_go_ape)"
 output="${out_dir}/wago-installer.com"
 
-# Windows/amd64 PE32+ at offset 0 runs natively on Windows x64 and via Prism
-# emulation on Windows ARM64, while all Unix platforms execute their native
-# Mach-O/ELF64 payloads from the PKZIP overlay.
+# Universal APE installer covering Windows (amd64 & arm64), Linux (amd64, arm64,
+# riscv64), and macOS (amd64 & arm64) with CAPE compression.
 ape_targets=(
   windows-amd64
+  windows-arm64
   linux-amd64
   linux-arm64
   linux-riscv64
@@ -100,9 +104,9 @@ else
   done
 fi
 
-"$gape_bin" "${pack_args[@]}"
+"$go_ape_bin" "${pack_args[@]}"
 chmod +x "$output"
-"$gape_bin" verify "$output" >/dev/null
+"$go_ape_bin" verify "$output" >/dev/null
 
 asset_dir="$(dirname "$output")"
 asset_name="$(basename "$output")"

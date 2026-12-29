@@ -118,15 +118,18 @@ func TestResolveTargetsUnifiedSelectors(t *testing.T) {
 		t.Fatalf("expected --target bios without --ape error, got %v", err)
 	}
 
-	// --target ape / gape combines with --os / --arch.
-	sel, err = ResolveTargets("win,linux,bios", "x64,aarch64", "ape", false, false)
-	wantAPE := []Target{
-		{OS: "windows", Arch: "amd64"},
-		{OS: "linux", Arch: "amd64"},
-		{OS: "linux", Arch: "arm64"},
-	}
-	if err != nil || !sel.APE || !sel.BIOS || !reflect.DeepEqual(sel.Targets, wantAPE) {
-		t.Fatalf("--target ape + --os/--arch = %+v, %v", sel, err)
+	// --target ape / go-ape combines with --os / --arch.
+	for _, alias := range []string{"ape", "go-ape"} {
+		sel, err = ResolveTargets("win,linux,bios", "x64,aarch64", alias, false, false)
+		wantAPE := []Target{
+			{OS: "windows", Arch: "amd64"},
+			{OS: "windows", Arch: "arm64"},
+			{OS: "linux", Arch: "amd64"},
+			{OS: "linux", Arch: "arm64"},
+		}
+		if err != nil || !sel.APE || !sel.BIOS || !reflect.DeepEqual(sel.Targets, wantAPE) {
+			t.Fatalf("--target %s + --os/--arch = %+v, %v", alias, sel, err)
+		}
 	}
 
 	// --ape combines with explicit comma-separated --target list.

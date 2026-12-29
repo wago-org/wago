@@ -83,10 +83,10 @@ wago compile fib.wasm -o fib
 ./fib 30
 ```
 
-Or build an [Actually Portable Executable (APE)](https://jart.dev/ape.html) with [`gape`](https://github.com/JairusSW/gape) that runs natively across Windows, Linux, and macOS (amd64 & arm64):
+Or build an [Actually Portable Executable (APE)](https://jart.dev/ape.html) with [`go-ape`](https://github.com/JairusSW/go-ape) that runs natively across Windows, Linux, and macOS (amd64 & arm64):
 
 ```sh
-go install github.com/JairusSW/gape/cmd/gape@latest
+go install github.com/JairusSW/go-ape/cmd/go-ape@latest
 wago compile --ape fib.wasm -o fib.com
 ./fib.com 30
 ```

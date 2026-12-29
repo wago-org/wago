@@ -12,6 +12,7 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ### Changed
 
+- Update APE standalone compilation and universal `wago-installer.com` packing from `gape` to `go-ape` (`v0.5.1`), defaulting to `cape` compression, adding `lzma` compression and native `windows/arm64` APE targets, and updating runtime cache lookup (`GOAPE_CACHE_DIR` / `~/.go-ape/bin`).
 - Speed up `f32` and `f64` WasmGC `array.get` and `array.set` on ARM64 by reading local operands in place, checking each index once in loops, and using scaled loads and stores.
 
 ### Fixed

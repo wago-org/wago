@@ -21,30 +21,52 @@ import (
 	"github.com/wago-org/wago/tests/support/wasmtest"
 )
 
-type gapeInspectManifest struct {
+type goApeInspectManifest struct {
 	HasWindowsPE bool              `json:"has_windows_pe"`
+	CapeVersion  int               `json:"cape_version"`
 	Entries      []json.RawMessage `json:"entries"`
 	Metadata     map[string]string `json:"metadata"`
 }
 
-func verifyAndInspectAPE(t *testing.T, path string) gapeInspectManifest {
+func verifyAndInspectAPE(t *testing.T, path string) goApeInspectManifest {
 	t.Helper()
-	gapeBin, err := resolveGapeBinary()
+	goApeBin, err := resolveGoApeBinary()
 	if err != nil {
-		t.Fatalf("resolveGapeBinary: %v", err)
+		t.Fatalf("resolveGoApeBinary: %v", err)
 	}
-	if out, err := exec.Command(gapeBin, "verify", path).CombinedOutput(); err != nil {
-		t.Fatalf("gape verify(%s): %v\n%s", path, err, out)
+	if out, err := exec.Command(goApeBin, "verify", path).CombinedOutput(); err != nil {
+		t.Fatalf("go-ape verify(%s): %v\n%s", path, err, out)
 	}
-	inspectOut, err := exec.Command(gapeBin, "inspect", "--json", path).CombinedOutput()
+	inspectOut, err := exec.Command(goApeBin, "inspect", "--json", path).CombinedOutput()
 	if err != nil {
-		t.Fatalf("gape inspect --json(%s): %v\n%s", path, err, inspectOut)
+		t.Fatalf("go-ape inspect --json(%s): %v\n%s", path, err, inspectOut)
 	}
-	var manifest gapeInspectManifest
+	var manifest goApeInspectManifest
 	if err := json.Unmarshal(inspectOut, &manifest); err != nil {
-		t.Fatalf("decode gape inspect output: %v\n%s", err, inspectOut)
+		t.Fatalf("decode go-ape inspect output: %v\n%s", err, inspectOut)
 	}
 	return manifest
+}
+
+func TestParseAPECompression(t *testing.T) {
+	cases := map[string]string{
+		"":     "cape",
+		"cape": "cape",
+		"CAPE": "cape",
+		"zstd": "zstd",
+		"lzma": "lzma",
+		"gzip": "gzip",
+		"none": "none",
+	}
+	for input, want := range cases {
+		got, err := parseAPECompression(input)
+		if err != nil || got != want {
+			t.Errorf("parseAPECompression(%q) = (%q, %v), want (%q, nil)", input, got, err, want)
+		}
+	}
+	if _, err := parseAPECompression("brotli"); err == nil {
+		t.Fatal("expected error for unsupported compression mode")
+	}
 }
 
 func TestParseAPETargetsAndDefaultAPEOutput(t *testing.T) {
@@ -52,8 +74,8 @@ func TestParseAPETargetsAndDefaultAPEOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseAPETargets default: %v", err)
 	}
-	if len(defaults) != 5 {
-		t.Fatalf("default APE targets = %v, want 5", defaults)
+	if len(defaults) != 6 {
+		t.Fatalf("default APE targets = %v, want 6", defaults)
 	}
 	unix, err := ParseAPETargets("unix")
 	if err != nil || len(unix) != 4 {
@@ -74,7 +96,7 @@ func TestParseAPETargetsAndDefaultAPEOutput(t *testing.T) {
 	}
 
 	targets, bios, err := ResolveAPETargets("windows,darwin,linux,bios", "amd64,arm64", "", false)
-	if err != nil || !bios || len(targets) != 5 {
+	if err != nil || !bios || len(targets) != 6 {
 		t.Fatalf("ResolveAPETargets(windows,darwin,linux,bios / amd64,arm64) = %v, bios=%v, err=%v", targets, bios, err)
 	}
 	unixOnly, biosUnix, err := ResolveAPETargets("linux,darwin", "arm64", "", false)
@@ -130,18 +152,18 @@ func TestBuildAPECore3ValidationRejectsUnsupportedTargets(t *testing.T) {
 	}
 }
 
-func requireGapeForTest(t *testing.T) {
+func requireGoApeForTest(t *testing.T) {
 	t.Helper()
-	if _, ok := FindGape(); !ok {
+	if _, ok := FindGoApe(); !ok {
 		if os.Getenv("CI") != "" {
-			t.Fatalf("gape is not installed in CI; install with: go install %s", GapeInstallPackage)
+			t.Fatalf("go-ape is not installed in CI; install with: go install %s", GoApeInstallPackage)
 		}
-		t.Skipf("gape is not installed; install with: go install %s", GapeInstallPackage)
+		t.Skipf("go-ape is not installed; install with: go install %s", GoApeInstallPackage)
 	}
 }
 
 func TestBuildAPEFullMatrixAndExecute(t *testing.T) {
-	requireGapeForTest(t)
+	requireGoApeForTest(t)
 	root, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -166,13 +188,16 @@ func TestBuildAPEFullMatrixAndExecute(t *testing.T) {
 	if res.Output != output {
 		t.Fatalf("res.Output = %q, want %q", res.Output, output)
 	}
-	if len(res.APETargets) != 5 {
-		t.Fatalf("res.APETargets = %v, want 5", res.APETargets)
+	if len(res.APETargets) != 6 {
+		t.Fatalf("res.APETargets = %v, want 6", res.APETargets)
 	}
 
 	manifest := verifyAndInspectAPE(t, output)
-	if !manifest.HasWindowsPE || len(manifest.Entries) != 5 {
+	if !manifest.HasWindowsPE || len(manifest.Entries) != 6 {
 		t.Fatalf("unexpected APE manifest: %+v", manifest)
+	}
+	if manifest.CapeVersion == 0 {
+		t.Fatalf("expected CAPE compression in APE manifest: %+v", manifest)
 	}
 	if manifest.Metadata["generator"] != "wago" || manifest.Metadata["invoke"] != "fib" {
 		t.Fatalf("unexpected APE metadata: %#v", manifest.Metadata)
@@ -183,11 +208,11 @@ func TestBuildAPEFullMatrixAndExecute(t *testing.T) {
 	if info, err := os.Stat(output); err != nil {
 		t.Fatal(err)
 	} else if manifest.Metadata["mode"] == "aot" && info.Size() > 10<<20 {
-		t.Fatalf("AOT 5-platform APE fib.com unexpectedly large: %d bytes (want <= 10 MiB)", info.Size())
+		t.Fatalf("AOT 6-platform APE fib.com unexpectedly large: %d bytes (want <= 10 MiB)", info.Size())
 	}
 
 	cacheDir := filepath.Join(t.TempDir(), "cache")
-	env := append(os.Environ(), "GAPE_CACHE_DIR="+cacheDir)
+	env := append(os.Environ(), "GOAPE_CACHE_DIR="+cacheDir)
 
 	if runtime.GOOS != "windows" {
 		// Execute fib(20) == 6765 on native Unix host via POSIX shell.
@@ -259,7 +284,7 @@ func TestBuildAPEFullMatrixAndExecute(t *testing.T) {
 	// Test native Windows PE32+ directly under Wine if available.
 	if _, err := exec.LookPath("wine"); err == nil {
 		cmd := exec.Command("wine", output, "20")
-		cmd.Env = append(os.Environ(), "WINEDEBUG=-all", "MVK_CONFIG_LOG_LEVEL=0")
+		cmd.Env = append(os.Environ(), "WINEDEBUG=-all", "MVK_CONFIG_LOG_LEVEL=0", "GOAPE_NO_WINE_ESCAPE=1")
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -295,7 +320,7 @@ func TestPruneUnusedAPEFeatures(t *testing.T) {
 }
 
 func TestBuildAPESIMDModuleAndExecute(t *testing.T) {
-	requireGapeForTest(t)
+	requireGoApeForTest(t)
 	root, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -331,7 +356,7 @@ func TestBuildAPESIMDModuleAndExecute(t *testing.T) {
 	_ = verifyAndInspectAPE(t, output)
 	if runtime.GOOS != "windows" {
 		cmd := exec.Command("/bin/sh", output)
-		cmd.Env = append(os.Environ(), "GAPE_CACHE_DIR="+filepath.Join(t.TempDir(), "cache"))
+		cmd.Env = append(os.Environ(), "GOAPE_CACHE_DIR="+filepath.Join(t.TempDir(), "cache"))
 		out, err := cmd.CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != "7" {
 			t.Fatalf("SIMD APE run = %q, %v (want 7)", out, err)
