@@ -7040,6 +7040,10 @@ func tryCompileRailIR(
 	if !railIREnabled || os.Getenv("WAGO_RAILIR_DISABLE") == "1" || profileEnabled || interruptible || len(customInstructions) != 0 {
 		return nil, nil, 0, errRailIRFallback
 	}
+	if !hints.flags.has(hintHasLoop|hintTouchesMemory|hintHasCall|hintUsesBulkMem|hintMutatesTable|hintHasTailCall|hintModuleEH|hintHasSIMD) &&
+		len(body) <= 96 && nLocals <= 8 && len(modGlobals) == 0 && len(gcTypeLayouts) == 0 {
+		return nil, nil, 0, errRailIRFallback
+	}
 	if sc != nil && sc.policy.CompactNative {
 		return nil, nil, 0, errRailIRFallback
 	}

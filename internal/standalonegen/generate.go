@@ -121,7 +121,7 @@ func omit(t reflect.Type, field string) bool {
 		case "compactActiveData":
 			// The literal embeds the payload in bytes. Arena ownership belongs
 			// to the compiler process that backed the source slice.
-			return field == "arena" || field == "nativePayloadSize"
+			return field == "arena" || field == "nativePayloadSize" || field == "refs"
 		case "validateMemo":
 			return field == "execution" || field == "once" || field == "err" || field == "hostThunks" || field == "structuralCallIdentities" || field == "preallocLazy"
 		case "compiledCacheIndexes":

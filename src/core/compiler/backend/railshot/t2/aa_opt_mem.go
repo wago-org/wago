@@ -3441,7 +3441,6 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 								copy(b.Nodes[ni+1:], b.Nodes[ni:])
 								b.Nodes[ni] = valID
 								ni++
-								nk++
 							}
 							n1 = &f.Nodes[nid]
 							n1.Sub = wideSub

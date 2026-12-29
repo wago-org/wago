@@ -279,7 +279,7 @@ func TestTierDifferentialCorrectness(t *testing.T) {
 		assertTiersAgree(t, "float_minmax_truncsat", mod, [][]uint64{
 			{math.Float64bits(3.5), math.Float64bits(-2.25)},
 			{math.Float64bits(math.NaN()), math.Float64bits(1.0)},
-			{math.Float64bits(math.Inf(1)), math.Float64bits(-0.0)},
+			{math.Float64bits(math.Inf(1)), math.Float64bits(math.Copysign(0, -1))},
 			{math.Float64bits(1e20), math.Float64bits(2.0)},
 		})
 	}

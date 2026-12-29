@@ -1003,7 +1003,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			var rl []callReloc
 			var internalOff int
 			var err error
-			canRailIR := railIREnabled && !sc.skipRailIR && !profileEnabled && !opts.Interruptible && !policy.CompactNative && len(opts.CustomInstructions) == 0 && !hints.flags.has(hintPreservesCallerPins)
+			directPreparedLeaf := !hints.flags.has(hintHasLoop|hintTouchesMemory|hintHasCall|hintHasNonDirectCall|hintUsesBulkMem|hintMutatesTable|hintModuleEH|hintModuleSIMD) &&
+				len(m.Code[i].BodyBytes) <= 96 && hints.nLocals <= 8 && len(modGlobals) == 0 && len(opts.Codegen.Module.GCTypeLayouts) == 0
+			canRailIR := railIREnabled && !sc.skipRailIR && !directPreparedLeaf && !profileEnabled && !opts.Interruptible && !policy.CompactNative && len(opts.CustomInstructions) == 0 && !hints.flags.has(hintPreservesCallerPins)
 			compiledRailIR := false
 			if canRailIR {
 				if ft, ok := m.LocalFuncType(i); ok {
@@ -1188,6 +1190,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		calleeClobbers = nil
 		calleeReturnFacts = nil
 		hostAdapters = nil
+		directPreparedBounded = mergeGCReducedBounds(resolveBoundedPreparedEntries(m, directPreparedBounded, allHints, relocs, immutableTable), gcReducedBounded)
 		allHints = nil
 		hintSidecar.close()
 		hintSidecar = funcHintSidecar{}
@@ -1236,7 +1239,6 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		if err := patchCallRelocsReclaimOrder(code, entry, internalEntry, &relocs, fixupStaging, waveGroups, ms); err != nil {
 			return nil, err
 		}
-		directPreparedBounded = mergeGCReducedBounds(resolveBoundedPreparedEntries(m, directPreparedBounded, allHints, relocs, immutableTable), gcReducedBounded)
 		relocs.close()
 		ms.finalizeCompileResourceStats()
 		if diagnosticsEnabled && explainEnabled && ms != nil {

@@ -8533,6 +8533,10 @@ func tryCompileRailIR(
 	if !railIREnabled || os.Getenv("WAGO_RAILIR_DISABLE") == "1" || profileEnabled || interruptible || policy.CompactNative || len(customInstructions) != 0 || hints.flags.has(hintPreservesCallerPins) {
 		return nil, nil, 0, errRailIRFallback
 	}
+	if !hints.flags.has(hintHasLoop|hintTouchesMemory|hintHasCall|hintHasNonDirectCall|hintUsesBulkMem|hintMutatesTable|hintModuleEH|hintModuleSIMD) &&
+		len(body) <= 96 && nLocals <= 8 && len(modGlobals) == 0 && len(gcTypeLayouts) == 0 {
+		return nil, nil, 0, errRailIRFallback
+	}
 	hasGCType := false
 	for i := range gcTypeLayouts {
 		if t := gcTypeLayouts[i].Type; t != nil && (t.Comp.Kind == wasm.CompStruct || t.Comp.Kind == wasm.CompArray) {

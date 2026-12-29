@@ -1948,7 +1948,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			var fnCode []byte
 			var rl []callReloc
 			var internalOff int
-			canRailIR := railIREnabled && !sc.skipRailIR && !hints.flags.has(hintModuleEH) && !profileEnabled && !opts.Interruptible && !policy.CompactNative && len(opts.CustomInstructions) == 0
+			directPreparedLeaf := !hints.flags.has(hintHasLoop|hintTouchesMemory|hintHasCall|hintUsesBulkMem|hintMutatesTable|hintHasTailCall|hintModuleEH|hintHasSIMD) &&
+				len(m.Code[i].BodyBytes) <= 96 && hints.nLocals <= 8 && len(modGlobals) == 0 && len(opts.Codegen.Module.GCTypeLayouts) == 0
+			canRailIR := railIREnabled && !sc.skipRailIR && !directPreparedLeaf && !hints.flags.has(hintModuleEH) && !profileEnabled && !opts.Interruptible && !policy.CompactNative && len(opts.CustomInstructions) == 0
 			compiledRailIR := false
 			if canRailIR {
 				if ft, ok := m.LocalFuncType(i); ok {
