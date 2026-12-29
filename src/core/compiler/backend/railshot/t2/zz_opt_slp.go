@@ -524,6 +524,52 @@ func slpI32SelectMinMax(f *Func, selID uint16) (uint32, bool) {
 	return 0, false
 }
 
+func slpI32SelectAbs(f *Func, selID uint16) (uint16, bool) {
+	sn := &f.Nodes[selID]
+	if sn.Op != OpSelect || sn.Arg0 == NoVal || sn.Arg1 == NoVal || sn.Arg2 == NoVal || int(sn.Arg2) >= len(f.Nodes) {
+		return NoVal, false
+	}
+	cn := &f.Nodes[sn.Arg2]
+	if cn.Dead || cn.Arg0 == NoVal || cn.Arg1 == NoVal {
+		return NoVal, false
+	}
+	isNegOf := func(negID, x uint16) bool {
+		if negID == NoVal || int(negID) >= len(f.Nodes) {
+			return false
+		}
+		nn := &f.Nodes[negID]
+		return !nn.Dead && nn.Op == OpI32Sub && nn.Arg1 == x &&
+			nn.Arg0 != NoVal && f.Nodes[nn.Arg0].Op == OpConstI32 && uint32(f.Nodes[nn.Arg0].Imm64) == 0
+	}
+	var x uint16
+	var negOnTrue bool
+	if isNegOf(sn.Arg0, sn.Arg1) {
+		x, negOnTrue = sn.Arg1, true
+	} else if isNegOf(sn.Arg1, sn.Arg0) {
+		x, negOnTrue = sn.Arg0, false
+	} else {
+		return NoVal, false
+	}
+	var cmpOp Op
+	if cn.Arg0 == x && f.Nodes[cn.Arg1].Op == OpConstI32 && uint32(f.Nodes[cn.Arg1].Imm64) == 0 {
+		cmpOp = cn.Op
+	} else if cn.Arg1 == x && f.Nodes[cn.Arg0].Op == OpConstI32 && uint32(f.Nodes[cn.Arg0].Imm64) == 0 {
+		cmpOp = SwapIntCmpOp(cn.Op)
+	} else {
+		return NoVal, false
+	}
+	if negOnTrue {
+		if cmpOp == OpI32LtS || cmpOp == OpI32LeS {
+			return x, true
+		}
+	} else {
+		if cmpOp == OpI32GtS || cmpOp == OpI32GeS {
+			return x, true
+		}
+	}
+	return NoVal, false
+}
+
 func slpOpMayBarrier(op Op) bool {
 	switch op {
 	case OpStore, OpCall, OpCallIndirect, OpMemCopy, OpMemFill, OpMemGrow, OpGlobalSet, OpUnreachable:
@@ -1254,34 +1300,90 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					}
 				}
 
-				// 7. Vectorizable OpSelect: i32x4 min/max fast-path or general cmp + v128.bitselect.
+				// 7. Vectorizable OpSelect: i32x4 abs/min/max fast-path or general cmp + v128.bitselect.
 				if allowFullSIMD && op0 == OpSelect {
 					if curKind == slpI32x4 || curKind == slpI32x2 {
+						if x0, okAbs := slpI32SelectAbs(f.Func, lanes[0]); okAbs {
+							allAbs := true
+							var a0 [4]uint16
+							var dec [4]uint16
+							a0[0] = x0
+							for i := 0; i < w; i++ {
+								xi, oki := slpI32SelectAbs(f.Func, lanes[i])
+								if !oki {
+									allAbs = false
+									break
+								}
+								a0[i] = xi
+								sn := &f.Nodes[lanes[i]]
+								negID := sn.Arg0
+								if negID == xi {
+									negID = sn.Arg1
+								}
+								if int(negID) < len(uses) && uses[negID] == 1 && int(sn.Arg2) < len(uses) && uses[sn.Arg2] == 1 && int(xi) < len(uses) && uses[xi] >= 3 {
+									dec[i] = 2
+								}
+							}
+							if allAbs {
+								for i := 0; i < w; i++ {
+									uses[a0[i]] -= dec[i]
+								}
+								r0, ok0 := matchTree(a0, curKind, depth+1)
+								for i := 0; i < w; i++ {
+									uses[a0[i]] += dec[i]
+								}
+								if ok0 && nSpecs < len(specs) {
+									idx := nSpecs
+									specs[idx] = slpOpSpec{kind: 3, subOp: 160, arg0: r0}
+									nSpecs++
+									hasArith = true
+									return idx, true
+								}
+							}
+						}
 						if mmSub, okMM := slpI32SelectMinMax(f.Func, lanes[0]); okMM {
 							allMM := true
 							var a0, a1 [4]uint16
-							a0[0] = f.Nodes[lanes[0]].Arg0
-							a1[0] = f.Nodes[lanes[0]].Arg1
-							for i := 1; i < w; i++ {
+							var dec0, dec1 [4]uint16
+							for i := 0; i < w; i++ {
 								s2, ok2 := slpI32SelectMinMax(f.Func, lanes[i])
 								if !ok2 || s2 != mmSub {
 									allMM = false
 									break
 								}
-								a0[i] = f.Nodes[lanes[i]].Arg0
-								a1[i] = f.Nodes[lanes[i]].Arg1
+								sn := &f.Nodes[lanes[i]]
+								a0[i] = sn.Arg0
+								a1[i] = sn.Arg1
+								if int(sn.Arg2) < len(uses) && uses[sn.Arg2] == 1 {
+									if int(a0[i]) < len(uses) && uses[a0[i]] >= 2 {
+										dec0[i] = 1
+									}
+									if int(a1[i]) < len(uses) && uses[a1[i]] >= 2 {
+										dec1[i] = 1
+									}
+								}
 							}
 							if allMM {
+								for i := 0; i < w; i++ {
+									uses[a0[i]] -= dec0[i]
+									uses[a1[i]] -= dec1[i]
+								}
 								r0, ok0 := matchTree(a0, curKind, depth+1)
+								var r1 int
+								var ok1 bool
 								if ok0 {
-									r1, ok1 := matchTree(a1, curKind, depth+1)
-									if ok1 && nSpecs < len(specs) {
-										idx := nSpecs
-										specs[idx] = slpOpSpec{kind: 4, subOp: mmSub, arg0: r0, arg1: r1}
-										nSpecs++
-										hasArith = true
-										return idx, true
-									}
+									r1, ok1 = matchTree(a1, curKind, depth+1)
+								}
+								for i := 0; i < w; i++ {
+									uses[a0[i]] += dec0[i]
+									uses[a1[i]] += dec1[i]
+								}
+								if ok0 && ok1 && nSpecs < len(specs) {
+									idx := nSpecs
+									specs[idx] = slpOpSpec{kind: 4, subOp: mmSub, arg0: r0, arg1: r1}
+									nSpecs++
+									hasArith = true
+									return idx, true
 								}
 							}
 						}
@@ -1780,31 +1882,87 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 					}
 					if op0 == OpSelect {
 						if curKind == slpI32x4 || curKind == slpI32x2 {
+							if x0, okAbs := slpI32SelectAbs(f.Func, ls[0]); okAbs {
+								allAbs := true
+								var a0 [4]uint16
+								var dec [4]uint16
+								a0[0] = x0
+								for i := 0; i < curW; i++ {
+									xi, oki := slpI32SelectAbs(f.Func, ls[i])
+									if !oki {
+										allAbs = false
+										break
+									}
+									a0[i] = xi
+									sn := &f.Nodes[ls[i]]
+									negID := sn.Arg0
+									if negID == xi {
+										negID = sn.Arg1
+									}
+									if int(negID) < len(uses) && uses[negID] == 1 && int(sn.Arg2) < len(uses) && uses[sn.Arg2] == 1 && int(xi) < len(uses) && uses[xi] >= 3 {
+										dec[i] = 2
+									}
+								}
+								if allAbs {
+									for i := 0; i < curW; i++ {
+										uses[a0[i]] -= dec[i]
+									}
+									r0, ok0 := matchTree(curKind, a0, depth+1)
+									for i := 0; i < curW; i++ {
+										uses[a0[i]] += dec[i]
+									}
+									if ok0 && nSpecs < len(specs) {
+										idx := nSpecs
+										specs[idx] = slpOpSpec{kind: 3, subOp: 160, arg0: r0}
+										nSpecs++
+										hasArith = true
+										return idx, true
+									}
+								}
+							}
 							if mmSub, okMM := slpI32SelectMinMax(f.Func, ls[0]); okMM {
 								allMM := true
 								var a0, a1 [4]uint16
-								a0[0] = f.Nodes[ls[0]].Arg0
-								a1[0] = f.Nodes[ls[0]].Arg1
-								for i := 1; i < curW; i++ {
+								var dec0, dec1 [4]uint16
+								for i := 0; i < curW; i++ {
 									s2, ok2 := slpI32SelectMinMax(f.Func, ls[i])
 									if !ok2 || s2 != mmSub {
 										allMM = false
 										break
 									}
-									a0[i] = f.Nodes[ls[i]].Arg0
-									a1[i] = f.Nodes[ls[i]].Arg1
+									sn := &f.Nodes[ls[i]]
+									a0[i] = sn.Arg0
+									a1[i] = sn.Arg1
+									if int(sn.Arg2) < len(uses) && uses[sn.Arg2] == 1 {
+										if int(a0[i]) < len(uses) && uses[a0[i]] >= 2 {
+											dec0[i] = 1
+										}
+										if int(a1[i]) < len(uses) && uses[a1[i]] >= 2 {
+											dec1[i] = 1
+										}
+									}
 								}
 								if allMM {
+									for i := 0; i < curW; i++ {
+										uses[a0[i]] -= dec0[i]
+										uses[a1[i]] -= dec1[i]
+									}
 									r0, ok0 := matchTree(curKind, a0, depth+1)
+									var r1 int
+									var ok1 bool
 									if ok0 {
-										r1, ok1 := matchTree(curKind, a1, depth+1)
-										if ok1 && nSpecs < len(specs) {
-											idx := nSpecs
-											specs[idx] = slpOpSpec{kind: 4, subOp: mmSub, arg0: r0, arg1: r1}
-											nSpecs++
-											hasArith = true
-											return idx, true
-										}
+										r1, ok1 = matchTree(curKind, a1, depth+1)
+									}
+									for i := 0; i < curW; i++ {
+										uses[a0[i]] += dec0[i]
+										uses[a1[i]] += dec1[i]
+									}
+									if ok0 && ok1 && nSpecs < len(specs) {
+										idx := nSpecs
+										specs[idx] = slpOpSpec{kind: 4, subOp: mmSub, arg0: r0, arg1: r1}
+										nSpecs++
+										hasArith = true
+										return idx, true
 									}
 								}
 							}
