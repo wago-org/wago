@@ -1188,6 +1188,20 @@ func (f *Func) forwardDominatedLoads() {
 		if vn.Op == OpConstI32 {
 			return NoVal, uint32(vn.Imm64), true
 		}
+		if f.MemAddr64 {
+			if vn.Op == OpConstI64 && vn.Imm64 <= 0x7FFF_FFFF {
+				return NoVal, uint32(vn.Imm64), true
+			}
+			if vn.Op == OpI64Add {
+				if vn.Arg1 != NoVal && f.Nodes[vn.Arg1].Op == OpConstI64 && f.Nodes[vn.Arg1].Imm64 <= 0x7FFF_FFFF {
+					return vn.Arg0, uint32(f.Nodes[vn.Arg1].Imm64), false
+				}
+				if vn.Arg0 != NoVal && f.Nodes[vn.Arg0].Op == OpConstI64 && f.Nodes[vn.Arg0].Imm64 <= 0x7FFF_FFFF {
+					return vn.Arg1, uint32(f.Nodes[vn.Arg0].Imm64), false
+				}
+			}
+			return v, 0, false
+		}
 		if vn.Op == OpI32Add {
 			if vn.Arg1 != NoVal && f.Nodes[vn.Arg1].Op == OpConstI32 {
 				return vn.Arg0, uint32(f.Nodes[vn.Arg1].Imm64), false
@@ -1236,10 +1250,12 @@ func (f *Func) forwardDominatedLoads() {
 			return !f.HasAnyCall && na.Imm32 < 64 && (writtenGlobals&(1<<na.Imm32)) == 0
 		case OpCopy:
 			return sameExpr(na.Arg0, nb.Arg0, depth-1)
-		case OpI32Add, OpI32Mul, OpI32And, OpI32Or, OpI32Xor:
+		case OpI32Add, OpI32Mul, OpI32And, OpI32Or, OpI32Xor,
+			OpI64Add, OpI64Mul, OpI64And, OpI64Or, OpI64Xor:
 			return (sameExpr(na.Arg0, nb.Arg0, depth-1) && sameExpr(na.Arg1, nb.Arg1, depth-1)) ||
 				(sameExpr(na.Arg0, nb.Arg1, depth-1) && sameExpr(na.Arg1, nb.Arg0, depth-1))
-		case OpI32Sub, OpI32Shl, OpI32ShrU, OpI32ShrS:
+		case OpI32Sub, OpI32Shl, OpI32ShrU, OpI32ShrS,
+			OpI64Sub, OpI64Shl, OpI64ShrU, OpI64ShrS:
 			return sameExpr(na.Arg0, nb.Arg0, depth-1) && sameExpr(na.Arg1, nb.Arg1, depth-1)
 		}
 		return false
@@ -1272,6 +1288,13 @@ func (f *Func) forwardDominatedLoads() {
 			return eA <= sB || eB <= sA
 		}
 		if !isCA && !isCB && (ba == bb || sameExpr(ba, bb, 3)) {
+			if f.MemAddr64 {
+				sA := uint64(ca) + uint64(offA)
+				eA := sA + uint64(szA)
+				sB := uint64(cb) + uint64(offB)
+				eB := sB + uint64(szB)
+				return eA <= sB || eB <= sA
+			}
 			// Guard against 32-bit wrap: when offA == 0 && offB == 0, modular distance
 			// handles any base + const; when imm offsets are present, require no 32-bit
 			// addition overflow on ca+offA and cb+offB (all small struct/stack offsets).
@@ -5226,14 +5249,25 @@ func (f *Func) elimDeadStores() bool {
 					// Same-base disjoint load/store at an equal-or-lower end offset
 					// cannot trap (st1 already proved up to st1End in bounds) and
 					// cannot observe st1.
-					if (nd.Op == OpLoad || nd.Op == OpStore) && nd.Arg0 == st1.Arg0 &&
+					if (nd.Op == OpLoad || nd.Op == OpStore) &&
 						(nd.Sub&MemFlagMask) == (st1.Sub&MemFlagMask) && nd.Flags == st1.Flags &&
 						(nd.Sub&MemConstBaseFlag == 0 || nd.Arg2 == st1.Arg2) {
 						sz2 := uint64(MemSizeBytes(nd.Sub &^ MemFlagMask))
-						ndStart := uint64(nd.Imm32)
-						ndEnd := ndStart + sz2
-						if sz2 > 0 && ndEnd <= st1End && (ndEnd <= st1Start || st1End <= ndStart) {
-							continue
+						if nd.Arg0 == st1.Arg0 {
+							ndStart := uint64(nd.Imm32)
+							ndEnd := ndStart + sz2
+							if sz2 > 0 && ndEnd <= st1End && (ndEnd <= st1Start || st1End <= ndStart) {
+								continue
+							}
+						} else if !f.MemAddr64 && st1.Sub&MemFlagMask == 0 && nd.Arg0 != NoVal &&
+							f.Nodes[st1.Arg0].Op == OpConstI32 && f.Nodes[nd.Arg0].Op == OpConstI32 {
+							a1Start := uint64(uint32(f.Nodes[st1.Arg0].Imm64)) + st1Start
+							a1End := a1Start + sz1
+							a2Start := uint64(uint32(f.Nodes[nd.Arg0].Imm64)) + uint64(nd.Imm32)
+							a2End := a2Start + sz2
+							if sz2 > 0 && a2End <= f.MemMinBytes && (a2End <= a1Start || a1End <= a2Start) {
+								continue
+							}
 						}
 					}
 					break
