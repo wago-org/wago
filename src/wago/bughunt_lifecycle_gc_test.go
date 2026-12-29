@@ -649,6 +649,9 @@ func TestBugHuntLifecycleGC(t *testing.T) {
 			t.Fatalf("instantiate: %v", err)
 		}
 		defer in.Close()
+		if in.gc == nil || in.gc.V6Store() == nil {
+			t.Skip("requires v6 GC ExternVal store")
+		}
 		if _, err := in.Invoke("init"); err != nil {
 			t.Fatalf("init: %v", err)
 		}
@@ -703,6 +706,9 @@ func TestBugHuntLifecycleGC(t *testing.T) {
 			t.Fatalf("instantiate: %v", err)
 		}
 		defer in.Close()
+		if in.gc == nil || in.gc.V6Store() == nil {
+			t.Skip("requires v6 GC ExternVal store")
+		}
 		ext, err := in.NewExternRef("foreign-host-obj")
 		if err != nil {
 			t.Fatalf("NewExternRef: %v", err)
