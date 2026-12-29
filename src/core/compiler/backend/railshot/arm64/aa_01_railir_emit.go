@@ -4833,14 +4833,18 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadFP(nd.Arg0, 1)
 		r1 := e.loadFP(nd.Arg1, 15)
 		d := e.destFP(nd, 1)
-		if f64 {
-			e.loadImmFP(31, fSignMask64, true)
-		} else {
-			e.loadImmFP(31, uint64(fSignMask32), false)
+		maskReg := Reg(31)
+		if d != r0 && d != r1 {
+			maskReg = d
 		}
-		a.NeonBsl16b(31, r1, r0)
-		if d != 31 {
-			a.FmovReg(d, 31, f64)
+		if f64 {
+			e.loadImmFP(maskReg, fSignMask64, true)
+		} else {
+			e.loadImmFP(maskReg, uint64(fSignMask32), false)
+		}
+		a.NeonBsl16b(maskReg, r1, r0)
+		if d != maskReg {
+			a.FmovReg(d, maskReg, f64)
 		}
 		e.commitFP(nd, d)
 

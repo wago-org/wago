@@ -4112,16 +4112,24 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadFP(nd.Arg0, 0)
 		r1 := e.loadFP(nd.Arg1, 1)
 		d := e.destFP(nd, 0)
-		if e.f.cpuHas(shared.AMD64AVX) && r0 != 0 && r1 != 1 {
+		if e.f.cpuHas(shared.AMD64AVX) && (r0 != 0 || r1 != 1) {
 			signMask := uint64(0x8000_0000)
 			if f64 {
 				signMask = 0x8000_0000_0000_0000
 			}
-			site := a.VMovsRipPlaceholder(0, f64)
-			e.recordFPConst(signMask, f64, site)
-			a.VPand(1, 0, r1)
-			a.VPandn(0, 0, r0)
-			a.VPor(d, 0, 1)
+			if r1 != 1 {
+				site := a.VMovsRipPlaceholder(1, f64)
+				e.recordFPConst(signMask, f64, site)
+				a.VPandn(0, 1, r0)
+				a.VPand(1, 1, r1)
+				a.VPor(d, 0, 1)
+			} else {
+				site := a.VMovsRipPlaceholder(0, f64)
+				e.recordFPConst(signMask, f64, site)
+				a.VPand(1, 0, r1)
+				a.VPandn(0, 0, r0)
+				a.VPor(d, 0, 1)
+			}
 		} else {
 			a.MovXmmToGpr(RAX, r0, f64)
 			a.MovXmmToGpr(RDX, r1, f64)
