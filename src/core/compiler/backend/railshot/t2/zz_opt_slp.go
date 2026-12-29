@@ -586,7 +586,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 			}
 
 			// Collect up to w stores sharing canonical base and element type within a
-			// local window with zero intervening barriers (other stores/calls/traps).
+			// local window, skipping over provably disjoint same-base/static stores.
 			var candPos [4]int32
 			var candID [4]uint16
 			var candAddr [4]slpAddr
@@ -594,6 +594,18 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 			candPos[0] = int32(idx)
 			candID[0] = st0ID
 			candAddr[0] = st0Addr
+
+			isDisjointFromPack := func(nd *Node, packStart, packEnd uint64) bool {
+				ca, ok := f.slpDecomposeAddr(nd)
+				if !ok || !ca.sameBase(st0Addr) {
+					return false
+				}
+				ndSz := uint64(MemSizeBytes(nd.Sub &^ MemFlagMask))
+				if ndSz == 0 || ca.off+ndSz > math.MaxUint32 {
+					return false
+				}
+				return ca.off+ndSz <= packStart || packEnd <= ca.off
+			}
 
 			const maxWindow = 96
 			for j := idx + 1; j < nOrig && j <= idx+maxWindow && nCand < w; j++ {
@@ -603,12 +615,29 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					continue
 				}
 				if nd.Op == OpStore {
-					if !usedStore[j] && (nd.Sub&^MemFlagMask) == stBaseSub {
-						if ca, ok := f.slpDecomposeAddr(nd); ok && ca.sameBase(st0Addr) {
-							candPos[nCand] = int32(j)
-							candID[nCand] = nid
-							candAddr[nCand] = ca
-							nCand++
+					if ca, ok := f.slpDecomposeAddr(nd); ok && ca.sameBase(st0Addr) {
+						if !usedStore[j] && (nd.Sub&^MemFlagMask) == stBaseSub {
+							// Accept if within packBytes distance of st0Addr.off so
+							// interleaved same-base packs (e.g. off 0,16,4,20,8,24,12,28)
+							// don't pollute each other's candidate list.
+							var dist uint64
+							if ca.off >= st0Addr.off {
+								dist = ca.off - st0Addr.off
+							} else {
+								dist = st0Addr.off - ca.off
+							}
+							if dist < packBytes {
+								candPos[nCand] = int32(j)
+								candID[nCand] = nid
+								candAddr[nCand] = ca
+								nCand++
+								continue
+							}
+						}
+						// Same-base store outside this pack's byte window: skip if disjoint.
+						ndSz := uint64(MemSizeBytes(nd.Sub &^ MemFlagMask))
+						if ndSz > 0 && ca.off+ndSz <= math.MaxUint32 &&
+							(ca.off+ndSz <= st0Addr.off || st0Addr.off+packBytes <= ca.off) {
 							continue
 						}
 					}
@@ -686,6 +715,8 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 				return false
 			}
 			noBarriersFrom := func(startPos int32) bool {
+				packStart := dst0.off
+				packEnd := dst0.off + packBytes
 				for p := startPos; p < lastStPos; p++ {
 					if isPackStore(p) {
 						continue
@@ -693,6 +724,15 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					nd := &f.Nodes[b.Nodes[p]]
 					if nd.Dead {
 						continue
+					}
+					if nd.Op == OpStore {
+						// Safe to skip a same-base/static store disjoint from our pack
+						// only if no pack load occurs after it (conservative: require no
+						// pack load at all, or check earliestPos > p).
+						if !hasLoad && isDisjointFromPack(nd, packStart, packEnd) {
+							continue
+						}
+						return false
 					}
 					if slpOpMayBarrier(nd.Op) {
 						return false

@@ -2245,15 +2245,28 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 	changed := false
 
 	type fwdEntry struct {
-		addr uint16
-		off  uint32
-		val  uint16
+		addr  uint16
+		off   uint32
+		val   uint16
+		isArr bool
 	}
 	var tbl [16]fwdEntry
 
 	isPacked := func(sub uint8) bool {
 		s := sub &^ MemFlagMask
 		return s == MemI8S || s == MemI8U || s == MemI16S || s == MemI16U
+	}
+	canonGCAddr := func(arg uint16) uint16 {
+		if arg != NoVal && int(arg) < nNodes && f.Nodes[arg].Op == OpGCV6Decode {
+			ref := f.Nodes[arg].Arg0
+			if ref != NoVal && int(ref) < nNodes && f.Nodes[ref].Op == OpGCV6AsNonNull {
+				ref = f.Nodes[ref].Arg0
+			}
+			if ref != NoVal {
+				return ref
+			}
+		}
+		return arg
 	}
 
 	for _, bid := range f.RPO {
@@ -2267,14 +2280,23 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 			switch nd.Op {
 			case OpCall, OpCallIndirect, OpTailCall, OpGCV6StructAlloc, OpGCV6ArrayAlloc, OpMemGrow, OpMemCopy, OpMemFill:
 				nEnt = 0
-			case OpGCV6StructSet:
-				if nd.Flags&FlagGCArrayAccess != 0 {
-					continue
-				}
-				// Invalidate any entry at the same byte offset (conservative alias safety).
+			case OpStore:
+				// Raw OpStore on an OpGCV6ElemAddr may mutate any GC array element.
 				dst := 0
 				for i := 0; i < nEnt; i++ {
-					if tbl[i].off != nd.Imm32 {
+					if !tbl[i].isArr {
+						tbl[dst] = tbl[i]
+						dst++
+					}
+				}
+				nEnt = dst
+			case OpGCV6StructSet:
+				isArr := nd.Flags&FlagGCArrayAccess != 0
+				// Invalidate any entry of the same heap kind (struct vs array) at the
+				// same byte offset (conservative alias safety).
+				dst := 0
+				for i := 0; i < nEnt; i++ {
+					if tbl[i].isArr != isArr || tbl[i].off != nd.Imm32 {
 						tbl[dst] = tbl[i]
 						dst++
 					}
@@ -2287,23 +2309,25 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 							val = remap[val]
 						}
 					}
-					tbl[nEnt] = fwdEntry{addr: nd.Arg0, off: nd.Imm32, val: val}
+					tbl[nEnt] = fwdEntry{addr: canonGCAddr(nd.Arg0), off: nd.Imm32, val: val, isArr: isArr}
 					nEnt++
 				}
 			case OpGCV6StructGet:
-				if nd.Flags&FlagGCArrayAccess != 0 || isPacked(nd.Sub) || nd.Arg0 == NoVal {
+				isArr := nd.Flags&FlagGCArrayAccess != 0
+				if isPacked(nd.Sub) || nd.Arg0 == NoVal {
 					continue
 				}
+				cAddr := canonGCAddr(nd.Arg0)
 				found := -1
 				for i := 0; i < nEnt; i++ {
-					if tbl[i].addr == nd.Arg0 && tbl[i].off == nd.Imm32 {
+					if tbl[i].isArr == isArr && tbl[i].addr == cAddr && tbl[i].off == nd.Imm32 {
 						found = i
 						break
 					}
 				}
 				if found >= 0 {
 					fv := tbl[found].val
-					if f.Nodes[fv].Typ == nd.Typ {
+					if f.Nodes[fv].Typ == nd.Typ && f.Nodes[fv].IsGCRef == nd.IsGCRef && f.Nodes[fv].RefKind >= nd.RefKind {
 						if remap == nil {
 							remap = SlabMakeNoZero[uint16](f.TmpSlab, nNodes)
 							for i := range remap {
@@ -2317,7 +2341,7 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 					}
 				}
 				if nEnt < len(tbl) {
-					tbl[nEnt] = fwdEntry{addr: nd.Arg0, off: nd.Imm32, val: nid}
+					tbl[nEnt] = fwdEntry{addr: cAddr, off: nd.Imm32, val: nid, isArr: isArr}
 					nEnt++
 				}
 			}
