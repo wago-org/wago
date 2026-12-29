@@ -1393,7 +1393,9 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 						cmpOp := f.Nodes[c0].Op
 						if cmpSub, okCmp := slpCmpSubOp(curKind, cmpOp); okCmp {
 							allCmp := true
+							tIsC0, tIsC1, fIsC0, fIsC1 := true, true, true, true
 							var ca0, ca1, tVals, fVals [4]uint16
+							var cmpUse1 [4]bool
 							for i := 0; i < w; i++ {
 								ci := f.Nodes[lanes[i]].Arg2
 								if ci == NoVal || int(ci) >= len(f.Nodes) || f.Nodes[ci].Dead || f.Nodes[ci].Op != cmpOp {
@@ -1404,26 +1406,85 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 								ca1[i] = f.Nodes[ci].Arg1
 								tVals[i] = f.Nodes[lanes[i]].Arg0
 								fVals[i] = f.Nodes[lanes[i]].Arg1
+								cmpUse1[i] = int(ci) < len(uses) && uses[ci] == 1
+								if tVals[i] != ca0[i] {
+									tIsC0 = false
+								}
+								if tVals[i] != ca1[i] {
+									tIsC1 = false
+								}
+								if fVals[i] != ca0[i] {
+									fIsC0 = false
+								}
+								if fVals[i] != ca1[i] {
+									fIsC1 = false
+								}
 							}
 							if allCmp && nSpecs+2 <= len(specs) {
 								savedSpecs := nSpecs
+								var decC0, decC1 [4]uint16
+								for i := 0; i < w; i++ {
+									if cmpUse1[i] {
+										var d0, d1 uint16
+										if tIsC0 {
+											d0++
+										}
+										if fIsC0 {
+											d0++
+										}
+										if tIsC1 {
+											d1++
+										}
+										if fIsC1 {
+											d1++
+										}
+										if d0 > 0 && int(ca0[i]) < len(uses) && uses[ca0[i]] > d0 {
+											decC0[i] = d0
+											uses[ca0[i]] -= d0
+										}
+										if d1 > 0 && int(ca1[i]) < len(uses) && uses[ca1[i]] > d1 {
+											decC1[i] = d1
+											uses[ca1[i]] -= d1
+										}
+									}
+								}
 								rC0, okC0 := matchTree(ca0, curKind, depth+1)
+								var rC1 int
+								var okC1 bool
 								if okC0 {
-									rC1, okC1 := matchTree(ca1, curKind, depth+1)
-									if okC1 && nSpecs+2 <= len(specs) {
-										maskIdx := nSpecs
-										specs[maskIdx] = slpOpSpec{kind: 4, subOp: cmpSub, arg0: rC0, arg1: rC1}
-										nSpecs++
-										rT, okT := matchTree(tVals, curKind, depth+1)
-										if okT {
-											rF, okF := matchTree(fVals, curKind, depth+1)
-											if okF && nSpecs < len(specs) {
-												idx := nSpecs
-												specs[idx] = slpOpSpec{kind: 6, subOp: 82, arg0: rT, arg1: rF, arg2Spec: maskIdx}
-												nSpecs++
-												hasArith = true
-												return idx, true
-											}
+									rC1, okC1 = matchTree(ca1, curKind, depth+1)
+								}
+								for i := 0; i < w; i++ {
+									uses[ca0[i]] += decC0[i]
+									uses[ca1[i]] += decC1[i]
+								}
+								if okC0 && okC1 && nSpecs+2 <= len(specs) {
+									maskIdx := nSpecs
+									specs[maskIdx] = slpOpSpec{kind: 4, subOp: cmpSub, arg0: rC0, arg1: rC1}
+									nSpecs++
+									var rT, rF int
+									var okT, okF bool
+									if tIsC0 {
+										rT, okT = rC0, true
+									} else if tIsC1 {
+										rT, okT = rC1, true
+									} else {
+										rT, okT = matchTree(tVals, curKind, depth+1)
+									}
+									if okT {
+										if fIsC0 {
+											rF, okF = rC0, true
+										} else if fIsC1 {
+											rF, okF = rC1, true
+										} else {
+											rF, okF = matchTree(fVals, curKind, depth+1)
+										}
+										if okF && nSpecs < len(specs) {
+											idx := nSpecs
+											specs[idx] = slpOpSpec{kind: 6, subOp: 82, arg0: rT, arg1: rF, arg2Spec: maskIdx}
+											nSpecs++
+											hasArith = true
+											return idx, true
 										}
 									}
 								}
@@ -1972,7 +2033,9 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 							cmpOp := f.Nodes[c0].Op
 							if cmpSub, okCmp := slpCmpSubOp(curKind, cmpOp); okCmp {
 								allCmp := true
+								tIsC0, tIsC1, fIsC0, fIsC1 := true, true, true, true
 								var ca0, ca1, tVals, fVals [4]uint16
+								var cmpUse1 [4]bool
 								for i := 0; i < curW; i++ {
 									ci := f.Nodes[ls[i]].Arg2
 									if ci == NoVal || int(ci) >= len(f.Nodes) || f.Nodes[ci].Dead || f.Nodes[ci].Op != cmpOp {
@@ -1983,26 +2046,85 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 									ca1[i] = f.Nodes[ci].Arg1
 									tVals[i] = f.Nodes[ls[i]].Arg0
 									fVals[i] = f.Nodes[ls[i]].Arg1
+									cmpUse1[i] = int(ci) < len(uses) && uses[ci] == 1
+									if tVals[i] != ca0[i] {
+										tIsC0 = false
+									}
+									if tVals[i] != ca1[i] {
+										tIsC1 = false
+									}
+									if fVals[i] != ca0[i] {
+										fIsC0 = false
+									}
+									if fVals[i] != ca1[i] {
+										fIsC1 = false
+									}
 								}
 								if allCmp && nSpecs+2 <= len(specs) {
 									savedSpecs := nSpecs
+									var decC0, decC1 [4]uint16
+									for i := 0; i < curW; i++ {
+										if cmpUse1[i] {
+											var d0, d1 uint16
+											if tIsC0 {
+												d0++
+											}
+											if fIsC0 {
+												d0++
+											}
+											if tIsC1 {
+												d1++
+											}
+											if fIsC1 {
+												d1++
+											}
+											if d0 > 0 && int(ca0[i]) < len(uses) && uses[ca0[i]] > d0 {
+												decC0[i] = d0
+												uses[ca0[i]] -= d0
+											}
+											if d1 > 0 && int(ca1[i]) < len(uses) && uses[ca1[i]] > d1 {
+												decC1[i] = d1
+												uses[ca1[i]] -= d1
+											}
+										}
+									}
 									rC0, okC0 := matchTree(curKind, ca0, depth+1)
+									var rC1 int
+									var okC1 bool
 									if okC0 {
-										rC1, okC1 := matchTree(curKind, ca1, depth+1)
-										if okC1 && nSpecs+2 <= len(specs) {
-											maskIdx := nSpecs
-											specs[maskIdx] = slpOpSpec{kind: 4, subOp: cmpSub, arg0: rC0, arg1: rC1}
-											nSpecs++
-											rT, okT := matchTree(curKind, tVals, depth+1)
-											if okT {
-												rF, okF := matchTree(curKind, fVals, depth+1)
-												if okF && nSpecs < len(specs) {
-													idx := nSpecs
-													specs[idx] = slpOpSpec{kind: 6, subOp: 82, arg0: rT, arg1: rF, arg2Spec: maskIdx}
-													nSpecs++
-													hasArith = true
-													return idx, true
-												}
+										rC1, okC1 = matchTree(curKind, ca1, depth+1)
+									}
+									for i := 0; i < curW; i++ {
+										uses[ca0[i]] += decC0[i]
+										uses[ca1[i]] += decC1[i]
+									}
+									if okC0 && okC1 && nSpecs+2 <= len(specs) {
+										maskIdx := nSpecs
+										specs[maskIdx] = slpOpSpec{kind: 4, subOp: cmpSub, arg0: rC0, arg1: rC1}
+										nSpecs++
+										var rT, rF int
+										var okT, okF bool
+										if tIsC0 {
+											rT, okT = rC0, true
+										} else if tIsC1 {
+											rT, okT = rC1, true
+										} else {
+											rT, okT = matchTree(curKind, tVals, depth+1)
+										}
+										if okT {
+											if fIsC0 {
+												rF, okF = rC0, true
+											} else if fIsC1 {
+												rF, okF = rC1, true
+											} else {
+												rF, okF = matchTree(curKind, fVals, depth+1)
+											}
+											if okF && nSpecs < len(specs) {
+												idx := nSpecs
+												specs[idx] = slpOpSpec{kind: 6, subOp: 82, arg0: rT, arg1: rF, arg2Spec: maskIdx}
+												nSpecs++
+												hasArith = true
+												return idx, true
 											}
 										}
 									}
