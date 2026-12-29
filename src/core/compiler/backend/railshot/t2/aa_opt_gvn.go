@@ -4048,7 +4048,7 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 						} else if c1n := &f.Nodes[resolve(expr.Arg0)]; c1n.Op == OpConstI32 {
 							innerX, c1 = resolve(expr.Arg1), uint32(c1n.Imm64)
 						}
-						if innerX != NoVal {
+						if innerX != NoVal && (expr.Op == OpI32Xor || f.Nodes[innerX].Op != OpPhi) {
 							rhs := c2 ^ c1
 							if expr.Op == OpI32Add {
 								rhs = c2 - c1
@@ -4061,15 +4061,19 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					} else if expr.Op == OpI32Sub {
 						if c1n := &f.Nodes[resolve(expr.Arg1)]; c1n.Op == OpConstI32 {
 							innerX := resolve(expr.Arg0)
-							if cid := mkConst32(uint64(c2 + uint32(c1n.Imm64))); cid != NoVal {
-								nd.Arg0, nd.Arg1 = innerX, cid
-								return false, true
+							if f.Nodes[innerX].Op != OpPhi {
+								if cid := mkConst32(uint64(c2 + uint32(c1n.Imm64))); cid != NoVal {
+									nd.Arg0, nd.Arg1 = innerX, cid
+									return false, true
+								}
 							}
 						} else if c1n := &f.Nodes[resolve(expr.Arg0)]; c1n.Op == OpConstI32 {
 							innerX := resolve(expr.Arg1)
-							if cid := mkConst32(uint64(uint32(c1n.Imm64) - c2)); cid != NoVal {
-								nd.Arg0, nd.Arg1 = innerX, cid
-								return false, true
+							if f.Nodes[innerX].Op != OpPhi {
+								if cid := mkConst32(uint64(uint32(c1n.Imm64) - c2)); cid != NoVal {
+									nd.Arg0, nd.Arg1 = innerX, cid
+									return false, true
+								}
 							}
 						}
 					}
@@ -4096,7 +4100,7 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 						} else if c1n := &f.Nodes[resolve(expr.Arg0)]; c1n.Op == OpConstI64 {
 							innerX, c1 = resolve(expr.Arg1), c1n.Imm64
 						}
-						if innerX != NoVal {
+						if innerX != NoVal && (expr.Op == OpI64Xor || f.Nodes[innerX].Op != OpPhi) {
 							rhs := c2 ^ c1
 							if expr.Op == OpI64Add {
 								rhs = c2 - c1
@@ -4109,15 +4113,19 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					} else if expr.Op == OpI64Sub {
 						if c1n := &f.Nodes[resolve(expr.Arg1)]; c1n.Op == OpConstI64 {
 							innerX := resolve(expr.Arg0)
-							if cid := mkConst64(c2 + c1n.Imm64); cid != NoVal {
-								nd.Arg0, nd.Arg1 = innerX, cid
-								return false, true
+							if f.Nodes[innerX].Op != OpPhi {
+								if cid := mkConst64(c2 + c1n.Imm64); cid != NoVal {
+									nd.Arg0, nd.Arg1 = innerX, cid
+									return false, true
+								}
 							}
 						} else if c1n := &f.Nodes[resolve(expr.Arg0)]; c1n.Op == OpConstI64 {
 							innerX := resolve(expr.Arg1)
-							if cid := mkConst64(c1n.Imm64 - c2); cid != NoVal {
-								nd.Arg0, nd.Arg1 = innerX, cid
-								return false, true
+							if f.Nodes[innerX].Op != OpPhi {
+								if cid := mkConst64(c1n.Imm64 - c2); cid != NoVal {
+									nd.Arg0, nd.Arg1 = innerX, cid
+									return false, true
+								}
 							}
 						}
 					}
