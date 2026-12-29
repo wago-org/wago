@@ -3332,6 +3332,10 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 			}
 			switch sub {
 			case 2, 3, 4, 5, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30:
+			case 16, 17:
+				if len(body) > 96 {
+					return false, 0, 0
+				}
 			case 0, 1:
 				if !b.v6AllocMode || len(body) > 192 {
 					return false, 0, 0

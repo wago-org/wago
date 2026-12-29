@@ -9,6 +9,8 @@ package t2
 
 import (
 	"math/bits"
+
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 )
 
 func (f *Func) irKnownLZ32(v uint16) int {
@@ -25,6 +27,16 @@ func (f *Func) irKnownLZ32Depth(v uint16, depth int) int {
 		return f.irKnownLZ32Depth(nd.Arg0, depth+1)
 	case OpConstI32:
 		return bits.LeadingZeros32(uint32(nd.Imm64))
+	case OpCall:
+		if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) {
+			rf := f.CalleeReturnFacts[nd.Imm32]
+			if rf.Flags&analysis.ReturnFactKnownBits != 0 {
+				return bits.LeadingZeros32(^uint32(rf.KnownZero))
+			}
+			if rf.Flags&analysis.ReturnFactNonNegI32 != 0 {
+				return 1
+			}
+		}
 	case OpI32And:
 		if int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI32 {
 			return bits.LeadingZeros32(uint32(f.Nodes[nd.Arg1].Imm64))
@@ -655,6 +667,13 @@ func (f *Func) irKnownTZ32(v uint16, depth int) int {
 	switch nd.Op {
 	case OpConstI32:
 		return bits.TrailingZeros32(uint32(nd.Imm64))
+	case OpCall:
+		if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) {
+			rf := f.CalleeReturnFacts[nd.Imm32]
+			if rf.Flags&analysis.ReturnFactKnownBits != 0 {
+				return bits.TrailingZeros32(^uint32(rf.KnownZero))
+			}
+		}
 	case OpI32Shl:
 		if nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI32 {
 			return int(f.Nodes[nd.Arg1].Imm64 & 31)

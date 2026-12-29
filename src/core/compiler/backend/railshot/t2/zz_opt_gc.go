@@ -10,6 +10,7 @@ package t2
 import (
 	"math/bits"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
@@ -174,6 +175,11 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 	}
 
 	nonNull := make([]bool, nNodes)
+	knownType := make([]int32, nNodes)
+	for i := range knownType {
+		knownType[i] = -1
+	}
+	retFacts := f.CalleeReturnFacts
 	for i := range f.Nodes {
 		nd := &f.Nodes[i]
 		if nd.Dead {
@@ -186,28 +192,66 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 			nd.RefKind == 2 || nd.RefKind == 3 {
 			nonNull[i] = true
 		}
+		switch nd.Op {
+		case OpGCV6StructAlloc, OpGCV6ArrayAlloc, OpGCV6RefCast:
+			knownType[i] = int32(nd.Imm32)
+		case OpCall:
+			if nd.Sub == 0 && int(nd.Imm32) < len(retFacts) {
+				rf := retFacts[nd.Imm32]
+				if rf.Flags&analysis.ReturnFactExactGCType != 0 {
+					knownType[i] = int32(rf.GCTypeIdx)
+				}
+			}
+		}
 	}
 	for iter := 0; iter < 4; iter++ {
 		prog := false
 		for pi := range f.Phis {
 			pd := &f.Phis[pi]
-			if pd.InCount == 0 || nonNull[pd.ValID] || f.Nodes[pd.ValID].Dead {
+			if pd.InCount == 0 || f.Nodes[pd.ValID].Dead {
 				continue
 			}
-			allNN := true
-			for k := uint16(0); k < pd.InCount; k++ {
-				inp := f.PhiInputs[pd.InStart+uint32(k)]
-				if inp.Val == NoVal || inp.Val == pd.ValID {
-					continue
+			if !nonNull[pd.ValID] {
+				allNN := true
+				for k := uint16(0); k < pd.InCount; k++ {
+					inp := f.PhiInputs[pd.InStart+uint32(k)]
+					if inp.Val == NoVal || inp.Val == pd.ValID {
+						continue
+					}
+					if !nonNull[inp.Val] && !edgeProvesNonNull(inp.Pred, pd.Block, inp.Val) {
+						allNN = false
+						break
+					}
 				}
-				if !nonNull[inp.Val] && !edgeProvesNonNull(inp.Pred, pd.Block, inp.Val) {
-					allNN = false
-					break
+				if allNN {
+					nonNull[pd.ValID] = true
+					prog = true
 				}
 			}
-			if allNN {
-				nonNull[pd.ValID] = true
-				prog = true
+			if knownType[pd.ValID] < 0 {
+				var commonT int32 = -1
+				allSameT := true
+				for k := uint16(0); k < pd.InCount; k++ {
+					inp := f.PhiInputs[pd.InStart+uint32(k)]
+					if inp.Val == NoVal || inp.Val == pd.ValID {
+						continue
+					}
+					kt := knownType[inp.Val]
+					if kt < 0 {
+						allSameT = false
+						break
+					}
+					if commonT < 0 {
+						commonT = kt
+					} else if commonT != kt {
+						allSameT = false
+						break
+					}
+				}
+				if allSameT && commonT >= 0 {
+					knownType[pd.ValID] = commonT
+					prog = true
+				}
 			}
 		}
 		if !prog {
@@ -379,8 +423,10 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 					}
 					allowNull := nd.Sub&1 != 0
 					an := &f.Nodes[nd.Arg0]
-					proven := ((an.Op == OpGCV6StructAlloc || an.Op == OpGCV6ArrayAlloc) && an.Imm32 == nd.Imm32) ||
-						(an.Op == OpGCV6RefCast && an.Imm32 == nd.Imm32 && (an.Sub&1 == 0 || allowNull)) ||
+					if an.RefKind == 2 {
+						nd.Sub |= 64
+					}
+					proven := (knownType[nd.Arg0] == int32(nd.Imm32) && (nonNull[nd.Arg0] || allowNull)) ||
 						(len(b.Preds) == 1 && edgeProvesRefType(b.Preds[0], bid, nd.Arg0, nd.Imm32, allowNull))
 					if proven {
 						if remap == nil {
@@ -399,8 +445,20 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 				keyOff = nd.Imm32
 				keySub = nd.Sub & 1
 			case OpGCV6RefTest:
-				if nd.Arg0 != NoVal && (nonNull[nd.Arg0] || (len(b.Preds) == 1 && edgeProvesNonNull(b.Preds[0], bid, nd.Arg0))) {
-					nd.Sub |= 128
+				if nd.Arg0 != NoVal {
+					if nonNull[nd.Arg0] || (len(b.Preds) == 1 && edgeProvesNonNull(b.Preds[0], bid, nd.Arg0)) {
+						nd.Sub |= 128
+					}
+					allowNull := nd.Sub&1 != 0
+					an := &f.Nodes[nd.Arg0]
+					if an.RefKind == 2 {
+						nd.Sub |= 64
+					}
+					if (knownType[nd.Arg0] == int32(nd.Imm32) && (nonNull[nd.Arg0] || allowNull)) ||
+						(len(b.Preds) == 1 && edgeProvesRefType(b.Preds[0], bid, nd.Arg0, nd.Imm32, allowNull)) {
+						nd.Op, nd.Typ, nd.Arg0, nd.Arg1, nd.Arg2, nd.Sub, nd.Imm32, nd.Imm64, nd.Remat = OpConstI32, MtI32, NoVal, NoVal, NoVal, 0, 0, 1, true
+						continue
+					}
 				}
 				keyOp = OpGCV6RefTest
 				keyArg = nd.Arg0
@@ -773,6 +831,11 @@ func (f *zRareFunc) elimGCV6BoundsChecks() {
 			}
 		case OpI32ShrU:
 			if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 && (f.Nodes[nd.Arg1].Imm64&31) >= 1 {
+				nonNeg[i] = true
+			}
+		case OpCall:
+			if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) &&
+				f.CalleeReturnFacts[nd.Imm32].Flags&analysis.ReturnFactNonNegI32 != 0 {
 				nonNeg[i] = true
 			}
 		}

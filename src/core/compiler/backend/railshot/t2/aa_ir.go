@@ -12,6 +12,7 @@ import (
 	"math/bits"
 	"sync"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -1385,8 +1386,9 @@ type Func struct {
 	RegAllocated     bool
 
 	// Optional vectorizable-loop predicate and cached per-header VecPlans.
-	VecLoopMatcher func(f *Func, hdrID uint16) bool
-	VecPlans       map[uint16]*VecPlan
+	VecLoopMatcher    func(f *Func, hdrID uint16) bool
+	VecPlans          map[uint16]*VecPlan
+	CalleeReturnFacts []analysis.ReturnFact
 
 	// Pooled geometric slabs reused across compilations.
 	Slab    *Slab
@@ -1730,6 +1732,7 @@ func ResetFunc(f *Func) *Func {
 	f.SIMDClobFP = 0
 	f.RegAllocated = false
 	f.VecLoopMatcher = nil
+	f.CalleeReturnFacts = nil
 	if f.VecPlans != nil {
 		clear(f.VecPlans)
 	}
@@ -1778,6 +1781,7 @@ func ReleaseFunc(f *Func) {
 	f.CallSiteNodeIdx = nil
 	f.Target = nil
 	f.VecLoopMatcher = nil
+	f.CalleeReturnFacts = nil
 	f.VecPlans = nil
 	if f.builder != nil {
 		*f.builder = irBuilder{}

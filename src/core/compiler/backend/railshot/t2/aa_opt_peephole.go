@@ -9,6 +9,8 @@ package t2
 
 import (
 	"math/bits"
+
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 )
 
 func (zr *zRareFunc) peepholeUmulh() {
@@ -1050,12 +1052,23 @@ func (zr *zColdFunc) peepholeKnownBits() bool {
 							o, z = ones[nd.Arg0], zeros[nd.Arg0]
 						}
 					}
-				case OpLoad:
+				case OpLoad, OpGCV6StructGet, OpGCV6ArrayLoad:
 					switch nd.Sub &^ MemFlagMask {
 					case MemI8U:
 						z = 0xFFFFFF00
 					case MemI16U:
 						z = 0xFFFF0000
+					}
+				case OpCall:
+					if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) {
+						rf := f.CalleeReturnFacts[nd.Imm32]
+						if rf.Flags&analysis.ReturnFactKnownBits != 0 {
+							o = uint32(rf.KnownOne)
+							z = uint32(rf.KnownZero)
+						}
+						if rf.Flags&analysis.ReturnFactNonNegI32 != 0 {
+							z |= 0x80000000
+						}
 					}
 				case OpI32Or:
 					if nd.Arg0 != NoVal && nd.Arg1 != NoVal {

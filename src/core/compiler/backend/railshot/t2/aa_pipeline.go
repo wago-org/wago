@@ -130,8 +130,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		fastTier = true
 	}
 
-	// Propagate interprocedural constant return facts from earlier SCC waves
-	// (keeping every OpCall alive for side effects) before CSE/GVN/folding.
+	// Propagate interprocedural return facts (constants, GC non-null/concrete/type)
+	// from earlier SCC waves before CSE/GVN/folding.
+	f.CalleeReturnFacts = cfg.CalleeReturnFacts
 	if len(cfg.CalleeReturnFacts) > 0 && f.HasAnyCall {
 		f.ApplyCalleeReturnFacts(cfg.CalleeReturnFacts)
 	}
