@@ -265,10 +265,14 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 		if !skipNullCheck {
 			isNull = a.Cbz64(rRef)
 		}
+		skipI31Check := skipTagChecks || (!nonFinal && nd.Sub&4 != 0)
+		skipExternCheck := skipTagChecks || (!nonFinal && nd.Sub&8 != 0)
 		failI31, failExt := -1, -1
-		if !skipTagChecks {
+		if !skipI31Check {
 			a.TstImm32(rRef, 1)
 			failI31 = a.Bcond(a64.CondNE)
+		}
+		if !skipExternCheck {
 			a.LsrImm(X17, rRef, 28, false)
 			a.CmpImm64(X17, 15)
 			failExt = a.Bcond(condAE)
@@ -280,7 +284,7 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 		var done int
 		if !nonFinal {
 			a.Cset32(d, a64.CondEQ)
-			if isNull < 0 && failI31 < 0 {
+			if isNull < 0 && failI31 < 0 && failExt < 0 {
 				e.commitGP(nd, d)
 				break
 			}
@@ -308,10 +312,12 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 			a.MovImm32(d, 0)
 			doneOOB := a.Branch()
 			doneFail := -1
-			if failI31 >= 0 || (isNull >= 0 && !nullable) {
+			if failI31 >= 0 || failExt >= 0 || (isNull >= 0 && !nullable) {
 				failLbl := a.Len()
 				if failI31 >= 0 {
 					a.PatchBranch19(failI31, failLbl)
+				}
+				if failExt >= 0 {
 					a.PatchBranch19(failExt, failLbl)
 				}
 				if isNull >= 0 && !nullable {
@@ -338,10 +344,12 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 		}
 
 		doneFail := -1
-		if failI31 >= 0 || (isNull >= 0 && !nullable) {
+		if failI31 >= 0 || failExt >= 0 || (isNull >= 0 && !nullable) {
 			failLbl := a.Len()
 			if failI31 >= 0 {
 				a.PatchBranch19(failI31, failLbl)
+			}
+			if failExt >= 0 {
 				a.PatchBranch19(failExt, failLbl)
 			}
 			if isNull >= 0 && !nullable {

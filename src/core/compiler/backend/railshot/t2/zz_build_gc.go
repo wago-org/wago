@@ -1109,6 +1109,29 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			if b.moduleHasNoExternRef() {
 				flags |= 8 // skip externref tag check (module cannot produce externrefs)
 			}
+			if flags&(4|8) == (4|8) {
+				flags |= 64
+			}
+		}
+		if !nonFinal && flags&(64|128) == (64|128) {
+			addr, err := b.addGVNNode(Node{Op: OpGCV6Decode, Typ: MtI64, Arg0: ref, Arg1: NoVal}, false)
+			if err != nil {
+				return err
+			}
+			objHdr, err := b.addGVNNode(Node{Op: OpGCV6StructGet, Typ: MtI32, Sub: MemI32 | MemConstBaseFlag, Arg0: addr, Arg1: NoVal, Imm32: 0}, false)
+			if err != nil {
+				return err
+			}
+			expHdr, err := b.addGVNNode(Node{Op: OpGCV6TypeHeader, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Imm32: typeIdx}, false)
+			if err != nil {
+				return err
+			}
+			id, err := b.addGVNNode(Node{Op: OpI32Eq, Typ: MtI32, Arg0: objHdr, Arg1: expHdr}, false)
+			if err != nil {
+				return err
+			}
+			b.pushVal(id)
+			return nil
 		}
 		id, err := b.addGVNNode(Node{Op: OpGCV6RefTest, Typ: MtI32, Sub: flags, Arg0: ref, Arg1: NoVal, Imm32: typeIdx}, false)
 		if err != nil {
@@ -1165,6 +1188,9 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			}
 			if b.moduleHasNoExternRef() {
 				flags |= 8 // skip externref tag check (module cannot produce externrefs)
+			}
+			if flags&(4|8) == (4|8) {
+				flags |= 64
 			}
 		}
 		resRK := uint8(2)
@@ -1283,10 +1309,20 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 					testFlags |= 128 // skip null check (statically non-null)
 				}
 			}
-			if heap1 >= 0 {
-				// Source heap type in br_on_cast is a concrete struct/array type:
-				// value cannot be i31 or externref!
+			if heap1 >= 0 || heap1 == -21 || heap1 == -22 {
+				// Source heap type in br_on_cast is a concrete struct/array type
+				// (or abstract struct/array): value cannot be i31 or externref!
 				testFlags |= 64
+			} else if !nonFinal && testFlags&64 == 0 {
+				if b.curBlk == b.nonI31Blk && ref == b.nonI31Val {
+					testFlags |= 4
+				}
+				if b.moduleHasNoExternRef() {
+					testFlags |= 8
+				}
+				if testFlags&(4|8) == (4|8) {
+					testFlags |= 64
+				}
 			}
 			if castFlags&0x01 == 0 {
 				testFlags |= 128 // source ref type is statically non-null

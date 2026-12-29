@@ -370,18 +370,21 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			a.TestSelf(RAX, true)
 			isNull = a.JccPlaceholder(condE)
 		}
+		skipI31Check := skipTagChecks || (!nonFinal && nd.Sub&4 != 0)
+		skipExternCheck := skipTagChecks || (!nonFinal && nd.Sub&8 != 0)
 		failI31, failExt := -1, -1
-		if !skipTagChecks {
+		if !skipI31Check {
 			a.TestImm(RAX, 1, false)
 			failI31 = a.JccPlaceholder(condNE)
+		}
+		if !skipExternCheck {
 			a.MovRegReg32(RDX, RAX)
 			a.ShiftImm(5, RDX, 28, false)
 			a.AluRI(7, RDX, 15, false)
 			failExt = a.JccPlaceholder(condAE)
 		}
 		a.MovRegReg32(RAX, RAX)
-		a.LeaScaled(RAX, gcCageBaseReg, RAX, 2, 0)
-		a.Load32(RAX, RAX, 0)
+		a.LoadIdxScaled(RAX, gcCageBaseReg, RAX, 2, 0, 4, false, false)
 		e.emitV6LoadExpectedHeaderInline(RDX, typeIdx)
 		a.Cmp32(RAX, RDX)
 		var done int
@@ -389,7 +392,7 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 		if !nonFinal {
 			a.SetccReg8(condE, d)
 			a.Movzx8(d, d, false)
-			if isNull < 0 && failI31 < 0 {
+			if isNull < 0 && failI31 < 0 && failExt < 0 {
 				e.commitGP(nd, d)
 				return
 			}
@@ -416,10 +419,12 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			a.PatchRel32(failOOB, a.Len())
 			a.XorSelf32(d)
 			doneOOB := a.JmpPlaceholder()
-			if failI31 >= 0 || (isNull >= 0 && !nullable) {
+			if failI31 >= 0 || failExt >= 0 || (isNull >= 0 && !nullable) {
 				failLbl := a.Len()
 				if failI31 >= 0 {
 					a.PatchRel32(failI31, failLbl)
+				}
+				if failExt >= 0 {
 					a.PatchRel32(failExt, failLbl)
 				}
 				if isNull >= 0 && !nullable {
@@ -444,10 +449,12 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			e.commitGP(nd, d)
 			return
 		}
-		if failI31 >= 0 || (isNull >= 0 && !nullable) {
+		if failI31 >= 0 || failExt >= 0 || (isNull >= 0 && !nullable) {
 			failLbl := a.Len()
 			if failI31 >= 0 {
 				a.PatchRel32(failI31, failLbl)
+			}
+			if failExt >= 0 {
 				a.PatchRel32(failExt, failLbl)
 			}
 			if isNull >= 0 && !nullable {

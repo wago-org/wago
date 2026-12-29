@@ -106,6 +106,40 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 		return false
 	}
 
+	matchesDecomposedTypeEq := func(eqID, ref uint16, typeIdx uint32) bool {
+		if eqID == NoVal || int(eqID) >= nNodes {
+			return false
+		}
+		en := &f.Nodes[eqID]
+		if en.Dead || en.Op != OpI32Eq || en.Arg0 == NoVal || en.Arg1 == NoVal {
+			return false
+		}
+		checkPair := func(hdrID, expID uint16) bool {
+			if int(hdrID) >= nNodes || int(expID) >= nNodes {
+				return false
+			}
+			hn, xn := &f.Nodes[hdrID], &f.Nodes[expID]
+			if hn.Dead || xn.Dead || xn.Op != OpGCV6TypeHeader || xn.Imm32 != typeIdx {
+				return false
+			}
+			if hn.Op != OpGCV6StructGet || hn.Imm32 != 0 || hn.Flags&FlagGCArrayAccess != 0 || hn.Arg0 == NoVal || int(hn.Arg0) >= nNodes {
+				return false
+			}
+			dn := &f.Nodes[hn.Arg0]
+			if dn.Dead || dn.Op != OpGCV6Decode {
+				return false
+			}
+			dref := dn.Arg0
+			if dref == ref {
+				return true
+			}
+			if dref != NoVal && int(dref) < nNodes && f.Nodes[dref].Op == OpGCV6AsNonNull && f.Nodes[dref].Arg0 == ref {
+				return true
+			}
+			return false
+		}
+		return checkPair(en.Arg0, en.Arg1) || checkPair(en.Arg1, en.Arg0)
+	}
 	edgeProvesRefType := func(pred, dst, ref uint16, typeIdx uint32, allowNull bool) bool {
 		if pred == NoBlock || int(pred) >= len(f.Blocks) || ref == NoVal {
 			return false
@@ -115,13 +149,21 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 			return false
 		}
 		cn := &f.Nodes[pb.TermCond]
-		if cn.Op == OpGCV6RefTest && cn.Arg0 == ref && cn.Imm32 == typeIdx && pb.Succ0 == dst && pb.Succ1 != dst {
-			return cn.Sub&1 == 0 || allowNull
+		if pb.Succ0 == dst && pb.Succ1 != dst {
+			if cn.Op == OpGCV6RefTest && cn.Arg0 == ref && cn.Imm32 == typeIdx {
+				return cn.Sub&1 == 0 || allowNull
+			}
+			if matchesDecomposedTypeEq(pb.TermCond, ref, typeIdx) {
+				return true
+			}
 		}
-		if cn.Op == OpI32Eqz && cn.Arg0 != NoVal && int(cn.Arg0) < nNodes {
+		if cn.Op == OpI32Eqz && cn.Arg0 != NoVal && int(cn.Arg0) < nNodes && pb.Succ1 == dst && pb.Succ0 != dst {
 			tn := &f.Nodes[cn.Arg0]
-			if tn.Op == OpGCV6RefTest && tn.Arg0 == ref && tn.Imm32 == typeIdx && pb.Succ1 == dst && pb.Succ0 != dst {
+			if tn.Op == OpGCV6RefTest && tn.Arg0 == ref && tn.Imm32 == typeIdx {
 				return tn.Sub&1 == 0 || allowNull
+			}
+			if matchesDecomposedTypeEq(cn.Arg0, ref, typeIdx) {
+				return true
 			}
 		}
 		return false
