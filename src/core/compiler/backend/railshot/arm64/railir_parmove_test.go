@@ -87,7 +87,7 @@ func TestEmitParallelMovesTierCLo32RegOverlap(t *testing.T) {
 		t.Helper()
 		ir := acquireIRFunc()
 		defer releaseIRFunc(ir)
-		var f fn
+		var f zT1Fn
 		f.a = &a64.Asm{}
 		e := &irEmitter{f: &f, ir: ir}
 		e.emitParallelMoves(moves, false)

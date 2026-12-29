@@ -12,7 +12,7 @@ package arm64
 import "testing"
 
 func TestSpeculativeLoadCachesDoNotReserveArgumentRegisters(t *testing.T) {
-	f := &fn{}
+	f := &zT1Fn{}
 	f.frameForwardEnd, f.frameForwardReg = 4, X0
 	f.frameFwdExtra[0] = frameFwdSlot{end: 8, reg: X1}
 	f.memLoadCache[0] = memLoadCacheEntry{endPC: 12, reg: X2}

@@ -7,6 +7,12 @@
 
 package shared
 
+import (
+	"math/bits"
+
+	"github.com/wago-org/wago/internal/buildfeatures"
+)
+
 // IntOp names integer semantics; targets keep instruction selection separate.
 type IntOp uint8
 
@@ -238,4 +244,55 @@ func FoldCompare(op IntOp, a, b int64, w bool) int64 {
 		return 1
 	}
 	return 0
+}
+
+// FoldUnaryConst folds a unary integer op over a constant operand: counting ops
+// (clz/ctz/popcnt), eqz, and width conversions (wrap / sign- & zero-extend).
+// wide indicates an i64 operand; resWide reports whether the folded result is i64.
+func FoldUnaryConst(op IntOp, a int64, wide bool) (val int64, resWide bool, ok bool) {
+	switch op {
+	case IntEqz:
+		if (wide && a == 0) || (!wide && uint32(a) == 0) {
+			return 1, false, true
+		}
+		return 0, false, true
+	case IntClz:
+		if wide {
+			return int64(bits.LeadingZeros64(uint64(a))), true, true
+		}
+		return int64(bits.LeadingZeros32(uint32(a))), false, true
+	case IntCtz:
+		if wide {
+			return int64(bits.TrailingZeros64(uint64(a))), true, true
+		}
+		return int64(bits.TrailingZeros32(uint32(a))), false, true
+	case IntPopcnt:
+		if wide {
+			return int64(bits.OnesCount64(uint64(a))), true, true
+		}
+		return int64(bits.OnesCount32(uint32(a))), false, true
+	case IntWrap:
+		return int64(int32(a)), false, true
+	case IntSExt32:
+		return int64(int32(a)), true, true
+	case IntZExt32:
+		return int64(uint32(a)), true, true
+	case IntSExt8:
+		if buildfeatures.SignExtensionOps == 0 {
+			break
+		}
+		if wide {
+			return int64(int8(a)), true, true
+		}
+		return int64(int32(int8(a))), false, true
+	case IntSExt16:
+		if buildfeatures.SignExtensionOps == 0 {
+			break
+		}
+		if wide {
+			return int64(int16(a)), true, true
+		}
+		return int64(int32(int16(a))), false, true
+	}
+	return 0, false, false
 }

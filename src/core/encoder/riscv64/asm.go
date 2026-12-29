@@ -281,6 +281,8 @@ func (a *Asm) ZeroExtend32(dst, src Reg) {
 // Ld/Lwu/Lw and Sd/Sw require signed-12-bit byte offsets. Larger frame offsets
 // must be materialized by the adapter into a permanently reserved address reg.
 func (a *Asm) Ld(dst, base Reg, offset int32)  { a.i(0x03, 3, dst, base, offset) }
+func (a *Asm) Lb(dst, base Reg, offset int32)  { a.i(0x03, 0, dst, base, offset) }
+func (a *Asm) Lh(dst, base Reg, offset int32)  { a.i(0x03, 1, dst, base, offset) }
 func (a *Asm) Lbu(dst, base Reg, offset int32) { a.i(0x03, 4, dst, base, offset) }
 func (a *Asm) Lhu(dst, base Reg, offset int32) { a.i(0x03, 5, dst, base, offset) }
 func (a *Asm) Lwu(dst, base Reg, offset int32) { a.i(0x03, 6, dst, base, offset) }

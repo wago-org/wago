@@ -52,14 +52,13 @@ type memoryWaiter struct {
 	offset uint64
 }
 
-var memoryWaiterPool = sync.Pool{
-	New: func() any {
-		return &memoryWaiter{result: make(chan error, 1)}
-	},
-}
+var memoryWaiterSlot atomic.Pointer[memoryWaiter]
 
 func acquireMemoryWaiter(offset uint64) *memoryWaiter {
-	w := memoryWaiterPool.Get().(*memoryWaiter)
+	w := memoryWaiterSlot.Swap(nil)
+	if w == nil {
+		w = &memoryWaiter{result: make(chan error, 1)}
+	}
 	w.offset = offset
 	w.queue = nil
 	w.prev = nil
@@ -74,7 +73,7 @@ func releaseMemoryWaiter(w *memoryWaiter) {
 	w.queue = nil
 	w.prev = nil
 	w.next = nil
-	memoryWaiterPool.Put(w)
+	memoryWaiterSlot.Store(w)
 }
 
 func memoryWaitShardIndex(offset uint64) uint64 {

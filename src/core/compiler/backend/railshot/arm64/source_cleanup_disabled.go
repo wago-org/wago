@@ -9,4 +9,4 @@
 
 package arm64
 
-func checkSourceClose(*fn) {}
+func checkSourceClose(*zT1Fn) {}

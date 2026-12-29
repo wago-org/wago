@@ -874,12 +874,11 @@ func compiledStructuralRequiredFeatures(c *Compiled) CoreFeatures {
 			}
 		}
 	}
-	if memoriesForImage {
-		if c.memoryCount() > 1 {
+	if memoriesForImage && c.memoryDir != nil && len(c.memoryDir.defs) != 0 {
+		if len(c.memoryDir.defs) > 1 {
 			out |= CoreFeatureMultiMemory
 		}
-		for i := 0; i < c.memoryCount(); i++ {
-			memory := c.memoryDef(i)
+		for _, memory := range c.memoryDir.defs {
 			if memory.Addr64 {
 				out |= CoreFeatureMemory64
 			}
@@ -888,7 +887,7 @@ func compiledStructuralRequiredFeatures(c *Compiled) CoreFeatures {
 			}
 		}
 	}
-	if tablesForImage {
+	if tablesForImage && c.HasTable {
 		if c.hasExternrefTable() || c.tableCount() > 1 {
 			out |= CoreFeatureReferenceTypes
 		}
@@ -916,10 +915,9 @@ func compiledStructuralRequiredFeatures(c *Compiled) CoreFeatures {
 			}
 		}
 	}
-	if activeDataForImage && segmentOffsetExpressionsForImage {
-		for i := 0; i < c.activeDataCount(); i++ {
-			data, _ := c.activeDataInfoAt(i)
-			out |= requiredFeaturesForConstExprBytes(data.Offset.Expr, len(c.GlobalImports))
+	if activeDataForImage && segmentOffsetExpressionsForImage && c.compactData == nil {
+		for i := range c.Data {
+			out |= requiredFeaturesForConstExprBytes(c.Data[i].Offset.Expr, len(c.GlobalImports))
 		}
 	}
 	if passiveDataForImage && len(c.PassiveData) != 0 {

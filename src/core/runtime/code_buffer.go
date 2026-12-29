@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	goruntime "runtime"
 	"unsafe"
 )
 
@@ -52,7 +53,7 @@ func (b *CodeBuffer) mapRW(n int) ([]byte, error) {
 	if b.file != nil {
 		return b.file.mapCode(n)
 	}
-	if b.staging {
+	if b.staging && goruntime.GOOS != "darwin" {
 		return mmapRW(n)
 	}
 	return mmapCodeRW(n)
@@ -93,10 +94,10 @@ func NewDeferredCompilerCodeBuffer(capacity, bodyBytes, functions int, mapped bo
 	if functions >= 16 {
 		minMapped = 64 << 10
 	}
-	if mapped && ((capacity >= minMapped && capacity <= 8<<20) || capacity >= 64<<20 || codeStagingLargeDarwin && capacity >= 8<<20) {
+	if mapped && capacity >= minMapped && (capacity <= 8<<20 || capacity >= 64<<20 || codeStagingFileSupported) {
 		// If a Darwin backing file cannot be created, preserve the ordinary
 		// heap path instead of imposing a new filesystem requirement.
-		if codeStagingLargeDarwin && capacity >= 8<<20 && bodyBytes >= 64<<10 {
+		if codeStagingLargeDarwin && capacity >= 2<<20 && bodyBytes >= 64<<10 {
 			stagingCapacity := capacity
 			if capacity >= 64<<20 {
 				const maxInt = int(^uint(0) >> 1)
@@ -173,16 +174,17 @@ func (b *CodeBuffer) ReclaimStagingImage() {
 
 // BeginStagingFixups restarts sequential retirement after emission.
 func (b *CodeBuffer) BeginStagingFixups() bool {
-	if !codeStagingLargeDarwin || b == nil || b.file == nil {
+	if !codeStagingFileSupported || b == nil || b.file == nil {
 		return false
 	}
+	b.streamBuf = nil
 	b.file.resetReclaim()
 	return true
 }
 
 // ReclaimStagingFixups retires completed sequential patch sites.
 func (b *CodeBuffer) ReclaimStagingFixups(end int) {
-	if codeStagingLargeDarwin && b != nil && b.file != nil {
+	if codeStagingFileSupported && b != nil && b.file != nil {
 		b.file.reclaimPrefix(b.mem, end)
 	}
 }
@@ -212,7 +214,7 @@ func (b *CodeBuffer) AppendStreamed(code []byte) error {
 		}
 		return b.Append(code)
 	}
-	const limit = 256 << 10
+	const limit = codeStreamBufLimit
 	if len(b.streamBuf) > 0 && len(code) > limit-len(b.streamBuf) {
 		if err := b.FlushStreaming(); err != nil {
 			return err
@@ -233,6 +235,9 @@ func (b *CodeBuffer) AppendStreamed(code []byte) error {
 			return b.Append(code)
 		}
 	} else {
+		if b.streamBuf == nil {
+			b.streamBuf = make([]byte, 0, limit)
+		}
 		b.streamBuf = append(b.streamBuf, code...)
 	}
 	b.n += len(code)
@@ -251,6 +256,14 @@ func (b *CodeBuffer) FlushStreaming() error {
 	}
 	b.streamBuf = b.streamBuf[:0]
 	return nil
+}
+
+// ReleaseStreamingScratch frees the transient streaming write buffer once all
+// streamed bytes have been flushed to the backing file.
+func (b *CodeBuffer) ReleaseStreamingScratch() {
+	if b != nil {
+		b.streamBuf = nil
+	}
 }
 
 func (b *CodeBuffer) fallbackStreamingToHeap() error {

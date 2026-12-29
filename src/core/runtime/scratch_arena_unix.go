@@ -12,6 +12,7 @@ package runtime
 import (
 	"fmt"
 	goruntime "runtime"
+	"unsafe"
 )
 
 // ScratchArena is Railshot v2's off-heap Arena A: a zero-Go-pointer bump
@@ -89,6 +90,30 @@ func (a *ScratchArena) AllocAlignedZeroed(n, align int) []byte {
 	return buf
 }
 
+// TryExtend grows the most recently allocated slice in-place by extra bytes if
+// endPtr matches the arena's current bump tip and capacity allows.
+func (a *ScratchArena) TryExtend(endPtr uintptr, extra int) bool {
+	if a == nil || extra <= 0 || len(a.mem) == 0 || a.off <= 0 || a.off > len(a.mem) {
+		return false
+	}
+	tip := uintptr(unsafe.Pointer(&a.mem[0])) + uintptr(a.off)
+	if endPtr != tip {
+		return false
+	}
+	end := a.off + extra
+	if end < a.off || end > len(a.mem) {
+		return false
+	}
+	a.off = end
+	if end > a.highWater {
+		a.highWater = end
+	}
+	if end > a.dirtyWater {
+		a.dirtyWater = end
+	}
+	return true
+}
+
 // Used returns the current bump offset in bytes.
 func (a *ScratchArena) Used() int {
 	if a == nil {
@@ -137,14 +162,15 @@ func (a *ScratchArena) Rewind(mark int) {
 }
 
 // Reclaim resets the arena and returns all touched physical pages to the OS.
-// On Darwin this uses MADV_FREE_REUSABLE; on Linux MADV_DONTNEED.
+// On Darwin this re-maps anonymous pages via MAP_FIXED (zeroing and dropping
+// resident RSS immediately); on Linux it uses MADV_DONTNEED.
 func (a *ScratchArena) Reclaim() {
 	if a == nil || len(a.mem) == 0 {
 		return
 	}
 	a.off = 0
 	reclaimEnd := a.highWater
-	if goruntime.GOOS == "linux" && a.dirtyWater > reclaimEnd {
+	if (goruntime.GOOS == "linux" || goruntime.GOOS == "darwin") && a.dirtyWater > reclaimEnd {
 		reclaimEnd = a.dirtyWater
 	}
 	if reclaimEnd == 0 {
@@ -157,12 +183,35 @@ func (a *ScratchArena) Reclaim() {
 	if end > 0 {
 		if err := madviseFreeReusable(a.mem[:end]); err == nil {
 			a.highWater = 0
-			if goruntime.GOOS == "linux" {
+			if goruntime.GOOS == "linux" || goruntime.GOOS == "darwin" {
 				a.dirtyWater = 0
 			}
 		}
 	} else {
 		a.highWater = 0
+	}
+}
+
+// RawBytes returns the underlying virtual mapping for fixed-offset sub-arenas.
+func (a *ScratchArena) RawBytes() []byte {
+	if a == nil {
+		return nil
+	}
+	return a.mem
+}
+
+// ReclaimRange returns physical pages covering [off, off+length) to the OS.
+// Callers must pass page-aligned off (or accept rounding down to a page boundary).
+func (a *ScratchArena) ReclaimRange(off, length int) {
+	if a == nil || len(a.mem) == 0 || length <= 0 || off < 0 || off >= len(a.mem) {
+		return
+	}
+	end := roundUpPage(off + length)
+	if end > len(a.mem) {
+		end = len(a.mem)
+	}
+	if end > off {
+		_ = madviseFreeReusable(a.mem[off:end])
 	}
 }
 

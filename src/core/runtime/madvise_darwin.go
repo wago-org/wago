@@ -41,14 +41,29 @@ func madviseDontNeed(b []byte) error {
 
 const madvFreeReusable = 7
 
-// madviseFreeReusable marks anonymous pages reusable on Darwin (MADV_FREE_REUSABLE),
-// dropping their contribution to phys_footprint while keeping the virtual mapping valid.
+// madviseFreeReusable returns anonymous RW pages to the OS on Darwin.
+// For page-aligned slices, re-mapping in place with MAP_FIXED|MAP_ANON|MAP_PRIVATE
+// immediately drops resident set size (ru_maxrss) and supplies fresh zero pages
+// on next touch, preventing scratch arenas from stacking in peak RSS.
 func madviseFreeReusable(b []byte) error {
 	if len(b) == 0 {
 		return nil
 	}
+	addr := uintptr(unsafe.Pointer(&b[0]))
+	n := uintptr(len(b))
+	ps := uintptr(pageSize)
+	if ps > 0 && addr&(ps-1) == 0 && n&(ps-1) == 0 {
+		p, _, errno := syscall.Syscall6(syscall.SYS_MMAP,
+			addr, n,
+			uintptr(syscall.PROT_READ|syscall.PROT_WRITE),
+			uintptr(syscall.MAP_PRIVATE|syscall.MAP_ANON|syscall.MAP_FIXED),
+			^uintptr(0), 0)
+		if errno == 0 && p == addr {
+			return nil
+		}
+	}
 	if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE,
-		uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)), madvFreeReusable); errno != 0 {
+		addr, n, madvFreeReusable); errno != 0 {
 		return errno
 	}
 	return nil

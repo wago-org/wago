@@ -31,7 +31,7 @@ type growCallEdge struct {
 }
 
 const (
-	maxGrowCallEdges = 1 << 18 // at most 2 MiB of edge payload
+	maxGrowCallEdges = 1 << 20 // at most 8 MiB of edge payload (allocated lazily in 16 KiB chunks)
 	growCallChunk    = 1 << 11
 )
 
@@ -55,6 +55,14 @@ func (s *GrowCallSummary) Record(caller, callee uint32) {
 	if caller >= uint32(len(s.heads)) || callee >= uint32(len(s.heads)) || s.edgeCount == maxGrowCallEdges {
 		s.overflow = true
 		return
+	}
+	// Record is called monotonically in caller order, so repeated calls from the
+	// same caller to the same callee always match the current list head.
+	if head := s.heads[callee]; head != 0 {
+		h := head - 1
+		if s.edges[h/growCallChunk][h%growCallChunk].caller == caller {
+			return
+		}
 	}
 	if s.edgeCount%growCallChunk == 0 {
 		s.edges = append(s.edges, make([]growCallEdge, growCallChunk))

@@ -10,7 +10,6 @@ package wago
 import (
 	"fmt"
 	goruntime "runtime"
-	"slices"
 	"sync/atomic"
 	"unsafe"
 
@@ -32,7 +31,7 @@ func publishCompilerCompiled(c *Compiled) (*Compiled, error) {
 	if indexes != nil && indexes.pendingFinalizer != nil {
 		indexes.pendingFinalizer = published
 	}
-	snapshot, err := published.freezeExecutionWithNativeData(0, goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && goruntime.GOOS == "linux")
+	snapshot, err := freezeCompiledWithNativeData(published, 0, goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && goruntime.GOOS == "linux")
 	if err != nil {
 		return nil, joinPrimary(err, published.Close())
 	}
@@ -42,7 +41,7 @@ func publishCompilerCompiled(c *Compiled) (*Compiled, error) {
 	}
 	if snapshot.compactData != nil && snapshot.compactData.arena != nil && indexes != nil && indexes.pendingFinalizer != nil {
 		indexes.pendingFinalizer = nil
-		goruntime.SetFinalizer(published, finalizeCompiled)
+		setCompiledFinalizer(published, finalizeCompiled)
 	}
 	return published, nil
 }
@@ -107,7 +106,7 @@ func publishDirectLazyCompiled(c *Compiled, fastLazyOK bool) (*Compiled, error) 
 	}
 	if snapshot.compactData != nil && snapshot.compactData.arena != nil && indexes != nil && indexes.pendingFinalizer != nil {
 		indexes.pendingFinalizer = nil
-		goruntime.SetFinalizer(c, finalizeCompiled)
+		setCompiledFinalizer(c, finalizeCompiled)
 	}
 	return c, nil
 }
@@ -116,10 +115,10 @@ func publishDirectLazyCompiled(c *Compiled, fastLazyOK bool) (*Compiled, error) 
 // the first use of a hand-built Compiled. Code ownership and validation are
 // shared. Mutable public metadata is deeply copied.
 func (c *Compiled) freezeExecution(limit uint64) (*Compiled, error) {
-	return c.freezeExecutionWithNativeData(limit, false)
+	return freezeCompiledWithNativeData(c, limit, false)
 }
 
-func (c *Compiled) freezeExecutionWithNativeData(limit uint64, nativeData bool) (*Compiled, error) {
+func freezeCompiledWithNativeData(c *Compiled, limit uint64, nativeData bool) (*Compiled, error) {
 	if c == nil {
 		return nil, fmt.Errorf("compiled module is nil")
 	}
@@ -235,9 +234,14 @@ func cloneCompiledMetadataWithDataPolicy(c *Compiled, compactExecution, nativeDa
 	countElems(c.Elems)
 	countElems(c.passiveElems)
 	if !plan.compactData {
-		for i := 0; i < c.activeDataCount(); i++ {
-			d, payloadBytes := c.activeDataInfoAt(i)
-			plan.bytes += payloadBytes + len(d.Offset.Expr)
+		if cd := c.compactData; cd != nil {
+			for _, r := range cd.records {
+				plan.bytes += int(r.end - r.start)
+			}
+		} else {
+			for i := range c.Data {
+				plan.bytes += len(c.Data[i].Bytes) + len(c.Data[i].Offset.Expr)
+			}
 		}
 	}
 	for i := range c.PassiveData {
@@ -256,6 +260,30 @@ func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeDa
 		funcSigs.values = make([]FuncSig, len(c.Funcs))
 	}
 	var valTypes packedCloneStorage[ValType]
+	// Deduplicate private execution-snapshot FuncSig param/result slices by
+	// TypeIndex so large modules do not allocate hundreds of thousands of
+	// identical ValType entries.
+	dedupValTypes := 0
+	var seenType []bool
+	if len(c.Types) > 0 && len(c.Funcs) > len(c.Types) {
+		seenType = make([]bool, len(c.Types))
+		for i := range c.Funcs {
+			sig := &c.Funcs[i]
+			if sig.HasTypeIndex && int(sig.TypeIndex) < len(seenType) {
+				if !seenType[sig.TypeIndex] {
+					seenType[sig.TypeIndex] = true
+					dedupValTypes += len(sig.Params) + len(sig.Results)
+				}
+			} else {
+				dedupValTypes += len(sig.Params) + len(sig.Results)
+			}
+		}
+		if dedupValTypes < plan.valTypes {
+			plan.valTypes = dedupValTypes
+		} else {
+			seenType = nil
+		}
+	}
 	if plan.valTypes > 0 {
 		valTypes.values = make([]ValType, plan.valTypes)
 	}
@@ -272,8 +300,9 @@ func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeDa
 		bytes.values = make([]byte, plan.bytes)
 	}
 
+	shareCompactData := plan.compactData && c.compactData != nil && len(c.Data) == 0 && (!nativeData || c.compactData.arena != nil || plan.activeData.size < minLargeActiveDataBytes)
 	var out *Compiled
-	if plan.compactData {
+	if plan.compactData && !shareCompactData {
 		owner := &struct {
 			compiled Compiled
 			data     compactActiveData
@@ -291,48 +320,79 @@ func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeDa
 		out.Entry = entries.clone(c.Entry)
 		out.InternalEntry = entries.clone(c.InternalEntry)
 	}
-	out.Funcs = cloneFuncSigs(c.Funcs, &funcSigs, &valTypes)
+	if seenType != nil {
+		out.Funcs = cloneFuncSigsDedup(c.Funcs, len(c.Types), &funcSigs, &valTypes)
+	} else {
+		out.Funcs = cloneFuncSigs(c.Funcs, &funcSigs, &valTypes)
+	}
 	out.importFuncSigs = c.importFuncSigs
 	out.Types, out.ValueTypes = cloneDefinedTypeDescriptorsAndValues(c.Types, c.ValueTypes)
-	out.Imports = slices.Clone(c.Imports)
+	if len(c.Imports) != 0 {
+		out.Imports = make([]string, len(c.Imports))
+		copy(out.Imports, c.Imports)
+	}
 	out.Exports = cloneExportMap(c.Exports)
 	if nameSectionForImage {
 		out.Names = cloneCompiledNames(c.Names)
 	} else {
 		out.Names = nil
 	}
-	out.GlobalImports = slices.Clone(c.GlobalImports)
-	out.Globals = slices.Clone(c.Globals)
+	if len(c.GlobalImports) != 0 {
+		out.GlobalImports = make([]GlobalImportDef, len(c.GlobalImports))
+		copy(out.GlobalImports, c.GlobalImports)
+	}
+	if len(c.Globals) != 0 {
+		out.Globals = make([]GlobalDef, len(c.Globals))
+		copy(out.Globals, c.Globals)
+	}
 	for i := range out.Globals {
 		out.Globals[i].InitExpr = bytes.clone(c.Globals[i].InitExpr)
 	}
 	out.GlobalExports = cloneExportMap(c.GlobalExports)
-	out.FuncTypeID = slices.Clone(c.FuncTypeID)
+	if len(c.FuncTypeID) != 0 {
+		out.FuncTypeID = make([]uint64, len(c.FuncTypeID))
+		copy(out.FuncTypeID, c.FuncTypeID)
+	}
 	out.Elems = cloneCompiledElems(c.Elems, &elems, &refInits, &bytes)
 	out.passiveElems = c.passiveElems
-	if plan.compactData {
+	if shareCompactData {
+		out.Data = nil
+		c.compactData.refs.Add(1)
+		out.compactData = c.compactData
+	} else if plan.compactData {
 		out.Data = nil
 		cloneCompactActiveData(out.compactData, c, plan.activeData, nativeData)
 	} else {
 		out.compactData = nil
 		if c.compactData != nil {
 			out.Data = make([]DataInit, c.activeDataCount())
-		} else {
-			out.Data = slices.Clone(c.Data)
+		} else if len(c.Data) != 0 {
+			out.Data = make([]DataInit, len(c.Data))
+			copy(out.Data, c.Data)
 		}
 		for i := range out.Data {
-			d := c.activeDataAt(i)
+			var d DataInit
+			if c.compactData == nil {
+				d = c.Data[i]
+			} else {
+				r := c.compactData.records[i]
+				d = DataInit{MemoryIndex: r.memoryIndex, Offset: OffsetInit{Base: r.offset}, Bytes: c.compactData.bytes[r.start:r.end:r.end]}
+			}
 			out.Data[i] = d
 			out.Data[i].Bytes = bytes.clone(d.Bytes)
 			out.Data[i].Offset.Expr = bytes.clone(d.Offset.Expr)
 		}
 	}
-	out.PassiveData = slices.Clone(c.PassiveData)
+	if len(c.PassiveData) != 0 {
+		out.PassiveData = make([]PassiveDataInit, len(c.PassiveData))
+		copy(out.PassiveData, c.PassiveData)
+	}
 	for i := range out.PassiveData {
 		out.PassiveData[i].Bytes = bytes.clone(c.PassiveData[i].Bytes)
 	}
 	if len(c.GCTypeDescs) != 0 {
-		out.GCTypeDescs = slices.Clone(c.GCTypeDescs)
+		out.GCTypeDescs = make([]gc.TypeDesc, len(c.GCTypeDescs))
+		copy(out.GCTypeDescs, c.GCTypeDescs)
 		gcFieldCount := 0
 		for i := range c.GCTypeDescs {
 			gcFieldCount += len(c.GCTypeDescs[i].Fields)
@@ -371,6 +431,32 @@ func cloneFuncSigs(in []FuncSig, funcs *packedCloneStorage[FuncSig], valTypes *p
 	for i := range out {
 		out[i].Params = valTypes.clone(in[i].Params)
 		out[i].Results = valTypes.clone(in[i].Results)
+	}
+	return out
+}
+
+func cloneFuncSigsDedup(in []FuncSig, nTypes int, funcs *packedCloneStorage[FuncSig], valTypes *packedCloneStorage[ValType]) []FuncSig {
+	out := funcs.clone(in)
+	type cachedSig struct {
+		params, results []ValType
+		ready           bool
+	}
+	cache := make([]cachedSig, nTypes)
+	for i := range out {
+		sig := &in[i]
+		if sig.HasTypeIndex && int(sig.TypeIndex) < nTypes {
+			cs := &cache[sig.TypeIndex]
+			if !cs.ready {
+				cs.params = valTypes.clone(sig.Params)
+				cs.results = valTypes.clone(sig.Results)
+				cs.ready = true
+			}
+			out[i].Params = cs.params
+			out[i].Results = cs.results
+		} else {
+			out[i].Params = valTypes.clone(sig.Params)
+			out[i].Results = valTypes.clone(sig.Results)
+		}
 	}
 	return out
 }

@@ -11,4 +11,4 @@ package arm64
 
 type memory64WidthCache struct{}
 
-func (*fn) memoryAddr64(uint32) bool { return false }
+func (*zT1Fn) memoryAddr64(uint32) bool { return false }
