@@ -339,7 +339,7 @@ func (c *Compiled) StandaloneRuntimeProfile() (source []byte, referenceStore, co
 	// Carry static failures to their ordinary validation stages, around the
 	// destination's native admission and collector ABI checks.
 	var structuralDiagnostic string
-	if err := c.validateStructuralMetadata(); err != nil {
+	if err := (&zColdCompiled{c}).validateStructuralMetadata(); err != nil {
 		structuralDiagnostic = err.Error()
 	}
 	source = fmt.Appendf(source, "\tStandaloneStructuralDiagnostic = %q\n", structuralDiagnostic)

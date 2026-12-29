@@ -85,8 +85,6 @@ type gcCompileProducts struct {
 	exactGCArrayCopySource                             bool
 }
 
-type zColdCompile struct{}
-
 //go:noinline
 func (zColdCompile) analyzeGCCompileProducts(
 	cfg *RuntimeConfig,

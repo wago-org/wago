@@ -1017,6 +1017,7 @@ func (c *Compiled) validateMetadata() error {
 // validateStructuralMetadata checks the linked declarations and code offsets
 // independently of the destination runtime's ABI and allocation layout.
 type zColdCompiled struct{ *Compiled }
+type zColdCompile struct{}
 
 func (zc *zColdCompiled) validateStructuralMetadata() error {
 	c := zc.Compiled
