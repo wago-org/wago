@@ -387,7 +387,7 @@ func slpUnarySubOp(k slpLaneKind, op Op) (uint32, bool) {
 
 func slpShiftSubOp(k slpLaneKind, op Op) (uint32, bool) {
 	switch k {
-	case slpI32x4:
+	case slpI32x4, slpI32x2:
 		switch op {
 		case OpI32Shl:
 			return 171, true
@@ -1385,7 +1385,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 							shScalar := NoVal
 							var shConst uint32
 							shOK := false
-							if curKind == slpI32x4 {
+							if curKind == slpI32x4 || curKind == slpI32x2 {
 								sameNode := true
 								for i := 1; i < w; i++ {
 									if f.Nodes[lanes[i]].Arg1 != sh0 {

@@ -33,6 +33,7 @@ var opNames = [...]string{
 	OpI32Ctz:            "i32.ctz",
 	OpI32Popcnt:         "i32.popcnt",
 	OpI32Bswap:          "i32.bswap",
+	OpI64Bswap:          "i64.bswap",
 	OpI64Clz:            "i64.clz",
 	OpI64Ctz:            "i64.ctz",
 	OpI64Popcnt:         "i64.popcnt",

@@ -1911,7 +1911,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 						}
 					}
 					// BMI1 ANDN/BLSR/BLSI/BLSMSK fusion.
-					if !hasFusedArg && (nd.Op == irI32And || nd.Op == irI64And || nd.Op == irI32Xor || nd.Op == irI64Xor) && prevEmit != railIRNoVal &&
+					if !hasFusedArg && !e.fused[nid] && (nd.Op == irI32And || nd.Op == irI64And || nd.Op == irI32Xor || nd.Op == irI64Xor) && prevEmit != railIRNoVal &&
 						(prevEmit == nd.Arg1 || prevEmit == nd.Arg0) && e.useCount[prevEmit] == 1 && !e.fused[prevEmit] {
 						otherV := nd.Arg0
 						if prevEmit == nd.Arg0 {
@@ -3578,6 +3578,15 @@ func (e *irEmitter) emitNode(nid uint16) {
 			a.MovRegReg32(d, r0)
 		}
 		a.Bswap32(d)
+		e.commitGP(nd, d)
+
+	case irI64Bswap:
+		r0 := e.loadGP(nd.Arg0, RAX)
+		d := e.destGP(nd, RAX)
+		if d != r0 {
+			a.MovReg64(d, r0)
+		}
+		a.Bswap64(d)
 		e.commitGP(nd, d)
 
 	case irI32Clz, irI64Clz:
@@ -5583,6 +5592,32 @@ func (e *irEmitter) emitNodeMemAddr(nd *irNode, size int) (base Reg, idx Reg, di
 		base = e.loadGP(nd.Arg2, RAX)
 		idx = e.loadGP(nd.Arg0, RDX)
 		return base, idx, int32(nd.Imm32), true
+	}
+	if sc := nd.MemScale(); sc != 0 && !e.ir.MemAddr64 && e.ir.Nodes[nd.Arg0].Op == irConstI32 {
+		ea := (uint64(uint32(e.ir.Nodes[nd.Arg0].Imm64)) << sc) + uint64(nd.Imm32)
+		if !e.f.guardMode {
+			a := e.f.a
+			e.raxVal = railIRNoVal
+			a.MovImm64(RAX, ea)
+			e.rdxVal = railIRNoVal
+			a.LeaDisp(RDX, RAX, int32(size))
+			if e.f.memSizeReg != regNone {
+				a.Cmp64(RDX, e.f.memSizeReg)
+			} else {
+				a.Load64(RCX, RBX, -int32(bdCurBytes))
+				a.Cmp64(RDX, RCX)
+			}
+			e.f.trapIf(condA, trapMemOOB)
+			a.Add64(RAX, RBX)
+			return RAX, regNone, 0, false
+		}
+		if ea <= 0x7FFF_FFFF {
+			return RBX, regNone, int32(ea), false
+		}
+		e.raxVal = railIRNoVal
+		e.f.a.MovImm64(RAX, ea)
+		e.f.a.Add64(RAX, RBX)
+		return RAX, regNone, 0, false
 	}
 	return e.emitMemAddr(nd.Arg0, nd.Imm32, size)
 }
@@ -7775,7 +7810,7 @@ func (e *irEmitter) emitBlockNodes(ri int, bid uint16, b *irBlock, lastEmittedBi
 					}
 				case irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
 					irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
-					irI32Bswap:
+					irI32Bswap, irI64Bswap:
 					if nx.Arg0 == nid {
 						e.skipSpillStore = true
 					}
@@ -7828,7 +7863,7 @@ func (e *irEmitter) emitBlockNodes(ri int, bid uint16, b *irBlock, lastEmittedBi
 			irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor,
 			irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
 			irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
-			irI32Bswap,
+			irI32Bswap, irI64Bswap,
 			irF32Add, irF64Add, irF32Sub, irF64Sub, irF32Mul, irF64Mul, irF32Div, irF64Div,
 			irF32Sqrt, irF64Sqrt, irF32Abs, irF64Abs, irF32Neg, irF64Neg:
 			if nd.PhysReg == t2.RegNone && !nd.Typ.IsFPBank() && e.raxVal != nid {

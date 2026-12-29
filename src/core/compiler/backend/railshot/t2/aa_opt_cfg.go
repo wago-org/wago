@@ -724,7 +724,7 @@ func (f *Func) scheduleTermCondEarly() {
 					markCone(nd.Arg2)
 				}
 			case OpCall, OpCallIndirect, OpStore, OpMemCopy, OpMemFill, OpMemGrow, OpGlobalGet, OpGlobalSet, OpMemSize, OpHostConstBase, OpConstV128, OpConstI32, OpConstI64, OpConstF32, OpConstF64, OpReloadGap, OpUnreachable, OpNop:
-			case OpCopy, OpHostBase, OpSpillGap, OpI32Eqz, OpI64Eqz, OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap,
+			case OpCopy, OpHostBase, OpSpillGap, OpI32Eqz, OpI64Eqz, OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap, OpI64Bswap,
 				OpI64Clz, OpI64Ctz, OpI64Popcnt, OpPrefixXor,
 				OpF32Abs, OpF32Neg, OpF32Ceil, OpF32Floor, OpF32Trunc, OpF32Nearest, OpF32Sqrt,
 				OpF64Abs, OpF64Neg, OpF64Ceil, OpF64Floor, OpF64Trunc, OpF64Nearest, OpF64Sqrt,

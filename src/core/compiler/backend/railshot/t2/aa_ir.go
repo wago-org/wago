@@ -146,6 +146,7 @@ const (
 	OpI64Clz
 	OpI64Ctz
 	OpI64Popcnt
+	OpI64Bswap
 	OpPrefixXor // inclusive prefix-XOR (PMULL on arm64 when available)
 
 	// Integer binary
@@ -952,7 +953,7 @@ func init() {
 		OpI64Sub, OpI64Rotl, OpI64Rotr,
 		OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap,
 		OpI32Umulh, OpI32Smulh, OpI64Umulh, OpI64Smulh,
-		OpI64Clz, OpI64Ctz, OpI64Popcnt,
+		OpI64Clz, OpI64Ctz, OpI64Popcnt, OpI64Bswap,
 		OpI32WrapI64, OpI64ExtendI32S, OpI64ExtendI32U,
 		OpI32Extend8S, OpI32Extend16S, OpI64Extend8S, OpI64Extend16S, OpI64Extend32S,
 		OpF32Sub, OpF32Div, OpF64Sub, OpF64Div,
@@ -1031,6 +1032,7 @@ var opArgShape = [256]uint8{
 	OpI64Clz:            argShapeUnary,
 	OpI64Ctz:            argShapeUnary,
 	OpI64Popcnt:         argShapeUnary,
+	OpI64Bswap:          argShapeUnary,
 	OpPrefixXor:         argShapeUnary,
 	OpF32Abs:            argShapeUnary,
 	OpF32Neg:            argShapeUnary,

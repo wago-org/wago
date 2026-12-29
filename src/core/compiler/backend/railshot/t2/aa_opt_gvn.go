@@ -112,7 +112,7 @@ func (f *Func) runDCE() {
 			if nd.Sub&MemConstBaseFlag != 0 {
 				mark(nd.Arg2)
 			}
-		case OpCopy, OpHostBase, OpGlobalSet, OpSpillGap, OpI32Eqz, OpI64Eqz, OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap,
+		case OpCopy, OpHostBase, OpGlobalSet, OpSpillGap, OpI32Eqz, OpI64Eqz, OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap, OpI64Bswap,
 			OpI64Clz, OpI64Ctz, OpI64Popcnt, OpPrefixXor,
 			OpF32Abs, OpF32Neg, OpF32Ceil, OpF32Floor, OpF32Trunc, OpF32Nearest, OpF32Sqrt,
 			OpF64Abs, OpF64Neg, OpF64Ceil, OpF64Floor, OpF64Trunc, OpF64Nearest, OpF64Sqrt,
@@ -1661,7 +1661,7 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		return true, true
 	}
 	switch nd.Op {
-	case OpF32Neg, OpF64Neg:
+	case OpF32Neg, OpF64Neg, OpI32Bswap, OpI64Bswap:
 		if nd.Arg0 != NoVal {
 			a0 := resolve(nd.Arg0)
 			n0 := &f.Nodes[a0]
@@ -1709,6 +1709,17 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
 			a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
 			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if !nd.NeedOF() && n0.Op == OpConstI32 && n1.Op == OpConstI32 {
+				u0, u1 := uint32(n0.Imm64), uint32(n1.Imm64)
+				switch nd.Op {
+				case OpI32Add:
+					return foldConst32(uint64(u0 + u1))
+				case OpI32Or:
+					return foldConst32(uint64(u0 | u1))
+				case OpI32Xor:
+					return foldConst32(uint64(u0 ^ u1))
+				}
+			}
 			if a0 == a1 && !n0.Dead {
 				if nd.Op == OpI32Or {
 					return remapTo(a0)
@@ -1780,6 +1791,17 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
 			a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
 			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if !nd.NeedOF() && n0.Op == OpConstI64 && n1.Op == OpConstI64 {
+				u0, u1 := n0.Imm64, n1.Imm64
+				switch nd.Op {
+				case OpI64Add:
+					return foldConst64(u0 + u1)
+				case OpI64Or:
+					return foldConst64(u0 | u1)
+				case OpI64Xor:
+					return foldConst64(u0 ^ u1)
+				}
+			}
 			if a0 == a1 && !n0.Dead {
 				if nd.Op == OpI64Or {
 					return remapTo(a0)
@@ -1849,6 +1871,9 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
 			a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
 			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if n0.Op == OpConstI32 && n1.Op == OpConstI32 {
+				return foldConst32(uint64(uint32(n0.Imm64) & uint32(n1.Imm64)))
+			}
 			if a0 == a1 {
 				return remapTo(a0)
 			}
@@ -1874,6 +1899,9 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
 			a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
 			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if n0.Op == OpConstI64 && n1.Op == OpConstI64 {
+				return foldConst64(n0.Imm64 & n1.Imm64)
+			}
 			if a0 == a1 {
 				return remapTo(a0)
 			}
@@ -1902,6 +1930,9 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				return foldConst32(0)
 			}
 			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if !nd.NeedOF() && n0.Op == OpConstI32 && n1.Op == OpConstI32 {
+				return foldConst32(uint64(uint32(n0.Imm64) - uint32(n1.Imm64)))
+			}
 			if n1.Op == OpConstI32 && uint32(n1.Imm64) == 0 {
 				return remapTo(a0)
 			}
@@ -1933,6 +1964,9 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				return foldConst64(0)
 			}
 			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if !nd.NeedOF() && n0.Op == OpConstI64 && n1.Op == OpConstI64 {
+				return foldConst64(n0.Imm64 - n1.Imm64)
+			}
 			if n1.Op == OpConstI64 && n1.Imm64 == 0 {
 				return remapTo(a0)
 			}
@@ -1989,6 +2023,9 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
 			a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
 			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if !nd.NeedOF() && n0.Op == OpConstI32 && n1.Op == OpConstI32 {
+				return foldConst32(uint64(uint32(n0.Imm64) * uint32(n1.Imm64)))
+			}
 			if (n1.Op == OpConstI32 && uint32(n1.Imm64) == 0) || (n0.Op == OpConstI32 && uint32(n0.Imm64) == 0) {
 				return foldConst32(0)
 			}
@@ -2003,6 +2040,9 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
 			a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
 			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if !nd.NeedOF() && n0.Op == OpConstI64 && n1.Op == OpConstI64 {
+				return foldConst64(n0.Imm64 * n1.Imm64)
+			}
 			if (n1.Op == OpConstI64 && n1.Imm64 == 0) || (n0.Op == OpConstI64 && n0.Imm64 == 0) {
 				return foldConst64(0)
 			}
@@ -2017,6 +2057,22 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
 			a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
 			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if n0.Op == OpConstI32 && n1.Op == OpConstI32 {
+				u0 := uint32(n0.Imm64)
+				sh := uint(uint32(n1.Imm64) & 31)
+				switch nd.Op {
+				case OpI32Shl:
+					return foldConst32(uint64(u0 << sh))
+				case OpI32ShrU:
+					return foldConst32(uint64(u0 >> sh))
+				case OpI32ShrS:
+					return foldConst32(uint64(uint32(int32(u0) >> sh)))
+				case OpI32Rotl:
+					return foldConst32(uint64(bits.RotateLeft32(u0, int(sh))))
+				case OpI32Rotr:
+					return foldConst32(uint64(bits.RotateLeft32(u0, -int(sh))))
+				}
+			}
 			if n1.Op == OpConstI32 && (uint32(n1.Imm64)&31) == 0 {
 				return remapTo(a0)
 			}
@@ -2028,11 +2084,73 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
 			a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
 			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if n0.Op == OpConstI64 && n1.Op == OpConstI64 {
+				u0 := n0.Imm64
+				sh := uint(n1.Imm64 & 63)
+				switch nd.Op {
+				case OpI64Shl:
+					return foldConst64(u0 << sh)
+				case OpI64ShrU:
+					return foldConst64(u0 >> sh)
+				case OpI64ShrS:
+					return foldConst64(uint64(int64(u0) >> sh))
+				case OpI64Rotl:
+					return foldConst64(bits.RotateLeft64(u0, int(sh)))
+				case OpI64Rotr:
+					return foldConst64(bits.RotateLeft64(u0, -int(sh)))
+				}
+			}
 			if n1.Op == OpConstI64 && (n1.Imm64&63) == 0 {
 				return remapTo(a0)
 			}
 			if n0.Op == OpConstI64 && n0.Imm64 == 0 {
 				return foldConst64(0)
+			}
+		}
+	case OpI32WrapI64:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; n0.Op == OpConstI64 {
+				return foldConst32(uint64(uint32(n0.Imm64)))
+			}
+		}
+	case OpI64ExtendI32U:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; n0.Op == OpConstI32 {
+				return foldConst64(uint64(uint32(n0.Imm64)))
+			}
+		}
+	case OpI64ExtendI32S:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; n0.Op == OpConstI32 {
+				return foldConst64(uint64(int64(int32(n0.Imm64))))
+			}
+		}
+	case OpI32Clz, OpI32Ctz, OpI32Popcnt:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; n0.Op == OpConstI32 {
+				u0 := uint32(n0.Imm64)
+				switch nd.Op {
+				case OpI32Clz:
+					return foldConst32(uint64(bits.LeadingZeros32(u0)))
+				case OpI32Ctz:
+					return foldConst32(uint64(bits.TrailingZeros32(u0)))
+				case OpI32Popcnt:
+					return foldConst32(uint64(bits.OnesCount32(u0)))
+				}
+			}
+		}
+	case OpI64Clz, OpI64Ctz, OpI64Popcnt:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; n0.Op == OpConstI64 {
+				u0 := n0.Imm64
+				switch nd.Op {
+				case OpI64Clz:
+					return foldConst64(uint64(bits.LeadingZeros64(u0)))
+				case OpI64Ctz:
+					return foldConst64(uint64(bits.TrailingZeros64(u0)))
+				case OpI64Popcnt:
+					return foldConst64(uint64(bits.OnesCount64(u0)))
+				}
 			}
 		}
 	case OpI32Eq, OpI32Ne, OpI32LtS, OpI32LtU, OpI32GtS, OpI32GtU, OpI32LeS, OpI32LeU, OpI32GeS, OpI32GeU,
@@ -2620,7 +2738,7 @@ func (f *Func) runDomGVN() bool {
 			return true, true
 		case OpI32Sub, OpI32Shl, OpI32ShrS, OpI32ShrU, OpI32Rotl, OpI32Rotr,
 			OpI64Sub, OpI64Shl, OpI64ShrS, OpI64ShrU, OpI64Rotl, OpI64Rotr,
-			OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap,
+			OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap, OpI64Bswap,
 			OpI32Umulh, OpI32Smulh, OpI64Umulh, OpI64Smulh,
 			OpI64Clz, OpI64Ctz, OpI64Popcnt,
 			OpI32WrapI64, OpI64ExtendI32S, OpI64ExtendI32U,

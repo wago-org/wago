@@ -260,7 +260,7 @@ func irOpPreservesFlags(op irOp, guardMode bool) bool {
 		irConstI32, irConstI64, irConstF32, irConstF64,
 		irI32Add, irI32Sub, irI32Mul, irI32Umulh, irI32Smulh,
 		irI32And, irI32Or, irI32Xor, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
-		irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap,
+		irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irI64Bswap,
 		irI64Add, irI64Sub, irI64Mul, irI64Umulh, irI64Smulh,
 		irI64And, irI64Or, irI64Xor, irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
 		irI64Clz, irI64Ctz, irI64Popcnt, irPrefixXor,
@@ -3683,6 +3683,11 @@ func (e *irEmitter) emitNode(nid uint16) {
 		d := e.destGP(nd, X1)
 		a.Rev(d, r0, true)
 		e.commitGP(nd, d)
+	case irI64Bswap:
+		r0 := e.loadGP(nd.Arg0, X1)
+		d := e.destGP(nd, X1)
+		a.Rev(d, r0, false)
+		e.commitGP(nd, d)
 	case irI32Clz:
 		r0 := e.loadGP(nd.Arg0, X1)
 		d := e.destGP(nd, X1)
@@ -4762,7 +4767,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 				switch aNd.Op {
 				case irI32Add, irI32Sub, irI32Mul, irI32DivS, irI32DivU, irI32RemS, irI32RemU,
 					irI32And, irI32Or, irI32Xor, irI32Shl, irI32ShrS, irI32ShrU, irI32Rotl, irI32Rotr,
-					irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irI32Umulh, irI32Smulh,
+					irI32Clz, irI32Ctz, irI32Popcnt, irI32Bswap, irI64Bswap, irI32Umulh, irI32Smulh,
 					irI32Eqz, irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
 					irI64Eqz, irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU,
 					irF32Eq, irF32Ne, irF32Lt, irF32Gt, irF32Le, irF32Ge,
@@ -8981,7 +8986,7 @@ func (e *irEmitter) emitBlockNodes(b *irBlock) {
 				irI64Shl, irI64ShrS, irI64ShrU, irI64Rotl, irI64Rotr,
 				irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
 				irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
-				irI32Bswap, irLoad, irGlobalGet, irSelect:
+				irI32Bswap, irI64Bswap, irLoad, irGlobalGet, irSelect:
 				for nj := ni + 1; nj < len(b.Nodes); nj++ {
 					nxID := b.Nodes[nj]
 					nx := &ir.Nodes[nxID]
@@ -9003,7 +9008,7 @@ func (e *irEmitter) emitBlockNodes(b *irBlock) {
 						}
 					case irI32WrapI64, irI64ExtendI32S, irI64ExtendI32U,
 						irI32Extend8S, irI32Extend16S, irI64Extend8S, irI64Extend16S, irI64Extend32S,
-						irI32Bswap:
+						irI32Bswap, irI64Bswap:
 						if nx.Arg0 == nid {
 							e.skipSpillStoreGP = true
 						}
