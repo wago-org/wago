@@ -586,3 +586,33 @@ func TestPeepholeTwoValEqOrCampaign108(t *testing.T) {
 		t.Fatalf("unexpected folded operands: %s", f.String())
 	}
 }
+
+func TestFloatDivPow2AndNegCmpCampaign113(t *testing.T) {
+	// (-x) < 4.0 -> x > -4.0, and x / 4.0 -> x * 0.25
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetARM64
+	f.NParams = 1
+	f.ResultType = MtI32
+	f.OpFlags = FlagFloat
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtF64, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                               // 0: x
+		{Op: OpConstF64, Typ: MtF64, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0x4010000000000000, Remat: true, HomeSlot: NoSlot}, // 1: 4.0
+		{Op: OpF64Div, Typ: MtF64, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                         // 2: x / 4.0 -> x * 0.25
+		{Op: OpF64Neg, Typ: MtF64, Block: 0, Arg0: 2, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                                     // 3: -(x * 0.25)
+		{Op: OpF64Lt, Typ: MtI32, Block: 0, Arg0: 3, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                          // 4: -(x * 0.25) < 4.0 -> (x * 0.25) > -4.0
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4}, Term: TermReturn, TermCond: 4, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+	f.runLocalCSE()
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	if f.Nodes[2].Op != OpF64Mul {
+		t.Fatalf("expected x / 4.0 to fold to OpF64Mul, got %v\n%s", f.Nodes[2].Op, f.String())
+	}
+	if f.Nodes[4].Op != OpF64Gt || f.Nodes[4].Arg0 != 2 {
+		t.Fatalf("expected (-y) < 4.0 to fold to y > -4.0, got %s", f.String())
+	}
+}

@@ -1932,6 +1932,22 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 						nd.Op, nd.Arg0, nd.Arg1 = OpF32Add, a1, a1
 						return false, true
 					}
+				} else if nd.Op == OpF32Div && n1.Op == OpConstF32 {
+					// x / (±2^k) == x * (±2^-k) when both ±2^k and ±2^-k are normal powers of 2 (100% IEEE-754 bit-exact).
+					bits := uint32(n1.Imm64)
+					exp := (bits >> 23) & 0xFF
+					mant := bits & 0x7FFFFF
+					if mant == 0 && exp >= 2 && exp <= 253 {
+						invBits := (bits & 0x80000000) | ((254 - exp) << 23)
+						if invBits == 0x40000000 { // x / 0.5 == x + x
+							nd.Op, nd.Arg0, nd.Arg1 = OpF32Add, a0, a0
+							return false, true
+						}
+						if cid := mkConstF32(invBits); cid != NoVal {
+							nd.Op, nd.Arg0, nd.Arg1 = OpF32Mul, a0, cid
+							return false, true
+						}
+					}
 				}
 			}
 		}
@@ -2002,6 +2018,22 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					if n0.Op == OpConstF64 && n0.Imm64 == 0x4000000000000000 {
 						nd.Op, nd.Arg0, nd.Arg1 = OpF64Add, a1, a1
 						return false, true
+					}
+				} else if nd.Op == OpF64Div && n1.Op == OpConstF64 {
+					// x / (±2^k) == x * (±2^-k) when both ±2^k and ±2^-k are normal powers of 2 (100% IEEE-754 bit-exact).
+					bits := n1.Imm64
+					exp := (bits >> 52) & 0x7FF
+					mant := bits & 0xFFFFFFFFFFFFF
+					if mant == 0 && exp >= 2 && exp <= 2045 {
+						invBits := (bits & (1 << 63)) | ((2046 - exp) << 52)
+						if invBits == 0x4000000000000000 { // x / 0.5 == x + x
+							nd.Op, nd.Arg0, nd.Arg1 = OpF64Add, a0, a0
+							return false, true
+						}
+						if cid := mkConstF64(invBits); cid != NoVal {
+							nd.Op, nd.Arg0, nd.Arg1 = OpF64Mul, a0, cid
+							return false, true
+						}
 					}
 				}
 			}
@@ -2084,6 +2116,209 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				x := math.Float32frombits(uint32(n0.Imm64))
 				if !math.IsNaN(float64(x)) {
 					return foldConstF64(math.Float64bits(float64(x)))
+				}
+			}
+		}
+	case OpF32DemoteF64:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; n0.Op == OpConstF64 {
+				x := math.Float64frombits(n0.Imm64)
+				if !math.IsNaN(x) {
+					return foldConstF32(math.Float32bits(float32(x)))
+				}
+			}
+		}
+	case OpF32ConvertI64S:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; n0.Op == OpConstI64 {
+				return foldConstF32(math.Float32bits(float32(int64(n0.Imm64))))
+			}
+		}
+	case OpF32ConvertI64U:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; n0.Op == OpConstI64 {
+				return foldConstF32(math.Float32bits(float32(n0.Imm64)))
+			}
+		}
+	case OpF64ConvertI64S:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; n0.Op == OpConstI64 {
+				return foldConstF64(math.Float64bits(float64(int64(n0.Imm64))))
+			}
+		}
+	case OpF64ConvertI64U:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; n0.Op == OpConstI64 {
+				return foldConstF64(math.Float64bits(float64(n0.Imm64)))
+			}
+		}
+	case OpI32ReinterpretF32:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; !n0.Dead {
+				if n0.Op == OpConstF32 {
+					return foldConst32(uint64(uint32(n0.Imm64)))
+				}
+				if n0.Op == OpF32ReinterpretI32 && n0.Arg0 != NoVal {
+					return remapTo(resolve(n0.Arg0))
+				}
+			}
+		}
+	case OpF32ReinterpretI32:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; !n0.Dead {
+				if n0.Op == OpConstI32 {
+					return foldConstF32(uint32(n0.Imm64))
+				}
+				if n0.Op == OpI32ReinterpretF32 && n0.Arg0 != NoVal {
+					return remapTo(resolve(n0.Arg0))
+				}
+			}
+		}
+	case OpI64ReinterpretF64:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; !n0.Dead {
+				if n0.Op == OpConstF64 {
+					return foldConst64(n0.Imm64)
+				}
+				if n0.Op == OpF64ReinterpretI64 && n0.Arg0 != NoVal {
+					return remapTo(resolve(n0.Arg0))
+				}
+			}
+		}
+	case OpF64ReinterpretI64:
+		if nd.Arg0 != NoVal {
+			if n0 := &f.Nodes[resolve(nd.Arg0)]; !n0.Dead {
+				if n0.Op == OpConstI64 {
+					return foldConstF64(n0.Imm64)
+				}
+				if n0.Op == OpI64ReinterpretF64 && n0.Arg0 != NoVal {
+					return remapTo(resolve(n0.Arg0))
+				}
+			}
+		}
+	case OpF32Eq, OpF32Ne, OpF32Lt, OpF32Gt, OpF32Le, OpF32Ge:
+		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+			a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
+			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if n0.Op == OpConstF32 && n1.Op == OpConstF32 {
+				x, y := math.Float32frombits(uint32(n0.Imm64)), math.Float32frombits(uint32(n1.Imm64))
+				var res bool
+				switch nd.Op {
+				case OpF32Eq:
+					res = x == y
+				case OpF32Ne:
+					res = x != y
+				case OpF32Lt:
+					res = x < y
+				case OpF32Gt:
+					res = x > y
+				case OpF32Le:
+					res = x <= y
+				case OpF32Ge:
+					res = x >= y
+				}
+				if res {
+					return foldConst32(1)
+				}
+				return foldConst32(0)
+			}
+			// (-a) cmp (-b) == b cmp a (100% strict IEEE-754 for all values including NaN, ±0, ±Inf).
+			if !n0.Dead && !n1.Dead && n0.Op == OpF32Neg && n1.Op == OpF32Neg && n0.Arg0 != NoVal && n1.Arg0 != NoVal {
+				ia, ib := resolve(n0.Arg0), resolve(n1.Arg0)
+				if nd.Op == OpF32Eq || nd.Op == OpF32Ne {
+					nd.Arg0, nd.Arg1 = ia, ib
+				} else {
+					nd.Arg0, nd.Arg1 = ib, ia
+				}
+				return false, true
+			}
+			// (-a) cmp C == a swappedCmp (-C) for non-NaN C (100% strict IEEE-754).
+			if !n0.Dead && n0.Op == OpF32Neg && n0.Arg0 != NoVal && n1.Op == OpConstF32 && !math.IsNaN(float64(math.Float32frombits(uint32(n1.Imm64)))) {
+				ia := resolve(n0.Arg0)
+				if cid := mkConstF32(uint32(n1.Imm64) ^ (1 << 31)); cid != NoVal {
+					switch nd.Op {
+					case OpF32Lt:
+						nd.Op = OpF32Gt
+					case OpF32Gt:
+						nd.Op = OpF32Lt
+					case OpF32Le:
+						nd.Op = OpF32Ge
+					case OpF32Ge:
+						nd.Op = OpF32Le
+					}
+					nd.Arg0, nd.Arg1 = ia, cid
+					return false, true
+				}
+			}
+			// C cmp (-b) == b cmp (-C) for non-NaN C (100% strict IEEE-754).
+			if !n1.Dead && n1.Op == OpF32Neg && n1.Arg0 != NoVal && n0.Op == OpConstF32 && !math.IsNaN(float64(math.Float32frombits(uint32(n0.Imm64)))) {
+				ib := resolve(n1.Arg0)
+				if cid := mkConstF32(uint32(n0.Imm64) ^ (1 << 31)); cid != NoVal {
+					nd.Arg0, nd.Arg1 = ib, cid
+					return false, true
+				}
+			}
+		}
+	case OpF64Eq, OpF64Ne, OpF64Lt, OpF64Gt, OpF64Le, OpF64Ge:
+		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+			a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
+			n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
+			if n0.Op == OpConstF64 && n1.Op == OpConstF64 {
+				x, y := math.Float64frombits(n0.Imm64), math.Float64frombits(n1.Imm64)
+				var res bool
+				switch nd.Op {
+				case OpF64Eq:
+					res = x == y
+				case OpF64Ne:
+					res = x != y
+				case OpF64Lt:
+					res = x < y
+				case OpF64Gt:
+					res = x > y
+				case OpF64Le:
+					res = x <= y
+				case OpF64Ge:
+					res = x >= y
+				}
+				if res {
+					return foldConst32(1)
+				}
+				return foldConst32(0)
+			}
+			// (-a) cmp (-b) == b cmp a (100% strict IEEE-754).
+			if !n0.Dead && !n1.Dead && n0.Op == OpF64Neg && n1.Op == OpF64Neg && n0.Arg0 != NoVal && n1.Arg0 != NoVal {
+				ia, ib := resolve(n0.Arg0), resolve(n1.Arg0)
+				if nd.Op == OpF64Eq || nd.Op == OpF64Ne {
+					nd.Arg0, nd.Arg1 = ia, ib
+				} else {
+					nd.Arg0, nd.Arg1 = ib, ia
+				}
+				return false, true
+			}
+			// (-a) cmp C == a swappedCmp (-C) for non-NaN C (100% strict IEEE-754).
+			if !n0.Dead && n0.Op == OpF64Neg && n0.Arg0 != NoVal && n1.Op == OpConstF64 && !math.IsNaN(math.Float64frombits(n1.Imm64)) {
+				ia := resolve(n0.Arg0)
+				if cid := mkConstF64(n1.Imm64 ^ (1 << 63)); cid != NoVal {
+					switch nd.Op {
+					case OpF64Lt:
+						nd.Op = OpF64Gt
+					case OpF64Gt:
+						nd.Op = OpF64Lt
+					case OpF64Le:
+						nd.Op = OpF64Ge
+					case OpF64Ge:
+						nd.Op = OpF64Le
+					}
+					nd.Arg0, nd.Arg1 = ia, cid
+					return false, true
+				}
+			}
+			// C cmp (-b) == b cmp (-C) for non-NaN C (100% strict IEEE-754).
+			if !n1.Dead && n1.Op == OpF64Neg && n1.Arg0 != NoVal && n0.Op == OpConstF64 && !math.IsNaN(math.Float64frombits(n0.Imm64)) {
+				ib := resolve(n1.Arg0)
+				if cid := mkConstF64(n0.Imm64 ^ (1 << 63)); cid != NoVal {
+					nd.Arg0, nd.Arg1 = ib, cid
+					return false, true
 				}
 			}
 		}
