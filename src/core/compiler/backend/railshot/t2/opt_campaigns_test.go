@@ -1,0 +1,201 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+package t2
+
+import "testing"
+
+func TestSLPWideningLoadsI16x4AndI8x4(t *testing.T) {
+	// Test 4x MemI16U load + i32 add -> MemV128Load16x4U + i32x4.add + MemV128 store.
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetARM64
+	f.NParams = 3
+	f.ResultType = MtNone
+	f.OpFlags = FlagMem
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot}, // dst
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot}, // a (u16*)
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 2, HomeSlot: NoSlot}, // b (u8*)
+	}
+	blkNodes := []uint16{0, 1, 2}
+	var addIDs [4]uint16
+	for lane := uint32(0); lane < 4; lane++ {
+		la := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 1, Arg1: NoVal, Arg2: NoVal, Sub: MemI16U, Imm32: lane * 2, HomeSlot: NoSlot})
+		lb := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 2, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: lane, HomeSlot: NoSlot})
+		ad := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpI32Add, Typ: MtI32, Block: 0, Arg0: la, Arg1: lb, Arg2: NoVal, HomeSlot: NoSlot})
+		addIDs[lane] = ad
+		blkNodes = append(blkNodes, la, lb, ad)
+	}
+	for lane := uint32(0); lane < 4; lane++ {
+		st := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: addIDs[lane], Arg2: NoVal, Sub: MemI32, Imm32: lane * 4, HomeSlot: NoSlot})
+		blkNodes = append(blkNodes, st)
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: blkNodes, Term: TermReturn, TermCond: NoVal, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+
+	if !(&zRareFunc{f}).runSLPVectorize(true) {
+		t.Fatalf("expected SLP to vectorize widening i16u + i8u -> i32x4")
+	}
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("post-SLP Verify failed: %v\n%s", err, f.String())
+	}
+	saw16x4U, saw32Zero, sawExt8U, sawExt16U, sawStore := false, false, false, false, false
+	for _, nid := range f.Blocks[0].Nodes {
+		nd := &f.Nodes[nid]
+		if nd.Dead {
+			continue
+		}
+		if nd.Op == OpLoad && nd.Sub == MemV128Load16x4U {
+			saw16x4U = true
+		} else if nd.Op == OpLoad && nd.Sub == MemV128Load32Zero {
+			saw32Zero = true
+		} else if nd.Op == OpV128Unary && nd.Imm32 == 137 {
+			sawExt8U = true
+		} else if nd.Op == OpV128Unary && nd.Imm32 == 169 {
+			sawExt16U = true
+		} else if nd.Op == OpStore && nd.Sub == MemV128 {
+			sawStore = true
+		}
+	}
+	if !saw16x4U || !saw32Zero || !sawExt8U || !sawExt16U || !sawStore {
+		t.Fatalf("missing expected widening SLP ops: 16x4U=%v 32Zero=%v ext8U=%v ext16U=%v store=%v\n%s",
+			saw16x4U, saw32Zero, sawExt8U, sawExt16U, sawStore, f.String())
+	}
+}
+
+func TestForwardDominatedLoadsV128AndSignedNarrow(t *testing.T) {
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 3
+	f.ResultType = MtI32
+	f.OpFlags = FlagMem
+	// p0=addr, p1=v128Val, p2=i32Val
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},
+		{Op: OpParam, Typ: MtV128, Block: 0, Imm32: 1, HomeSlot: NoSlot},
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 2, HomeSlot: NoSlot},
+		// Store v128 at [p0+0], then reload v128 at [p0+0]
+		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, Sub: MemV128, Imm32: 0, HomeSlot: NoSlot},
+		{Op: OpLoad, Typ: MtV128, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemV128, Imm32: 0, HomeSlot: NoSlot},
+		// Store i8 at [p0+16], then reload i8s at [p0+16]
+		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 2, Arg2: NoVal, Sub: MemI8U, Imm32: 16, HomeSlot: NoSlot},
+		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8S, Imm32: 16, HomeSlot: NoSlot},
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6}, Term: TermReturn, TermCond: 6, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+
+	f.forwardDominatedLoads()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	if f.Nodes[4].Op != OpCopy || f.Nodes[4].Arg0 != 1 {
+		t.Fatalf("expected MemV128 load to forward to OpCopy(1), got %v", f.Nodes[4])
+	}
+	if f.Nodes[6].Op != OpI32Extend8S || f.Nodes[6].Arg0 != 2 {
+		t.Fatalf("expected MemI8S load after MemI8U store to become OpI32Extend8S(2), got %v", f.Nodes[6])
+	}
+}
+
+func TestCombineAdjacentByteLoadsBE4B(t *testing.T) {
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 1
+	f.ResultType = MtI32
+	f.OpFlags = FlagMem | FlagShift
+	// (ld[p+0]<<24) | (ld[p+1]<<16) | (ld[p+2]<<8) | ld[p+3]
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                       // 0: p
+		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 0, HomeSlot: NoSlot},       // 1: b0
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 24, Remat: true, HomeSlot: NoSlot}, // 2
+		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                // 3: b0<<24
+		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 1, HomeSlot: NoSlot},       // 4: b1
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 16, Remat: true, HomeSlot: NoSlot}, // 5
+		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 4, Arg1: 5, Arg2: NoVal, HomeSlot: NoSlot},                                // 6: b1<<16
+		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 3, Arg1: 6, Arg2: NoVal, HomeSlot: NoSlot},                                 // 7
+		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 2, HomeSlot: NoSlot},       // 8: b2
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 8, Remat: true, HomeSlot: NoSlot}, // 9
+		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 8, Arg1: 9, Arg2: NoVal, HomeSlot: NoSlot},                                // 10: b2<<8
+		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 7, Arg1: 10, Arg2: NoVal, HomeSlot: NoSlot},                                // 11
+		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 3, HomeSlot: NoSlot},       // 12: b3
+		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 11, Arg1: 12, Arg2: NoVal, HomeSlot: NoSlot},                               // 13
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, Term: TermReturn, TermCond: 13, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+
+	(&zRareFunc{f}).combineAdjacentByteLoads()
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	sawLoad32, sawBswap32 := false, false
+	for _, nid := range f.Blocks[0].Nodes {
+		nd := &f.Nodes[nid]
+		if nd.Dead {
+			continue
+		}
+		if nd.Op == OpLoad && nd.Sub == MemI32 && nd.Imm32 == 0 {
+			sawLoad32 = true
+		} else if nd.Op == OpI32Bswap {
+			sawBswap32 = true
+		}
+	}
+	if !sawLoad32 || !sawBswap32 {
+		t.Fatalf("expected MemI32 load + OpI32Bswap, sawLoad32=%v sawBswap32=%v\n%s", sawLoad32, sawBswap32, f.String())
+	}
+}
+
+func TestFoldExactDivisibility(t *testing.T) {
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 1
+	f.ResultType = MtI32
+	f.OpFlags = FlagDivRem
+	// (x %u 3) == 0 -> (x * 0xAAAAAAAB) <=u 0x55555555
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 3, Remat: true, HomeSlot: NoSlot},
+		{Op: OpI32RemU, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},
+		{Op: OpI32Eqz, Typ: MtI32, Block: 0, Arg0: 2, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3}, Term: TermReturn, TermCond: 3, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+
+	if !(&zRareFunc{f}).foldExactDivisibility() {
+		t.Fatalf("expected foldExactDivisibility to fold (x %%u 3) == 0")
+	}
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	sawMul, sawLeU := false, false
+	for _, nid := range f.Blocks[0].Nodes {
+		nd := &f.Nodes[nid]
+		if nd.Dead {
+			continue
+		}
+		if nd.Op == OpI32RemU {
+			t.Fatalf("OpI32RemU should have been eliminated:\n%s", f.String())
+		}
+		if nd.Op == OpI32Mul {
+			sawMul = true
+		} else if nd.Op == OpI32LeU {
+			sawLeU = true
+		}
+	}
+	if !sawMul || !sawLeU {
+		t.Fatalf("expected OpI32Mul + OpI32LeU, got:\n%s", f.String())
+	}
+}

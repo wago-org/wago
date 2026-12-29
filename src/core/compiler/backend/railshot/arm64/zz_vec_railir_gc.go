@@ -205,6 +205,15 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 
 	case irGCV6BoundsCheck:
 		e.clobberFlags()
+		if idxNd := &e.ir.Nodes[nd.Arg0]; idxNd.Op == irConstI32 {
+			c := uint32(idxNd.Imm64)
+			if c <= 4095 {
+				rLen := e.loadGP(nd.Arg1, X17)
+				e.f.a.CmpImm32(rLen, c)
+				e.f.trapIf(condBE, trapCastFailure)
+				return
+			}
+		}
 		rIdx := e.loadGP(nd.Arg0, X16)
 		rLen := e.loadGP(nd.Arg1, X17)
 		e.f.cmpRR(rIdx, rLen, false)
@@ -1908,6 +1917,43 @@ func (e *zColdEmitter) emitGCV6ArrayLoad(nd *irNode) {
 	sub := nd.Sub &^ irMemFlagMask
 	size := irMemSizeBytes(sub)
 	base := e.loadGP(nd.Arg0, X16)
+	if idxNd := &e.ir.Nodes[nd.Arg1]; idxNd.Op == irConstI32 {
+		disp64 := uint64(uint32(idxNd.Imm64)) * uint64(size)
+		if disp64 <= 0x7FFF_FFFF && irArm64OffEncodable(sub, uint32(disp64)) {
+			disp := int32(disp64)
+			if sub == irMemF32 || sub == irMemF64 {
+				d := e.destFP(nd, 1)
+				a.FLoadDisp(d, base, disp, sub == irMemF64)
+				e.commitFP(nd, d)
+				return
+			}
+			signed, wide := irMemSignedWide(sub)
+			d := e.destGP(nd, X1)
+			if signed {
+				switch size {
+				case 1:
+					a.LdrsbImm(d, base, uint32(disp), wide)
+				case 2:
+					a.LdrshImm(d, base, uint32(disp), wide)
+				default:
+					a.LdrswImm(d, base, uint32(disp))
+				}
+			} else {
+				switch size {
+				case 1:
+					a.Ldrb(d, base, uint32(disp))
+				case 2:
+					a.Ldrh(d, base, uint32(disp))
+				case 4:
+					a.Load32(d, base, uint32(disp))
+				default:
+					a.Load64(d, base, uint32(disp))
+				}
+			}
+			e.commitGP(nd, d)
+			return
+		}
+	}
 	idxReg := e.loadGP(nd.Arg1, X17)
 	if sub == irMemF32 || sub == irMemF64 {
 		f64 := sub == irMemF64
@@ -1925,6 +1971,23 @@ func (e *zColdEmitter) emitGCV6ArrayLoad(nd *irNode) {
 func (e *zColdEmitter) emitGCV6ElemAddr(nd *irNode) {
 	a := e.f.a
 	base := e.loadGP(nd.Arg0, X16)
+	if idxNd := &e.ir.Nodes[nd.Arg1]; idxNd.Op == irConstI32 {
+		disp64 := uint64(uint32(idxNd.Imm64)) << nd.Sub
+		if disp64 == 0 {
+			d := e.destGP(nd, X1)
+			if d != base {
+				a.MovReg64(d, base)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+		if disp64 <= 4095 {
+			d := e.destGP(nd, X1)
+			a.AddImm64(d, base, uint32(disp64))
+			e.commitGP(nd, d)
+			return
+		}
+	}
 	idxReg := e.loadGP(nd.Arg1, X17)
 	d := e.destGP(nd, X1)
 	if !a.AddExtUXTWShift(d, base, idxReg, nd.Sub) {

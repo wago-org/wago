@@ -1440,145 +1440,177 @@ func (f *zRareFunc) promoteLoopStructFields() {
 			continue
 		}
 		var preID uint16 = NoBlock
-		hasSelfPred := false
+		var backID uint16 = NoBlock
 		for _, p := range hdr.Preds {
 			if p == hdrID {
-				hasSelfPred = true
+				backID = hdrID
 			} else if rpoIdx[p] >= 0 && rpoIdx[p] < rpoIdx[hdrID] {
 				preID = p
+			} else {
+				backID = p
 			}
 		}
-		if !hasSelfPred || preID == NoBlock {
+		if backID == NoBlock || preID == NoBlock {
 			continue
 		}
 		var exitID uint16 = NoBlock
-		if hdr.Succ0 == hdrID && hdr.Succ1 != hdrID {
-			exitID = hdr.Succ1
-		} else if hdr.Succ1 == hdrID && hdr.Succ0 != hdrID {
-			exitID = hdr.Succ0
+		var bodyID uint16 = NoBlock
+		if backID == hdrID {
+			if hdr.Succ0 == hdrID && hdr.Succ1 != hdrID {
+				exitID = hdr.Succ1
+			} else if hdr.Succ1 == hdrID && hdr.Succ0 != hdrID {
+				exitID = hdr.Succ0
+			} else {
+				continue
+			}
 		} else {
-			continue
+			// 2-block top-tested loop: hdr -> {body, exit}, body -> hdr.
+			if hdr.Succ0 == backID && hdr.Succ1 != backID && hdr.Succ1 != hdrID {
+				bodyID = backID
+				exitID = hdr.Succ1
+			} else if hdr.Succ1 == backID && hdr.Succ0 != backID && hdr.Succ0 != hdrID {
+				bodyID = backID
+				exitID = hdr.Succ0
+			} else {
+				continue
+			}
+			bb := &f.Blocks[bodyID]
+			if bb.IsLoopHdr || bb.Term != TermJump || bb.Succ0 != hdrID || len(bb.Preds) != 1 || bb.Preds[0] != hdrID || len(bb.Phis) != 0 {
+				continue
+			}
 		}
 		if exitID == NoBlock || len(f.Blocks[exitID].Preds) != 1 || f.Blocks[exitID].Preds[0] != hdrID {
 			continue
 		}
 
-		// Verify all nodes in hdr are non-trapping, call-free, alloc-free, and
-		// collect the single loop-invariant mutated struct baseAddr and fields.
+		// Verify all nodes in loop blocks (hdr, and body if 2-block) are non-trapping,
+		// call-free, alloc-free, and collect the single loop-invariant mutated struct baseAddr and fields.
 		baseAddr := NoVal
 		var fields [8]fieldSpec
 		nFields := 0
 		ok := true
-		for _, nid := range hdr.Nodes {
-			nd := &f.Nodes[nid]
-			if nd.Dead {
-				continue
-			}
-			switch nd.Op {
-			case OpGCV6StructSet:
-				if nd.Arg0 == NoVal || f.Nodes[nd.Arg0].Block == hdrID || nd.Sub&MemRefBarrierFlag != 0 || nd.Flags&FlagGCArrayAccess != 0 {
-					ok = false
-					break
+		loopBlks := [2]uint16{hdrID, bodyID}
+		nLoopBlks := 1
+		if bodyID != NoBlock {
+			nLoopBlks = 2
+		}
+		inLoop := func(blk uint16) bool {
+			return blk == hdrID || (bodyID != NoBlock && blk == bodyID)
+		}
+		for bi := 0; bi < nLoopBlks && ok; bi++ {
+			for _, nid := range f.Blocks[loopBlks[bi]].Nodes {
+				nd := &f.Nodes[nid]
+				if nd.Dead {
+					continue
 				}
-				sk := nd.Sub &^ MemFlagMask
-				var ftyp MachineType
-				switch sk {
-				case MemI8S, MemI8U, MemI16S, MemI16U, MemI32:
-					ftyp = MtI32
-				case MemI64:
-					ftyp = MtI64
-				case MemF32:
-					ftyp = MtF32
-				case MemF64:
-					ftyp = MtF64
+				switch nd.Op {
+				case OpGCV6StructSet:
+					if nd.Arg0 == NoVal || inLoop(f.Nodes[nd.Arg0].Block) || nd.Sub&MemRefBarrierFlag != 0 || nd.Flags&FlagGCArrayAccess != 0 {
+						ok = false
+						break
+					}
+					sk := nd.Sub &^ MemFlagMask
+					var ftyp MachineType
+					switch sk {
+					case MemI8S, MemI8U, MemI16S, MemI16U, MemI32:
+						ftyp = MtI32
+					case MemI64:
+						ftyp = MtI64
+					case MemF32:
+						ftyp = MtF32
+					case MemF64:
+						ftyp = MtF64
+					default:
+						ok = false
+					}
+					if !ok {
+						break
+					}
+					if baseAddr == NoVal {
+						baseAddr = nd.Arg0
+					} else if baseAddr != nd.Arg0 {
+						ok = false
+						break
+					}
+					found := -1
+					for k := 0; k < nFields; k++ {
+						if fields[k].off == nd.Imm32 {
+							if fields[k].storeKind != sk {
+								ok = false
+							}
+							found = k
+							break
+						}
+					}
+					if found < 0 {
+						if nFields >= len(fields) {
+							ok = false
+							break
+						}
+						fields[nFields] = fieldSpec{off: nd.Imm32, storeKind: sk, typ: ftyp}
+						nFields++
+					}
+				case OpGCV6StructGet:
+					// Checked in second pass once baseAddr and fields are known.
+				case OpGCV6ArrayLoad:
+					// Arrays never alias structs; trap-free since OpGCV6BoundsCheck is rejected.
+				case OpPhi, OpCopy, OpGlobalGet, OpGlobalSet:
 				default:
-					ok = false
+					if !nd.Op.IsPure() {
+						ok = false
+					}
 				}
 				if !ok {
 					break
 				}
-				if baseAddr == NoVal {
-					baseAddr = nd.Arg0
-				} else if baseAddr != nd.Arg0 {
-					ok = false
-					break
-				}
-				found := -1
-				for k := 0; k < nFields; k++ {
-					if fields[k].off == nd.Imm32 {
-						if fields[k].storeKind != sk {
-							ok = false
-						}
-						found = k
-						break
-					}
-				}
-				if found < 0 {
-					if nFields >= len(fields) {
-						ok = false
-						break
-					}
-					fields[nFields] = fieldSpec{off: nd.Imm32, storeKind: sk, typ: ftyp}
-					nFields++
-				}
-			case OpGCV6StructGet:
-				// Checked in second pass once baseAddr and fields are known.
-			case OpGCV6ArrayLoad:
-				// Arrays never alias structs; trap-free since OpGCV6BoundsCheck is rejected.
-			case OpPhi, OpCopy, OpGlobalGet, OpGlobalSet:
-			default:
-				if !nd.Op.IsPure() {
-					ok = false
-				}
-			}
-			if !ok {
-				break
 			}
 		}
 		if !ok || nFields == 0 || baseAddr == NoVal || !f.isNonNullAddr(baseAddr) {
 			continue
 		}
 		// Second pass: ensure no aliasing OpGCV6StructGet and compatible field kinds.
-		for _, nid := range hdr.Nodes {
-			nd := &f.Nodes[nid]
-			if nd.Dead || nd.Op != OpGCV6StructGet {
-				continue
-			}
-			if nd.Arg0 != baseAddr {
-				if nd.Sub&MemConstBaseFlag == 0 || !f.isNonNullAddr(nd.Arg0) {
-					ok = false
-					break
-				}
-				continue
-			}
-			gk := nd.Sub &^ MemFlagMask
-			for k := 0; k < nFields; k++ {
-				if fields[k].off != nd.Imm32 {
+		for bi := 0; bi < nLoopBlks && ok; bi++ {
+			for _, nid := range f.Blocks[loopBlks[bi]].Nodes {
+				nd := &f.Nodes[nid]
+				if nd.Dead || nd.Op != OpGCV6StructGet {
 					continue
 				}
-				sk := fields[k].storeKind
-				compat := false
-				switch sk {
-				case MemI8S, MemI8U:
-					compat = gk == MemI8S || gk == MemI8U
-				case MemI16S, MemI16U:
-					compat = gk == MemI16S || gk == MemI16U
-				case MemI32:
-					compat = gk == MemI32
-				case MemI64:
-					compat = gk == MemI64
-				case MemF32:
-					compat = gk == MemF32
-				case MemF64:
-					compat = gk == MemF64
+				if nd.Arg0 != baseAddr {
+					if nd.Sub&MemConstBaseFlag == 0 || !f.isNonNullAddr(nd.Arg0) {
+						ok = false
+						break
+					}
+					continue
 				}
-				if !compat {
-					ok = false
+				gk := nd.Sub &^ MemFlagMask
+				for k := 0; k < nFields; k++ {
+					if fields[k].off != nd.Imm32 {
+						continue
+					}
+					sk := fields[k].storeKind
+					compat := false
+					switch sk {
+					case MemI8S, MemI8U:
+						compat = gk == MemI8S || gk == MemI8U
+					case MemI16S, MemI16U:
+						compat = gk == MemI16S || gk == MemI16U
+					case MemI32:
+						compat = gk == MemI32
+					case MemI64:
+						compat = gk == MemI64
+					case MemF32:
+						compat = gk == MemF32
+					case MemF64:
+						compat = gk == MemF64
+					}
+					if !compat {
+						ok = false
+					}
+					break
 				}
-				break
-			}
-			if !ok {
-				break
+				if !ok {
+					break
+				}
 			}
 		}
 		if !ok {
@@ -1635,7 +1667,7 @@ func (f *zRareFunc) promoteLoopStructFields() {
 
 				f.PhiInputs,
 				PhiInput{Pred: preID, Val: initID},
-				PhiInput{Pred: hdrID, Val: NoVal},
+				PhiInput{Pred: backID, Val: NoVal},
 			)
 			phiValID := uint16(len(f.Nodes))
 			f.Nodes = SlabAppendOne(f.Slab,
@@ -1667,7 +1699,7 @@ func (f *zRareFunc) promoteLoopStructFields() {
 			newPhis[k] = phiValID
 		}
 
-		// 2. Rewrite hdr.Nodes in order, replacing promoted StructGet/StructSet.
+		// 2. Rewrite hdr (and body for 2-block loops) in order, replacing promoted StructGet/StructSet.
 		remap := make(map[uint16]uint16, 16)
 		resolve := func(v uint16) uint16 {
 			for {
@@ -1680,98 +1712,110 @@ func (f *zRareFunc) promoteLoopStructFields() {
 		}
 
 		_ = newPhis
-		newHdrNodes := SlabCap[uint16](f.Slab, len(hdr.Nodes)+nFields*2)
-		for _, nid := range hdr.Nodes {
-			nd := &f.Nodes[nid]
-			if nd.Dead {
-				continue
-			}
-			if nd.Op != OpPhi {
-				f.RemapNodeArgs(nd, resolve)
-			}
-			if nd.Op == OpGCV6StructGet && nd.Arg0 == baseAddr {
-				k := -1
-				for i := 0; i < nFields; i++ {
-					if fields[i].off == nd.Imm32 {
-						k = i
-						break
-					}
-				}
-				if k >= 0 {
-					gk := nd.Sub &^ MemFlagMask
-					rep := fields[k].curVal
-					switch gk {
-					case MemI8S:
-						extID := uint16(len(f.Nodes))
-						f.Nodes = SlabAppendOne(f.Slab,
-
-							f.Nodes, Node{
-								Op: OpI32Extend8S, Typ: MtI32, Arg0: rep, Arg1: NoVal, Arg2: NoVal, Block: hdrID,
-							})
-						newHdrNodes = append(newHdrNodes, extID)
-						rep = extID
-					case MemI8U:
-						maskID := uint16(len(f.Nodes))
-						f.Nodes = SlabAppendOne(f.Slab,
-
-							f.Nodes, Node{
-								Op: OpConstI32, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xff, Remat: true, Block: hdrID,
-							})
-						andID := uint16(len(f.Nodes))
-						f.Nodes = SlabAppendOne(f.Slab,
-
-							f.Nodes, Node{
-								Op: OpI32And, Typ: MtI32, Arg0: rep, Arg1: maskID, Arg2: NoVal, Block: hdrID,
-							})
-						newHdrNodes = append(newHdrNodes, maskID, andID)
-						rep = andID
-					case MemI16S:
-						extID := uint16(len(f.Nodes))
-						f.Nodes = SlabAppendOne(f.Slab,
-
-							f.Nodes, Node{
-								Op: OpI32Extend16S, Typ: MtI32, Arg0: rep, Arg1: NoVal, Arg2: NoVal, Block: hdrID,
-							})
-						newHdrNodes = append(newHdrNodes, extID)
-						rep = extID
-					case MemI16U:
-						maskID := uint16(len(f.Nodes))
-						f.Nodes = SlabAppendOne(f.Slab,
-
-							f.Nodes, Node{
-								Op: OpConstI32, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xffff, Remat: true, Block: hdrID,
-							})
-						andID := uint16(len(f.Nodes))
-						f.Nodes = SlabAppendOne(f.Slab,
-
-							f.Nodes, Node{
-								Op: OpI32And, Typ: MtI32, Arg0: rep, Arg1: maskID, Arg2: NoVal, Block: hdrID,
-							})
-						newHdrNodes = append(newHdrNodes, maskID, andID)
-						rep = andID
-					}
-					remap[nid] = rep
-					nd.Dead = true
+		rewriteBlock := func(blkID uint16) {
+			blk := &f.Blocks[blkID]
+			newNodes := SlabCap[uint16](f.Slab, len(blk.Nodes)+nFields*2)
+			for _, nid := range blk.Nodes {
+				nd := &f.Nodes[nid]
+				if nd.Dead {
 					continue
 				}
-			}
-			if nd.Op == OpGCV6StructSet && nd.Arg0 == baseAddr {
-				k := -1
-				for i := 0; i < nFields; i++ {
-					if fields[i].off == nd.Imm32 {
-						k = i
-						break
+				if nd.Op != OpPhi {
+					f.RemapNodeArgs(nd, resolve)
+				}
+				if nd.Op == OpGCV6StructGet && nd.Arg0 == baseAddr {
+					k := -1
+					for i := 0; i < nFields; i++ {
+						if fields[i].off == nd.Imm32 {
+							k = i
+							break
+						}
+					}
+					if k >= 0 {
+						gk := nd.Sub &^ MemFlagMask
+						rep := fields[k].curVal
+						switch gk {
+						case MemI8S:
+							extID := uint16(len(f.Nodes))
+							f.Nodes = SlabAppendOne(f.Slab,
+
+								f.Nodes, Node{
+									Op: OpI32Extend8S, Typ: MtI32, Arg0: rep, Arg1: NoVal, Arg2: NoVal, Block: blkID,
+								})
+							newNodes = append(newNodes, extID)
+							rep = extID
+						case MemI8U:
+							maskID := uint16(len(f.Nodes))
+							f.Nodes = SlabAppendOne(f.Slab,
+
+								f.Nodes, Node{
+									Op: OpConstI32, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xff, Remat: true, Block: blkID,
+								})
+							andID := uint16(len(f.Nodes))
+							f.Nodes = SlabAppendOne(f.Slab,
+
+								f.Nodes, Node{
+									Op: OpI32And, Typ: MtI32, Arg0: rep, Arg1: maskID, Arg2: NoVal, Block: blkID,
+								})
+							newNodes = append(newNodes, maskID, andID)
+							rep = andID
+						case MemI16S:
+							extID := uint16(len(f.Nodes))
+							f.Nodes = SlabAppendOne(f.Slab,
+
+								f.Nodes, Node{
+									Op: OpI32Extend16S, Typ: MtI32, Arg0: rep, Arg1: NoVal, Arg2: NoVal, Block: blkID,
+								})
+							newNodes = append(newNodes, extID)
+							rep = extID
+						case MemI16U:
+							maskID := uint16(len(f.Nodes))
+							f.Nodes = SlabAppendOne(f.Slab,
+
+								f.Nodes, Node{
+									Op: OpConstI32, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xffff, Remat: true, Block: blkID,
+								})
+							andID := uint16(len(f.Nodes))
+							f.Nodes = SlabAppendOne(f.Slab,
+
+								f.Nodes, Node{
+									Op: OpI32And, Typ: MtI32, Arg0: rep, Arg1: maskID, Arg2: NoVal, Block: blkID,
+								})
+							newNodes = append(newNodes, maskID, andID)
+							rep = andID
+						}
+						remap[nid] = rep
+						nd.Dead = true
+						continue
 					}
 				}
-				if k >= 0 {
-					fields[k].curVal = nd.Arg1
-					nd.Dead = true
-					continue
+				if nd.Op == OpGCV6StructSet && nd.Arg0 == baseAddr {
+					k := -1
+					for i := 0; i < nFields; i++ {
+						if fields[i].off == nd.Imm32 {
+							k = i
+							break
+						}
+					}
+					if k >= 0 {
+						fields[k].curVal = nd.Arg1
+						nd.Dead = true
+						continue
+					}
 				}
+				newNodes = append(newNodes, nid)
 			}
-			newHdrNodes = append(newHdrNodes, nid)
+			blk.Nodes = SlabAppendSlice(f.Slab, nil, newNodes)
 		}
-		hdr.Nodes = SlabAppendSlice(f.Slab, nil, newHdrNodes)
+
+		rewriteBlock(hdrID)
+		var exitVals [8]uint16
+		for k := 0; k < nFields; k++ {
+			exitVals[k] = fields[k].curVal
+		}
+		if bodyID != NoBlock {
+			rewriteBlock(bodyID)
+		}
 
 		// 3. Patch promoted phis' backedge inputs to final curVal.
 		for k := 0; k < nFields; k++ {
@@ -1787,7 +1831,7 @@ func (f *zRareFunc) promoteLoopStructFields() {
 				if b.TermCond != NoVal {
 					b.TermCond = resolve(b.TermCond)
 				}
-				if uint16(bi) != hdrID {
+				if uint16(bi) != hdrID && uint16(bi) != bodyID {
 					for _, nid := range b.Nodes {
 						nd := &f.Nodes[nid]
 						if !nd.Dead && nd.Op != OpPhi {
@@ -1815,7 +1859,7 @@ func (f *zRareFunc) promoteLoopStructFields() {
 					Typ:   MtNone,
 					Sub:   fields[k].storeKind,
 					Arg0:  baseAddr,
-					Arg1:  fields[k].curVal,
+					Arg1:  exitVals[k],
 					Arg2:  NoVal,
 					Imm32: fields[k].off,
 					Block: exitID,

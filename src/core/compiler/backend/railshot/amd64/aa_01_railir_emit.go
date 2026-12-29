@@ -180,6 +180,7 @@ type irEmitter struct {
 		maxEnd uint64
 	}
 	checked64Len      uint8
+	mem64MinBytes     uint64
 	zfVal             uint16 // SSA node whose value currently defines ZF in EFLAGS (or railIRNoVal)
 	zfWidth           bool   // false=32-bit, true=64-bit
 	zfSignValid       bool   // true if OF=0 & SF=sign(zfVal) (from TEST/AND/OR/XOR)
@@ -5423,15 +5424,17 @@ func (e *irEmitter) emitMemAddr(addrVal uint16, offset uint32, size int) (base R
 				e.f.trapAlways(trapMemOOB)
 				return RBX, regNone, 0, false
 			}
-			e.rdxVal = railIRNoVal
-			a.MovImm64(RDX, endAddr)
-			if e.f.memSizeReg != regNone {
-				a.Cmp64(RDX, e.f.memSizeReg)
-			} else {
-				a.Load64(RCX, RBX, -int32(bdCurBytes))
-				a.Cmp64(RDX, RCX)
+			if endAddr > e.mem64MinBytes {
+				e.rdxVal = railIRNoVal
+				a.MovImm64(RDX, endAddr)
+				if e.f.memSizeReg != regNone {
+					a.Cmp64(RDX, e.f.memSizeReg)
+				} else {
+					a.Load64(RCX, RBX, -int32(bdCurBytes))
+					a.Cmp64(RDX, RCX)
+				}
+				e.f.trapIf(condA, trapMemOOB)
 			}
-			e.f.trapIf(condA, trapMemOOB)
 			ea := aNd.Imm64 + uint64(offset)
 			if ea <= 0x7FFF_FFFF {
 				return RBX, regNone, int32(ea), false
@@ -5480,21 +5483,32 @@ func (e *irEmitter) emitMemAddr(addrVal uint16, offset uint32, size int) (base R
 			e.rdxGlobalsValid = false
 			e.zfVal, e.zfSignValid = railIRNoVal, false
 			e.cmpFlagVal = railIRNoVal
-			a.MovReg64(RDX, rA)
-			if checkEnd <= 0x7FFF_FFFF {
-				a.AluRI(0, RDX, int32(checkEnd), true)
+			if checkEnd <= e.mem64MinBytes && checkEnd <= 0x7FFF_FFFF {
+				if e.f.memSizeReg != regNone {
+					a.LeaDisp(RDX, e.f.memSizeReg, -int32(checkEnd))
+				} else {
+					a.Load64(RDX, RBX, -int32(bdCurBytes))
+					a.AluRI(5, RDX, int32(checkEnd), true)
+				}
+				a.Cmp64(rA, RDX)
+				e.f.trapIf(condA, trapMemOOB)
 			} else {
-				a.MovImm64(RCX, checkEnd)
-				a.Add64(RDX, RCX)
+				a.MovReg64(RDX, rA)
+				if checkEnd <= 0x7FFF_FFFF {
+					a.AluRI(0, RDX, int32(checkEnd), true)
+				} else {
+					a.MovImm64(RCX, checkEnd)
+					a.Add64(RDX, RCX)
+				}
+				e.f.trapIf(condB, trapMemOOB)
+				if e.f.memSizeReg != regNone {
+					a.Cmp64(RDX, e.f.memSizeReg)
+				} else {
+					a.Load64(RCX, RBX, -int32(bdCurBytes))
+					a.Cmp64(RDX, RCX)
+				}
+				e.f.trapIf(condA, trapMemOOB)
 			}
-			e.f.trapIf(condB, trapMemOOB)
-			if e.f.memSizeReg != regNone {
-				a.Cmp64(RDX, e.f.memSizeReg)
-			} else {
-				a.Load64(RCX, RBX, -int32(bdCurBytes))
-				a.Cmp64(RDX, RCX)
-			}
-			e.f.trapIf(condA, trapMemOOB)
 			updated := false
 			for ci := uint8(0); ci < e.checked64Len; ci++ {
 				if e.checked64[ci].addr == addrVal {
@@ -7420,7 +7434,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	nPrefix := 0
 	var slowEntries [4]uint16
 	nSlowEntries := 0
-	if (e.frameSize > 0 || f.makesCalls) && !e.shrinkWrapCalls && !e.wrapperABI && !ir.HasAnyLoop && !ir.HasGCAlloc && !ir.HasTailCall && !ir.HasV128 && f.gcFrameRoots == nil && !f.moduleEH && len(ir.RPO) >= 3 {
+	if (e.frameSize > 0 || f.makesCalls) && !e.shrinkWrapCalls && !e.wrapperABI && !ir.HasGCAlloc && !ir.HasTailCall && !ir.HasV128 && f.gcFrameRoots == nil && !f.moduleEH && len(ir.RPO) >= 3 {
 		csGP := f.calleeSaveGP
 		csFP := f.calleeSaveFP
 		nodeCleanForPrefix := func(nid uint16) bool {
@@ -7759,6 +7773,7 @@ func (e *irEmitter) emitBlockNodes(ri int, bid uint16, b *irBlock, lastEmittedBi
 	}
 	if !keepXmm1Mask {
 		e.xmm1Mask = 0
+		e.checked64Len = 0
 	}
 	e.raxVal = railIRNoVal
 	e.rdxVal = railIRNoVal
@@ -7768,7 +7783,6 @@ func (e *irEmitter) emitBlockNodes(ri int, bid uint16, b *irBlock, lastEmittedBi
 	e.cmpFlagVal = railIRNoVal
 	e.rdxGlobalsValid = false
 	e.skippedSpillGP = railIRNoVal
-	e.checked64Len = 0
 	e.curEmitBlk = b
 	for ni := 0; ni < len(b.Nodes); ni++ {
 		nid := b.Nodes[ni]
@@ -8395,11 +8409,20 @@ func tryCompileRailIR(
 	f.installModuleGlobals(modGlobals)
 	emMark := ir.TmpSlab.Mark()
 	defer ir.TmpSlab.Rewind(emMark)
+	var mem64MinBytes uint64
+	if ir.MemAddr64 && m != nil {
+		if mt, ok := m.MemoryType(0); ok && !mt.Shared && mt.Limits.Addr64 {
+			if shift := mt.EffectivePageSizeLog2(); shift < 64 && mt.Limits.Min <= (^uint64(0)>>shift) {
+				mem64MinBytes = mt.Limits.Min << shift
+			}
+		}
+	}
 	em := irEmitter{
 		f:              f,
 		ir:             ir,
 		wrapperABI:     !regABI,
 		modGlobals:     modGlobals,
+		mem64MinBytes:  mem64MinBytes,
 		branchPatches:  irArenaCap[irBranchPatch](ir.TmpSlab, max(64, len(ir.RPO)*2)),
 		tablePatches:   irArenaCap[irTablePatch](ir.TmpSlab, max(64, len(ir.TableTargets))),
 		coldStubs:      irArenaCap[irColdEdgeStub](ir.TmpSlab, max(32, len(ir.RPO))),

@@ -679,6 +679,33 @@ func slpI32BranchlessAbs(f *Func, id uint16, uses []uint16) (uint16, uint16, boo
 	return NoVal, 0, false
 }
 
+func slpWideningLoadMatch(curKind slpLaneKind, ldSub uint8, allowFullSIMD bool) (elemSz uint32, loadSub uint8, ext1, ext2 uint32, ok bool) {
+	if !allowFullSIMD {
+		return 0, 0, 0, 0, false
+	}
+	switch curKind {
+	case slpI32x4:
+		switch ldSub {
+		case MemI16S:
+			return 2, MemV128Load16x4S, 0, 0, true
+		case MemI16U:
+			return 2, MemV128Load16x4U, 0, 0, true
+		case MemI8S:
+			return 1, MemV128Load32Zero, 135, 167, true // i16x8.extend_low_i8x16_s -> i32x4.extend_low_i16x8_s
+		case MemI8U:
+			return 1, MemV128Load32Zero, 137, 169, true // i16x8.extend_low_i8x16_u -> i32x4.extend_low_i16x8_u
+		}
+	case slpI64x2:
+		switch ldSub {
+		case MemI32S:
+			return 4, MemV128Load32x2S, 0, 0, true
+		case MemI32U:
+			return 4, MemV128Load32x2U, 0, 0, true
+		}
+	}
+	return 0, 0, 0, 0, false
+}
+
 func slpOpMayBarrier(op Op) bool {
 	switch op {
 	case OpStore, OpCall, OpCallIndirect, OpMemCopy, OpMemFill, OpMemGrow, OpGlobalSet, OpUnreachable:
@@ -1101,7 +1128,6 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					return -1, false
 				}
 				curElemSz, curBaseSub, curLoadSub := slpKindProps(curKind)
-				curPackBytes := uint64(w) * uint64(curElemSz)
 				for i := 0; i < w; i++ {
 					if lanes[i] == NoVal || int(lanes[i]) >= len(f.Nodes) || f.Nodes[lanes[i]].Dead {
 						return -1, false
@@ -1206,11 +1232,30 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 
 				if op0 == OpLoad {
 					ld0 := &f.Nodes[lanes[0]]
-					if (ld0.Sub &^ MemFlagMask) != curBaseSub {
+					ldBaseSub := ld0.Sub &^ MemFlagMask
+					ldElemSz := curElemSz
+					ldLoadSub := curLoadSub
+					var ldExt1, ldExt2 uint32
+					if ldBaseSub != curBaseSub {
+						var okW bool
+						ldElemSz, ldLoadSub, ldExt1, ldExt2, okW = slpWideningLoadMatch(curKind, ldBaseSub, allowFullSIMD)
+						if !okW {
+							return -1, false
+						}
+					}
+					needSpecs := 1
+					if ldExt1 != 0 {
+						needSpecs++
+					}
+					if ldExt2 != 0 {
+						needSpecs++
+					}
+					if nSpecs+needSpecs > len(specs) {
 						return -1, false
 					}
+					ldPackBytes := uint64(w) * uint64(ldElemSz)
 					ld0Addr, okLd0 := f.slpDecomposeAddr(ld0)
-					if !okLd0 || ld0Addr.off+curPackBytes > math.MaxUint32 {
+					if !okLd0 || ld0Addr.off+ldPackBytes > math.MaxUint32 {
 						return -1, false
 					}
 					if ld0Addr.emitArg0 != NoVal && f.Nodes[ld0Addr.emitArg0].Block == bid {
@@ -1227,11 +1272,11 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					maxLdPos := minLdPos
 					for i := 0; i < w; i++ {
 						ld := &f.Nodes[lanes[i]]
-						if (ld.Sub &^ MemFlagMask) != curBaseSub {
+						if (ld.Sub &^ MemFlagMask) != ldBaseSub {
 							return -1, false
 						}
 						la, okLa := f.slpDecomposeAddr(ld)
-						if !okLa || !la.sameBase(ld0Addr) || la.off != ld0Addr.off+uint64(i)*uint64(curElemSz) {
+						if !okLa || !la.sameBase(ld0Addr) || la.off != ld0Addr.off+uint64(i)*uint64(ldElemSz) {
 							return -1, false
 						}
 						p := posInBlk[lanes[i]]
@@ -1253,8 +1298,8 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 						if !ld0Addr.sameBase(dst0) {
 							return -1, false
 						}
-						disjoint := ld0Addr.off+curPackBytes <= dst0.off || dst0.off+packBytes <= ld0Addr.off
-						inPlace := curPackBytes == packBytes && ld0Addr.off == dst0.off
+						disjoint := ld0Addr.off+ldPackBytes <= dst0.off || dst0.off+packBytes <= ld0Addr.off
+						inPlace := ldPackBytes == packBytes && ld0Addr.off == dst0.off
 						if inPlace {
 							for i := 0; i < w; i++ {
 								if posInBlk[lanes[i]] >= candPos[i] {
@@ -1273,13 +1318,25 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					idx := nSpecs
 					specs[idx] = slpOpSpec{
 						kind:     0,
-						memSub:   curLoadSub,
+						memSub:   ldLoadSub,
 						memFlags: ld0Addr.flags,
 						base:     ld0Addr.emitArg0,
 						arg2:     ld0Addr.emitArg2,
 						off:      ld0Addr.emitImm,
 					}
 					nSpecs++
+					if ldExt1 != 0 {
+						e1 := nSpecs
+						specs[e1] = slpOpSpec{kind: 3, subOp: ldExt1, arg0: idx}
+						nSpecs++
+						idx = e1
+					}
+					if ldExt2 != 0 {
+						e2 := nSpecs
+						specs[e2] = slpOpSpec{kind: 3, subOp: ldExt2, arg0: idx}
+						nSpecs++
+						idx = e2
+					}
 					hasLoad = true
 					return idx, true
 				}
@@ -1969,11 +2026,29 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 				}
 				if op0 == OpLoad {
 					ld0 := &f.Nodes[ls[0]]
-					if (ld0.Sub &^ MemFlagMask) != curMemSub {
+					ldBaseSub := ld0.Sub &^ MemFlagMask
+					ldElemSz := curElemSz
+					ldLoadSub := curLoadSub
+					var ldExt1, ldExt2 uint32
+					if ldBaseSub != curMemSub {
+						var okW bool
+						ldElemSz, ldLoadSub, ldExt1, ldExt2, okW = slpWideningLoadMatch(curKind, ldBaseSub, allowFullSIMD)
+						if !okW {
+							return -1, false
+						}
+					}
+					needSpecs := 1
+					if ldExt1 != 0 {
+						needSpecs++
+					}
+					if ldExt2 != 0 {
+						needSpecs++
+					}
+					if nSpecs+needSpecs > len(specs) {
 						return -1, false
 					}
 					ld0Addr, okLd0 := f.slpDecomposeAddr(ld0)
-					curPackBytes := uint64(curW) * uint64(curElemSz)
+					curPackBytes := uint64(curW) * uint64(ldElemSz)
 					if !okLd0 || ld0Addr.off+curPackBytes > math.MaxUint32 {
 						return -1, false
 					}
@@ -1990,11 +2065,11 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 					minLdPos := posInBlk[ls[0]]
 					for i := 0; i < curW; i++ {
 						ld := &f.Nodes[ls[i]]
-						if (ld.Sub &^ MemFlagMask) != curMemSub {
+						if (ld.Sub &^ MemFlagMask) != ldBaseSub {
 							return -1, false
 						}
 						la, okLa := f.slpDecomposeAddr(ld)
-						if !okLa || !la.sameBase(ld0Addr) || la.off != ld0Addr.off+uint64(i)*uint64(curElemSz) {
+						if !okLa || !la.sameBase(ld0Addr) || la.off != ld0Addr.off+uint64(i)*uint64(ldElemSz) {
 							return -1, false
 						}
 						p := posInBlk[ls[i]]
@@ -2011,13 +2086,25 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 					idx := nSpecs
 					specs[idx] = slpOpSpec{
 						kind:     0,
-						memSub:   curLoadSub,
+						memSub:   ldLoadSub,
 						memFlags: ld0Addr.flags,
 						base:     ld0Addr.emitArg0,
 						arg2:     ld0Addr.emitArg2,
 						off:      ld0Addr.emitImm,
 					}
 					nSpecs++
+					if ldExt1 != 0 {
+						e1 := nSpecs
+						specs[e1] = slpOpSpec{kind: 3, subOp: ldExt1, arg0: idx}
+						nSpecs++
+						idx = e1
+					}
+					if ldExt2 != 0 {
+						e2 := nSpecs
+						specs[e2] = slpOpSpec{kind: 3, subOp: ldExt2, arg0: idx}
+						nSpecs++
+						idx = e2
+					}
 					hasLoad = true
 					return idx, true
 				}

@@ -4954,7 +4954,8 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 	}
 	isAssocIntOp := func(op Op) bool {
 		switch op {
-		case OpI32Add, OpI64Add, OpI32Xor, OpI64Xor, OpI32Or, OpI64Or, OpI32And, OpI64And, OpI32Mul, OpI64Mul,
+		case OpI32Add, OpI64Add, OpI32Sub, OpI64Sub,
+			OpI32Xor, OpI64Xor, OpI32Or, OpI64Or, OpI32And, OpI64And, OpI32Mul, OpI64Mul,
 			OpF32Min, OpF32Max, OpF64Min, OpF64Max:
 			return true
 		default:
@@ -5049,6 +5050,7 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 				continue
 			}
 			op := bn.Op
+			isSub := op == OpI32Sub || op == OpI64Sub
 			var revT [4]uint16
 			var revX [4]uint16
 			k := 0
@@ -5072,14 +5074,14 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 					matched = true
 					break
 				}
-				if a1 == phiID {
+				if !isSub && a1 == phiID {
 					revT[k], revX[k] = cur, a0
 					k++
 					matched = true
 					break
 				}
 				a0ok := int(a0) < len(f.Nodes) && !f.Nodes[a0].Dead && f.Nodes[a0].Block == bodyID && f.Nodes[a0].Op == op && useCnt[a0] == 1
-				a1ok := int(a1) < len(f.Nodes) && !f.Nodes[a1].Dead && f.Nodes[a1].Block == bodyID && f.Nodes[a1].Op == op && useCnt[a1] == 1
+				a1ok := !isSub && int(a1) < len(f.Nodes) && !f.Nodes[a1].Dead && f.Nodes[a1].Block == bodyID && f.Nodes[a1].Op == op && useCnt[a1] == 1
 				if a0ok && !a1ok {
 					revT[k], revX[k] = cur, a1
 					k++
@@ -5145,6 +5147,17 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 				continue
 			}
 			// Rewrite in-place and rebuild body.Nodes preserving strict SSA order.
+			// For OpI32Sub/OpI64Sub: (((acc - x0) - x1) ...) == acc - (x0 + x1 + ...),
+			// so inner tree nodes become Add while the final node stays Sub(phiID, sum).
+			if isSub {
+				addOp := OpI32Add
+				if op == OpI64Sub {
+					addOp = OpI64Add
+				}
+				for i := 0; i < k-1; i++ {
+					f.Nodes[ts[i]].Op = addOp
+				}
+			}
 			out := SlabCap[uint16](f.TmpSlab, len(body.Nodes))
 			switch k {
 			case 2:

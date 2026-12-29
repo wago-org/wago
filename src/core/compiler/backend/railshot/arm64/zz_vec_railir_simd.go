@@ -1055,6 +1055,13 @@ func (e *zColdEmitter) emitV128Load(nd *irNode, sub uint8, base Reg, disp int32,
 				a.FLdrIdxUXTW(d, base, idxReg, f64)
 			}
 		} else {
+			encSub := uint8(irMemF32)
+			if f64 {
+				encSub = irMemF64
+			}
+			if !irArm64OffEncodable(encSub, uint32(disp)) {
+				e.clobberX16()
+			}
 			a.FLoadDisp(d, base, disp, f64)
 		}
 	}

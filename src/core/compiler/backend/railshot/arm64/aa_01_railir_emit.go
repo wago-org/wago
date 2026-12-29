@@ -195,6 +195,7 @@ type irEmitter struct {
 		maxEnd uint64
 	} // ValueIDs proven in-bounds up to maxEnd in current straight-line run
 	checked64Len       uint8
+	mem64MinBytes      uint64
 	curEmitBlk         *irBlock
 	curEmitIdx         int
 	jumpTables         []irJumpTable
@@ -5721,26 +5722,31 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 	if e.ir.MemAddr64 {
 		endOff := uint64(offset) + uint64(size)
 		if aNd.Op == irConstI64 {
-			e.clobberX16()
-			e.clobberFlags()
 			endAddr, carry := bits.Add64(aNd.Imm64, endOff, 0)
 			if carry != 0 {
+				e.clobberX16()
+				e.clobberFlags()
 				e.f.trapAlways(trapMemOOB)
 				return linMemReg, 0, false, regNone
 			}
-			e.clobberGP(X17)
-			a.MovImm64(X17, endAddr)
-			if e.f.memSizeReg != regNone {
-				a.CmpReg64(X17, e.f.memSizeReg)
-			} else {
-				e.f.ld64(X16, linMemReg, -int32(bdCurBytes))
-				a.CmpReg64(X17, X16)
+			if endAddr > e.mem64MinBytes {
+				e.clobberX16()
+				e.clobberFlags()
+				e.clobberGP(X17)
+				a.MovImm64(X17, endAddr)
+				if e.f.memSizeReg != regNone {
+					a.CmpReg64(X17, e.f.memSizeReg)
+				} else {
+					e.f.ld64(X16, linMemReg, -int32(bdCurBytes))
+					a.CmpReg64(X17, X16)
+				}
+				e.f.trapIf(a64.CondHI, trapMemOOB)
 			}
-			e.f.trapIf(a64.CondHI, trapMemOOB)
 			ea := aNd.Imm64 + uint64(offset)
 			if ea <= 0xFFFF_FFFF && irArm64OffEncodable(sub, uint32(ea)) {
 				return linMemReg, int32(ea), false, regNone
 			}
+			e.clobberX16()
 			a.MovImm64(X16, ea)
 			a.Add64(X16, linMemReg, X16)
 			return X16, 0, false, regNone
@@ -5789,20 +5795,26 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 			}
 			e.clobberFlags()
 			e.clobberGP(X17)
-			if checkEnd <= 4095 {
-				a.AddsImm64(X17, rA, uint32(checkEnd))
+			if checkEnd <= e.mem64MinBytes && checkEnd <= 4095 && e.f.memSizeReg != regNone {
+				a.SubImm64(X17, e.f.memSizeReg, uint32(checkEnd))
+				a.CmpReg64(rA, X17)
+				e.f.trapIf(a64.CondHI, trapMemOOB)
 			} else {
-				a.MovImm64(X17, checkEnd)
-				a.Adds64(X17, rA, X17)
+				if checkEnd <= 4095 {
+					a.AddsImm64(X17, rA, uint32(checkEnd))
+				} else {
+					a.MovImm64(X17, checkEnd)
+					a.Adds64(X17, rA, X17)
+				}
+				if e.f.memSizeReg != regNone {
+					a.CcmpReg(X17, e.f.memSizeReg, 2, a64.CondCC, false)
+				} else {
+					e.clobberX16()
+					e.f.ld64(X16, linMemReg, -int32(bdCurBytes))
+					a.CcmpReg(X17, X16, 2, a64.CondCC, false)
+				}
+				e.f.trapIf(a64.CondHI, trapMemOOB)
 			}
-			if e.f.memSizeReg != regNone {
-				a.CcmpReg(X17, e.f.memSizeReg, 2, a64.CondCC, false)
-			} else {
-				e.clobberX16()
-				e.f.ld64(X16, linMemReg, -int32(bdCurBytes))
-				a.CcmpReg(X17, X16, 2, a64.CondCC, false)
-			}
-			e.f.trapIf(a64.CondHI, trapMemOOB)
 			foundC := false
 			for ci := uint8(0); ci < e.checked64Len; ci++ {
 				if e.checked64[ci].addr == addrVal {
@@ -8484,7 +8496,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	nPrefix := 0
 	var slowEntries [4]uint16
 	nSlowEntries := 0
-	if (e.frameSize > 0 || f.makesCalls) && !e.shrinkWrapCalls && !e.wrapperABI && !ir.HasAnyLoop && !ir.HasGCAlloc && !ir.HasTailCall && !ir.HasV128 && f.gcFrameRoots == nil && !f.moduleEH && len(ir.RPO) >= 3 {
+	if (e.frameSize > 0 || f.makesCalls) && !e.shrinkWrapCalls && !e.wrapperABI && !ir.HasGCAlloc && !ir.HasTailCall && !ir.HasV128 && f.gcFrameRoots == nil && !f.moduleEH && len(ir.RPO) >= 3 {
 		csGP := f.calleeSaveGP
 		csFP := f.calleeSaveFP
 		nodeCleanForPrefix := func(nid uint16) bool {
@@ -9574,10 +9586,19 @@ func tryCompileRailIR(
 	f.installModuleGlobals(modGlobals)
 	emMark := ir.TmpSlab.Mark()
 	defer ir.TmpSlab.Rewind(emMark)
+	var mem64MinBytes uint64
+	if ir.MemAddr64 && m != nil {
+		if mt, ok := m.MemoryType(0); ok && !mt.Shared && mt.Limits.Addr64 {
+			if shift := mt.EffectivePageSizeLog2(); shift < 64 && mt.Limits.Min <= (^uint64(0)>>shift) {
+				mem64MinBytes = mt.Limits.Min << shift
+			}
+		}
+	}
 	em := irEmitter{
 		f:             f,
 		ir:            ir,
 		wrapperABI:    !regABI,
+		mem64MinBytes: mem64MinBytes,
 		modGlobals:    modGlobals,
 		x16DecodeVal:  railIRNoVal,
 		x16Mem64Val:   railIRNoVal,
