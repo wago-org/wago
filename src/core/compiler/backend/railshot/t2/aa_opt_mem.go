@@ -2496,6 +2496,10 @@ func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 // and constant branch conditions.
 
 func (f *Func) foldSafeLoadOffsets() {
+	f.foldSafeLoadOffsetsMem(false)
+}
+
+func (f *Func) foldSafeLoadOffsetsMem(memBelow4GiB64K bool) {
 	nNodes := len(f.Nodes)
 	if nNodes == 0 {
 		return
@@ -2515,8 +2519,39 @@ func (f *Func) foldSafeLoadOffsets() {
 		}
 		return true
 	}
+	// When memBelow4GiB64K is true (standard 64 KiB pages, max memory <= 4 GiB - 64 KiB),
+	// any executed load/store at (base, off) proves uint32(base) < 0xFFFF_0000, so
+	// i32.add(base, k) with k <= 0xFFFF cannot wrap uint32. Track proven bases across
+	// each basic block so dominated stores also fold cleanly.
+	var provenBuf [16]uint16
 	for _, bid := range f.RPO {
+		if memBelow4GiB64K && f.Blocks[bid].IsLoopHdr && (f.VecPlanFor(bid) != nil || (f.VecLoopMatcher != nil && f.VecLoopMatcher(f, bid))) {
+			continue
+		}
 		nodes := f.Blocks[bid].Nodes
+		nProven := 0
+		recordProven := func(base uint16) {
+			if !memBelow4GiB64K || base == NoVal {
+				return
+			}
+			for i := 0; i < nProven; i++ {
+				if provenBuf[i] == base {
+					return
+				}
+			}
+			if nProven < len(provenBuf) {
+				provenBuf[nProven] = base
+				nProven++
+			}
+		}
+		isProven := func(base uint16) bool {
+			for i := 0; i < nProven; i++ {
+				if provenBuf[i] == base {
+					return true
+				}
+			}
+			return false
+		}
 		segStart := 0
 		for segStart < len(nodes) {
 			segEnd := segStart
@@ -2555,6 +2590,7 @@ func (f *Func) foldSafeLoadOffsets() {
 						maxBuf[nBases] = baseMax{base: nd.Arg0, off: off}
 						nBases++
 					}
+					recordProven(nd.Arg0)
 				}
 				for i := segStart; i < segEnd; i++ {
 					nd := &f.Nodes[nodes[i]]
@@ -2594,14 +2630,75 @@ func (f *Func) foldSafeLoadOffsets() {
 					if comb > 0xFFFFFFFF || !f.target().OffEncodable(nd.Sub, uint32(comb)) {
 						continue
 					}
+					folded := false
 					for bi := 0; bi < nBases; bi++ {
 						if maxBuf[bi].base == base {
-							if comb <= maxBuf[bi].off {
+							if comb <= maxBuf[bi].off || (memBelow4GiB64K && k <= 0xFFFF) {
 								nd.Arg0 = base
 								nd.Imm32 = uint32(comb)
+								folded = true
 							}
 							break
 						}
+					}
+					if !folded && memBelow4GiB64K && k <= 0xFFFF && isProven(base) {
+						nd.Arg0 = base
+						nd.Imm32 = uint32(comb)
+					}
+				}
+			} else if memBelow4GiB64K {
+				for i := segStart; i < segEnd; i++ {
+					nd := &f.Nodes[nodes[i]]
+					if nd.Dead || nd.Op != OpLoad || (nd.Sub&MemFlagMask) != 0 || nd.Arg0 == NoVal || int(nd.Arg0) >= nNodes {
+						continue
+					}
+					an := &f.Nodes[nd.Arg0]
+					if !an.Dead && an.Op == OpI32Add && an.Arg0 != NoVal && an.Arg1 != NoVal {
+						var base uint16
+						var k uint64
+						if f.Nodes[an.Arg1].Op == OpConstI32 && !f.Nodes[an.Arg0].Op.IsConst() {
+							base, k = an.Arg0, uint64(uint32(f.Nodes[an.Arg1].Imm64))
+						} else if f.Nodes[an.Arg0].Op == OpConstI32 && !f.Nodes[an.Arg1].Op.IsConst() {
+							base, k = an.Arg1, uint64(uint32(f.Nodes[an.Arg0].Imm64))
+						}
+						if k > 0 && k <= 0xFFFF && isProven(base) {
+							comb := k + uint64(nd.Imm32)
+							if comb <= 0xFFFFFFFF && f.target().OffEncodable(nd.Sub, uint32(comb)) {
+								nd.Arg0 = base
+								nd.Imm32 = uint32(comb)
+								continue
+							}
+						}
+					}
+					recordProven(nd.Arg0)
+				}
+			}
+			// Check barrier node at segEnd: if it's a Store on an already-proven base,
+			// fold i32.add(base, k) into the store offset, then record its base as proven.
+			if memBelow4GiB64K && segEnd < len(nodes) {
+				nd := &f.Nodes[nodes[segEnd]]
+				if !nd.Dead && nd.Op == OpStore && (nd.Sub&MemFlagMask) == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
+					an := &f.Nodes[nd.Arg0]
+					folded := false
+					if !an.Dead && an.Op == OpI32Add && an.Arg0 != NoVal && an.Arg1 != NoVal {
+						var base uint16
+						var k uint64
+						if f.Nodes[an.Arg1].Op == OpConstI32 && !f.Nodes[an.Arg0].Op.IsConst() {
+							base, k = an.Arg0, uint64(uint32(f.Nodes[an.Arg1].Imm64))
+						} else if f.Nodes[an.Arg0].Op == OpConstI32 && !f.Nodes[an.Arg1].Op.IsConst() {
+							base, k = an.Arg1, uint64(uint32(f.Nodes[an.Arg0].Imm64))
+						}
+						if k > 0 && k <= 0xFFFF && isProven(base) {
+							comb := k + uint64(nd.Imm32)
+							if comb <= 0xFFFFFFFF && f.target().OffEncodable(nd.Sub, uint32(comb)) {
+								nd.Arg0 = base
+								nd.Imm32 = uint32(comb)
+								folded = true
+							}
+						}
+					}
+					if !folded {
+						recordProven(nd.Arg0)
 					}
 				}
 			}

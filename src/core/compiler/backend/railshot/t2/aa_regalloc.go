@@ -996,10 +996,31 @@ func (zc *zRareFunc) splitOuterLoopGaps() {
 		if fpBudget < 10 {
 			fpBudget = 10
 		}
+		sortColdestFirst := func(cands []uint16) {
+			if len(cands) <= 1 {
+				return
+			}
+			sortInPlace(len(cands), func(i, j int) bool {
+				a, b := cands[i], cands[j]
+				na, nb := &f.Nodes[a], &f.Nodes[b]
+				da, db := f.Blocks[na.Block].LoopDepth, f.Blocks[nb.Block].LoopDepth
+				if da != db {
+					return da < db
+				}
+				pa, pb := na.Op == OpPhi, nb.Op == OpPhi
+				if pa != pb {
+					return !pa && pb
+				}
+				return a < b
+			}, func(i, j int) { cands[i], cands[j] = cands[j], cands[i] })
+		}
 		if len(gpCands) > 0 && loopGPPhis+usedOuterGP+len(gpCands) > gpBudget {
 			excess := loopGPPhis + usedOuterGP + len(gpCands) - gpBudget
 			if excess > len(gpCands) {
 				excess = len(gpCands)
+			}
+			if excess < len(gpCands) {
+				sortColdestFirst(gpCands)
 			}
 			toSplit = append(toSplit, gpCands[:excess]...)
 		}
@@ -1007,6 +1028,9 @@ func (zc *zRareFunc) splitOuterLoopGaps() {
 			excess := loopFPPhis + usedOuterFP + len(fpCands) - fpBudget
 			if excess > len(fpCands) {
 				excess = len(fpCands)
+			}
+			if excess < len(fpCands) {
+				sortColdestFirst(fpCands)
 			}
 			toSplit = append(toSplit, fpCands[:excess]...)
 		}
