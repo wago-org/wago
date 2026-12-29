@@ -1628,6 +1628,18 @@ func (e *irEmitter) computeUsesAndFusions() {
 						wantMul = irF64Mul
 					}
 					if prevEmit == nd.Arg0 && e.useCount[prevEmit] == 1 && e.ir.Nodes[prevEmit].Op == wantMul {
+						mn := &e.ir.Nodes[prevEmit]
+						if (mn.Arg0 == railIRNoVal || !e.fused[mn.Arg0]) && (mn.Arg1 == railIRNoVal || !e.fused[mn.Arg1]) {
+							e.fused[prevEmit] = true
+						}
+					}
+				case irF32Mul, irF64Mul:
+					wantNeg := irF32Neg
+					if nd.Op == irF64Mul {
+						wantNeg = irF64Neg
+					}
+					if (prevEmit == nd.Arg0 || prevEmit == nd.Arg1) && e.useCount[prevEmit] == 1 &&
+						e.ir.Nodes[prevEmit].Op == wantNeg && e.ir.Nodes[prevEmit].Arg0 != railIRNoVal && !e.fused[e.ir.Nodes[prevEmit].Arg0] {
 						e.fused[prevEmit] = true
 					}
 				case irI32Add, irI32And, irI32Or, irI32Xor:
@@ -4780,6 +4792,20 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitFP(nd, d)
 	case irF32Mul, irF64Mul:
 		f64 := nd.Op == irF64Mul
+		if nd.Arg0 != railIRNoVal && e.fused[nd.Arg0] {
+			r0, r1 := e.loadFPPair(e.ir.Nodes[nd.Arg0].Arg0, nd.Arg1)
+			d := e.destFP(nd, 1)
+			a.Fnmul(d, r0, r1, f64)
+			e.commitFP(nd, d)
+			break
+		}
+		if nd.Arg1 != railIRNoVal && e.fused[nd.Arg1] {
+			r0, r1 := e.loadFPPair(nd.Arg0, e.ir.Nodes[nd.Arg1].Arg0)
+			d := e.destFP(nd, 1)
+			a.Fnmul(d, r0, r1, f64)
+			e.commitFP(nd, d)
+			break
+		}
 		r0, r1 := e.loadFPPair(nd.Arg0, nd.Arg1)
 		d := e.destFP(nd, 1)
 		a.Fmul(d, r0, r1, f64)

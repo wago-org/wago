@@ -1753,6 +1753,34 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		nd = &f.Nodes[nid]
 		return cid
 	}
+	mkConstF32 := func(bits32 uint32) uint16 {
+		if len(f.Nodes) >= MaxNodes-16 || len(f.RPO) == 0 {
+			return NoVal
+		}
+		entry := f.RPO[0]
+		cid := uint16(len(f.Nodes))
+		f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+			Op: OpConstF32, Typ: MtF32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+			Imm64: uint64(bits32), Block: entry, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+		})
+		f.Blocks[entry].Nodes = SlabAppendOne(f.Slab, f.Blocks[entry].Nodes, cid)
+		nd = &f.Nodes[nid]
+		return cid
+	}
+	mkConstF64 := func(bits64 uint64) uint16 {
+		if len(f.Nodes) >= MaxNodes-16 || len(f.RPO) == 0 {
+			return NoVal
+		}
+		entry := f.RPO[0]
+		cid := uint16(len(f.Nodes))
+		f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+			Op: OpConstF64, Typ: MtF64, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+			Imm64: bits64, Block: entry, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+		})
+		f.Blocks[entry].Nodes = SlabAppendOne(f.Slab, f.Blocks[entry].Nodes, cid)
+		nd = &f.Nodes[nid]
+		return cid
+	}
 	switch nd.Op {
 	case OpF32Neg, OpF64Neg, OpI32Bswap, OpI64Bswap:
 		if nd.Arg0 != NoVal {
@@ -1879,6 +1907,21 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					nd.Arg0, nd.Arg1 = resolve(n0.Arg0), resolve(n1.Arg0)
 					return false, true
 				}
+				// (-a) */÷ C == a */÷ (-C) and C */÷ (-b) == (-C) */÷ b for non-NaN C (100% strict IEEE-754).
+				if !n0.Dead && n0.Op == OpF32Neg && n0.Arg0 != NoVal && n1.Op == OpConstF32 && !math.IsNaN(float64(math.Float32frombits(uint32(n1.Imm64)))) {
+					innerA := resolve(n0.Arg0)
+					if cid := mkConstF32(uint32(n1.Imm64) ^ (1 << 31)); cid != NoVal {
+						nd.Arg0, nd.Arg1 = innerA, cid
+						return false, true
+					}
+				}
+				if !n1.Dead && n1.Op == OpF32Neg && n1.Arg0 != NoVal && n0.Op == OpConstF32 && !math.IsNaN(float64(math.Float32frombits(uint32(n0.Imm64)))) {
+					innerB := resolve(n1.Arg0)
+					if cid := mkConstF32(uint32(n0.Imm64) ^ (1 << 31)); cid != NoVal {
+						nd.Arg0, nd.Arg1 = cid, innerB
+						return false, true
+					}
+				}
 				if nd.Op == OpF32Mul {
 					// x * 2.0 == x + x (100% IEEE-754 bit-exact, avoids FP constant load & 1 cycle shorter).
 					if n1.Op == OpConstF32 && uint32(n1.Imm64) == 0x40000000 {
@@ -1934,6 +1977,21 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				if !n0.Dead && !n1.Dead && n0.Op == OpF64Neg && n1.Op == OpF64Neg && n0.Arg0 != NoVal && n1.Arg0 != NoVal {
 					nd.Arg0, nd.Arg1 = resolve(n0.Arg0), resolve(n1.Arg0)
 					return false, true
+				}
+				// (-a) */÷ C == a */÷ (-C) and C */÷ (-b) == (-C) */÷ b for non-NaN C (100% strict IEEE-754).
+				if !n0.Dead && n0.Op == OpF64Neg && n0.Arg0 != NoVal && n1.Op == OpConstF64 && !math.IsNaN(math.Float64frombits(n1.Imm64)) {
+					innerA := resolve(n0.Arg0)
+					if cid := mkConstF64(n1.Imm64 ^ (1 << 63)); cid != NoVal {
+						nd.Arg0, nd.Arg1 = innerA, cid
+						return false, true
+					}
+				}
+				if !n1.Dead && n1.Op == OpF64Neg && n1.Arg0 != NoVal && n0.Op == OpConstF64 && !math.IsNaN(math.Float64frombits(n0.Imm64)) {
+					innerB := resolve(n1.Arg0)
+					if cid := mkConstF64(n0.Imm64 ^ (1 << 63)); cid != NoVal {
+						nd.Arg0, nd.Arg1 = cid, innerB
+						return false, true
+					}
 				}
 				if nd.Op == OpF64Mul {
 					// x * 2.0 == x + x (100% IEEE-754 bit-exact, avoids FP constant load & 1 cycle shorter).
