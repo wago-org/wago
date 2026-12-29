@@ -1585,7 +1585,7 @@ func (p supportPass) instrByte(r *wasm.Reader, op byte, context string, instr in
 		if imm.HasMemIndex && !p.feat.MultiMemory {
 			return false, p.unsupported("memory", fmt.Sprintf("explicit index %d", imm.MemIndex), ctx())
 		}
-		if imm.TouchesMemory {
+		if imm.TouchesMemory && !stagedMemory64ScalarInstruction(imm.Kind) {
 			if mt, ok := p.m.MemoryType(imm.MemIndex); ok && mt.Limits.Addr64 {
 				return false, p.unsupported("memory64 instruction", imm.Kind.String()+" outside staged scalar/SIMD family", ctx())
 			}
@@ -1942,7 +1942,8 @@ func stagedMemory64ScalarInstruction(k wasm.InstrKind) bool {
 		wasm.InstrI64Load8S, wasm.InstrI64Load8U, wasm.InstrI64Load16S, wasm.InstrI64Load16U, wasm.InstrI64Load32S, wasm.InstrI64Load32U,
 		wasm.InstrI32Store, wasm.InstrI64Store, wasm.InstrI32Store8, wasm.InstrI32Store16,
 		wasm.InstrI64Store8, wasm.InstrI64Store16, wasm.InstrI64Store32,
-		wasm.InstrF32Load, wasm.InstrF64Load, wasm.InstrF32Store, wasm.InstrF64Store:
+		wasm.InstrF32Load, wasm.InstrF64Load, wasm.InstrF32Store, wasm.InstrF64Store,
+		wasm.InstrMemoryAtomicNotify, wasm.InstrMemoryAtomicWait32, wasm.InstrMemoryAtomicWait64:
 		return true
 	default:
 		return false

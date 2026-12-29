@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"debug/dwarf"
 	"io"
+	"math"
 	goruntime "runtime"
 	"sort"
 	"sync"
@@ -459,4 +460,30 @@ func (c *Compiled) LookupSourceLocation(wasmPC uint32) (file string, line int, c
 		return "", 0, 0, false
 	}
 	return idx.lookupPC(wasmPC)
+}
+
+// lookupTrapSourceLocation translates a function-body-relative trap PC into a
+// Wasm code-section-relative DWARF offset before consulting the line table.
+func (c *Compiled) lookupTrapSourceLocation(funcIdx, bodyPC uint32) (file string, line, col int, ok bool) {
+	if !nameSectionForImage || c == nil {
+		return "", 0, 0, false
+	}
+	dwarfMu.RLock()
+	idx, found := dwarfRegistry[compiledDWARFKey(c)]
+	dwarfMu.RUnlock()
+	goruntime.KeepAlive(c)
+	if !found || idx == nil {
+		return "", 0, 0, false
+	}
+	if len(idx.funcOffsets) != 0 {
+		localIdx := int(funcIdx) - c.NumImports
+		if localIdx >= 0 && localIdx < len(idx.funcOffsets) {
+			sum := uint64(idx.funcOffsets[localIdx].bodyStart) + uint64(bodyPC)
+			if sum <= math.MaxUint32 {
+				return idx.lookupPC(uint32(sum))
+			}
+			return "", 0, 0, false
+		}
+	}
+	return idx.lookupPC(bodyPC)
 }

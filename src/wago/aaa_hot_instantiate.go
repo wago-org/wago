@@ -609,7 +609,7 @@ func (b *instanceBuilder) rollbackPreparedState() {
 			b.rollbackTagImports(&cleanup)
 		}
 	}
-	if b.registeredInstance != nil && b.registeredInstance.refStore != nil {
+	if referenceStoreForImage && b.registeredInstance != nil && b.registeredInstance.refStore != nil {
 		cleanup.run(func() {
 			b.registeredInstance.refStore.abortRegisteredInstance(b.registeredInstance)
 		})

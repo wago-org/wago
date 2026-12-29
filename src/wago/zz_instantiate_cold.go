@@ -1549,7 +1549,7 @@ func (b *zColdInstBuilder) instantiateFull(mappingOwner *Compiled, cleanup *inst
 			if b.success {
 				return
 			}
-			if targetRegisteredStore != nil {
+			if referenceStoreForImage && targetRegisteredStore != nil {
 				targetRegisteredStore.abortRegisteredInstance(target)
 			}
 			target.stopCloseInterrupt()

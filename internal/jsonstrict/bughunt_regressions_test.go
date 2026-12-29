@@ -11,6 +11,7 @@ import "testing"
 
 func TestValidateTypedJSONRecognizesLiteralDashFieldTag(t *testing.T) {
 	type payload struct {
+		//lint:ignore SA5008 intentionally tests encoding/json literal "-" field name tag
 		Dash    string `json:"-,"`
 		Ignored string `json:"-"`
 	}

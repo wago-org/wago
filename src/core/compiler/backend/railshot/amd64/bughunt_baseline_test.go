@@ -511,14 +511,14 @@ func TestBugHunt_GCOPT_2_7_SpillFloorAndForeignAnyref(t *testing.T) {
 	var asm x64.Asm
 	emitModuleGCResolveObjectStub(&asm, false, false, false)
 	// SHR R10, 32 is REX.WB (0x49) 0xC1 0xEA 0x20.
-	if bytes.Index(asm.B, []byte{0x49, 0xc1, 0xea, 0x20}) < 0 {
+	if !bytes.Contains(asm.B, []byte{0x49, 0xc1, 0xea, 0x20}) {
 		t.Fatal("emitModuleGCResolveObjectStub(arrayOperand=false) missing SHR R10, 32 foreign-anyref check")
 	}
 
 	// Verify emitNativeBarrierSafeStructRefSetStub checks upper 32 bits for foreign anyref.
 	fSet := newTestFn(nil)
 	fSet.emitNativeBarrierSafeStructRefSetStub()
-	if bytes.Index(fSet.a.B, []byte{0x49, 0xc1, 0xea, 0x20}) < 0 {
+	if !bytes.Contains(fSet.a.B, []byte{0x49, 0xc1, 0xea, 0x20}) {
 		t.Fatal("emitNativeBarrierSafeStructRefSetStub missing SHR R10, 32 foreign-anyref check")
 	}
 }

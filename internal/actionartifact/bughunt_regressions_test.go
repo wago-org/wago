@@ -10,10 +10,12 @@ package actionartifact
 import "testing"
 
 func TestDefaultHTTPClientsAreReused(t *testing.T) {
-	if apiClient(Config{}) != apiClient(Config{}) {
+	a1, a2 := apiClient(Config{}), apiClient(Config{})
+	if a1 != a2 {
 		t.Fatal("apiClient(Config{}) allocated a new transport/client instead of reusing defaultAPIClient")
 	}
-	if downloadClient(Config{}) != downloadClient(Config{}) {
+	d1, d2 := downloadClient(Config{}), downloadClient(Config{})
+	if d1 != d2 {
 		t.Fatal("downloadClient(Config{}) allocated a new transport/client instead of reusing defaultDownloadClient")
 	}
 }

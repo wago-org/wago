@@ -583,16 +583,18 @@ func SetInterruptDeadline(trap []byte, deadline time.Time) (func(), error) {
 	if len(trap) < 4 || deadline.IsZero() {
 		return func() {}, nil
 	}
-	sig := atomic.LoadUint32(&interruptSignal)
-	if sig == 0 {
-		return func() {}, nil
-	}
 	goruntime.LockOSThread()
 	trapPtr := slicePtr(trap)
 	request := acquireInterruptRequest(trapPtr)
 	if request == nil {
 		goruntime.UnlockOSThread()
 		return nil, &ResourceLimitError{Resource: "native deadline requests", Scope: "process", Used: maxInterruptRequests, Requested: 1, Limit: maxInterruptRequests, Suggestion: "reduce concurrent deadline calls"}
+	}
+	sig := atomic.LoadUint32(&interruptSignal)
+	if sig == 0 {
+		releaseInterruptRequest(request, trapPtr)
+		goruntime.UnlockOSThread()
+		return func() {}, nil
 	}
 	event := interruptSigevent{
 		value:  request.token,

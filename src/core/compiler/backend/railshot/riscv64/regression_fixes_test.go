@@ -96,6 +96,7 @@ func TestDynamicReferenceTailCallTrapsNullReference(t *testing.T) {
 		interruptible:      true,
 		foreignTableCalls:  true,
 		invocationContext:  true,
+		localTailCalls:     true,
 		importTailCalls:    true,
 		dynamicTailCalls:   true,
 		primitiveTailTypes: &dir,

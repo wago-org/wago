@@ -579,7 +579,15 @@ func run(command *exec.Cmd, started func()) (int, error) {
 	go waitDirectChild(command.Process.Pid, states, exited)
 	stopChild := func(received os.Signal) (int, error) {
 		if sig, ok := received.(syscall.Signal); ok {
-			_ = signalProcessIdentity(directChild, sig)
+			sharedFG := (sig == syscall.SIGINT || sig == syscall.SIGQUIT)
+			if sharedFG {
+				if pgid, err := syscall.Getpgid(directChild.pid); err != nil || pgid != syscall.Getpgrp() {
+					sharedFG = false
+				}
+			}
+			if !sharedFG {
+				_ = signalProcessIdentity(directChild, sig)
+			}
 		}
 		timer := time.NewTimer(stopGrace)
 		select {

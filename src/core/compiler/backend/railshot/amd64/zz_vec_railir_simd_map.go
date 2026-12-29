@@ -869,12 +869,9 @@ func (zs zColdSIMD) matchSIMDMapLoop(f *irFunc, hdrID uint16, plan *simdMapPlan)
 						return true
 					}
 				}
-				if visitPhiConds(nd.Block, pd, func(condID uint16) bool {
+				return visitPhiConds(nd.Block, pd, func(condID uint16) bool {
 					return reachesCandPhi(condID, depth+1, seen)
-				}) {
-					return true
-				}
-				return false
+				})
 			}
 			args, nA, extra := f.NodeArgs(nd)
 			for i := 0; i < nA; i++ {
