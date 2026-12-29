@@ -286,6 +286,14 @@ func slpUnarySubOp(k slpLaneKind, op Op) (uint32, bool) {
 	switch k {
 	case slpF32x4, slpF32x2:
 		switch op {
+		case OpF32Ceil:
+			return 103, true
+		case OpF32Floor:
+			return 104, true
+		case OpF32Trunc:
+			return 105, true
+		case OpF32Nearest:
+			return 106, true
 		case OpF32Abs:
 			return 224, true
 		case OpF32Neg:
@@ -295,6 +303,14 @@ func slpUnarySubOp(k slpLaneKind, op Op) (uint32, bool) {
 		}
 	case slpF64x2:
 		switch op {
+		case OpF64Ceil:
+			return 116, true
+		case OpF64Floor:
+			return 117, true
+		case OpF64Trunc:
+			return 122, true
+		case OpF64Nearest:
+			return 148, true
 		case OpF64Abs:
 			return 236, true
 		case OpF64Neg:

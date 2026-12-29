@@ -4335,6 +4335,8 @@ func (f *zColdFunc) reduceLoopMulIVs(
 	maxCands := 3
 	if hasInnerLoop {
 		maxCands = 2
+	} else if (!f.target().AddrModes.HasRegRegDisp && len(hdr.Phis) <= 8) || len(hdr.Phis) <= 5 {
+		maxCands = 4
 	}
 	cands := SlabCap[mulCand](f.TmpSlab, 16)
 	for ri := hdrRPO; ri <= endRPO && len(cands) < maxCands; ri++ {

@@ -1760,7 +1760,10 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 		b := &f.Blocks[bid]
 		for _, nid := range b.Nodes {
 			nd := &f.Nodes[nid]
-			if !nd.Dead && nd.Op == OpGCV6StructAlloc {
+			if !nd.Dead && (nd.Op == OpGCV6StructAlloc ||
+				(nd.Op == OpGCV6ArrayAlloc && nd.Imm64 > 0 && nd.Imm64 <= 8 &&
+					nd.Arg0 != NoVal && int(nd.Arg0) < nNodes &&
+					f.Nodes[nd.Arg0].Op == OpConstI32 && f.Nodes[nd.Arg0].Imm64 <= 16)) {
 				allocs = append(allocs, nid)
 			}
 		}
@@ -1877,22 +1880,32 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 				if a1 != NoVal && int(a1) < nNodes && allocOf[a1] != NoVal && isZeroConst64(a0) {
 					continue
 				}
-			case OpGCV6StructGet:
-				if nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] != NoVal {
-					// Allowed read of tracked struct; verify non-packed or wait for validation below.
+			case OpGCV6ArrayLen:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] != NoVal && f.Nodes[decodeOf[nd.Arg0]].Op == OpGCV6ArrayAlloc {
 					continue
 				}
-			case OpGCV6StructSet:
-				if nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] != NoVal {
-					sid := decodeOf[nd.Arg0]
-					// Mutations must stay in the struct's defining block so all
-					// dominated cross-block reads see the final value at end of s.Block.
-					if nd.Block != f.Nodes[sid].Block {
-						escaped[sid] = true
+			case OpGCV6StructGet:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] != NoVal {
+					isArr := nd.Flags&FlagGCArrayAccess != 0
+					if isArr == (f.Nodes[decodeOf[nd.Arg0]].Op == OpGCV6ArrayAlloc) {
+						// Allowed read of tracked struct/array; verify non-packed below.
+						continue
 					}
-					// Stored value must not be the struct itself (or its decode) or escape another tracked struct.
-					markEscapeIfTracked(nd.Arg1)
-					continue
+				}
+			case OpGCV6StructSet:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] != NoVal {
+					sid := decodeOf[nd.Arg0]
+					isArr := nd.Flags&FlagGCArrayAccess != 0
+					if isArr == (f.Nodes[sid].Op == OpGCV6ArrayAlloc) {
+						// Mutations must stay in the alloc's defining block so all
+						// dominated cross-block reads see the final value at end of s.Block.
+						if nd.Block != f.Nodes[sid].Block {
+							escaped[sid] = true
+						}
+						// Stored value must not be the alloc itself (or its decode) or escape another tracked alloc.
+						markEscapeIfTracked(nd.Arg1)
+						continue
+					}
 				}
 			}
 			// Default: any other use escapes all referenced tracked allocs/decodes.
@@ -1928,7 +1941,13 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 	for _, sid := range candidates {
 		sNd := &f.Nodes[sid]
 		sBlk := sNd.Block
+		isArrAlloc := sNd.Op == OpGCV6ArrayAlloc
 		zeroDefault := sNd.Sub&1 != 0
+		var nElems, elemSize uint32
+		if isArrAlloc {
+			nElems = uint32(f.Nodes[sNd.Arg0].Imm64)
+			elemSize = uint32(sNd.Imm64)
+		}
 		var fields [16]fieldSlot
 		nFields := 0
 		ok := true
@@ -1956,10 +1975,21 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 			nFields++
 			return true
 		}
+		if isArrAlloc && sNd.Sub&4 != 0 && sNd.Arg1 != NoVal {
+			for i := uint32(0); i < nElems; i++ {
+				if !setField(8+i*elemSize, sNd.Arg1) {
+					ok = false
+					break
+				}
+			}
+		}
 
 		// Walk s.Block in exact order.
 		seenAlloc := false
 		for _, nid := range f.Blocks[sBlk].Nodes {
+			if !ok {
+				break
+			}
 			if nid == sid {
 				seenAlloc = true
 				continue
@@ -1971,9 +2001,13 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 			if nd.Dead {
 				continue
 			}
-			if nd.Op == OpGCV6StructSet && nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] == sid {
+			if nd.Op == OpGCV6StructSet && (nd.Flags&FlagGCArrayAccess != 0) == isArrAlloc && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] == sid {
 				sub := nd.Sub &^ MemFlagMask
 				if sub == MemI8S || sub == MemI8U || sub == MemI16S || sub == MemI16U {
+					ok = false
+					break
+				}
+				if isArrAlloc && (nd.Imm32 < 8 || (nd.Imm32-8)%elemSize != 0 || (nd.Imm32-8)/elemSize >= nElems) {
 					ok = false
 					break
 				}
@@ -1981,9 +2015,13 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 					ok = false
 					break
 				}
-			} else if nd.Op == OpGCV6StructGet && nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] == sid {
+			} else if nd.Op == OpGCV6StructGet && (nd.Flags&FlagGCArrayAccess != 0) == isArrAlloc && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] == sid {
 				sub := nd.Sub &^ MemFlagMask
 				if sub == MemI8S || sub == MemI8U || sub == MemI16S || sub == MemI16U {
+					ok = false
+					break
+				}
+				if isArrAlloc && (nd.Imm32 < 8 || (nd.Imm32-8)%elemSize != 0 || (nd.Imm32-8)/elemSize >= nElems) {
 					ok = false
 					break
 				}
@@ -2015,7 +2053,7 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 			}
 			for _, nid := range f.Blocks[bid].Nodes {
 				nd := &f.Nodes[nid]
-				if nd.Dead || nd.Op != OpGCV6StructGet || nd.Flags&FlagGCArrayAccess != 0 {
+				if nd.Dead || nd.Op != OpGCV6StructGet || (nd.Flags&FlagGCArrayAccess != 0) != isArrAlloc {
 					continue
 				}
 				if nd.Arg0 == NoVal || int(nd.Arg0) >= nNodes || decodeOf[nd.Arg0] != sid {
@@ -2023,6 +2061,10 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 				}
 				sub := nd.Sub &^ MemFlagMask
 				if sub == MemI8S || sub == MemI8U || sub == MemI16S || sub == MemI16U {
+					ok = false
+					break
+				}
+				if isArrAlloc && (nd.Imm32 < 8 || (nd.Imm32-8)%elemSize != 0 || (nd.Imm32-8)/elemSize >= nElems) {
 					ok = false
 					break
 				}
@@ -2126,7 +2168,7 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 				continue
 			}
 			switch nd.Op {
-			case OpGCV6StructAlloc:
+			case OpGCV6StructAlloc, OpGCV6ArrayAlloc:
 				if eliminated[nid] {
 					nd.Dead = true
 				}
@@ -2138,8 +2180,13 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 				if decodeOf[nid] != NoVal && eliminated[decodeOf[nid]] {
 					nd.Dead = true
 				}
+			case OpGCV6ArrayLen:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] != NoVal && eliminated[decodeOf[nd.Arg0]] {
+					remap[nid] = f.Nodes[decodeOf[nd.Arg0]].Arg0
+					nd.Dead = true
+				}
 			case OpGCV6StructSet:
-				if nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes &&
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes &&
 					decodeOf[nd.Arg0] != NoVal && eliminated[decodeOf[nd.Arg0]] {
 					nd.Dead = true
 				}

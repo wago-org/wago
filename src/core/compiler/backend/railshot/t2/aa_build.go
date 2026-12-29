@@ -2219,11 +2219,15 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				b.pushVal(hit)
 				break
 			}
+			effectivelyConst := !gt.Mutable ||
+				(int(g) < len(b.globalInitOnlyWriter) &&
+					(b.globalInitOnlyWriter[g] == -1 ||
+						(b.globalInitOnlyWriter[g] >= 0 && b.funcIdx >= 0 && b.funcIdx != int(b.globalInitOnlyWriter[g]))))
 			var sub uint8
-			if !gt.Mutable {
+			if effectivelyConst {
 				sub = 1 // immutable global: never invalidated by calls or global.set
 			}
-			id, err := b.addGVNNode(Node{Op: OpGlobalGet, Typ: mt, Sub: sub, Imm32: g, IsGCRef: b.v6AllocMode && b.isTracedWasmRef(0, gt.Type), RefKind: b.concreteHeapRefKind(0, gt.Type)}, gt.Mutable)
+			id, err := b.addGVNNode(Node{Op: OpGlobalGet, Typ: mt, Sub: sub, Imm32: g, IsGCRef: b.v6AllocMode && b.isTracedWasmRef(0, gt.Type), RefKind: b.concreteHeapRefKind(0, gt.Type)}, !effectivelyConst)
 			if err != nil {
 				return err
 			}
