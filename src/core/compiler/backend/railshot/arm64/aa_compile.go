@@ -819,7 +819,8 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints, immutableTable)
 		sc.arm64Features = opts.ARM64Features
 		sc.v6GCABI = opts.GCV6ABI
-		sc.v6NoRefRegABI = sc.v6GCABI && moduleHasTailTransfer(allHints)
+		sc.v6NoRefRegABI = false
+		sc.sharedTailAdapterReturn = moduleHasTailTransfer(allHints)
 		if sc.v6GCABI && opts.GCFrameRoots != nil {
 			sc.v6FuncNoGC, sc.v6FuncReadOnly = computeV6FuncNoGC(m, opts.Codegen.Module.GCTypeLayouts)
 		} else {
@@ -1058,7 +1059,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					adapterTails = append(adapterTails, info)
 				}
 			}
-			if adapters != nil {
+			if adapters != nil && !sc.sharedTailAdapterReturn {
 				if info := sc.fnState.sharedAdapterInfo(); info.endOff != 0 {
 					info.function = uint32(i)
 					adapters = append(adapters, info)
@@ -1227,6 +1228,32 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			}
 			moduleOther += len(stub)
 		}
+		if sc.sharedTailAdapterReturn && needsSharedAdapterReturnStubs(&relocs) {
+			stubBase := len(codeBuffer.Bytes())
+			tail, err := codeBuffer.AppendTail(512)
+			if err != nil {
+				return nil, fmt.Errorf("arm64: grow shared tail-adapter stubs: %w", err)
+			}
+			stub, offs := emitSharedTailAdapterReturnStubs(tail, m, modGlobals)
+			if !codeBuffer.CommitTail(stub) {
+				return nil, fmt.Errorf("arm64: commit shared tail-adapter stubs")
+			}
+			for s := range 4 {
+				relocs.sharedAdapterReturnOff[s] = stubBase + offs[s]
+			}
+			if opts.GCFrameRoots != nil {
+				for i := range m.Code {
+					if plan := opts.GCFrameRoots.Function(i); plan != nil && plan.AdapterReturnOffset == 0 {
+						if ft, ok := m.LocalFuncType(i); ok {
+							if s := sharedTailAdapterShape(ft); s >= 0 && entry[i] < internalEntry[i] {
+								plan.AdapterReturnOffset = uint32(relocs.sharedAdapterReturnOff[s] - entry[i])
+							}
+						}
+					}
+				}
+			}
+			moduleOther += len(stub)
+		}
 		code := codeBuffer.Bytes()
 		finalizeModuleNativeSize(ms, len(code), moduleOther, len(codeBuffer.Mapping()))
 		if profileEnabled && opts.Profile {
@@ -1310,6 +1337,12 @@ func patchCallRelocsReclaimOrder(code []byte, entry, internalEntry []int, relocs
 			if rl.gcObject {
 				if relocs.gcObjectEntry <= 0 || relocs.gcObjectEntry >= len(code) || !patchGCObjectCall(asm, base+int(rl.at), relocs.gcObjectEntry, rl.target) {
 					return fmt.Errorf("arm64: invalid checked-object leaf relocation in function %d", i)
+				}
+				continue
+			}
+			if rl.sharedAdapterReturn {
+				if rl.target >= 4 || !patchSharedAdapterReturnAddr(asm, base+int(rl.at), relocs.sharedAdapterReturnOff[rl.target]) {
+					return fmt.Errorf("arm64: invalid shared tail-adapter relocation in function %d", i)
 				}
 				continue
 			}
@@ -2942,8 +2975,9 @@ type scratch struct {
 	mappedOperands    bool
 	nativeImportFast  bool // isolated guarded variant compilation only
 	taskDirectCalls   bool // the local call graph stays in native code
-	v6GCABI           bool
-	v6NoRefRegABI     bool
+	v6GCABI                 bool
+	v6NoRefRegABI           bool
+	sharedTailAdapterReturn bool
 	v6NoExternRef     int8 // 0 = unknown, 1 = false, 2 = true
 	lazyCompile       bool
 	skipRailIR        bool

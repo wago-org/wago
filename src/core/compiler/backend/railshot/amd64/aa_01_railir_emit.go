@@ -5861,7 +5861,7 @@ func (e *irEmitter) emitCall(nid uint16, nd *irNode) {
 	e.emitCallerSave(saveGP, saveFP)
 
 	calleeFT, _ := e.f.m.LocalFuncType(int(nd.Imm32))
-	if calleeFT != nil && !sigFitsRegABI(calleeFT) && !e.f.directReferenceRegABI(int(nd.Imm32), calleeFT) {
+	if calleeFT != nil && !sigFitsRegABI(calleeFT) && !e.f.directReferenceRegABI(int(nd.Imm32), calleeFT) && !(e.f.gcV6ABI && sigFitsV6RefRegABI(calleeFT)) {
 		a := e.f.a
 		for i := uint16(0); i < nd.Arg1; i++ {
 			argV := e.ir.ExtraArgs[nd.Arg0+i]
@@ -6583,6 +6583,19 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 				a.Load64(RDI, RDI, rdiArgOff)
 			}
 		}
+		if f.sharedTailAdapterReturn {
+			if shape := sharedTailAdapterShape(f.ft); shape >= 0 {
+				leaSite := a.LeaRipPlaceholder(RSI)
+				f.relocs = append(f.relocs, callReloc{
+					at:     uint32(leaSite),
+					gcStub: sharedTailAdapterStubKind(shape),
+				})
+				a.Push(RSI)
+				adapterCall = a.JmpPlaceholder()
+				f.adapterReturnOff = 0
+				goto railirAdapterDone
+			}
+		}
 		adapterCall = a.CallRel32()
 		f.adapterReturnOff = a.Len()
 		if rN <= 1 {
@@ -6615,7 +6628,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		}
 		a.XorSelf32(RAX)
 		a.Ret()
-		if f.stagedTailDescriptors {
+	railirAdapterDone:
+		if f.stagedTailDescriptors || f.gcV6ABI {
 			pad := (-(a.Len() + 4)) & 15
 			var link [4]byte
 			binary.LittleEndian.PutUint32(link[:], uint32(a.Len()+pad+4))
@@ -6666,7 +6680,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 					}
 				}
 			} else if nd.Op == irCall {
-				if cft, ok := f.m.LocalFuncType(int(nd.Imm32)); ok && !sigFitsRegABI(cft) && !f.directReferenceRegABI(int(nd.Imm32), cft) {
+				if cft, ok := f.m.LocalFuncType(int(nd.Imm32)); ok && !sigFitsRegABI(cft) && !f.directReferenceRegABI(int(nd.Imm32), cft) && !(f.gcV6ABI && sigFitsV6RefRegABI(cft)) {
 					need := max(int(nd.Arg1), max(len(cft.Results), 1))
 					if need > maxWrapperCallArgs {
 						maxWrapperCallArgs = need
@@ -7763,7 +7777,7 @@ func tryCompileRailIR(
 		!hints.flags.has(hintModuleEH) &&
 		funcIdx >= 0 && funcIdx < len(referenceWrapperTargets) && !referenceWrapperTargets[funcIdx] &&
 		sigFitsDirectReferenceRegABI(ft)
-	regABI := sigFitsRegABI(ft) || directRefABI
+	regABI := sigFitsRegABI(ft) || directRefABI || (v6GCMode && sigFitsV6RefRegABI(ft))
 	wrapperOK := sigFitsRailIRWrapperABI(ft) || (v6GCMode && sigFitsV6WrapperABI(ft))
 	if len(ft.Results) > 4 || (!regABI && !wrapperOK) {
 		return nil, nil, 0, errRailIRFallback
@@ -7907,7 +7921,7 @@ func tryCompileRailIR(
 		GCTypeLayouts:     gcTypeLayouts,
 		V6GCMode:          v6GCMode,
 		V6AllocMode:       v6AllocMode,
-		V6NoRefRegABI:     true,
+		V6NoRefRegABI:     false,
 		ModuleNoExternRef: scV6NoExternRefAMD64(sc, m, v6GCMode),
 		LazyCompile:       lazyCompile,
 		SmallModule:       smallMod,
@@ -8124,6 +8138,8 @@ func tryCompileRailIR(
 		globalReg:                 prevGlobalReg,
 		guardMode:                 effGuardMode,
 		gcV6ABI:                   v6GCMode,
+		stagedTailDescriptors:     hints.flags.has(hintHasTailCall),
+		sharedTailAdapterReturn:   sc != nil && sc.sharedTailAdapterReturn,
 		gcStructHelpers:           gcStructHelpers,
 		gcArrayHelpers:            gcArrayHelpers,
 		gcTypeLayouts:             gcTypeLayouts,

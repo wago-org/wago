@@ -1018,9 +1018,9 @@ func (b *instanceBuilder) instantiateDirectWasm1(mappingOwner *Compiled) (*Insta
 			kind := abi.FuncRefEntryLocalWrapper
 			localInternalRegABI := regABIEnabled && funcSigIntRegABI(c.Funcs[fidx])
 			if goruntime.GOARCH == "arm64" {
-				localInternalRegABI = localRegABI
+				localInternalRegABI = localRegABI || (regABIEnabled && c.gcV6ABI && funcSigV6RefRegABI(c.Funcs[fidx]))
 			} else if goruntime.GOARCH == "amd64" {
-				localInternalRegABI = localInternalRegABI || (regABIEnabled && funcSigAMD64ScalarRegABI(c.Funcs[fidx]))
+				localInternalRegABI = localInternalRegABI || (regABIEnabled && funcSigAMD64ScalarRegABI(c.Funcs[fidx])) || (regABIEnabled && c.gcV6ABI && funcSigV6RefRegABI(c.Funcs[fidx]))
 			}
 			if internal != entryOff && (localInternalRegABI || stagedTailRegABI) {
 				code = uint64(base) + uint64(internal)

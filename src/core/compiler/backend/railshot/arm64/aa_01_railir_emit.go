@@ -7916,7 +7916,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	adapterCall := -1
 	cachedAdapter := false
 	if hostAdapter && !e.wrapperABI {
-		if f.sc != nil {
+		if f.sc != nil && !f.sharedTailAdapterReturn {
 			if template, returnOff, endOff, ok := f.sc.adapterTemplate.lookup(f.ft, f.memSizeReg); ok {
 				a.B = append(a.B, template...)
 				adapterCall = returnOff - 4
@@ -9519,6 +9519,8 @@ func tryCompileRailIR(
 		gcTypeLayouts:             gcTypeLayouts,
 		gcDisableLegacyHandleCast: v6GCMode,
 		v6NoRefRegABI:             v6NoRefRegABI,
+		sharedTailAdapterReturn:   sc != nil && sc.sharedTailAdapterReturn,
+		sharedTailAdapterShape:    -1,
 		gcFrameRoots:              gcFrameRoots,
 		calleeHints:               calleeHints,
 	}

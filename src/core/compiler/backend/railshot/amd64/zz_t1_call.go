@@ -223,6 +223,167 @@ func sigFitsRegABI(ft *wasm.CompType) bool {
 	return true
 }
 
+// sigFitsV6RefRegABI reports whether a function signature containing at least
+// one WasmRef parameter or result can use the AMD64 GP/XMM register ABI in v6
+// WasmGC mode (all WasmRefs passed in GP arg registers).
+func sigFitsV6RefRegABI(ft *wasm.CompType) bool {
+	if ft == nil || len(ft.Results) > 1 {
+		return false
+	}
+	hasRef := false
+	gp, fp := 0, 0
+	for _, t := range ft.Params {
+		switch {
+		case isIntValType(t):
+			gp++
+		case t.Kind() == wasm.ValRef:
+			gp++
+			hasRef = true
+		case isFloatValType(t):
+			fp++
+		default:
+			return false
+		}
+	}
+	if gp > len(intArgRegs) || fp > len(fpArgRegs) {
+		return false
+	}
+	if len(ft.Results) == 1 {
+		r := ft.Results[0]
+		if r.Kind() == wasm.ValRef {
+			hasRef = true
+		} else if !isIntValType(r) && !isFloatValType(r) {
+			return false
+		}
+	}
+	return hasRef
+}
+
+func sigIsV6GPOnly(ft *wasm.CompType) bool {
+	for _, t := range ft.Params {
+		if !isIntValType(t) && t.Kind() != wasm.ValRef {
+			return false
+		}
+	}
+	for _, t := range ft.Results {
+		if !isIntValType(t) && t.Kind() != wasm.ValRef {
+			return false
+		}
+	}
+	return true
+}
+
+func moduleHasTailTransfer(allHints []funcHints) bool {
+	for i := range allHints {
+		if allHints[i].flags.has(hintHasTailCall) {
+			return true
+		}
+	}
+	return false
+}
+
+func sharedTailAdapterShape(ft *wasm.CompType) int {
+	if ft == nil {
+		return -1
+	}
+	if len(ft.Results) == 0 {
+		return 0
+	}
+	if len(ft.Results) == 1 {
+		mt := mtOf(ft.Results[0])
+		if mt == mtF32 {
+			return 2
+		}
+		if mt == mtF64 {
+			return 3
+		}
+		return 1
+	}
+	return -1
+}
+
+func sharedTailAdapterStubKind(shape int) gcSharedStubKind {
+	switch shape {
+	case 0:
+		return gcSharedStubTailAdapterReturnVoid
+	case 1:
+		return gcSharedStubTailAdapterReturnGP
+	case 2:
+		return gcSharedStubTailAdapterReturnF32
+	case 3:
+		return gcSharedStubTailAdapterReturnF64
+	default:
+		return gcSharedStubNone
+	}
+}
+
+func (f *zT1Fn) emitAdapterReturnAddr(reg Reg) {
+	if f.sharedTailAdapterReturn {
+		if shape := sharedTailAdapterShape(f.ft); shape >= 0 {
+			leaSite := f.a.LeaRipPlaceholder(reg)
+			f.relocs = append(f.relocs, callReloc{
+				at:     uint32(leaSite),
+				gcStub: sharedTailAdapterStubKind(shape),
+			})
+			return
+		}
+	}
+	leaSite := f.a.LeaRipPlaceholder(reg)
+	f.a.PatchRel32(leaSite, f.adapterReturnOff)
+	if f.policy.CompactNative {
+		f.adapterReturnReferenced = true
+	}
+}
+
+func appendSharedTailAdapterReturnStubsAMD64(stubCode []byte, stubOffsets [gcSharedStubMax]int, relocs [][]callReloc, m *wasm.Module, modGlobals []moduleGlobalPin) ([]byte, [gcSharedStubMax]int) {
+	var used [4]bool
+	anyUsed := false
+	for i := range relocs {
+		for _, rl := range relocs[i] {
+			switch rl.gcStub {
+			case gcSharedStubTailAdapterReturnVoid:
+				used[0], anyUsed = true, true
+			case gcSharedStubTailAdapterReturnGP:
+				used[1], anyUsed = true, true
+			case gcSharedStubTailAdapterReturnF32:
+				used[2], anyUsed = true, true
+			case gcSharedStubTailAdapterReturnF64:
+				used[3], anyUsed = true, true
+			}
+		}
+	}
+	if !anyUsed {
+		return stubCode, stubOffsets
+	}
+	if len(stubCode) == 0 {
+		for i := range stubOffsets {
+			stubOffsets[i] = -1
+		}
+	}
+	a := &amd64.Asm{B: stubCode}
+	stubFn := zT1Fn{m: m, a: a, globalCellReg: regNone}
+	stubFn.installModuleGlobals(modGlobals)
+	for s := range 4 {
+		if !used[s] {
+			continue
+		}
+		stubOffsets[sharedTailAdapterStubKind(s)] = a.Len()
+		a.Pop(RCX)
+		stubFn.storeModuleGlobals(RDX)
+		switch s {
+		case 1:
+			a.Store64(RCX, 0, RAX)
+		case 2:
+			a.FStoreDisp(RCX, 0, 0, false)
+		case 3:
+			a.FStoreDisp(RCX, 0, 0, true)
+		}
+		a.XorSelf32(RAX)
+		a.Ret()
+	}
+	return a.B, stubOffsets
+}
+
 func preparedDirectIntSig(ft *wasm.CompType) bool {
 	if len(ft.Params) > len(intArgRegs) || len(ft.Results) > len(intArgRegs) || len(ft.Results) > 2 && !registerQuadResultsSupported {
 		return false
@@ -456,7 +617,7 @@ func (f *zT1Body) callOp(r *wasm.Reader) error {
 	// int result feeds a pinned local moves RAX straight into the local's
 	// register — no intermediate result register, no separate set lowering.
 	hint := -1
-	if f.opt(optRegABI) && sigFitsRegABI(ft) && sigIsIntOnly(ft) && len(ft.Results) == 1 {
+	if f.opt(optRegABI) && ((sigFitsRegABI(ft) && sigIsIntOnly(ft)) || (f.gcV6ABI && sigFitsV6RefRegABI(ft) && sigIsV6GPOnly(ft))) && len(ft.Results) == 1 {
 		r2 := *r // peek past the call without committing
 		if b, err := r2.Byte(); err == nil && b == 0x21 {
 			if x, err := r2.U32(); err == nil {
@@ -744,8 +905,8 @@ func (f *zT1Body) returnCallIndex(idx uint32) error {
 		}
 		return f.opReturn()
 	}
-	callerRegisterABI := sigFitsRegABI(f.ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(f.ft, f.m))
-	targetRegisterABI := sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m))
+	callerRegisterABI := sigFitsRegABI(f.ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(f.ft, f.m)) || (f.gcV6ABI && sigFitsV6RefRegABI(f.ft))
+	targetRegisterABI := sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m)) || (f.gcV6ABI && sigFitsV6RefRegABI(ft))
 	if f.opt(optRegABI) && callerRegisterABI && targetRegisterABI {
 		f.stats.call("tail-direct")
 		if f.tryThreadLocalIntegerTail(ft, int(idx)-imported) {
@@ -835,11 +996,7 @@ func (f *zT1Body) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) 
 	f.emitTailFrameRelease()
 
 	f.a.Load64(RAX, RSP, 0)
-	leaSite := f.a.LeaRipPlaceholder(RDX)
-	f.a.PatchRel32(leaSite, f.adapterReturnOff)
-	if f.policy.CompactNative {
-		f.adapterReturnReferenced = true
-	}
+	f.emitAdapterReturnAddr(RDX)
 	f.a.Cmp64(RAX, RDX)
 	nested := f.a.JccPlaceholder(condNE)
 	f.a.Load64(RCX, RSP, 8)
@@ -925,11 +1082,7 @@ func (f *zT1Body) emitTailCrossDirectJump(ft *wasm.CompType, b ImportBinding) {
 	f.emitTailFrameRelease()
 
 	f.a.Load64(RAX, RSP, 0)
-	leaSite := f.a.LeaRipPlaceholder(RDX)
-	f.a.PatchRel32(leaSite, f.adapterReturnOff)
-	if f.policy.CompactNative {
-		f.adapterReturnReferenced = true
-	}
+	f.emitAdapterReturnAddr(RDX)
 	f.a.Cmp64(RAX, RDX)
 	nested := f.a.JccPlaceholder(condNE)
 	f.a.Load64(RCX, RSP, 8)
@@ -1038,15 +1191,11 @@ func (f *zT1Body) emitTailRegisterToWrapperJump(ft *wasm.CompType, emitJump func
 	f.a.MovReg64(RSI, RBX)
 	f.emitTailFrameRelease()
 
-	if f.adapterReturnOff != 0 {
+	if f.adapterReturnOff != 0 || (f.sharedTailAdapterReturn && sharedTailAdapterShape(f.ft) >= 0) {
 		// [RSP] is our return address; [RSP+8] is the results buffer the adapter
 		// pushed before calling the internal entry.
 		f.a.Load64(RAX, RSP, 0)
-		leaSite := f.a.LeaRipPlaceholder(R8)
-		f.a.PatchRel32(leaSite, f.adapterReturnOff)
-		if f.policy.CompactNative {
-			f.adapterReturnReferenced = true
-		}
+		f.emitAdapterReturnAddr(R8)
 		f.a.Cmp64(RAX, R8)
 		nested := f.a.JccPlaceholder(condNE)
 		f.a.Load64(RCX, RSP, 8)
@@ -2460,8 +2609,8 @@ func (f *zT1Body) callInternal(localIdx int, ft *wasm.CompType, resHint int) err
 		}
 		f.gcFrameRoots.RecordCallsite(uint32(f.relocs[relocBase].at+4), 0, rootOffsets)
 	}
-	if f.opt(optRegABI) && (sigFitsRegABI(ft) || f.directReferenceRegABI(localIdx, ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m))) {
-		if sigIsIntOnly(ft) {
+	if f.opt(optRegABI) && (sigFitsRegABI(ft) || f.directReferenceRegABI(localIdx, ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m)) || (f.gcV6ABI && sigFitsV6RefRegABI(ft))) {
+		if sigIsIntOnly(ft) || (f.gcV6ABI && sigIsV6GPOnly(ft)) {
 			f.stats.call(callKindRegisterABI)
 			f.emitRegisterCall(localIdx, ft, resHint)
 		} else {
@@ -3172,7 +3321,8 @@ func (f *zT1Body) callRef(r *wasm.Reader) error {
 	f.pinned = f.pinned.remove(ref)
 	f.release(ref)
 
-	targetRegABI := f.opt(optRegABI) && ((sigFitsRegABI(ft) && (sigIsIntOnly(ft) || len(ft.Results) <= 1)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m))))
+	v6RegCall := f.gcV6ABI && sigFitsV6RefRegABI(ft)
+	targetRegABI := f.opt(optRegABI) && ((sigFitsRegABI(ft) && (sigIsIntOnly(ft) || len(ft.Results) <= 1)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m))) || v6RegCall)
 	if targetRegABI {
 		// A tagged descriptor points at a same-instance internal entry. Untagged
 		// descriptors name wrapper entries and retain their real home linMem.
@@ -3196,7 +3346,7 @@ func (f *zT1Body) callRef(r *wasm.Reader) error {
 		wrapperForeign := f.a.JccPlaceholder(condNE)
 		f.pinned = f.pinned.remove(home).remove(targetContext)
 		var returnOffset uint32
-		if sigIsIntOnly(ft) {
+		if sigIsIntOnly(ft) || (v6RegCall && sigIsV6GPOnly(ft)) {
 			returnOffset = f.emitRegisterCallVia(ft, -1, -1, code)
 		} else {
 			returnOffset = f.emitMixedRegisterCallVia(ft, -1, code)
@@ -3284,8 +3434,8 @@ func (f *zT1Body) returnCallRefType(typeIdx uint32, stat string) error {
 	if !tailResultABICompatible(f.ft.Results, ft.Results) {
 		return fmt.Errorf("return_call_ref: type %d result shape differs from caller", typeIdx)
 	}
-	callerRegABI := f.opt(optRegABI) && (sigFitsRegABI(f.ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(f.ft, f.m)))
-	targetRegABI := f.opt(optRegABI) && (sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsTypedReferenceRegABI(ft)))
+	callerRegABI := f.opt(optRegABI) && (sigFitsRegABI(f.ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(f.ft, f.m)) || (f.gcV6ABI && sigFitsV6RefRegABI(f.ft)))
+	targetRegABI := f.opt(optRegABI) && (sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsTypedReferenceRegABI(ft)) || (f.gcV6ABI && sigFitsV6RefRegABI(ft)))
 	// Wrapper-kind targets always receive their arguments in the tail bank.
 	if slots := funcTypeSlots(ft.Params); slots > abi.TailArgsSlots {
 		return fmt.Errorf("return_call_ref: type %d requires %d wrapper argument slots, limit %d", typeIdx, slots, abi.TailArgsSlots)
@@ -3574,11 +3724,7 @@ func (f *zT1Body) emitTailHostWrapperJump(ft *wasm.CompType) {
 	// wrapper adapter (saved results pointer at [RSP+8]) from a nested
 	// register-ABI caller (needs a stack result buffer + return trampoline).
 	f.a.Load64(RAX, RSP, 0)
-	leaSite := f.a.LeaRipPlaceholder(RDX)
-	f.a.PatchRel32(leaSite, f.adapterReturnOff)
-	if f.policy.CompactNative {
-		f.adapterReturnReferenced = true
-	}
+	f.emitAdapterReturnAddr(RDX)
 	f.a.Cmp64(RAX, RDX)
 	nested := f.a.JccPlaceholder(condNE)
 	f.a.Load64(RCX, RSP, 8)
@@ -3649,11 +3795,7 @@ func (f *zT1Body) emitTailCrossWrapperJump(ft *wasm.CompType) {
 	// other return address is an internal register-ABI caller in this module; it
 	// receives the fixed context record emitted below.
 	f.a.Load64(RAX, RSP, 0)
-	leaSite := f.a.LeaRipPlaceholder(RDX)
-	f.a.PatchRel32(leaSite, f.adapterReturnOff)
-	if f.policy.CompactNative {
-		f.adapterReturnReferenced = true
-	}
+	f.emitAdapterReturnAddr(RDX)
 	f.a.Cmp64(RAX, RDX)
 	nested := f.a.JccPlaceholder(condNE)
 	f.a.Load64(RCX, RSP, 8)
@@ -3743,8 +3885,8 @@ func (f *zT1Body) returnCallIndirect(r *wasm.Reader) error {
 			return f.returnCallIndex(uint32(target))
 		}
 	}
-	callerRegisterTail := sigFitsRegABI(f.ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(f.ft, f.m))
-	targetRegisterTail := sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m))
+	callerRegisterTail := sigFitsRegABI(f.ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(f.ft, f.m)) || (f.gcV6ABI && sigFitsV6RefRegABI(f.ft))
+	targetRegisterTail := sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m)) || (f.gcV6ABI && sigFitsV6RefRegABI(ft))
 	registerTail := callerRegisterTail && targetRegisterTail
 	wrapperTail := !callerRegisterTail && funcTypeSlots(ft.Params) <= abi.TailArgsSlots
 	// A register-ABI caller can enter a local wrapper target through the
@@ -3934,8 +4076,9 @@ func (f *zT1Body) callIndirect(r *wasm.Reader) error {
 	// pointer, testing the internal-entry tag, and emitting the wrapper/cross-instance
 	// fork; the OOB/null/type checks above are still required and remain on the hot
 	// path. A monomorphic table (single target) collapses to a direct call.
+	v6RegCall := f.gcV6ABI && sigFitsV6RefRegABI(ft)
 	directRegisterCall := sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m))
-	descriptorRegisterCall := f.opt(optRegABI) && ((sigFitsRegABI(ft) && (sigIsIntOnly(ft) || len(ft.Results) <= 1)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m))))
+	descriptorRegisterCall := f.opt(optRegABI) && ((sigFitsRegABI(ft) && (sigIsIntOnly(ft) || len(ft.Results) <= 1)) || (f.stagedTailDescriptors && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft, f.m))) || v6RegCall)
 	if immutableTable && f.opt(optRegABI) && tableHint.monomorphicTarget >= 0 && directRegisterCall {
 		f.pinned = f.pinned.remove(idxReg)
 		f.release(idxReg)
@@ -3993,7 +4136,7 @@ func (f *zT1Body) callIndirect(r *wasm.Reader) error {
 		f.release(kind)
 		f.pinned = f.pinned.remove(home).remove(idxReg)
 		var returnOffset uint32
-		if sigIsIntOnly(ft) {
+		if sigIsIntOnly(ft) || (v6RegCall && sigIsV6GPOnly(ft)) {
 			returnOffset = f.emitRegisterCallVia(ft, -1, -1, code)
 		} else {
 			returnOffset = f.emitMixedRegisterCallVia(ft, -1, code)

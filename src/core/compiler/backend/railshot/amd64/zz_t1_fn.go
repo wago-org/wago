@@ -190,6 +190,7 @@ type zT1Fn struct {
 	// facts remain table-specific.
 	immutableTables         []immutableTableHint
 	stagedTailDescriptors   bool
+	sharedTailAdapterReturn bool
 	referenceWrapperTargets []bool
 
 	// One-entry linear-memory store forwarding window. The value register is

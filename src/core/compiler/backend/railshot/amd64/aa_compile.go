@@ -590,7 +590,8 @@ type scratch struct {
 	mappedOperands        bool // amortize mapping setup across a nontrivial module
 	taskDirectCalls       bool // local direct calls cannot yield to a TinyGo task
 	lazyCompile           bool // on-demand compilation of invoked functions only
-	v6GCABI               bool // cached WAGO_GC_PROFILE != "" per module compile
+	v6GCABI                 bool // cached WAGO_GC_PROFILE != "" per module compile
+	sharedTailAdapterReturn bool
 	v6NoExternRef         int8 // 0 = unknown, 1 = false, 2 = true
 	v6FuncNoGC            []bool
 	v6FuncReadOnly        []bool
@@ -1798,6 +1799,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.mappedOperands = shouldMapOperands(totalBody)
 		sc.taskDirectCalls = taskDirectCallModule(m, opts, allHints)
 		sc.v6GCABI = opts.GCV6ABI
+		sc.sharedTailAdapterReturn = moduleHasTailTransfer(allHints)
 		sc.v6NoExternRef = 0
 		if sc.v6GCABI && opts.GCFrameRoots != nil {
 			sc.v6FuncNoGC, sc.v6FuncReadOnly = shared.ComputeV6FuncNoGC(m, opts.Codegen.Module.GCTypeLayouts)
@@ -2000,7 +2002,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 					adapterTails = append(adapterTails, info)
 				}
 			}
-			if adapters != nil {
+			if adapters != nil && !sc.sharedTailAdapterReturn {
 				if info := sc.fnState.sharedAdapterInfo(); info.endOff != 0 {
 					info.function = uint32(i)
 					adapters = append(adapters, info)
@@ -2129,6 +2131,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		if buildfeatures.GC != 0 {
 			stubCode, stubOffsets = buildModuleGCSharedStubs(relocs)
 		}
+		if sc.sharedTailAdapterReturn {
+			stubCode, stubOffsets = appendSharedTailAdapterReturnStubsAMD64(stubCode, stubOffsets, relocs, m, modGlobals)
+		}
 		stubBase := -1
 		if len(stubCode) != 0 {
 			if pad := (16 - len(codeBuffer.Bytes())%16) % 16; pad != 0 {
@@ -2139,6 +2144,20 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			stubBase = len(codeBuffer.Bytes())
 			if err := codeBuffer.Append(stubCode); err != nil {
 				return nil, fmt.Errorf("amd64: append GC stub island: %w", err)
+			}
+			if sc.sharedTailAdapterReturn && opts.GCFrameRoots != nil {
+				for i := range m.Code {
+					if plan := opts.GCFrameRoots.Function(i); plan != nil && plan.AdapterReturnOffset == 0 {
+						if ft, ok := m.LocalFuncType(i); ok {
+							if s := sharedTailAdapterShape(ft); s >= 0 && entry[i] < internalEntry[i] {
+								kind := sharedTailAdapterStubKind(s)
+								if stubOffsets[kind] >= 0 {
+									plan.AdapterReturnOffset = uint32(stubBase + stubOffsets[kind] - entry[i])
+								}
+							}
+						}
+					}
+				}
 			}
 			if diagnosticsEnabled && ms != nil {
 				ms.GCSharedStubBytes = len(stubCode)

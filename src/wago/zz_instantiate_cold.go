@@ -637,8 +637,20 @@ func (b *zColdInstBuilder) instantiateFull(mappingOwner *Compiled, cleanup *inst
 			localFuncrefsMayEscape = len(c.tableExports) != 0
 		}
 		if !localFuncrefsMayEscape {
-			for i := range c.memoryDir.exceptionTags() {
-				typeIdx := c.memoryDir.exceptionTags()[i].TypeIndex
+			tags := c.memoryDir.exceptionTags()
+			tagExports := c.memoryDir.exceptionTagExports()
+			for i := range tags {
+				exported := false
+				for _, expIdx := range tagExports {
+					if expIdx == i {
+						exported = true
+						break
+					}
+				}
+				if tags[i].ImportKey == "" && !exported {
+					continue
+				}
+				typeIdx := tags[i].TypeIndex
 				if uint64(typeIdx) >= uint64(len(c.Types)) || c.Types[typeIdx].Kind != CompositeTypeFunction {
 					continue
 				}
@@ -654,7 +666,7 @@ func (b *zColdInstBuilder) instantiateFull(mappingOwner *Compiled, cleanup *inst
 			}
 		}
 		isV6GC := c.gcV6ABI
-		if !localFuncrefsMayEscape && !(isV6GC && c.tableCount() == 0) {
+		if !localFuncrefsMayEscape && !isV6GC {
 			localFuncrefsMayEscape = c.dynamicFuncrefEscape
 		}
 		if !localFuncrefsMayEscape {
@@ -746,9 +758,9 @@ func (b *zColdInstBuilder) instantiateFull(mappingOwner *Compiled, cleanup *inst
 				}
 				localInternalRegABI := regABIEnabled && funcSigIntRegABI(c.Funcs[li])
 				if goruntime.GOARCH == "arm64" {
-					localInternalRegABI = localRegABI || (regABIEnabled && isV6GC && c.tableCount() == 0 && funcSigV6RefRegABI(c.Funcs[li]))
+					localInternalRegABI = localRegABI || (regABIEnabled && isV6GC && funcSigV6RefRegABI(c.Funcs[li]))
 				} else if goruntime.GOARCH == "amd64" {
-					localInternalRegABI = localInternalRegABI || (regABIEnabled && funcSigAMD64ScalarRegABI(c.Funcs[li]))
+					localInternalRegABI = localInternalRegABI || (regABIEnabled && funcSigAMD64ScalarRegABI(c.Funcs[li])) || (regABIEnabled && isV6GC && funcSigV6RefRegABI(c.Funcs[li]))
 				}
 				if !localFuncrefsMayEscape && internal != c.Entry[li] && (localInternalRegABI || stagedTailRegABI) {
 					code = uint64(base) + uint64(internal)

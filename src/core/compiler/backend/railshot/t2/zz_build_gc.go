@@ -153,7 +153,7 @@ func (b *zColdBuilder) lowerReturnCallRef(r *wasm.Reader) error {
 		if !b.regABIEnabled || len(ft.Results) > 1 {
 			return ErrFallback
 		}
-		calleeRegABI := SigFitsRegABI(b.target, ft) || (len(b.m.Tables) == 0 && !b.v6NoRefRegABI && SigFitsV6RefRegABI(b.target, ft))
+		calleeRegABI := SigFitsRegABI(b.target, ft) || (!b.v6NoRefRegABI && SigFitsV6RefRegABI(b.target, ft))
 		if !calleeRegABI {
 			return ErrFallback
 		}
@@ -388,12 +388,12 @@ func (b *zColdBuilder) lowerCallRef(r *wasm.Reader) error {
 			return ErrFallback
 		}
 	}
-	// When len(m.Tables) == 0 && !lazyCompile && moduleOnlyInternalFuncRefs,
-	// instantiate.go publishes FuncRefEntryInternal (direct register ABI) for
-	// sigFitsRegABI functions (and sigFitsV6RefRegABI on arm64); when tables
-	// are present (or on amd64), ref-taking v6 callees use the wrapper entry (Sub == 2).
+	// When !lazyCompile && moduleOnlyInternalFuncRefs, instantiate.go publishes
+	// FuncRefEntryInternal (direct register ABI) for sigFitsRegABI and
+	// sigFitsV6RefRegABI functions; when v6NoRefRegABI is set, ref-taking v6
+	// callees use the wrapper entry (Sub == 2).
 	callRefSub := uint8(1)
-	if len(b.m.Tables) != 0 || (!SigFitsRegABI(b.target, ft) && (b.target.Arch == ArchAMD64 || b.v6NoRefRegABI)) {
+	if !SigFitsRegABI(b.target, ft) && b.v6NoRefRegABI {
 		callRefSub = 2
 	}
 	id, err := b.addNode(Node{
