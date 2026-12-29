@@ -105,10 +105,40 @@ func (a *Asm) AddExtUXTW(rd, rn, rm Reg) {
 	}
 }
 
+// AddExtSXTW is ADD Xd, Xn, Wm, SXTW — 64-bit add with sign-extended 32-bit Rm.
+func (a *Asm) AddExtSXTW(rd, rn, rm Reg) {
+	a.word(0x8B20C000 | r(rm)<<16 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, true))
+	}
+}
+
+// SubExtUXTW is SUB Xd, Xn, Wm, UXTW — 64-bit sub with zero-extended 32-bit Rm.
+func (a *Asm) SubExtUXTW(rd, rn, rm Reg) {
+	a.word(0xCB204000 | r(rm)<<16 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, true))
+	}
+}
+
+// SubExtSXTW is SUB Xd, Xn, Wm, SXTW — 64-bit sub with sign-extended 32-bit Rm.
+func (a *Asm) SubExtSXTW(rd, rn, rm Reg) {
+	a.word(0xCB20C000 | r(rm)<<16 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, true))
+	}
+}
+
 // CmpExtSXTW is CMP Xn, Wm, SXTW (SUBS XZR, Xn, Wm, SXTW) — compares 64-bit Xn
 // against sign-extended 32-bit Wm. option=SXTW(110), imm3=0.
 func (a *Asm) CmpExtSXTW(rn, rm Reg) {
 	a.word(0xEB20C01F | r(rm)<<16 | r(rn)<<5)
+}
+
+// CmpExtUXTW is CMP Xn, Wm, UXTW (SUBS XZR, Xn, Wm, UXTW) — compares 64-bit Xn
+// against zero-extended 32-bit Wm. option=UXTW(010), imm3=0.
+func (a *Asm) CmpExtUXTW(rn, rm Reg) {
+	a.word(0xEB20401F | r(rm)<<16 | r(rn)<<5)
 }
 
 // AddExtSigned adds a sign-extended byte, halfword or word.

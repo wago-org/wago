@@ -1715,8 +1715,8 @@ func (e *irEmitter) computeUsesAndFusions() {
 					}
 				case irI64Eq, irI64Ne, irI64LtS, irI64LeS, irI64GtS, irI64GeS, irI64LtU, irI64LeU, irI64GtU, irI64GeU:
 					if prevEmit == nd.Arg1 && int(prevEmit) < len(e.fused) && int(prevEmit) < len(e.useCount) &&
-						e.useCount[prevEmit] == 1 && e.ir.Nodes[prevEmit].Op == irI64ExtendI32S &&
-						e.ir.Nodes[prevEmit].Arg0 != railIRNoVal {
+						e.useCount[prevEmit] == 1 && (e.ir.Nodes[prevEmit].Op == irI64ExtendI32S || e.ir.Nodes[prevEmit].Op == irI64ExtendI32U) &&
+						e.ir.Nodes[prevEmit].Arg0 != railIRNoVal && !e.fused[e.ir.Nodes[prevEmit].Arg0] {
 						e.fused[prevEmit] = true
 					}
 				case irI64Add, irI64And, irI64Or, irI64Xor:
@@ -1732,6 +1732,10 @@ func (e *irEmitter) computeUsesAndFusions() {
 						(e.ir.Nodes[prevPrevEmit].Arg1 == railIRNoVal || !e.fused[e.ir.Nodes[prevPrevEmit].Arg1]) {
 						e.fused[prevEmit] = true
 						e.fused[prevPrevEmit] = true
+					} else if nd.Op == irI64Add && (prevEmit == nd.Arg1 || prevEmit == nd.Arg0) && e.useCount[prevEmit] == 1 &&
+						(e.ir.Nodes[prevEmit].Op == irI64ExtendI32U || e.ir.Nodes[prevEmit].Op == irI64ExtendI32S) &&
+						e.ir.Nodes[prevEmit].Arg0 != railIRNoVal && !e.fused[e.ir.Nodes[prevEmit].Arg0] {
+						e.fused[prevEmit] = true
 					} else if nd.Op == irI64Add && (prevEmit == nd.Arg1 || prevEmit == nd.Arg0) && e.useCount[prevEmit] == 1 && e.ir.Nodes[prevEmit].Op == irI64Mul {
 						pn := &e.ir.Nodes[prevEmit]
 						m0, m1 := pn.Arg0, pn.Arg1
@@ -1797,6 +1801,10 @@ func (e *irEmitter) computeUsesAndFusions() {
 						break
 					}
 					if prevEmit == nd.Arg1 && isConstShift(prevEmit, true) {
+						e.fused[prevEmit] = true
+					} else if prevEmit == nd.Arg1 && e.useCount[prevEmit] == 1 &&
+						(e.ir.Nodes[prevEmit].Op == irI64ExtendI32U || e.ir.Nodes[prevEmit].Op == irI64ExtendI32S) &&
+						e.ir.Nodes[prevEmit].Arg0 != railIRNoVal && !e.fused[e.ir.Nodes[prevEmit].Arg0] {
 						e.fused[prevEmit] = true
 					} else if prevEmit == nd.Arg0 && prevPrevEmit == nd.Arg1 &&
 						!e.fused[prevEmit] && !e.fused[prevPrevEmit] &&
@@ -2588,6 +2596,32 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 		e.commitGP(nd, d)
 		return true
 	}
+	if (nd.Op == irI64Add || nd.Op == irI64Sub) && (pn.Op == irI64ExtendI32U || pn.Op == irI64ExtendI32S) && pn.Arg0 != railIRNoVal && !e.fused[pn.Arg0] {
+		rOther := e.loadGP(otherID, X16)
+		if rOther == X16 {
+			e.clobberX16()
+		}
+		rExt := e.loadGP(pn.Arg0, X17)
+		if rExt == X17 {
+			e.clobberGP(X17)
+		}
+		d := e.destGP(nd, X1)
+		if nd.Op == irI64Add {
+			if pn.Op == irI64ExtendI32U {
+				a.AddExtUXTW(d, rOther, rExt)
+			} else {
+				a.AddExtSXTW(d, rOther, rExt)
+			}
+		} else {
+			if pn.Op == irI64ExtendI32U {
+				a.SubExtUXTW(d, rOther, rExt)
+			} else {
+				a.SubExtSXTW(d, rOther, rExt)
+			}
+		}
+		e.commitGP(nd, d)
+		return true
+	}
 	// UBFX bitfield extract or zero-cost wrap elimination through i32.wrap_i64:
 	//   ((x64 >> #amt) as i32) & ((1<<w)-1) -> single 64-bit UBFX!
 	//   (x64 as i32) & y -> single 32-bit AND (no `mov w, w`).
@@ -2781,10 +2815,14 @@ func (e *irEmitter) emitCondCompareToFlags(v uint16, gateCC a64.Cond, wantTrueIf
 			return cc
 		}
 	}
-	if !w32 && int(nd.Arg1) < len(e.fused) && e.fused[nd.Arg1] && bNd.Op == irI64ExtendI32S {
+	if !w32 && int(nd.Arg1) < len(e.fused) && e.fused[nd.Arg1] && (bNd.Op == irI64ExtendI32S || bNd.Op == irI64ExtendI32U) {
 		rSrc := e.loadGP2(bNd.Arg0, r0)
 		e.clobberGP(X17)
-		e.f.a.Sxtw(X17, rSrc)
+		if bNd.Op == irI64ExtendI32S {
+			e.f.a.Sxtw(X17, rSrc)
+		} else {
+			e.f.a.MovReg32(X17, rSrc)
+		}
 		e.f.a.CcmpReg(r0, X17, nzcv, gateCC, false)
 		return cc
 	}
@@ -3432,7 +3470,7 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 		r0 := e.loadGP(nd.Arg0, X1)
 		bNd := &e.ir.Nodes[nd.Arg1]
 		cc := irIntCond(nd.Op)
-		if int(nd.Arg1) < len(e.fused) && e.fused[nd.Arg1] && bNd.Op == irI64ExtendI32S {
+		if int(nd.Arg1) < len(e.fused) && e.fused[nd.Arg1] && (bNd.Op == irI64ExtendI32S || bNd.Op == irI64ExtendI32U) {
 			src := bNd.Arg0
 			var r1 Reg
 			if sn := &e.ir.Nodes[src]; sn.Op == irI32WrapI64 && sn.Arg0 == nd.Arg0 {
@@ -3441,7 +3479,11 @@ func (e *irEmitter) emitCompareToFlags(v uint16) a64.Cond {
 				r1 = e.loadGP2(src, r0)
 			}
 			e.clobberFlags()
-			e.f.a.CmpExtSXTW(r0, r1)
+			if bNd.Op == irI64ExtendI32S {
+				e.f.a.CmpExtSXTW(r0, r1)
+			} else {
+				e.f.a.CmpExtUXTW(r0, r1)
+			}
 			return cc
 		}
 		if bNd.Op == irConstI64 {
