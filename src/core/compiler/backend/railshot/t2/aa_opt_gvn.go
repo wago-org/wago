@@ -2028,6 +2028,29 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					return false, true
 				}
 			}
+			// Redundant select on equality/inequality or self-zero:
+			//   select(x, y, x == y) -> y, select(x, y, x != y) -> x
+			//   select(x, 0, x) -> x, select(0, x, x) -> 0
+			if !n2.Dead {
+				if (n2.Op == OpI32Eq || n2.Op == OpI64Eq) && n2.Arg0 != NoVal && n2.Arg1 != NoVal {
+					c0, c1 := resolve(n2.Arg0), resolve(n2.Arg1)
+					if (a0 == c0 && a1 == c1) || (a0 == c1 && a1 == c0) {
+						return remapTo(a1)
+					}
+				} else if (n2.Op == OpI32Ne || n2.Op == OpI64Ne) && n2.Arg0 != NoVal && n2.Arg1 != NoVal {
+					c0, c1 := resolve(n2.Arg0), resolve(n2.Arg1)
+					if (a0 == c0 && a1 == c1) || (a0 == c1 && a1 == c0) {
+						return remapTo(a0)
+					}
+				} else if nd.Typ == MtI32 && !nd.IsGCRef {
+					if a0 == a2 && f.Nodes[a1].Op == OpConstI32 && uint32(f.Nodes[a1].Imm64) == 0 {
+						return remapTo(a0)
+					}
+					if a1 == a2 && f.Nodes[a0].Op == OpConstI32 && uint32(f.Nodes[a0].Imm64) == 0 {
+						return foldConst32(0)
+					}
+				}
+			}
 		}
 	case OpI32Add, OpI32Or, OpI32Xor:
 		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
@@ -3137,6 +3160,86 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				if nonNeg {
 					nd.Op = OpI64ExtendI32U
 					return false, true
+				}
+			}
+		}
+	case OpGCV6BoundsCheck:
+		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+			n0, n1 := &f.Nodes[resolve(nd.Arg0)], &f.Nodes[resolve(nd.Arg1)]
+			if n0.Op == OpConstI32 && n1.Op == OpConstI32 && uint32(n0.Imm64) < uint32(n1.Imm64) {
+				nd.Dead = true
+				return true, true
+			}
+		}
+	case OpGCV6ArrayLen:
+		if nd.Arg0 != NoVal {
+			dec := &f.Nodes[resolve(nd.Arg0)]
+			if !dec.Dead && dec.Op == OpGCV6Decode && dec.Arg0 != NoVal {
+				ref := resolve(dec.Arg0)
+				if rn := &f.Nodes[ref]; !rn.Dead && rn.Op == OpGCV6AsNonNull && rn.Arg0 != NoVal {
+					ref = resolve(rn.Arg0)
+				}
+				if rn := &f.Nodes[ref]; !rn.Dead && rn.Op == OpGCV6ArrayAlloc && rn.Arg0 != NoVal {
+					return remapTo(resolve(rn.Arg0))
+				}
+			}
+		}
+	case OpGCV6ArrayLoad:
+		// Fold constant-index array.get(payload = decode+8, C) -> OpGCV6StructGet(decode, 8+C*elemSz, FlagGCArrayAccess)
+		// to eliminate the payload add and unlock SRA, forwarding, and loop promotion after unrolling/inlining.
+		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+			idxN := &f.Nodes[resolve(nd.Arg1)]
+			if idxN.Op == OpConstI32 {
+				pay := &f.Nodes[resolve(nd.Arg0)]
+				if !pay.Dead && pay.Op == OpI64Add && pay.Arg0 != NoVal && pay.Arg1 != NoVal {
+					var addrID uint16 = NoVal
+					p0, p1 := resolve(pay.Arg0), resolve(pay.Arg1)
+					if f.Nodes[p1].Op == OpConstI64 && f.Nodes[p1].Imm64 == 8 && !f.Nodes[p0].Dead && f.Nodes[p0].Op == OpGCV6Decode {
+						addrID = p0
+					} else if f.Nodes[p0].Op == OpConstI64 && f.Nodes[p0].Imm64 == 8 && !f.Nodes[p1].Dead && f.Nodes[p1].Op == OpGCV6Decode {
+						addrID = p1
+					}
+					if addrID != NoVal {
+						elemSize := uint64(MemSizeBytes(nd.Sub &^ MemFlagMask))
+						off := 8 + uint64(uint32(idxN.Imm64))*elemSize
+						if elemSize > 0 && off+elemSize <= 65536 {
+							nd.Op = OpGCV6StructGet
+							nd.Arg0 = addrID
+							nd.Arg1 = NoVal
+							nd.Imm32 = uint32(off)
+							nd.Flags |= FlagGCArrayAccess
+							return false, true
+						}
+					}
+				}
+			}
+		}
+	case OpGCV6StructSet:
+		// Fold constant-index array.set(elemAddr(payload = decode+8, C), val) -> OpGCV6StructSet(decode, val, 8+(C<<shift)).
+		if nd.Flags&FlagGCArrayAccess != 0 && nd.Imm32 == 0 && nd.Arg0 != NoVal {
+			ea := &f.Nodes[resolve(nd.Arg0)]
+			if !ea.Dead && ea.Op == OpGCV6ElemAddr && ea.Arg0 != NoVal && ea.Arg1 != NoVal {
+				idxN := &f.Nodes[resolve(ea.Arg1)]
+				if idxN.Op == OpConstI32 {
+					pay := &f.Nodes[resolve(ea.Arg0)]
+					if !pay.Dead && pay.Op == OpI64Add && pay.Arg0 != NoVal && pay.Arg1 != NoVal {
+						var addrID uint16 = NoVal
+						p0, p1 := resolve(pay.Arg0), resolve(pay.Arg1)
+						if f.Nodes[p1].Op == OpConstI64 && f.Nodes[p1].Imm64 == 8 && !f.Nodes[p0].Dead && f.Nodes[p0].Op == OpGCV6Decode {
+							addrID = p0
+						} else if f.Nodes[p0].Op == OpConstI64 && f.Nodes[p0].Imm64 == 8 && !f.Nodes[p1].Dead && f.Nodes[p1].Op == OpGCV6Decode {
+							addrID = p1
+						}
+						if addrID != NoVal {
+							elemSize := uint64(MemSizeBytes(nd.Sub &^ MemFlagMask))
+							off := 8 + (uint64(uint32(idxN.Imm64)) << ea.Sub)
+							if elemSize > 0 && off+elemSize <= 65536 {
+								nd.Arg0 = addrID
+								nd.Imm32 = uint32(off)
+								return false, true
+							}
+						}
+					}
 				}
 			}
 		}

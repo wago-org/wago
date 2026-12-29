@@ -433,3 +433,37 @@ func TestRotateAndKnownBitsCampaigns(t *testing.T) {
 		t.Fatalf("expected node 8 to fold to OpI64ExtendI32U, got %v", f.Nodes[8].Op)
 	}
 }
+
+func TestGCConstIndexArrayFoldCampaign83(t *testing.T) {
+	// array.new(4) -> decode -> payload=decode+8 -> array.bounds_check(2, len) + array.get(payload, 2)
+	// Should fold bounds check dead, array.len -> 4, and array.get -> OpGCV6StructGet(decode, 16, FlagGCArrayAccess).
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.ResultType = MtI32
+	f.Nodes = []Node{
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 4, Remat: true, HomeSlot: NoSlot}, // 0: len=4
+		{Op: OpGCV6ArrayAlloc, Typ: MtI64, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Imm64: 4, IsGCRef: true, HomeSlot: NoSlot}, // 1: arr
+		{Op: OpGCV6Decode, Typ: MtI64, Block: 0, Arg0: 1, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                          // 2: decode
+		{Op: OpGCV6ArrayLen, Typ: MtI32, Block: 0, Arg0: 2, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                        // 3: len -> 0
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 2, Remat: true, HomeSlot: NoSlot}, // 4: idx=2
+		{Op: OpGCV6BoundsCheck, Typ: MtNone, Block: 0, Arg0: 4, Arg1: 3, Arg2: NoVal, HomeSlot: NoSlot},                        // 5: dead
+		{Op: OpConstI64, Typ: MtI64, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 8, Remat: true, HomeSlot: NoSlot}, // 6: 8
+		{Op: OpI64Add, Typ: MtI64, Block: 0, Arg0: 2, Arg1: 6, Arg2: NoVal, HomeSlot: NoSlot},                                  // 7: payload
+		{Op: OpGCV6ArrayLoad, Typ: MtI32, Block: 0, Arg0: 7, Arg1: 4, Arg2: NoVal, Sub: MemI32, HomeSlot: NoSlot},              // 8 -> StructGet(2, 16)
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8}, Term: TermReturn, TermCond: 8, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+	f.runLocalCSE()
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	if !f.Nodes[5].Dead {
+		t.Fatalf("expected constant OpGCV6BoundsCheck to be eliminated")
+	}
+	if f.Nodes[8].Op != OpGCV6StructGet || f.Nodes[8].Arg0 != 2 || f.Nodes[8].Imm32 != 16 || f.Nodes[8].Flags&FlagGCArrayAccess == 0 {
+		t.Fatalf("expected node 8 to fold to OpGCV6StructGet(2, 16, FlagGCArrayAccess), got op=%v arg0=%d imm32=%d flags=%v",
+			f.Nodes[8].Op, f.Nodes[8].Arg0, f.Nodes[8].Imm32, f.Nodes[8].Flags)
+	}
+}
