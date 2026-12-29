@@ -2232,32 +2232,6 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				}
 				return false, true
 			}
-			// (-a) cmp C == a swappedCmp (-C) for non-NaN C (100% strict IEEE-754).
-			if !n0.Dead && n0.Op == OpF32Neg && n0.Arg0 != NoVal && n1.Op == OpConstF32 && !math.IsNaN(float64(math.Float32frombits(uint32(n1.Imm64)))) {
-				ia := resolve(n0.Arg0)
-				if cid := mkConstF32(uint32(n1.Imm64) ^ (1 << 31)); cid != NoVal {
-					switch nd.Op {
-					case OpF32Lt:
-						nd.Op = OpF32Gt
-					case OpF32Gt:
-						nd.Op = OpF32Lt
-					case OpF32Le:
-						nd.Op = OpF32Ge
-					case OpF32Ge:
-						nd.Op = OpF32Le
-					}
-					nd.Arg0, nd.Arg1 = ia, cid
-					return false, true
-				}
-			}
-			// C cmp (-b) == b cmp (-C) for non-NaN C (100% strict IEEE-754).
-			if !n1.Dead && n1.Op == OpF32Neg && n1.Arg0 != NoVal && n0.Op == OpConstF32 && !math.IsNaN(float64(math.Float32frombits(uint32(n0.Imm64)))) {
-				ib := resolve(n1.Arg0)
-				if cid := mkConstF32(uint32(n0.Imm64) ^ (1 << 31)); cid != NoVal {
-					nd.Arg0, nd.Arg1 = ib, cid
-					return false, true
-				}
-			}
 		}
 	case OpF64Eq, OpF64Ne, OpF64Lt, OpF64Gt, OpF64Le, OpF64Ge:
 		if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
@@ -2294,32 +2268,6 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					nd.Arg0, nd.Arg1 = ib, ia
 				}
 				return false, true
-			}
-			// (-a) cmp C == a swappedCmp (-C) for non-NaN C (100% strict IEEE-754).
-			if !n0.Dead && n0.Op == OpF64Neg && n0.Arg0 != NoVal && n1.Op == OpConstF64 && !math.IsNaN(math.Float64frombits(n1.Imm64)) {
-				ia := resolve(n0.Arg0)
-				if cid := mkConstF64(n1.Imm64 ^ (1 << 63)); cid != NoVal {
-					switch nd.Op {
-					case OpF64Lt:
-						nd.Op = OpF64Gt
-					case OpF64Gt:
-						nd.Op = OpF64Lt
-					case OpF64Le:
-						nd.Op = OpF64Ge
-					case OpF64Ge:
-						nd.Op = OpF64Le
-					}
-					nd.Arg0, nd.Arg1 = ia, cid
-					return false, true
-				}
-			}
-			// C cmp (-b) == b cmp (-C) for non-NaN C (100% strict IEEE-754).
-			if !n1.Dead && n1.Op == OpF64Neg && n1.Arg0 != NoVal && n0.Op == OpConstF64 && !math.IsNaN(math.Float64frombits(n0.Imm64)) {
-				ib := resolve(n1.Arg0)
-				if cid := mkConstF64(n0.Imm64 ^ (1 << 63)); cid != NoVal {
-					nd.Arg0, nd.Arg1 = ib, cid
-					return false, true
-				}
 			}
 		}
 	case OpI32Eqz:
