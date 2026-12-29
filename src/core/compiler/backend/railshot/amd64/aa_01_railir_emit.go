@@ -179,21 +179,21 @@ type irEmitter struct {
 		addr   uint16
 		maxEnd uint64
 	}
-	checked64Len      uint8
-	mem64MinBytes     uint64
-	zfVal             uint16 // SSA node whose value currently defines ZF in EFLAGS (or railIRNoVal)
-	zfWidth           bool   // false=32-bit, true=64-bit
-	zfSignValid       bool   // true if OF=0 & SF=sign(zfVal) (from TEST/AND/OR/XOR)
-	cmpFlagVal        uint16 // SSA compare/cond node whose result currently lives in EFLAGS (or railIRNoVal)
-	cmpFlagCC         Cond   // condition code for cmpFlagVal
-	rdxGlobalsValid   bool   // RDX currently holds [RBX - offGlobalsPtr]
-	raxVal            uint16
-	rdxVal            uint16
-	xmm0Val           uint16
-	xmm1Val           uint16
-	xmm1Mask          uint64 // cached f32/f64 abs/neg bitmask currently in XMM1 (0 = unknown)
-	skipSpillStore    bool
-	skippedSpillGP    uint16 // SSA node whose [RSP+homeSlot] spill store was skipped (lives only in RAX)
+	checked64Len    uint8
+	mem64MinBytes   uint64
+	zfVal           uint16 // SSA node whose value currently defines ZF in EFLAGS (or railIRNoVal)
+	zfWidth         bool   // false=32-bit, true=64-bit
+	zfSignValid     bool   // true if OF=0 & SF=sign(zfVal) (from TEST/AND/OR/XOR)
+	cmpFlagVal      uint16 // SSA compare/cond node whose result currently lives in EFLAGS (or railIRNoVal)
+	cmpFlagCC       Cond   // condition code for cmpFlagVal
+	rdxGlobalsValid bool   // RDX currently holds [RBX - offGlobalsPtr]
+	raxVal          uint16
+	rdxVal          uint16
+	xmm0Val         uint16
+	xmm1Val         uint16
+	xmm1Mask        uint64 // cached f32/f64 abs/neg bitmask currently in XMM1 (0 = unknown)
+	skipSpillStore  bool
+	skippedSpillGP  uint16 // SSA node whose [RSP+homeSlot] spill store was skipped (lives only in RAX)
 }
 
 func (e *irEmitter) modGlobalRegOf(g uint32) (Reg, bool) {

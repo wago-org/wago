@@ -781,7 +781,7 @@ type zT1Fn struct {
 	gcDisableLegacyHandleCast bool
 	v6NoRefRegABI             bool
 	sharedTailAdapterReturn   bool
-	sharedTailAdapterShape    int8 // -1 = none, 0=void, 1=gp, 2=f32, 3=f64
+	sharedTailAdapterShape    int8   // -1 = none, 0=void, 1=gp, 2=f32, 3=f64
 	v6NoGC                    bool   // v6-only: function and transitive callees never allocate or enter GC helpers
 	v6FuncNoGC                []bool // v6-only: per-local-function transitive no-GC table from sc.v6FuncNoGC
 	v6ArrLoopDepth            int

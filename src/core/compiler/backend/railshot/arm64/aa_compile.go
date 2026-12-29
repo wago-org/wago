@@ -2980,28 +2980,28 @@ const (
 // the next function runs — so reset-and-reuse replaces per-function allocation.
 // Compile is sequential, so a single scratch is shared safely.
 type scratch struct {
-	mappedOperands    bool
-	nativeImportFast  bool // isolated guarded variant compilation only
-	taskDirectCalls   bool // the local call graph stays in native code
+	mappedOperands          bool
+	nativeImportFast        bool // isolated guarded variant compilation only
+	taskDirectCalls         bool // the local call graph stays in native code
 	v6GCABI                 bool
 	v6NoRefRegABI           bool
 	sharedTailAdapterReturn bool
-	v6NoExternRef     int8 // 0 = unknown, 1 = false, 2 = true
-	lazyCompile       bool
-	skipRailIR        bool
-	arm64Features     shared.ARM64Features
-	v6FuncNoGC        []bool
-	v6FuncReadOnly    []bool
-	calleeSavedGP     regMask
-	calleeSavedFP     regMask
-	calleeClobbers    []calleeClobberSummary
-	calleeReturnFacts []analysis.ReturnFact
-	lastReturnFact    analysis.ReturnFact
-	codeTailDataBytes int // trailing non-instruction data (jump tables + literal pool) excluded from clobber scan
-	forceLargeFrame   bool
-	attemptStage      compileAttemptStage
-	nodeRetainedLimit uint32 // zero uses the serial worker limit
-	scalar            shared.ScalarState
+	v6NoExternRef           int8 // 0 = unknown, 1 = false, 2 = true
+	lazyCompile             bool
+	skipRailIR              bool
+	arm64Features           shared.ARM64Features
+	v6FuncNoGC              []bool
+	v6FuncReadOnly          []bool
+	calleeSavedGP           regMask
+	calleeSavedFP           regMask
+	calleeClobbers          []calleeClobberSummary
+	calleeReturnFacts       []analysis.ReturnFact
+	lastReturnFact          analysis.ReturnFact
+	codeTailDataBytes       int // trailing non-instruction data (jump tables + literal pool) excluded from clobber scan
+	forceLargeFrame         bool
+	attemptStage            compileAttemptStage
+	nodeRetainedLimit       uint32 // zero uses the serial worker limit
+	scalar                  shared.ScalarState
 
 	privateGlobalOwner    []int32
 	globalInitOnlyWriter  []int32

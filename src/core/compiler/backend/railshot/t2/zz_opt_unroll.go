@@ -4352,7 +4352,7 @@ func (f *zColdFunc) unrollDynamicCountedLoops(factor int, guardMode bool) bool {
 			isAssocIntRedOp := func(op Op) bool {
 				switch op {
 				case OpI32Add, OpI64Add, OpI32Xor, OpI64Xor, OpI32Or, OpI64Or, OpI32And, OpI64And, OpI32Mul, OpI64Mul,
-			OpF32Min, OpF32Max, OpF64Min, OpF64Max:
+					OpF32Min, OpF32Max, OpF64Min, OpF64Max:
 					return true
 				}
 				return false

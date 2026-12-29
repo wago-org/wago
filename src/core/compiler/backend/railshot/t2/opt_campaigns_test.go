@@ -116,20 +116,20 @@ func TestCombineAdjacentByteLoadsBE4B(t *testing.T) {
 	f.OpFlags = FlagMem | FlagShift
 	// (ld[p+0]<<24) | (ld[p+1]<<16) | (ld[p+2]<<8) | ld[p+3]
 	f.Nodes = []Node{
-		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                       // 0: p
-		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 0, HomeSlot: NoSlot},       // 1: b0
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                         // 0: p
+		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 0, HomeSlot: NoSlot},          // 1: b0
 		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 24, Remat: true, HomeSlot: NoSlot}, // 2
-		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                // 3: b0<<24
-		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 1, HomeSlot: NoSlot},       // 4: b1
+		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                   // 3: b0<<24
+		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 1, HomeSlot: NoSlot},          // 4: b1
 		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 16, Remat: true, HomeSlot: NoSlot}, // 5
-		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 4, Arg1: 5, Arg2: NoVal, HomeSlot: NoSlot},                                // 6: b1<<16
-		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 3, Arg1: 6, Arg2: NoVal, HomeSlot: NoSlot},                                 // 7
-		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 2, HomeSlot: NoSlot},       // 8: b2
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 8, Remat: true, HomeSlot: NoSlot}, // 9
-		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 8, Arg1: 9, Arg2: NoVal, HomeSlot: NoSlot},                                // 10: b2<<8
-		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 7, Arg1: 10, Arg2: NoVal, HomeSlot: NoSlot},                                // 11
-		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 3, HomeSlot: NoSlot},       // 12: b3
-		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 11, Arg1: 12, Arg2: NoVal, HomeSlot: NoSlot},                               // 13
+		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 4, Arg1: 5, Arg2: NoVal, HomeSlot: NoSlot},                                   // 6: b1<<16
+		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 3, Arg1: 6, Arg2: NoVal, HomeSlot: NoSlot},                                    // 7
+		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 2, HomeSlot: NoSlot},          // 8: b2
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 8, Remat: true, HomeSlot: NoSlot},  // 9
+		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 8, Arg1: 9, Arg2: NoVal, HomeSlot: NoSlot},                                   // 10: b2<<8
+		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 7, Arg1: 10, Arg2: NoVal, HomeSlot: NoSlot},                                   // 11
+		{Op: OpLoad, Typ: MtI32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemI8U, Imm32: 3, HomeSlot: NoSlot},          // 12: b3
+		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 11, Arg1: 12, Arg2: NoVal, HomeSlot: NoSlot},                                  // 13
 	}
 	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, Term: TermReturn, TermCond: 13, Succ0: NoBlock, Succ1: NoBlock}}
 	f.ComputeRPO()
@@ -209,18 +209,18 @@ func TestCombineAdjacentByteStoresBE4B(t *testing.T) {
 	f.OpFlags = FlagMem | FlagStore | FlagShift
 	// store8[p+0]=x>>24; store8[p+1]=x>>16; store8[p+2]=x>>8; store8[p+3]=x
 	f.Nodes = []Node{
-		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                        // 0: p
-		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                        // 1: x
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                         // 0: p
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                         // 1: x
 		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 24, Remat: true, HomeSlot: NoSlot}, // 2
-		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                 // 3
-		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 3, Arg2: NoVal, Sub: MemI8U, Imm32: 0, HomeSlot: NoSlot},           // 4
+		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                  // 3
+		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 3, Arg2: NoVal, Sub: MemI8U, Imm32: 0, HomeSlot: NoSlot},            // 4
 		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 16, Remat: true, HomeSlot: NoSlot}, // 5
-		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 5, Arg2: NoVal, HomeSlot: NoSlot},                                 // 6
-		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 6, Arg2: NoVal, Sub: MemI8U, Imm32: 1, HomeSlot: NoSlot},           // 7
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 8, Remat: true, HomeSlot: NoSlot}, // 8
-		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 8, Arg2: NoVal, HomeSlot: NoSlot},                                 // 9
-		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 9, Arg2: NoVal, Sub: MemI8U, Imm32: 2, HomeSlot: NoSlot},           // 10
-		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, Sub: MemI8U, Imm32: 3, HomeSlot: NoSlot},           // 11
+		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 5, Arg2: NoVal, HomeSlot: NoSlot},                                  // 6
+		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 6, Arg2: NoVal, Sub: MemI8U, Imm32: 1, HomeSlot: NoSlot},            // 7
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 8, Remat: true, HomeSlot: NoSlot},  // 8
+		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 8, Arg2: NoVal, HomeSlot: NoSlot},                                  // 9
+		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 9, Arg2: NoVal, Sub: MemI8U, Imm32: 2, HomeSlot: NoSlot},            // 10
+		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, Sub: MemI8U, Imm32: 3, HomeSlot: NoSlot},            // 11
 	}
 	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, Term: TermReturn, TermCond: NoVal, Succ0: NoBlock, Succ1: NoBlock}}
 	f.ComputeRPO()
@@ -319,21 +319,21 @@ func TestFoldAlgebraicCampaigns(t *testing.T) {
 	// v7 = (p0 & 0xFF) << 24  -> p0 << 24
 	// v9 = (v7 >>u 24) & 0xFF -> v7 >>u 24
 	f.Nodes = []Node{
-		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                         // 0: p0
-		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                         // 1: p1
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 3, Remat: true, HomeSlot: NoSlot},  // 2
-		{Op: OpI32Mul, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                   // 3: p0*3
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 5, Remat: true, HomeSlot: NoSlot},  // 4
-		{Op: OpI32Mul, Typ: MtI32, Block: 0, Arg0: 3, Arg1: 4, Arg2: NoVal, HomeSlot: NoSlot},                                   // 5: (p0*3)*5
-		{Op: OpI32Xor, Typ: MtI32, Block: 0, Arg0: 5, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                   // 6
-		{Op: OpI32Eqz, Typ: MtI32, Block: 0, Arg0: 6, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                               // 7: eqz(v5^p1)
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                           // 0: p0
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                           // 1: p1
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 3, Remat: true, HomeSlot: NoSlot},    // 2
+		{Op: OpI32Mul, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                     // 3: p0*3
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 5, Remat: true, HomeSlot: NoSlot},    // 4
+		{Op: OpI32Mul, Typ: MtI32, Block: 0, Arg0: 3, Arg1: 4, Arg2: NoVal, HomeSlot: NoSlot},                                     // 5: (p0*3)*5
+		{Op: OpI32Xor, Typ: MtI32, Block: 0, Arg0: 5, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                     // 6
+		{Op: OpI32Eqz, Typ: MtI32, Block: 0, Arg0: 6, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                                 // 7: eqz(v5^p1)
 		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xFF, Remat: true, HomeSlot: NoSlot}, // 8
-		{Op: OpI32And, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 8, Arg2: NoVal, HomeSlot: NoSlot},                                   // 9: p0&0xFF
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 24, Remat: true, HomeSlot: NoSlot}, // 10
-		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 9, Arg1: 10, Arg2: NoVal, HomeSlot: NoSlot},                                  // 11: (p0&0xFF)<<24
-		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 11, Arg1: 10, Arg2: NoVal, HomeSlot: NoSlot},                                // 12: v11>>u24
-		{Op: OpI32And, Typ: MtI32, Block: 0, Arg0: 12, Arg1: 8, Arg2: NoVal, HomeSlot: NoSlot},                                  // 13: (v11>>u24)&0xFF
-		{Op: OpI32Add, Typ: MtI32, Block: 0, Arg0: 7, Arg1: 13, Arg2: NoVal, HomeSlot: NoSlot},                                  // 14
+		{Op: OpI32And, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 8, Arg2: NoVal, HomeSlot: NoSlot},                                     // 9: p0&0xFF
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 24, Remat: true, HomeSlot: NoSlot},   // 10
+		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 9, Arg1: 10, Arg2: NoVal, HomeSlot: NoSlot},                                    // 11: (p0&0xFF)<<24
+		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 11, Arg1: 10, Arg2: NoVal, HomeSlot: NoSlot},                                  // 12: v11>>u24
+		{Op: OpI32And, Typ: MtI32, Block: 0, Arg0: 12, Arg1: 8, Arg2: NoVal, HomeSlot: NoSlot},                                    // 13: (v11>>u24)&0xFF
+		{Op: OpI32Add, Typ: MtI32, Block: 0, Arg0: 7, Arg1: 13, Arg2: NoVal, HomeSlot: NoSlot},                                    // 14
 	}
 	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, Term: TermReturn, TermCond: 14, Succ0: NoBlock, Succ1: NoBlock}}
 	f.ComputeRPO()
@@ -408,15 +408,15 @@ func TestRotateAndKnownBitsCampaigns(t *testing.T) {
 	f.NParams = 1
 	f.ResultType = MtI64
 	f.Nodes = []Node{
-		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                            // 0: x
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 7, Remat: true, HomeSlot: NoSlot},     // 1: 7
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 25, Remat: true, HomeSlot: NoSlot},    // 2: 25
-		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                      // 3
-		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                     // 4
-		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 3, Arg1: 4, Arg2: NoVal, HomeSlot: NoSlot},                                       // 5 -> rotl(0, 1)
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xFF, Remat: true, HomeSlot: NoSlot},  // 6
-		{Op: OpI32And, Typ: MtI32, Block: 0, Arg0: 5, Arg1: 6, Arg2: NoVal, HomeSlot: NoSlot},                                      // 7
-		{Op: OpI64ExtendI32S, Typ: MtI64, Block: 0, Arg0: 7, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                           // 8 -> OpI64ExtendI32U
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                           // 0: x
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 7, Remat: true, HomeSlot: NoSlot},    // 1: 7
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 25, Remat: true, HomeSlot: NoSlot},   // 2: 25
+		{Op: OpI32Shl, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                     // 3
+		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                    // 4
+		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 3, Arg1: 4, Arg2: NoVal, HomeSlot: NoSlot},                                      // 5 -> rotl(0, 1)
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0xFF, Remat: true, HomeSlot: NoSlot}, // 6
+		{Op: OpI32And, Typ: MtI32, Block: 0, Arg0: 5, Arg1: 6, Arg2: NoVal, HomeSlot: NoSlot},                                     // 7
+		{Op: OpI64ExtendI32S, Typ: MtI64, Block: 0, Arg0: 7, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                          // 8 -> OpI64ExtendI32U
 	}
 	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8}, Term: TermReturn, TermCond: 8, Succ0: NoBlock, Succ1: NoBlock}}
 	f.ComputeRPO()
@@ -442,15 +442,15 @@ func TestGCConstIndexArrayFoldCampaign83(t *testing.T) {
 	f.Target = &TargetAMD64
 	f.ResultType = MtI32
 	f.Nodes = []Node{
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 4, Remat: true, HomeSlot: NoSlot}, // 0: len=4
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 4, Remat: true, HomeSlot: NoSlot},     // 0: len=4
 		{Op: OpGCV6ArrayAlloc, Typ: MtI64, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Imm64: 4, IsGCRef: true, HomeSlot: NoSlot}, // 1: arr
-		{Op: OpGCV6Decode, Typ: MtI64, Block: 0, Arg0: 1, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                          // 2: decode
-		{Op: OpGCV6ArrayLen, Typ: MtI32, Block: 0, Arg0: 2, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                        // 3: len -> 0
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 2, Remat: true, HomeSlot: NoSlot}, // 4: idx=2
-		{Op: OpGCV6BoundsCheck, Typ: MtNone, Block: 0, Arg0: 4, Arg1: 3, Arg2: NoVal, HomeSlot: NoSlot},                        // 5: dead
-		{Op: OpConstI64, Typ: MtI64, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 8, Remat: true, HomeSlot: NoSlot}, // 6: 8
-		{Op: OpI64Add, Typ: MtI64, Block: 0, Arg0: 2, Arg1: 6, Arg2: NoVal, HomeSlot: NoSlot},                                  // 7: payload
-		{Op: OpGCV6ArrayLoad, Typ: MtI32, Block: 0, Arg0: 7, Arg1: 4, Arg2: NoVal, Sub: MemI32, HomeSlot: NoSlot},              // 8 -> StructGet(2, 16)
+		{Op: OpGCV6Decode, Typ: MtI64, Block: 0, Arg0: 1, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                              // 2: decode
+		{Op: OpGCV6ArrayLen, Typ: MtI32, Block: 0, Arg0: 2, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                            // 3: len -> 0
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 2, Remat: true, HomeSlot: NoSlot},     // 4: idx=2
+		{Op: OpGCV6BoundsCheck, Typ: MtNone, Block: 0, Arg0: 4, Arg1: 3, Arg2: NoVal, HomeSlot: NoSlot},                            // 5: dead
+		{Op: OpConstI64, Typ: MtI64, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 8, Remat: true, HomeSlot: NoSlot},     // 6: 8
+		{Op: OpI64Add, Typ: MtI64, Block: 0, Arg0: 2, Arg1: 6, Arg2: NoVal, HomeSlot: NoSlot},                                      // 7: payload
+		{Op: OpGCV6ArrayLoad, Typ: MtI32, Block: 0, Arg0: 7, Arg1: 4, Arg2: NoVal, Sub: MemI32, HomeSlot: NoSlot},                  // 8 -> StructGet(2, 16)
 	}
 	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8}, Term: TermReturn, TermCond: 8, Succ0: NoBlock, Succ1: NoBlock}}
 	f.ComputeRPO()
@@ -477,14 +477,14 @@ func TestIfConvertGCStructGetDiamondCampaign87(t *testing.T) {
 	f.NParams = 2
 	f.ResultType = MtI64
 	f.Nodes = []Node{
-		{Op: OpParam, Typ: MtI64, Block: 0, Imm32: 0, IsGCRef: true, HomeSlot: NoSlot},                                      // 0: cur ref
-		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                     // 1: key
-		{Op: OpGCV6Decode, Typ: MtI64, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                       // 2: addr
-		{Op: OpGCV6StructGet, Typ: MtI32, Block: 0, Arg0: 2, Arg1: NoVal, Arg2: NoVal, Sub: MemI32, Imm32: 4, HomeSlot: NoSlot},  // 3: cur.val
-		{Op: OpI32LtS, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 3, Arg2: NoVal, HomeSlot: NoSlot},                               // 4: key < cur.val
+		{Op: OpParam, Typ: MtI64, Block: 0, Imm32: 0, IsGCRef: true, HomeSlot: NoSlot},                                                          // 0: cur ref
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                                         // 1: key
+		{Op: OpGCV6Decode, Typ: MtI64, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                                           // 2: addr
+		{Op: OpGCV6StructGet, Typ: MtI32, Block: 0, Arg0: 2, Arg1: NoVal, Arg2: NoVal, Sub: MemI32, Imm32: 4, HomeSlot: NoSlot},                 // 3: cur.val
+		{Op: OpI32LtS, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 3, Arg2: NoVal, HomeSlot: NoSlot},                                                   // 4: key < cur.val
 		{Op: OpGCV6StructGet, Typ: MtI64, Block: 1, Arg0: 2, Arg1: NoVal, Arg2: NoVal, Sub: MemI64, Imm32: 8, IsGCRef: true, HomeSlot: NoSlot},  // 5: cur.left
 		{Op: OpGCV6StructGet, Typ: MtI64, Block: 2, Arg0: 2, Arg1: NoVal, Arg2: NoVal, Sub: MemI64, Imm32: 16, IsGCRef: true, HomeSlot: NoSlot}, // 6: cur.right
-		{Op: OpPhi, Typ: MtI64, Block: 3, Arg0: 0, Arg1: NoVal, Arg2: NoVal, IsGCRef: true, HomeSlot: NoSlot},               // 7: phi
+		{Op: OpPhi, Typ: MtI64, Block: 3, Arg0: 0, Arg1: NoVal, Arg2: NoVal, IsGCRef: true, HomeSlot: NoSlot},                                   // 7: phi
 	}
 	f.Phis = []PhiDesc{{ValID: 7, Block: 3, Typ: MtI64, InStart: 0, InCount: 2}}
 	f.PhiInputs = []PhiInput{{Pred: 1, Val: 5}, {Pred: 2, Val: 6}}
@@ -517,8 +517,8 @@ func TestSLPReinterpretBitHackCampaign91(t *testing.T) {
 	f.ResultType = MtNone
 	f.OpFlags = FlagMem | FlagStore | FlagBitwise
 	f.Nodes = []Node{
-		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                                  // 0: src
-		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                                  // 1: dst
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                                 // 0: src
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                                 // 1: dst
 		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0x80000000, Remat: true, HomeSlot: NoSlot}, // 2: mask
 	}
 	blkNodes := []uint16{0, 1, 2}
@@ -565,12 +565,12 @@ func TestPeepholeTwoValEqOrCampaign108(t *testing.T) {
 	f.ResultType = MtI32
 	f.OpFlags = FlagBitwise
 	f.Nodes = []Node{
-		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                            // 0: ch
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 'E', Remat: true, HomeSlot: NoSlot},   // 1: 'E' (0x45)
-		{Op: OpI32Eq, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                       // 2
-		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 'e', Remat: true, HomeSlot: NoSlot},   // 3: 'e' (0x65)
-		{Op: OpI32Eq, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 3, Arg2: NoVal, HomeSlot: NoSlot},                                       // 4
-		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 2, Arg1: 4, Arg2: NoVal, HomeSlot: NoSlot},                                       // 5 -> (ch | 0x20) == 'e'
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                          // 0: ch
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 'E', Remat: true, HomeSlot: NoSlot}, // 1: 'E' (0x45)
+		{Op: OpI32Eq, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                     // 2
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 'e', Remat: true, HomeSlot: NoSlot}, // 3: 'e' (0x65)
+		{Op: OpI32Eq, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 3, Arg2: NoVal, HomeSlot: NoSlot},                                     // 4
+		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 2, Arg1: 4, Arg2: NoVal, HomeSlot: NoSlot},                                     // 5 -> (ch | 0x20) == 'e'
 	}
 	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5}, Term: TermReturn, TermCond: 5, Succ0: NoBlock, Succ1: NoBlock}}
 	f.ComputeRPO()
@@ -596,13 +596,13 @@ func TestFloatDivPow2AndNegCmpCampaign113(t *testing.T) {
 	f.ResultType = MtI32
 	f.OpFlags = FlagFloat
 	f.Nodes = []Node{
-		{Op: OpParam, Typ: MtF64, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                                          // 0: x
-		{Op: OpParam, Typ: MtF64, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                                          // 1: y
+		{Op: OpParam, Typ: MtF64, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                                         // 0: x
+		{Op: OpParam, Typ: MtF64, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                                         // 1: y
 		{Op: OpConstF64, Typ: MtF64, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0x4010000000000000, Remat: true, HomeSlot: NoSlot}, // 2: 4.0
-		{Op: OpF64Div, Typ: MtF64, Block: 0, Arg0: 0, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                                    // 3: x / 4.0 -> x * 0.25
-		{Op: OpF64Neg, Typ: MtF64, Block: 0, Arg0: 3, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                                                // 4: -(x * 0.25)
-		{Op: OpF64Neg, Typ: MtF64, Block: 0, Arg0: 1, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                                                // 5: -y
-		{Op: OpF64Lt, Typ: MtI32, Block: 0, Arg0: 4, Arg1: 5, Arg2: NoVal, HomeSlot: NoSlot},                                                     // 6: -(x*0.25) < -y -> y < x*0.25
+		{Op: OpF64Div, Typ: MtF64, Block: 0, Arg0: 0, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                                   // 3: x / 4.0 -> x * 0.25
+		{Op: OpF64Neg, Typ: MtF64, Block: 0, Arg0: 3, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                                               // 4: -(x * 0.25)
+		{Op: OpF64Neg, Typ: MtF64, Block: 0, Arg0: 1, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                                               // 5: -y
+		{Op: OpF64Lt, Typ: MtI32, Block: 0, Arg0: 4, Arg1: 5, Arg2: NoVal, HomeSlot: NoSlot},                                                    // 6: -(x*0.25) < -y -> y < x*0.25
 	}
 	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6}, Term: TermReturn, TermCond: 6, Succ0: NoBlock, Succ1: NoBlock}}
 	f.ComputeRPO()

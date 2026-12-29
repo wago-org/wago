@@ -919,7 +919,7 @@ func (a *Asm) YPsllqImm(dst, src Reg, imm byte) { a.vexShiftQwordImmL(6, dst, sr
 func (a *Asm) YPsrlwImm(dst, src Reg, imm byte) { a.vexShiftWordImmL(2, dst, src, imm, 1) }
 func (a *Asm) VPsadbw(d, x, y Reg)              { a.vex3RRRMapL(vexMap0F, 1, 0xF6, d, x, y, 0) }
 func (a *Asm) YPsadbw(d, x, y Reg)              { a.vex3RRRMapL(vexMap0F, 1, 0xF6, d, x, y, 1) }
-func (a *Asm) VMovdToGpr(gpr, xmm Reg) { a.vex3RRReservedL(vexMap0F, 1, 0x7E, xmm, gpr, 0) }
+func (a *Asm) VMovdToGpr(gpr, xmm Reg)          { a.vex3RRReservedL(vexMap0F, 1, 0x7E, xmm, gpr, 0) }
 func (a *Asm) VMovXmmToGpr(gpr, xmm Reg, is64 bool) {
 	a.vex3RRReservedWL(vexMap0F, 1, 0x7E, xmm, gpr, is64, 0)
 }

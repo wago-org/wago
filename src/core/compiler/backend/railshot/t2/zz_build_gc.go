@@ -1840,7 +1840,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 				if b.moduleHasNoExternRef() {
 					flags |= 8 // skip externref tag check (module cannot produce externrefs)
 				}
-				if flags&(4|8) == (4|8) {
+				if flags&(4|8) == (4 | 8) {
 					flags |= 64
 				}
 			}
@@ -1925,7 +1925,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 				if b.moduleHasNoExternRef() {
 					flags |= 8 // skip externref tag check (module cannot produce externrefs)
 				}
-				if flags&(4|8) == (4|8) {
+				if flags&(4|8) == (4 | 8) {
 					flags |= 64
 				}
 			}
@@ -2059,7 +2059,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 				if b.moduleHasNoExternRef() {
 					testFlags |= 8
 				}
-				if testFlags&(4|8) == (4|8) {
+				if testFlags&(4|8) == (4 | 8) {
 					testFlags |= 64
 				}
 			}

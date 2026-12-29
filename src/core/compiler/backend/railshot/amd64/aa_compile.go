@@ -580,54 +580,54 @@ func (f *zT1Fn) recordJumpTableFragment(start, end int, kind jumpTableFragmentKi
 type scratch struct {
 	scalar shared.ScalarState
 
-	amd64Features         shared.AMD64Features
-	usedAMD64Features     shared.AMD64Features
-	stack                 *stack // the valent-block operand stack
-	globalRegCleanLen     int    // prefix of fnState.globalReg already filled with regNone
-	t1Live                shared.T1LocalLiveness
-	localConstVal         [64]uint64
-	stackCap              int  // deferred initial reservation for function-level fallback
-	mappedOperands        bool // amortize mapping setup across a nontrivial module
-	taskDirectCalls       bool // local direct calls cannot yield to a TinyGo task
-	lazyCompile           bool // on-demand compilation of invoked functions only
+	amd64Features           shared.AMD64Features
+	usedAMD64Features       shared.AMD64Features
+	stack                   *stack // the valent-block operand stack
+	globalRegCleanLen       int    // prefix of fnState.globalReg already filled with regNone
+	t1Live                  shared.T1LocalLiveness
+	localConstVal           [64]uint64
+	stackCap                int  // deferred initial reservation for function-level fallback
+	mappedOperands          bool // amortize mapping setup across a nontrivial module
+	taskDirectCalls         bool // local direct calls cannot yield to a TinyGo task
+	lazyCompile             bool // on-demand compilation of invoked functions only
 	v6GCABI                 bool // cached WAGO_GC_PROFILE != "" per module compile
 	sharedTailAdapterReturn bool
-	v6NoExternRef         int8 // 0 = unknown, 1 = false, 2 = true
-	v6FuncNoGC            []bool
-	v6FuncReadOnly        []bool
-	skipRailIR            bool
-	railIR                *irFunc
-	railLocalTypes        []machineType
-	railT2Locals          []irMachineType
-	tierPlan              *moduleTierPlan
-	calleeSavedGP         regMask
-	calleeSavedFP         regMask
-	calleeSaveFP16        bool
-	calleeClobbers        []irCalleeClobber
-	calleeReturnFacts     []analysis.ReturnFact
-	lastReturnFact        analysis.ReturnFact
-	privateGlobalOwner    []int32
-	globalInitOnlyWriter  []int32
-	startGlobalConsts     []shared.StartGlobalConst
-	startReachable        []bool
-	startFuncIdx          int
-	lastRailIRClobber     irCalleeClobber
-	controlCap            int        // target control frames, reserved with the first fallback
-	asm                   *amd64.Asm // the x86-64 encoder byte buffer
-	directPrepared        bool
-	directPreparedBounded bool
-	rel32TailBound        bool // Rel32Sites uses the current function buffer's uncommitted tail
-	localRefTailBound     bool // localRefs uses caller-owned compiler-arena tail scratch
-	fragmentOverflow      bool
-	policy                CodegenPolicy
-	classifier            wasm.ModuleInstructionClassifier
-	bodyReader            wasm.Reader // only the outer body uses this cursor
-	moduleTypes           moduleTypeCache
-	memNoGrowMod          *wasm.Module
-	memNoGrow             bool
-	fnState               zT1Fn // per-function compiler state, reused across the module
-	attemptActive         bool
-	relocs                []callReloc
+	v6NoExternRef           int8 // 0 = unknown, 1 = false, 2 = true
+	v6FuncNoGC              []bool
+	v6FuncReadOnly          []bool
+	skipRailIR              bool
+	railIR                  *irFunc
+	railLocalTypes          []machineType
+	railT2Locals            []irMachineType
+	tierPlan                *moduleTierPlan
+	calleeSavedGP           regMask
+	calleeSavedFP           regMask
+	calleeSaveFP16          bool
+	calleeClobbers          []irCalleeClobber
+	calleeReturnFacts       []analysis.ReturnFact
+	lastReturnFact          analysis.ReturnFact
+	privateGlobalOwner      []int32
+	globalInitOnlyWriter    []int32
+	startGlobalConsts       []shared.StartGlobalConst
+	startReachable          []bool
+	startFuncIdx            int
+	lastRailIRClobber       irCalleeClobber
+	controlCap              int        // target control frames, reserved with the first fallback
+	asm                     *amd64.Asm // the x86-64 encoder byte buffer
+	directPrepared          bool
+	directPreparedBounded   bool
+	rel32TailBound          bool // Rel32Sites uses the current function buffer's uncommitted tail
+	localRefTailBound       bool // localRefs uses caller-owned compiler-arena tail scratch
+	fragmentOverflow        bool
+	policy                  CodegenPolicy
+	classifier              wasm.ModuleInstructionClassifier
+	bodyReader              wasm.Reader // only the outer body uses this cursor
+	moduleTypes             moduleTypeCache
+	memNoGrowMod            *wasm.Module
+	memNoGrow               bool
+	fnState                 zT1Fn // per-function compiler state, reused across the module
+	attemptActive           bool
+	relocs                  []callReloc
 
 	// Per-function jump-site accumulators. Held here (not on fn) so their backing
 	// arrays are retained and reused across every function in the module instead of
