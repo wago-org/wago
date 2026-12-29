@@ -3251,6 +3251,19 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 						}
 					}
 				}
+				// (0 - x) * c -> x * (-c)
+				if xID != NoVal && !f.Nodes[xID].Dead && f.Nodes[xID].Op == OpI32Sub && f.Nodes[xID].Arg0 != NoVal && f.Nodes[xID].Arg1 != NoVal &&
+					f.Nodes[resolve(f.Nodes[xID].Arg0)].Op == OpConstI32 && uint32(f.Nodes[resolve(f.Nodes[xID].Arg0)].Imm64) == 0 {
+					innerX := resolve(f.Nodes[xID].Arg1)
+					negC := uint32(-int32(c2))
+					if negC == 1 {
+						return remapTo(innerX)
+					}
+					if cid := mkConst32(uint64(negC)); cid != NoVal {
+						nd.Arg0, nd.Arg1 = innerX, cid
+						return false, true
+					}
+				}
 				// x * 2^k -> x << k (unlocks LEA, ARM64 shifted-operand fusion, UBFX, known-bits).
 				if xID != NoVal && c2 > 1 && (c2&(c2-1)) == 0 {
 					if cid := mkConst32(uint64(bits.TrailingZeros32(c2))); cid != NoVal {
@@ -3306,6 +3319,19 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 							nd.Arg0, nd.Arg1 = innerX, cid
 							return false, true
 						}
+					}
+				}
+				// (0 - x) * c -> x * (-c)
+				if xID != NoVal && !f.Nodes[xID].Dead && f.Nodes[xID].Op == OpI64Sub && f.Nodes[xID].Arg0 != NoVal && f.Nodes[xID].Arg1 != NoVal &&
+					f.Nodes[resolve(f.Nodes[xID].Arg0)].Op == OpConstI64 && f.Nodes[resolve(f.Nodes[xID].Arg0)].Imm64 == 0 {
+					innerX := resolve(f.Nodes[xID].Arg1)
+					negC := uint64(-int64(c2))
+					if negC == 1 {
+						return remapTo(innerX)
+					}
+					if cid := mkConst64(negC); cid != NoVal {
+						nd.Arg0, nd.Arg1 = innerX, cid
+						return false, true
 					}
 				}
 				// x * 2^k -> x << k.
@@ -3463,6 +3489,26 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					} else if ((n0.Op == OpI64Extend8S && sh2 >= 56) || (n0.Op == OpI64Extend16S && sh2 >= 48) || (n0.Op == OpI64Extend32S && sh2 >= 32)) && n0.Arg0 != NoVal {
 						nd.Arg0 = resolve(n0.Arg0)
 						return false, true
+					} else if sh2 <= 31 && (n0.Op == OpI64ShrU || n0.Op == OpI64ShrS) && n0.Arg0 != NoVal && n0.Arg1 != NoVal {
+						// (x >>{u,s} k) << k -> x & ^((1<<k)-1) (signed 32-bit imm on AMD64 & logical imm on ARM64)
+						if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI64 && (c1.Imm64&63) == sh2 {
+							innerX := resolve(n0.Arg0)
+							mask := ^((uint64(1) << sh2) - 1)
+							if cid := mkConst64(mask); cid != NoVal {
+								nd.Op, nd.Arg0, nd.Arg1 = OpI64And, innerX, cid
+								return false, true
+							}
+						}
+					}
+				} else if nd.Op == OpI64ShrU && sh2 >= 33 && n0.Op == OpI64Shl && n0.Arg0 != NoVal && n0.Arg1 != NoVal {
+					// (x << k) >>u k -> x & ((1<<(64-k))-1) (compact 32-bit imm on AMD64 & logical imm on ARM64)
+					if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI64 && (c1.Imm64&63) == sh2 {
+						innerX := resolve(n0.Arg0)
+						mask := ^uint64(0) >> sh2
+						if cid := mkConst64(mask); cid != NoVal {
+							nd.Op, nd.Arg0, nd.Arg1 = OpI64And, innerX, cid
+							return false, true
+						}
 					}
 				}
 				if n0.Arg0 != NoVal && n0.Arg1 != NoVal {
