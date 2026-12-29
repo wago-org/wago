@@ -4545,35 +4545,51 @@ func (f *Func) ifConvertDiamonds(allowCondStore bool) bool {
 						}
 						continue
 					}
-					if nd.Op == OpGCV6StructGet && nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal {
-						// A WasmGC struct.get on the exact same decoded struct address
-						// that was already dereferenced by a dominating struct.get in
-						// head (with no intervening GC alloc/call) is guaranteed non-null
-						// and statically in-bounds -> 100% safe to speculate into head
-						// for branchless BST/tree traversal!
+					if ((nd.Op == OpGCV6StructGet && nd.Flags&FlagGCArrayAccess == 0) || nd.Op == OpGCV6ArrayLen) && nd.Arg0 != NoVal {
+						// A WasmGC struct.get or array.len on a decoded address is
+						// guaranteed non-null and statically in-bounds (100% safe to
+						// speculate into head) if either:
+						//  (a) f.isNonNullAddr(nd.Arg0) holds (e.g. non-null param,
+						//      AsNonNull, Alloc, non-null RefCast, RefKind==2) and
+						//      its decode is in arm or dominates head without a GC
+						//      safepoint, OR
+						//  (b) the exact same decoded address was already dereferenced
+						//      in head (or a single-pred ancestor without a GC safepoint).
 						okGC := false
-						cur := headID
-						for hops := 0; hops < 4 && !okGC; hops++ {
-							cb := &f.Blocks[cur]
-							gcBarrier := false
-							for ri := len(cb.Nodes) - 1; ri >= 0; ri-- {
-								dn := &f.Nodes[cb.Nodes[ri]]
-								if dn.Dead {
-									continue
+						if f.isNonNullAddr(nd.Arg0) {
+							dec := &f.Nodes[nd.Arg0]
+							if dec.Block == armID {
+								// Decode is inside arm and will be hoisted alongside nd;
+								// verify its ref operand is defined outside arm.
+								okGC = dec.Arg0 != NoVal && f.Nodes[dec.Arg0].Block != armID
+							} else if dec.Block == headID {
+								okGC = true
+							}
+						}
+						if !okGC {
+							cur := headID
+							for hops := 0; hops < 4 && !okGC; hops++ {
+								cb := &f.Blocks[cur]
+								gcBarrier := false
+								for ri := len(cb.Nodes) - 1; ri >= 0; ri-- {
+									dn := &f.Nodes[cb.Nodes[ri]]
+									if dn.Dead {
+										continue
+									}
+									if ((dn.Op == OpGCV6StructGet && dn.Flags&FlagGCArrayAccess == 0) || dn.Op == OpGCV6ArrayLen) && dn.Arg0 == nd.Arg0 {
+										okGC = true
+										break
+									}
+									if dn.Op == OpGCV6StructAlloc || dn.Op == OpGCV6ArrayAlloc || dn.Op == OpCall || dn.Op == OpCallIndirect {
+										gcBarrier = true
+										break
+									}
 								}
-								if dn.Op == OpGCV6StructGet && dn.Flags&FlagGCArrayAccess == 0 && dn.Arg0 == nd.Arg0 {
-									okGC = true
+								if okGC || gcBarrier || len(cb.Preds) != 1 || cb.Preds[0] == cur {
 									break
 								}
-								if dn.Op == OpGCV6StructAlloc || dn.Op == OpGCV6ArrayAlloc || dn.Op == OpCall || dn.Op == OpCallIndirect {
-									gcBarrier = true
-									break
-								}
+								cur = cb.Preds[0]
 							}
-							if okGC || gcBarrier || len(cb.Preds) != 1 || cb.Preds[0] == cur {
-								break
-							}
-							cur = cb.Preds[0]
 						}
 						if !okGC {
 							return false, 0, NoVal, NoVal
