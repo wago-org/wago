@@ -4959,10 +4959,28 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 			return false
 		}
 	}
+	findRedBody := func(hdrID uint16) uint16 {
+		hdr := &f.Blocks[hdrID]
+		if !hdr.IsLoopHdr || hdr.Term != TermBranch || len(hdr.Phis) == 0 {
+			return NoBlock
+		}
+		if (hdr.Succ0 == hdrID || hdr.Succ1 == hdrID) && len(hdr.Nodes) >= 4 {
+			return hdrID
+		}
+		for _, succ := range [2]uint16{hdr.Succ0, hdr.Succ1} {
+			if succ == NoBlock || succ == hdrID {
+				continue
+			}
+			sb := &f.Blocks[succ]
+			if sb.Term == TermJump && sb.Succ0 == hdrID && len(sb.Preds) == 1 && sb.Preds[0] == hdrID && len(sb.Phis) == 0 && len(sb.Nodes) >= 4 {
+				return succ
+			}
+		}
+		return NoBlock
+	}
 	hasCandLoop := false
 	for _, bid := range f.RPO {
-		b := &f.Blocks[bid]
-		if b.IsLoopHdr && b.Term == TermBranch && (b.Succ0 == bid || b.Succ1 == bid) && len(b.Phis) > 0 && len(b.Nodes) >= 4 {
+		if findRedBody(bid) != NoBlock {
 			hasCandLoop = true
 			break
 		}
@@ -5001,10 +5019,12 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 		}
 	}
 	for _, hdrID := range f.RPO {
-		hdr := &f.Blocks[hdrID]
-		if !hdr.IsLoopHdr || hdr.Term != TermBranch || (hdr.Succ0 != hdrID && hdr.Succ1 != hdrID) || len(hdr.Phis) == 0 || len(hdr.Nodes) < 4 {
+		bodyID := findRedBody(hdrID)
+		if bodyID == NoBlock {
 			continue
 		}
+		hdr := &f.Blocks[hdrID]
+		body := &f.Blocks[bodyID]
 		for _, phiID := range hdr.Phis {
 			pn := &f.Nodes[phiID]
 			if pn.Dead || pn.Op != OpPhi || (pn.Typ != MtI32 && pn.Typ != MtI64) {
@@ -5014,7 +5034,7 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 			backVal := uint16(NoVal)
 			for k := uint16(0); k < pd.InCount; k++ {
 				inp := f.PhiInputs[pd.InStart+uint32(k)]
-				if inp.Pred == hdrID {
+				if inp.Pred == bodyID {
 					backVal = inp.Val
 					break
 				}
@@ -5023,7 +5043,7 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 				continue
 			}
 			bn := &f.Nodes[backVal]
-			if bn.Dead || bn.Block != hdrID || !isAssocIntOp(bn.Op) {
+			if bn.Dead || bn.Block != bodyID || !isAssocIntOp(bn.Op) {
 				continue
 			}
 			op := bn.Op
@@ -5034,7 +5054,7 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 			matched := false
 			for k < 4 {
 				cn := &f.Nodes[cur]
-				if cn.Dead || cn.Block != hdrID || cn.Op != op {
+				if cn.Dead || cn.Block != bodyID || cn.Op != op {
 					break
 				}
 				if k > 0 && useCnt[cur] != 1 {
@@ -5056,8 +5076,8 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 					matched = true
 					break
 				}
-				a0ok := int(a0) < len(f.Nodes) && !f.Nodes[a0].Dead && f.Nodes[a0].Block == hdrID && f.Nodes[a0].Op == op && useCnt[a0] == 1
-				a1ok := int(a1) < len(f.Nodes) && !f.Nodes[a1].Dead && f.Nodes[a1].Block == hdrID && f.Nodes[a1].Op == op && useCnt[a1] == 1
+				a0ok := int(a0) < len(f.Nodes) && !f.Nodes[a0].Dead && f.Nodes[a0].Block == bodyID && f.Nodes[a0].Op == op && useCnt[a0] == 1
+				a1ok := int(a1) < len(f.Nodes) && !f.Nodes[a1].Dead && f.Nodes[a1].Block == bodyID && f.Nodes[a1].Op == op && useCnt[a1] == 1
 				if a0ok && !a1ok {
 					revT[k], revX[k] = cur, a1
 					k++
@@ -5100,12 +5120,12 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 			if bad || allConst {
 				continue
 			}
-			// Verify ts[0..k-1] appear in strictly increasing order in hdr.Nodes.
+			// Verify ts[0..k-1] appear in strictly increasing order in body.Nodes.
 			var pos [4]int
 			for i := 0; i < k; i++ {
 				pos[i] = -1
 			}
-			for idx, nid := range hdr.Nodes {
+			for idx, nid := range body.Nodes {
 				for i := 0; i < k; i++ {
 					if nid == ts[i] {
 						pos[i] = idx
@@ -5122,13 +5142,13 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 			if !orderOK {
 				continue
 			}
-			// Rewrite in-place and rebuild hdr.Nodes preserving strict SSA order.
-			out := SlabCap[uint16](f.TmpSlab, len(hdr.Nodes))
+			// Rewrite in-place and rebuild body.Nodes preserving strict SSA order.
+			out := SlabCap[uint16](f.TmpSlab, len(body.Nodes))
 			switch k {
 			case 2:
 				f.Nodes[ts[0]].Arg0, f.Nodes[ts[0]].Arg1 = xs[0], xs[1]
 				f.Nodes[ts[1]].Arg0, f.Nodes[ts[1]].Arg1 = phiID, ts[0]
-				for idx, nid := range hdr.Nodes {
+				for idx, nid := range body.Nodes {
 					if idx == pos[0] {
 						continue
 					}
@@ -5142,7 +5162,7 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 				f.Nodes[ts[0]].Arg0, f.Nodes[ts[0]].Arg1 = xs[0], xs[1]
 				f.Nodes[ts[1]].Arg0, f.Nodes[ts[1]].Arg1 = ts[0], xs[2]
 				f.Nodes[ts[2]].Arg0, f.Nodes[ts[2]].Arg1 = phiID, ts[1]
-				for idx, nid := range hdr.Nodes {
+				for idx, nid := range body.Nodes {
 					if idx == pos[0] || idx == pos[1] {
 						continue
 					}
@@ -5157,7 +5177,7 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 				f.Nodes[ts[1]].Arg0, f.Nodes[ts[1]].Arg1 = xs[2], xs[3]
 				f.Nodes[ts[2]].Arg0, f.Nodes[ts[2]].Arg1 = ts[0], ts[1]
 				f.Nodes[ts[3]].Arg0, f.Nodes[ts[3]].Arg1 = phiID, ts[2]
-				for idx, nid := range hdr.Nodes {
+				for idx, nid := range body.Nodes {
 					if idx == pos[0] || idx == pos[2] {
 						continue
 					}
@@ -5172,7 +5192,7 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 					out = append(out, nid)
 				}
 			}
-			copy(hdr.Nodes, out)
+			copy(body.Nodes, out)
 		}
 	}
 }

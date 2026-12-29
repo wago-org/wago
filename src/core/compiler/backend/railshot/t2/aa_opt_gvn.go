@@ -3450,21 +3450,62 @@ func (f *Func) elimDeadStores() bool {
 		}
 		for i := 0; i < len(nodes); i++ {
 			st1 := &f.Nodes[nodes[i]]
-			if st1.Dead || st1.Op != OpStore || st1.Arg0 == NoVal {
+			if st1.Dead || st1.Arg0 == NoVal {
 				continue
 			}
-			for j := i + 1; j < len(nodes); j++ {
-				nd := &f.Nodes[nodes[j]]
-				if nd.Dead {
-					continue
-				}
-				if nd.Op == OpStore && nd.Sub == st1.Sub && nd.Flags == st1.Flags && nd.Arg0 == st1.Arg0 && nd.Imm32 == st1.Imm32 &&
-					(nd.Sub&MemConstBaseFlag == 0 || nd.Arg2 == st1.Arg2) {
-					st1.Dead = true
-					changed = true
+			if st1.Op == OpStore {
+				sz1 := uint64(MemSizeBytes(st1.Sub &^ MemFlagMask))
+				st1Start := uint64(st1.Imm32)
+				st1End := st1Start + sz1
+				for j := i + 1; j < len(nodes); j++ {
+					nd := &f.Nodes[nodes[j]]
+					if nd.Dead {
+						continue
+					}
+					if nd.Op == OpStore && nd.Sub == st1.Sub && nd.Flags == st1.Flags && nd.Arg0 == st1.Arg0 && nd.Imm32 == st1.Imm32 &&
+						(nd.Sub&MemConstBaseFlag == 0 || nd.Arg2 == st1.Arg2) {
+						st1.Dead = true
+						changed = true
+						break
+					}
+					if nd.Op.IsPure() || nd.Op == OpGlobalGet || nd.Op == OpGlobalSet || nd.Op == OpMemSize {
+						continue
+					}
+					// Same-base disjoint load/store at an equal-or-lower end offset
+					// cannot trap (st1 already proved up to st1End in bounds) and
+					// cannot observe st1.
+					if (nd.Op == OpLoad || nd.Op == OpStore) && nd.Arg0 == st1.Arg0 &&
+						(nd.Sub&MemFlagMask) == (st1.Sub&MemFlagMask) && nd.Flags == st1.Flags &&
+						(nd.Sub&MemConstBaseFlag == 0 || nd.Arg2 == st1.Arg2) {
+						sz2 := uint64(MemSizeBytes(nd.Sub &^ MemFlagMask))
+						ndStart := uint64(nd.Imm32)
+						ndEnd := ndStart + sz2
+						if sz2 > 0 && ndEnd <= st1End && (ndEnd <= st1Start || st1End <= ndStart) {
+							continue
+						}
+					}
 					break
 				}
-				if !nd.Op.IsPure() {
+			} else if st1.Op == OpGCV6StructSet && st1.Flags&FlagGCArrayAccess == 0 {
+				for j := i + 1; j < len(nodes); j++ {
+					nd := &f.Nodes[nodes[j]]
+					if nd.Dead {
+						continue
+					}
+					if nd.Op == OpGCV6StructSet && nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 == st1.Arg0 && nd.Imm32 == st1.Imm32 {
+						st1.Dead = true
+						changed = true
+						break
+					}
+					if nd.Op.IsPure() || nd.Op == OpGlobalGet || nd.Op == OpGlobalSet || nd.Op == OpMemSize {
+						continue
+					}
+					// Same decoded struct addr at a different field offset cannot trap
+					// (st1 already validated the non-null ref) and cannot alias st1.
+					if (nd.Op == OpGCV6StructGet || nd.Op == OpGCV6StructSet) && nd.Flags&FlagGCArrayAccess == 0 &&
+						nd.Arg0 == st1.Arg0 && nd.Imm32 != st1.Imm32 {
+						continue
+					}
 					break
 				}
 			}

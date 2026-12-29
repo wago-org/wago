@@ -143,13 +143,21 @@ func (e *zColdEmitter) emitV6HdrStubs() {
 
 func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 	a := e.f.a
-	switch nd.Op {
-	case irGCV6Decode:
-		rRef := e.loadGP(nd.Arg0, RAX)
+	loadGCRefIdx := func(refID uint16) Reg {
+		rRef := e.loadGP(refID, RAX)
+		rn := &e.ir.Nodes[refID]
+		if rn.Op == irGCV6StructAlloc || rn.Op == irGCV6ArrayAlloc {
+			return rRef
+		}
 		e.raxVal = railIRNoVal
 		a.MovRegReg32(RAX, rRef)
+		return RAX
+	}
+	switch nd.Op {
+	case irGCV6Decode:
+		rIdx := loadGCRefIdx(nd.Arg0)
 		d := e.destGP(nd, RAX)
-		a.LeaScaled(d, gcCageBaseReg, RAX, 2, 0)
+		a.LeaScaled(d, gcCageBaseReg, rIdx, 2, 0)
 		e.commitGP(nd, d)
 
 	case irGCV6AsNonNull:
@@ -165,6 +173,13 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 		e.commitGP(nd, d)
 
 	case irGCV6ArrayLen:
+		if int(nd.Arg0) < len(e.fused) && e.fused[nd.Arg0] && e.ir.Nodes[nd.Arg0].Op == irGCV6Decode {
+			rIdx := loadGCRefIdx(e.ir.Nodes[nd.Arg0].Arg0)
+			d := e.destGP(nd, RAX)
+			a.LoadIdxScaled(d, gcCageBaseReg, rIdx, 2, v6types.ArrayLengthOffset, 4, false, false)
+			e.commitGP(nd, d)
+			return
+		}
 		rAddr := e.loadGP(nd.Arg0, RAX)
 		d := e.destGP(nd, RAX)
 		a.Load32(d, rAddr, v6types.ArrayLengthOffset)
@@ -180,6 +195,20 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 		sub := nd.Sub &^ irMemFlagMask
 		size := irMemSizeBytes(sub)
 		disp := int32(nd.Imm32)
+		if int(nd.Arg0) < len(e.fused) && e.fused[nd.Arg0] && e.ir.Nodes[nd.Arg0].Op == irGCV6Decode {
+			rIdx := loadGCRefIdx(e.ir.Nodes[nd.Arg0].Arg0)
+			if sub == irMemF32 || sub == irMemF64 {
+				d := e.destFP(nd, 0)
+				a.FLoadIdxScaled(d, gcCageBaseReg, rIdx, 2, disp, sub == irMemF64)
+				e.commitFP(nd, d)
+				return
+			}
+			signed, wide := irMemSignedWide(sub)
+			d := e.destGP(nd, RAX)
+			a.LoadIdxScaled(d, gcCageBaseReg, rIdx, 2, disp, size, signed, wide)
+			e.commitGP(nd, d)
+			return
+		}
 		base := e.loadGP(nd.Arg0, RAX)
 		if sub == irMemF32 || sub == irMemF64 {
 			d := e.destFP(nd, 0)
@@ -233,6 +262,18 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			e.rdxVal = railIRNoVal
 			e.rdxGlobalsValid = false
 			e.xmm0Val = railIRNoVal
+			return
+		}
+		if int(nd.Arg0) < len(e.fused) && e.fused[nd.Arg0] && e.ir.Nodes[nd.Arg0].Op == irGCV6Decode {
+			if sub == irMemF32 || sub == irMemF64 {
+				v := e.loadFP(nd.Arg1, 0)
+				rIdx := loadGCRefIdx(e.ir.Nodes[nd.Arg0].Arg0)
+				a.FStoreIdxScaled(gcCageBaseReg, rIdx, v, 2, disp, sub == irMemF64)
+				return
+			}
+			rIdx := loadGCRefIdx(e.ir.Nodes[nd.Arg0].Arg0)
+			v := e.loadGP(nd.Arg1, RDX)
+			a.StoreIdxScaled(gcCageBaseReg, rIdx, v, 2, disp, size)
 			return
 		}
 		if sub == irMemF32 || sub == irMemF64 {

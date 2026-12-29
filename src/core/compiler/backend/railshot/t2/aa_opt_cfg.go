@@ -1680,6 +1680,59 @@ func (f *Func) foldConstCmpSelectAndBranches() bool {
 				} else if resolve(nd.Arg0) == resolve(nd.Arg1) {
 					nd.Op = OpCopy
 					nd.Arg1, nd.Arg2 = NoVal, NoVal
+				} else if c != NoVal && !f.Nodes[c].Dead {
+					// Fold inverted/zero-compared select conditions so the underlying
+					// comparison fuses directly into CSEL/CMOV without an extra eqz/cmp.
+					cn := &f.Nodes[c]
+					switch cn.Op {
+					case OpI32Eqz:
+						if cn.Arg0 != NoVal {
+							nd.Arg0, nd.Arg1 = nd.Arg1, nd.Arg0
+							nd.Arg2 = cn.Arg0
+							c = resolve(nd.Arg2)
+						}
+					case OpI32Eq:
+						if cn.Arg1 != NoVal && f.Nodes[cn.Arg1].Op == OpConstI32 && uint32(f.Nodes[cn.Arg1].Imm64) == 0 {
+							nd.Arg0, nd.Arg1 = nd.Arg1, nd.Arg0
+							nd.Arg2 = cn.Arg0
+							c = resolve(nd.Arg2)
+						} else if cn.Arg0 != NoVal && f.Nodes[cn.Arg0].Op == OpConstI32 && uint32(f.Nodes[cn.Arg0].Imm64) == 0 {
+							nd.Arg0, nd.Arg1 = nd.Arg1, nd.Arg0
+							nd.Arg2 = cn.Arg1
+							c = resolve(nd.Arg2)
+						}
+					case OpI32Ne:
+						if cn.Arg1 != NoVal && f.Nodes[cn.Arg1].Op == OpConstI32 && uint32(f.Nodes[cn.Arg1].Imm64) == 0 {
+							nd.Arg2 = cn.Arg0
+							c = resolve(nd.Arg2)
+						} else if cn.Arg0 != NoVal && f.Nodes[cn.Arg0].Op == OpConstI32 && uint32(f.Nodes[cn.Arg0].Imm64) == 0 {
+							nd.Arg2 = cn.Arg1
+							c = resolve(nd.Arg2)
+						}
+					}
+					// select(1, 0, bool) -> bool; select(0, 1, bool) -> eqz(bool)
+					if nd.Typ == MtI32 && c != NoVal && !f.Nodes[c].Dead {
+						cop := f.Nodes[c].Op
+						isBool := cop == OpI32Eqz || (cop >= OpI32Eq && cop <= OpI32GeU) ||
+							cop == OpI64Eqz || (cop >= OpI64Eq && cop <= OpI64GeU) ||
+							(cop >= OpF32Eq && cop <= OpF32Ge) || (cop >= OpF64Eq && cop <= OpF64Ge) ||
+							cop == OpGCV6RefTest
+						if isBool {
+							a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
+							if a0 != NoVal && a1 != NoVal && f.Nodes[a0].Op == OpConstI32 && f.Nodes[a1].Op == OpConstI32 {
+								v0, v1 := uint32(f.Nodes[a0].Imm64), uint32(f.Nodes[a1].Imm64)
+								if v0 == 1 && v1 == 0 {
+									nd.Op = OpCopy
+									nd.Arg0 = c
+									nd.Arg1, nd.Arg2 = NoVal, NoVal
+								} else if v0 == 0 && v1 == 1 {
+									nd.Op = OpI32Eqz
+									nd.Arg0 = c
+									nd.Arg1, nd.Arg2 = NoVal, NoVal
+								}
+							}
+						}
+					}
 				}
 			}
 		}

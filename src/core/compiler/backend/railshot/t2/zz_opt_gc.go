@@ -1738,6 +1738,74 @@ func (f *Func) DominatesBlock(dom, blk uint16) bool {
 	return false
 }
 
+// gcValFitsPacked reports whether SSA value v is already guaranteed to be in
+// the exact value range of packed WasmGC storage kind sub (so storing v and
+// loading it back with sub is the identity function with zero masking/extension).
+func gcValFitsPacked(f *Func, v uint16, sub uint8) bool {
+	s := sub &^ MemFlagMask
+	if s != MemI8S && s != MemI8U && s != MemI16S && s != MemI16U {
+		return true
+	}
+	if v == NoVal || int(v) >= len(f.Nodes) {
+		return false
+	}
+	vn := &f.Nodes[v]
+	if vn.Dead {
+		return false
+	}
+	switch vn.Op {
+	case OpConstI32:
+		u := uint32(vn.Imm64)
+		switch s {
+		case MemI8U:
+			return u <= 0xff
+		case MemI8S:
+			return int32(u) >= -128 && int32(u) <= 127
+		case MemI16U:
+			return u <= 0xffff
+		case MemI16S:
+			return int32(u) >= -32768 && int32(u) <= 32767
+		}
+	case OpI32Eqz, OpI32Eq, OpI32Ne, OpI32LtS, OpI32LtU, OpI32GtS, OpI32GtU, OpI32LeS, OpI32LeU, OpI32GeS, OpI32GeU,
+		OpI64Eqz, OpI64Eq, OpI64Ne, OpI64LtS, OpI64LtU, OpI64GtS, OpI64GtU, OpI64LeS, OpI64LeU, OpI64GeS, OpI64GeU,
+		OpF32Eq, OpF32Ne, OpF32Lt, OpF32Gt, OpF32Le, OpF32Ge,
+		OpF64Eq, OpF64Ne, OpF64Lt, OpF64Gt, OpF64Le, OpF64Ge,
+		OpGCV6RefTest:
+		return true // always 0 or 1
+	case OpI32Extend8S:
+		return s == MemI8S || s == MemI16S
+	case OpI32Extend16S:
+		return s == MemI16S
+	case OpI32And:
+		for _, a := range [2]uint16{vn.Arg0, vn.Arg1} {
+			if a != NoVal && int(a) < len(f.Nodes) && f.Nodes[a].Op == OpConstI32 {
+				m := uint32(f.Nodes[a].Imm64)
+				switch s {
+				case MemI8U:
+					if m <= 0xff {
+						return true
+					}
+				case MemI8S:
+					if m <= 0x7f {
+						return true
+					}
+				case MemI16U:
+					if m <= 0xffff {
+						return true
+					}
+				case MemI16S:
+					if m <= 0x7fff {
+						return true
+					}
+				}
+			}
+		}
+	case OpGCV6StructGet:
+		return (vn.Sub &^ MemFlagMask) == s
+	}
+	return false
+}
+
 // scalarReplaceNonEscapingStructs performs sound escape analysis and scalar
 // replacement for non-escaping OpGCV6StructAlloc nodes. A struct allocation
 // that never escapes into memory, calls, returns, phis, selects, or identity
@@ -2002,11 +2070,6 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 				continue
 			}
 			if nd.Op == OpGCV6StructSet && (nd.Flags&FlagGCArrayAccess != 0) == isArrAlloc && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] == sid {
-				sub := nd.Sub &^ MemFlagMask
-				if sub == MemI8S || sub == MemI8U || sub == MemI16S || sub == MemI16U {
-					ok = false
-					break
-				}
 				if isArrAlloc && (nd.Imm32 < 8 || (nd.Imm32-8)%elemSize != 0 || (nd.Imm32-8)/elemSize >= nElems) {
 					ok = false
 					break
@@ -2017,10 +2080,6 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 				}
 			} else if nd.Op == OpGCV6StructGet && (nd.Flags&FlagGCArrayAccess != 0) == isArrAlloc && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] == sid {
 				sub := nd.Sub &^ MemFlagMask
-				if sub == MemI8S || sub == MemI8U || sub == MemI16S || sub == MemI16U {
-					ok = false
-					break
-				}
 				if isArrAlloc && (nd.Imm32 < 8 || (nd.Imm32-8)%elemSize != 0 || (nd.Imm32-8)/elemSize >= nElems) {
 					ok = false
 					break
@@ -2033,7 +2092,7 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 					}
 					localRepls = append(localRepls, replEntry{getID: nid, valID: NoVal})
 				} else {
-					if f.Nodes[v].Typ != nd.Typ {
+					if f.Nodes[v].Typ != nd.Typ || !gcValFitsPacked(f.Func, v, sub) {
 						ok = false
 						break
 					}
@@ -2060,10 +2119,6 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 					continue
 				}
 				sub := nd.Sub &^ MemFlagMask
-				if sub == MemI8S || sub == MemI8U || sub == MemI16S || sub == MemI16U {
-					ok = false
-					break
-				}
 				if isArrAlloc && (nd.Imm32 < 8 || (nd.Imm32-8)%elemSize != 0 || (nd.Imm32-8)/elemSize >= nElems) {
 					ok = false
 					break
@@ -2076,7 +2131,7 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 					}
 					localRepls = append(localRepls, replEntry{getID: nid, valID: NoVal})
 				} else {
-					if f.Nodes[v].Typ != nd.Typ {
+					if f.Nodes[v].Typ != nd.Typ || !gcValFitsPacked(f.Func, v, sub) {
 						ok = false
 						break
 					}
@@ -2295,14 +2350,11 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 		addr  uint16
 		off   uint32
 		val   uint16
+		sub   uint8 // 0 if from StructSet, else MemSub of StructGet
 		isArr bool
 	}
 	var tbl [16]fwdEntry
 
-	isPacked := func(sub uint8) bool {
-		s := sub &^ MemFlagMask
-		return s == MemI8S || s == MemI8U || s == MemI16S || s == MemI16U
-	}
 	canonGCAddr := func(arg uint16) uint16 {
 		if arg != NoVal && int(arg) < nNodes && f.Nodes[arg].Op == OpGCV6Decode {
 			ref := f.Nodes[arg].Arg0
@@ -2349,21 +2401,22 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 					}
 				}
 				nEnt = dst
-				if !isPacked(nd.Sub) && nd.Arg0 != NoVal && nd.Arg1 != NoVal && nEnt < len(tbl) {
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal && nEnt < len(tbl) {
 					val := nd.Arg1
 					if remap != nil && int(val) < len(remap) {
 						for remap[val] != val {
 							val = remap[val]
 						}
 					}
-					tbl[nEnt] = fwdEntry{addr: canonGCAddr(nd.Arg0), off: nd.Imm32, val: val, isArr: isArr}
+					tbl[nEnt] = fwdEntry{addr: canonGCAddr(nd.Arg0), off: nd.Imm32, val: val, sub: 0, isArr: isArr}
 					nEnt++
 				}
 			case OpGCV6StructGet:
 				isArr := nd.Flags&FlagGCArrayAccess != 0
-				if isPacked(nd.Sub) || nd.Arg0 == NoVal {
+				if nd.Arg0 == NoVal {
 					continue
 				}
+				getSub := nd.Sub &^ MemFlagMask
 				cAddr := canonGCAddr(nd.Arg0)
 				found := -1
 				for i := 0; i < nEnt; i++ {
@@ -2374,7 +2427,9 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 				}
 				if found >= 0 {
 					fv := tbl[found].val
-					if f.Nodes[fv].Typ == nd.Typ && f.Nodes[fv].IsGCRef == nd.IsGCRef && f.Nodes[fv].RefKind >= nd.RefKind {
+					subOK := (tbl[found].sub != 0 && tbl[found].sub == getSub) ||
+						(tbl[found].sub == 0 && gcValFitsPacked(f.Func, fv, getSub))
+					if subOK && f.Nodes[fv].Typ == nd.Typ && f.Nodes[fv].IsGCRef == nd.IsGCRef && f.Nodes[fv].RefKind >= nd.RefKind {
 						if remap == nil {
 							remap = SlabMakeNoZero[uint16](f.TmpSlab, nNodes)
 							for i := range remap {
@@ -2388,7 +2443,7 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 					}
 				}
 				if nEnt < len(tbl) {
-					tbl[nEnt] = fwdEntry{addr: cAddr, off: nd.Imm32, val: nid, isArr: isArr}
+					tbl[nEnt] = fwdEntry{addr: cAddr, off: nd.Imm32, val: nid, sub: getSub, isArr: isArr}
 					nEnt++
 				}
 			}

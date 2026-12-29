@@ -1514,7 +1514,7 @@ func (f *Func) markPreRegAllocFusions() {
 			if nd.Dead || (nd.Op.IsConst() && nd.Remat) || nd.Op == OpParam || nd.Op == OpPhi || nd.Op == OpNop {
 				continue
 			}
-			if nd.Op == OpCall || nd.Op == OpCallIndirect {
+			if nd.Op == OpCall || nd.Op == OpCallIndirect || nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc {
 				epoch++
 				defEpoch[nid] = epoch
 				continue
@@ -5834,13 +5834,25 @@ func (f *Func) markPreRegAllocFusionsAMD64(n int, useCount []uint16, hasFusedInp
 			if nd.Dead || (nd.Op.IsConst() && nd.Remat) || nd.Op == OpParam || nd.Op == OpPhi || nd.Op == OpNop {
 				continue
 			}
-			if nd.Op == OpCall || nd.Op == OpCallIndirect {
+			if nd.Op == OpCall || nd.Op == OpCallIndirect || nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc {
 				epoch++
 				defEpoch[nid] = epoch
 				continue
 			}
 			defEpoch[nid] = epoch
 			switch nd.Op {
+			case OpGCV6ArrayLen, OpGCV6StructGet, OpGCV6StructSet:
+				// Fuse single-use same-epoch OpGCV6Decode(ref) directly into x86-64
+				// SIB addressing [gcCageBaseReg + ref*4 + disp], eliminating LEA and
+				// freeing a GP register.
+				if (nd.Op != OpGCV6StructSet || nd.Sub&MemRefBarrierFlag == 0) &&
+					nd.Arg0 != NoVal && int(nd.Arg0) < n && useCount[nd.Arg0] == 1 && !f.Fused[nd.Arg0] {
+					dn := &f.Nodes[nd.Arg0]
+					if !dn.Dead && dn.Op == OpGCV6Decode && dn.Block == bid && defEpoch[nd.Arg0] == epoch &&
+						dn.Arg0 != NoVal && !hasFusedInput(dn) {
+						f.Fused[nd.Arg0] = true
+					}
+				}
 			case OpI32Eqz, OpI64Eqz:
 				w := nd.Op == OpI64Eqz
 				if isTestAnd(nd.Arg0, w, bid, epoch) {
