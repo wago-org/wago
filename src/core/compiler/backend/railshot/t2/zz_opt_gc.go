@@ -13,6 +13,10 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
+func refKindSubsumes(have, want uint8) bool {
+	return want == 0 || have == want || (have == 2 && (want == 1 || want == 3))
+}
+
 func (f *Func) isNonNullAddr(addrID uint16) bool {
 	if addrID == NoVal || int(addrID) >= len(f.Nodes) {
 		return false
@@ -178,7 +182,8 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 		if (nd.Op == OpParam && nd.Imm32 < 64 && f.NonNullParams&(1<<nd.Imm32) != 0) ||
 			nd.Op == OpGCV6AsNonNull ||
 			nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc ||
-			(nd.Op == OpGCV6RefCast && nd.Sub&1 == 0) {
+			(nd.Op == OpGCV6RefCast && nd.Sub&1 == 0) ||
+			nd.RefKind == 2 || nd.RefKind == 3 {
 			nonNull[i] = true
 		}
 	}
@@ -496,7 +501,7 @@ func (f *zRareFunc) cseDominatedGCV6Metadata(domIn, domOut []int32) {
 				if e.op == keyOp && e.arg0 == keyArg && e.off == keyOff && subMatch {
 					if keyOp == OpGCV6StructGet {
 						ev := &f.Nodes[e.val]
-						if ev.Typ != nd.Typ || ev.IsGCRef != nd.IsGCRef || ev.RefKind < nd.RefKind {
+						if ev.Typ != nd.Typ || ev.IsGCRef != nd.IsGCRef || !refKindSubsumes(ev.RefKind, nd.RefKind) {
 							continue
 						}
 					}
@@ -2471,7 +2476,7 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 					fv := tbl[found].val
 					subOK := (tbl[found].sub != 0 && tbl[found].sub == getSub) ||
 						(tbl[found].sub == 0 && gcValFitsPacked(f.Func, fv, getSub))
-					if subOK && f.Nodes[fv].Typ == nd.Typ && f.Nodes[fv].IsGCRef == nd.IsGCRef && f.Nodes[fv].RefKind >= nd.RefKind {
+					if subOK && f.Nodes[fv].Typ == nd.Typ && f.Nodes[fv].IsGCRef == nd.IsGCRef && refKindSubsumes(f.Nodes[fv].RefKind, nd.RefKind) {
 						if remap == nil {
 							remap = SlabMakeNoZero[uint16](f.TmpSlab, nNodes)
 							for i := range remap {

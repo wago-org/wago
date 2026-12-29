@@ -936,11 +936,17 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 				return err
 			}
 		}
+		var elemRK uint8
+		if st, ok := b.m.TypeSubType(typeIdx); ok && st.Comp.Kind == wasm.CompArray {
+			if ef := st.Comp.Array.Storage(); !ef.Packed() {
+				elemRK = b.concreteHeapRefKind(typeIdx, ef.Val())
+			}
+		}
 		if idxNd := &b.fn.Nodes[idx]; idxNd.Op == OpConstI32 {
 			elemSize := uint64(MemSizeBytes(memKind))
 			off := 8 + uint64(uint32(idxNd.Imm64))*elemSize
 			if off+elemSize <= 65536 {
-				id, err := b.addNode(Node{Op: OpGCV6StructGet, Typ: resMT, Sub: memKind, Flags: FlagGCArrayAccess, Arg0: addr, Arg1: NoVal, Imm32: uint32(off), IsGCRef: v6types.IsTracedRef(sk)})
+				id, err := b.addNode(Node{Op: OpGCV6StructGet, Typ: resMT, Sub: memKind, Flags: FlagGCArrayAccess, Arg0: addr, Arg1: NoVal, Imm32: uint32(off), IsGCRef: v6types.IsTracedRef(sk), RefKind: elemRK})
 				if err != nil {
 					return err
 				}
@@ -956,7 +962,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		if err != nil {
 			return err
 		}
-		id, err := b.addNode(Node{Op: OpGCV6ArrayLoad, Typ: resMT, Sub: memKind, Arg0: payload, Arg1: idx, IsGCRef: v6types.IsTracedRef(sk)})
+		id, err := b.addNode(Node{Op: OpGCV6ArrayLoad, Typ: resMT, Sub: memKind, Arg0: payload, Arg1: idx, IsGCRef: v6types.IsTracedRef(sk), RefKind: elemRK})
 		if err != nil {
 			return err
 		}
@@ -1102,15 +1108,20 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			if rk == 2 {
 				flags |= 128 // skip null check (statically non-null)
 			}
-		} else if !nonFinal {
-			if b.curBlk == b.nonI31Blk && ref == b.nonI31Val {
-				flags |= 4 // skip i31 tag check (proven non-i31 on br_on_cast i31 fallthrough)
+		} else {
+			if rk == 3 {
+				flags |= 128 // statically non-null abstract ref
 			}
-			if b.moduleHasNoExternRef() {
-				flags |= 8 // skip externref tag check (module cannot produce externrefs)
-			}
-			if flags&(4|8) == (4|8) {
-				flags |= 64
+			if !nonFinal {
+				if b.curBlk == b.nonI31Blk && ref == b.nonI31Val {
+					flags |= 4 // skip i31 tag check (proven non-i31 on br_on_cast i31 fallthrough)
+				}
+				if b.moduleHasNoExternRef() {
+					flags |= 8 // skip externref tag check (module cannot produce externrefs)
+				}
+				if flags&(4|8) == (4|8) {
+					flags |= 64
+				}
 			}
 		}
 		if !nonFinal && flags&(64|128) == (64|128) {
@@ -1182,15 +1193,20 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			if rk == 2 {
 				flags |= 128 // skip null check (statically non-null)
 			}
-		} else if !nonFinal {
-			if b.curBlk == b.nonI31Blk && ref == b.nonI31Val {
-				flags |= 4 // skip i31 tag check (proven non-i31 on br_on_cast i31 fallthrough)
+		} else {
+			if rk == 3 {
+				flags |= 128 // statically non-null abstract ref
 			}
-			if b.moduleHasNoExternRef() {
-				flags |= 8 // skip externref tag check (module cannot produce externrefs)
-			}
-			if flags&(4|8) == (4|8) {
-				flags |= 64
+			if !nonFinal {
+				if b.curBlk == b.nonI31Blk && ref == b.nonI31Val {
+					flags |= 4 // skip i31 tag check (proven non-i31 on br_on_cast i31 fallthrough)
+				}
+				if b.moduleHasNoExternRef() {
+					flags |= 8 // skip externref tag check (module cannot produce externrefs)
+				}
+				if flags&(4|8) == (4|8) {
+					flags |= 64
+				}
 			}
 		}
 		resRK := uint8(2)
@@ -1308,6 +1324,8 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 				if rk == 2 {
 					testFlags |= 128 // skip null check (statically non-null)
 				}
+			} else if rk == 3 {
+				testFlags |= 128 // statically non-null abstract ref
 			}
 			if heap1 >= 0 || heap1 == -21 || heap1 == -22 {
 				// Source heap type in br_on_cast is a concrete struct/array type

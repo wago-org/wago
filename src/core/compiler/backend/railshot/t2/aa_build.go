@@ -732,6 +732,9 @@ func (b *irBuilder) concreteHeapRefKind(ownerTypeIdx uint32, vt wasm.ValType) ui
 		}
 	}
 	if !isHeap {
+		if !rt.Nullable() {
+			return 3
+		}
 		return 0
 	}
 	if !rt.Nullable() {
@@ -2452,7 +2455,8 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				vn.Op == OpGCV6AsNonNull ||
 				vn.Op == OpGCV6StructAlloc ||
 				vn.Op == OpGCV6ArrayAlloc ||
-				(vn.Op == OpGCV6RefCast && vn.Sub&1 == 0)
+				(vn.Op == OpGCV6RefCast && vn.Sub&1 == 0) ||
+				vn.RefKind == 2 || vn.RefKind == 3
 			if !isKnownNonNull && vn.Op == OpGlobalGet {
 				if gt, ok := b.m.GlobalTypeByIndex(vn.Imm32); ok && gt.Type.Kind() == wasm.ValRef && !gt.Type.Ref().Nullable() {
 					isKnownNonNull = true
@@ -2465,6 +2469,8 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			rk := b.fn.Nodes[v].RefKind
 			if rk == 1 {
 				rk = 2
+			} else if rk == 0 {
+				rk = 3
 			}
 			id, err := b.addGVNNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: v, Arg1: NoVal, IsGCRef: b.fn.Nodes[v].IsGCRef, RefKind: rk}, false)
 			if err != nil {
