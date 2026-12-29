@@ -1964,6 +1964,14 @@ func (f *Func) runLocalCSE() bool {
 						nd.Dead = true
 						continue
 					}
+					if f.Nodes[a0].Op == OpConstI32 && uint32(f.Nodes[a0].Imm64) == 0 && !f.Nodes[a1].Dead && f.Nodes[a1].Op == OpI32Sub && f.Nodes[a1].Arg0 != NoVal && f.Nodes[a1].Arg1 != NoVal {
+						ia0, ia1 := resolve(f.Nodes[a1].Arg0), resolve(f.Nodes[a1].Arg1)
+						if f.Nodes[ia0].Op == OpConstI32 && uint32(f.Nodes[ia0].Imm64) == 0 && !f.Nodes[ia1].Dead && ia1 != nid {
+							setRemap(nid, ia1)
+							nd.Dead = true
+							continue
+						}
+					}
 				}
 			case OpI64Sub:
 				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
@@ -1975,6 +1983,48 @@ func (f *Func) runLocalCSE() bool {
 					if !f.Nodes[a0].Dead && f.Nodes[a1].Op == OpConstI64 && f.Nodes[a1].Imm64 == 0 && a0 != nid {
 						setRemap(nid, a0)
 						nd.Dead = true
+						continue
+					}
+					if f.Nodes[a0].Op == OpConstI64 && f.Nodes[a0].Imm64 == 0 && !f.Nodes[a1].Dead && f.Nodes[a1].Op == OpI64Sub && f.Nodes[a1].Arg0 != NoVal && f.Nodes[a1].Arg1 != NoVal {
+						ia0, ia1 := resolve(f.Nodes[a1].Arg0), resolve(f.Nodes[a1].Arg1)
+						if f.Nodes[ia0].Op == OpConstI64 && f.Nodes[ia0].Imm64 == 0 && !f.Nodes[ia1].Dead && ia1 != nid {
+							setRemap(nid, ia1)
+							nd.Dead = true
+							continue
+						}
+					}
+				}
+			case OpI32DivS, OpI32DivU:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+					a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
+					if !f.Nodes[a0].Dead && f.Nodes[a1].Op == OpConstI32 && uint32(f.Nodes[a1].Imm64) == 1 && a0 != nid {
+						setRemap(nid, a0)
+						nd.Dead = true
+						continue
+					}
+				}
+			case OpI32RemS, OpI32RemU:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+					a1 := resolve(nd.Arg1)
+					if f.Nodes[a1].Op == OpConstI32 && uint32(f.Nodes[a1].Imm64) == 1 {
+						nd.Op, nd.Typ, nd.Arg0, nd.Arg1, nd.Arg2, nd.Imm64, nd.Remat = OpConstI32, MtI32, NoVal, NoVal, NoVal, 0, true
+						continue
+					}
+				}
+			case OpI64DivS, OpI64DivU:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+					a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
+					if !f.Nodes[a0].Dead && f.Nodes[a1].Op == OpConstI64 && f.Nodes[a1].Imm64 == 1 && a0 != nid {
+						setRemap(nid, a0)
+						nd.Dead = true
+						continue
+					}
+				}
+			case OpI64RemS, OpI64RemU:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+					a1 := resolve(nd.Arg1)
+					if f.Nodes[a1].Op == OpConstI64 && f.Nodes[a1].Imm64 == 1 {
+						nd.Op, nd.Typ, nd.Arg0, nd.Arg1, nd.Arg2, nd.Imm64, nd.Remat = OpConstI64, MtI64, NoVal, NoVal, NoVal, 0, true
 						continue
 					}
 				}
@@ -2749,6 +2799,14 @@ func (f *Func) runDomGVN() bool {
 						nd.Dead = true
 						continue
 					}
+					if f.Nodes[a0].Op == OpConstI32 && uint32(f.Nodes[a0].Imm64) == 0 && !f.Nodes[a1].Dead && f.Nodes[a1].Op == OpI32Sub && f.Nodes[a1].Arg0 != NoVal && f.Nodes[a1].Arg1 != NoVal {
+						ia0, ia1 := resolve(f.Nodes[a1].Arg0), resolve(f.Nodes[a1].Arg1)
+						if f.Nodes[ia0].Op == OpConstI32 && uint32(f.Nodes[ia0].Imm64) == 0 && !f.Nodes[ia1].Dead && ia1 != nid {
+							setRemap(nid, ia1)
+							nd.Dead = true
+							continue
+						}
+					}
 				}
 			case OpI64Sub:
 				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
@@ -2760,6 +2818,48 @@ func (f *Func) runDomGVN() bool {
 					if !f.Nodes[a0].Dead && f.Nodes[a1].Op == OpConstI64 && f.Nodes[a1].Imm64 == 0 && a0 != nid {
 						setRemap(nid, a0)
 						nd.Dead = true
+						continue
+					}
+					if f.Nodes[a0].Op == OpConstI64 && f.Nodes[a0].Imm64 == 0 && !f.Nodes[a1].Dead && f.Nodes[a1].Op == OpI64Sub && f.Nodes[a1].Arg0 != NoVal && f.Nodes[a1].Arg1 != NoVal {
+						ia0, ia1 := resolve(f.Nodes[a1].Arg0), resolve(f.Nodes[a1].Arg1)
+						if f.Nodes[ia0].Op == OpConstI64 && f.Nodes[ia0].Imm64 == 0 && !f.Nodes[ia1].Dead && ia1 != nid {
+							setRemap(nid, ia1)
+							nd.Dead = true
+							continue
+						}
+					}
+				}
+			case OpI32DivS, OpI32DivU:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+					a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
+					if !f.Nodes[a0].Dead && f.Nodes[a1].Op == OpConstI32 && uint32(f.Nodes[a1].Imm64) == 1 && a0 != nid {
+						setRemap(nid, a0)
+						nd.Dead = true
+						continue
+					}
+				}
+			case OpI32RemS, OpI32RemU:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+					a1 := resolve(nd.Arg1)
+					if f.Nodes[a1].Op == OpConstI32 && uint32(f.Nodes[a1].Imm64) == 1 {
+						nd.Op, nd.Typ, nd.Arg0, nd.Arg1, nd.Arg2, nd.Imm64, nd.Remat = OpConstI32, MtI32, NoVal, NoVal, NoVal, 0, true
+						continue
+					}
+				}
+			case OpI64DivS, OpI64DivU:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+					a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
+					if !f.Nodes[a0].Dead && f.Nodes[a1].Op == OpConstI64 && f.Nodes[a1].Imm64 == 1 && a0 != nid {
+						setRemap(nid, a0)
+						nd.Dead = true
+						continue
+					}
+				}
+			case OpI64RemS, OpI64RemU:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+					a1 := resolve(nd.Arg1)
+					if f.Nodes[a1].Op == OpConstI64 && f.Nodes[a1].Imm64 == 1 {
+						nd.Op, nd.Typ, nd.Arg0, nd.Arg1, nd.Arg2, nd.Imm64, nd.Remat = OpConstI64, MtI64, NoVal, NoVal, NoVal, 0, true
 						continue
 					}
 				}

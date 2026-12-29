@@ -293,6 +293,45 @@ func (f *zRareFunc) simplifyPow2DivParityLoops() bool {
 }
 
 //go:noinline
+func (f *Func) irKnownNonNeg64(v uint16, depth int) bool {
+	if depth > 4 || v == NoVal || int(v) >= len(f.Nodes) {
+		return false
+	}
+	nd := &f.Nodes[v]
+	if nd.Dead {
+		return false
+	}
+	switch nd.Op {
+	case OpCopy:
+		return f.irKnownNonNeg64(nd.Arg0, depth+1)
+	case OpConstI64:
+		return int64(nd.Imm64) >= 0
+	case OpI64ExtendI32U, OpI64Clz, OpI64Ctz, OpI64Popcnt:
+		return true
+	case OpI64ExtendI32S:
+		return f.irKnownLZ32(nd.Arg0) >= 1
+	case OpI64And:
+		if (nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && int64(f.Nodes[nd.Arg1].Imm64) >= 0) ||
+			(nd.Arg0 != NoVal && f.Nodes[nd.Arg0].Op == OpConstI64 && int64(f.Nodes[nd.Arg0].Imm64) >= 0) {
+			return true
+		}
+		return f.irKnownNonNeg64(nd.Arg0, depth+1) || f.irKnownNonNeg64(nd.Arg1, depth+1)
+	case OpI64ShrU:
+		if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && (f.Nodes[nd.Arg1].Imm64&63) >= 1 {
+			return true
+		}
+		return f.irKnownNonNeg64(nd.Arg0, depth+1)
+	case OpI64ShrS:
+		return f.irKnownNonNeg64(nd.Arg0, depth+1)
+	case OpLoad, OpGCV6StructGet, OpGCV6ArrayLoad:
+		sub := nd.Sub &^ MemFlagMask
+		return sub == MemI8U || sub == MemI16U || sub == MemI32U
+	case OpSelect:
+		return f.irKnownNonNeg64(nd.Arg0, depth+1) && f.irKnownNonNeg64(nd.Arg1, depth+1)
+	}
+	return false
+}
+
 func (f *zRareFunc) lowerLoopConstDivRem() bool {
 	if len(f.Nodes) >= MaxNodes-64 {
 		return false
@@ -994,8 +1033,36 @@ func (f *zRareFunc) lowerLoopConstDivRem() bool {
 						continue
 					}
 				}
-			} else if (nd.Op == OpI64DivU || nd.Op == OpI64RemU) && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && (b.LoopDepth > 0 || isRepeatedNonLoopDiv(f.Nodes[nd.Arg1].Imm64)) {
+			} else if (nd.Op == OpI64DivU || nd.Op == OpI64RemU ||
+				((nd.Op == OpI64DivS || nd.Op == OpI64RemS) && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && int64(f.Nodes[nd.Arg1].Imm64) >= 2 && f.irKnownNonNeg64(nd.Arg0, 0))) &&
+				nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && (b.LoopDepth > 0 || isRepeatedNonLoopDiv(f.Nodes[nd.Arg1].Imm64)) {
 				d := f.Nodes[nd.Arg1].Imm64
+				if (nd.Op == OpI64DivS || nd.Op == OpI64RemS) && (d&(d-1)) == 0 {
+					cID := uint16(len(f.Nodes))
+					var newOp Op
+					var cVal uint64
+					if nd.Op == OpI64DivS {
+						newOp, cVal = OpI64ShrU, uint64(bits.TrailingZeros64(d))
+					} else {
+						newOp, cVal = OpI64And, d-1
+					}
+					f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+						Op: OpConstI64, Typ: MtI64, Imm64: cVal, Block: bid,
+						PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+					})
+					newNodes = append(newNodes, cID)
+					nd = &f.Nodes[nid]
+					nd.Op = newOp
+					nd.Arg1 = cID
+					newNodes = append(newNodes, nid)
+					changed = true
+					continue
+				}
+				if nd.Op == OpI64DivS {
+					nd.Op = OpI64DivU
+				} else if nd.Op == OpI64RemS {
+					nd.Op = OpI64RemU
+				}
 				if d >= 3 && (d&(d-1)) != 0 {
 					if magic, shift, add := railcore.MagicU(d, 64); shift < 64 && (!add || len(f.Nodes) < MaxNodes-24) {
 						x := nd.Arg0
