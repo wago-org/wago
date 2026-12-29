@@ -1606,6 +1606,139 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 					hasArith = true
 					return idx, true
 				}
+				if allowFullSIMD {
+					if sSub, ok := slpShiftSubOp(kind, op0); ok {
+						var a0 [4]uint16
+						for i := 0; i < w; i++ {
+							a0[i] = f.Nodes[ls[i]].Arg0
+						}
+						sh0 := f.Nodes[ls[0]].Arg1
+						if sh0 != NoVal && int(sh0) < len(f.Nodes) {
+							shScalar := NoVal
+							var shConst uint32
+							shOK := false
+							if kind == slpI32x4 {
+								sameNode := true
+								for i := 1; i < w; i++ {
+									if f.Nodes[ls[i]].Arg1 != sh0 {
+										sameNode = false
+										break
+									}
+								}
+								if sameNode && (f.Nodes[sh0].Block != bid || (int(sh0) < len(posInBlk) && posInBlk[sh0] >= 0 && posInBlk[sh0] <= chainPos[w-1])) {
+									shScalar = sh0
+									shOK = true
+								} else if f.Nodes[sh0].Op == OpConstI32 {
+									c0 := uint32(f.Nodes[sh0].Imm64)
+									sameConst := true
+									for i := 1; i < w; i++ {
+										shi := f.Nodes[ls[i]].Arg1
+										if shi == NoVal || int(shi) >= len(f.Nodes) || f.Nodes[shi].Op != OpConstI32 || uint32(f.Nodes[shi].Imm64) != c0 {
+											sameConst = false
+											break
+										}
+									}
+									if sameConst {
+										shConst = c0
+										shOK = true
+									}
+								}
+							} else if kind == slpI64x2 && f.Nodes[sh0].Op == OpConstI64 {
+								c0 := f.Nodes[sh0].Imm64
+								sh1 := f.Nodes[ls[1]].Arg1
+								if sh1 != NoVal && int(sh1) < len(f.Nodes) && f.Nodes[sh1].Op == OpConstI64 && f.Nodes[sh1].Imm64 == c0 {
+									shConst = uint32(c0 & 63)
+									shOK = true
+								}
+							}
+							if shOK {
+								r0, ok0 := matchTree(a0, depth+1)
+								if ok0 && nSpecs < len(specs) {
+									idx := nSpecs
+									specs[idx] = slpOpSpec{kind: 5, subOp: sSub, arg0: r0, scalar: shScalar, off: shConst}
+									nSpecs++
+									hasArith = true
+									return idx, true
+								}
+							}
+						}
+					}
+					if op0 == OpSelect {
+						if kind == slpI32x4 {
+							if mmSub, okMM := slpI32SelectMinMax(f.Func, ls[0]); okMM {
+								allMM := true
+								var a0, a1 [4]uint16
+								a0[0] = f.Nodes[ls[0]].Arg0
+								a1[0] = f.Nodes[ls[0]].Arg1
+								for i := 1; i < w; i++ {
+									s2, ok2 := slpI32SelectMinMax(f.Func, ls[i])
+									if !ok2 || s2 != mmSub {
+										allMM = false
+										break
+									}
+									a0[i] = f.Nodes[ls[i]].Arg0
+									a1[i] = f.Nodes[ls[i]].Arg1
+								}
+								if allMM {
+									r0, ok0 := matchTree(a0, depth+1)
+									if ok0 {
+										r1, ok1 := matchTree(a1, depth+1)
+										if ok1 && nSpecs < len(specs) {
+											idx := nSpecs
+											specs[idx] = slpOpSpec{kind: 4, subOp: mmSub, arg0: r0, arg1: r1}
+											nSpecs++
+											hasArith = true
+											return idx, true
+										}
+									}
+								}
+							}
+						}
+						c0 := f.Nodes[ls[0]].Arg2
+						if c0 != NoVal && int(c0) < len(f.Nodes) {
+							cmpOp := f.Nodes[c0].Op
+							if cmpSub, okCmp := slpCmpSubOp(kind, cmpOp); okCmp {
+								allCmp := true
+								var ca0, ca1, tVals, fVals [4]uint16
+								for i := 0; i < w; i++ {
+									ci := f.Nodes[ls[i]].Arg2
+									if ci == NoVal || int(ci) >= len(f.Nodes) || f.Nodes[ci].Dead || f.Nodes[ci].Op != cmpOp {
+										allCmp = false
+										break
+									}
+									ca0[i] = f.Nodes[ci].Arg0
+									ca1[i] = f.Nodes[ci].Arg1
+									tVals[i] = f.Nodes[ls[i]].Arg0
+									fVals[i] = f.Nodes[ls[i]].Arg1
+								}
+								if allCmp && nSpecs+2 <= len(specs) {
+									savedSpecs := nSpecs
+									rC0, okC0 := matchTree(ca0, depth+1)
+									if okC0 {
+										rC1, okC1 := matchTree(ca1, depth+1)
+										if okC1 && nSpecs+2 <= len(specs) {
+											maskIdx := nSpecs
+											specs[maskIdx] = slpOpSpec{kind: 4, subOp: cmpSub, arg0: rC0, arg1: rC1}
+											nSpecs++
+											rT, okT := matchTree(tVals, depth+1)
+											if okT {
+												rF, okF := matchTree(fVals, depth+1)
+												if okF && nSpecs < len(specs) {
+													idx := nSpecs
+													specs[idx] = slpOpSpec{kind: 6, subOp: 82, arg0: rT, arg1: rF, arg2Spec: maskIdx}
+													nSpecs++
+													hasArith = true
+													return idx, true
+												}
+											}
+										}
+									}
+									nSpecs = savedSpecs
+								}
+							}
+						}
+					}
+				}
 				return -1, false
 			}
 
