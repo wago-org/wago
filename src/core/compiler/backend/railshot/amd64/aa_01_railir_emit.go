@@ -5515,12 +5515,32 @@ func (e *irEmitter) emitMemAddr(addrVal uint16, offset uint32, size int) (base R
 				break
 			}
 		}
+		if !alreadyChecked && aNd.Op == irI64Add && aNd.Arg0 != railIRNoVal && aNd.Arg1 != railIRNoVal {
+			var baseID uint16 = railIRNoVal
+			var addC uint64
+			if e.ir.Nodes[aNd.Arg1].Op == irConstI64 {
+				baseID, addC = aNd.Arg0, e.ir.Nodes[aNd.Arg1].Imm64
+			} else if e.ir.Nodes[aNd.Arg0].Op == irConstI64 {
+				baseID, addC = aNd.Arg1, e.ir.Nodes[aNd.Arg0].Imm64
+			}
+			if baseID != railIRNoVal {
+				if effEnd, carry := bits.Add64(addC, endOff, 0); carry == 0 {
+					for ci := uint8(0); ci < e.checked64Len; ci++ {
+						if e.checked64[ci].addr == baseID && effEnd <= e.checked64[ci].maxEnd {
+							alreadyChecked = true
+							break
+						}
+					}
+				}
+			}
+		}
 		if !alreadyChecked {
 			checkEnd := endOff
 			// Forward maxEnd pre-check for Memory64 loads: if subsequent
 			// side-effect-free loads in this same basic block read from the
-			// same addrVal at higher offsets, check the maximum end offset once
-			// upfront so all of them share a single bounds check.
+			// same addrVal (or addrVal + const) at higher offsets, check the
+			// maximum end offset once upfront so all of them share a single
+			// bounds check.
 			if e.curEmitBlk != nil && e.curEmitIdx >= 0 && e.curEmitIdx < len(e.curEmitBlk.Nodes) &&
 				e.ir.Nodes[e.curEmitBlk.Nodes[e.curEmitIdx]].Op == irLoad {
 				nodes := e.curEmitBlk.Nodes
@@ -5530,10 +5550,28 @@ func (e *irEmitter) emitMemAddr(addrVal uint16, offset uint32, size int) (base R
 						continue
 					}
 					if mn.Op == irLoad {
-						if mn.Arg0 == addrVal && mn.Sub&irMemFlagMask == 0 {
-							ne := uint64(mn.Imm32) + uint64(irMemSizeBytes(mn.Sub&^irMemFlagMask))
-							if ne > checkEnd {
-								checkEnd = ne
+						if mn.Sub&irMemFlagMask == 0 {
+							if mn.Arg0 == addrVal {
+								ne := uint64(mn.Imm32) + uint64(irMemSizeBytes(mn.Sub&^irMemFlagMask))
+								if ne > checkEnd {
+									checkEnd = ne
+								}
+							} else if mn.Arg0 != railIRNoVal {
+								an := &e.ir.Nodes[mn.Arg0]
+								if an.Op == irI64Add && an.Arg0 != railIRNoVal && an.Arg1 != railIRNoVal {
+									var addC uint64
+									matched := false
+									if an.Arg0 == addrVal && e.ir.Nodes[an.Arg1].Op == irConstI64 {
+										addC, matched = e.ir.Nodes[an.Arg1].Imm64, true
+									} else if an.Arg1 == addrVal && e.ir.Nodes[an.Arg0].Op == irConstI64 {
+										addC, matched = e.ir.Nodes[an.Arg0].Imm64, true
+									}
+									if matched {
+										if ne, carry := bits.Add64(addC, uint64(mn.Imm32)+uint64(irMemSizeBytes(mn.Sub&^irMemFlagMask)), 0); carry == 0 && ne <= 4096 && ne > checkEnd {
+											checkEnd = ne
+										}
+									}
+								}
 							}
 						}
 						continue

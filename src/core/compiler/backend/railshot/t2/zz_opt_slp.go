@@ -1943,6 +1943,14 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 				}
 			}
 		}
+		if !okChain && w == 2 && root.Arg0 != NoVal && root.Arg1 != NoVal && root.Arg0 != root.Arg1 {
+			isTree = true
+			okChain = true
+			chainW = 1
+			chain[0] = rootID
+			chainPos[0] = int32(idx)
+			elem[0], elem[1] = root.Arg0, root.Arg1
+		}
 		if !okChain {
 			continue
 		}
@@ -2532,14 +2540,10 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 			if !ok || !hasLoad {
 				return -1, false
 			}
-			// For FP reductions (strict IEEE-754 left-to-right), require arithmetic
-			// (e.g. dot product a[i]*b[i]) so vectorizing saves loads AND muls.
-			if isFP && !hasArith {
-				return -1, false
-			}
-			// For integer 2-way i64 without arithmetic, 2 scalar loads + 2 adds is
-			// already cheap vs v128.load + 2 extracts + 2 adds; require arith for i64.
-			if kind == slpI64x2 && !hasArith {
+			// For FP reductions (strict IEEE-754 left-to-right), 2-way i64, or
+			// standalone 2-way trees, require arithmetic (e.g. dot product
+			// a[i]*b[i]) so vectorizing saves loads AND arithmetic.
+			if (isFP || kind == slpI64x2 || (isTree && w == 2)) && !hasArith {
 				return -1, false
 			}
 			// Verify no barrier (store/call/trap) between earliestPos and root.
@@ -2589,7 +2593,7 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 		}
 
 		var resID uint16
-		if isFP && isTree {
+		if isFP && isTree && w == 4 {
 			// Exact IEEE-754 balanced tree order: (v[0] + v[1]) + (v[2] + v[3]).
 			swapPairs := [16]byte{4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11}
 			cIdx := uint32(len(f.V128Consts))
@@ -2615,6 +2619,19 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 			})
 			resID = addNode(Node{
 				Op: root.Op, Typ: root.Typ, Arg0: l0, Arg1: l2, Arg2: NoVal,
+			})
+		} else if isFP && isTree && w == 2 {
+			// Exact IEEE-754 2-lane tree order: v[0] + v[1].
+			l0 := addNode(Node{
+				Op: OpV128Unary, Typ: root.Typ, Sub: 0, Imm32: extractSub,
+				Arg0: vecID, Arg1: NoVal, Arg2: NoVal,
+			})
+			l1 := addNode(Node{
+				Op: OpV128Unary, Typ: root.Typ, Sub: 1, Imm32: extractSub,
+				Arg0: vecID, Arg1: NoVal, Arg2: NoVal,
+			})
+			resID = addNode(Node{
+				Op: root.Op, Typ: root.Typ, Arg0: l0, Arg1: l1, Arg2: NoVal,
 			})
 		} else if isFP {
 			// Exact left-to-right IEEE-754 order: (((acc + v[0]) + v[1]) + v[2]) + v[3]
@@ -2676,9 +2693,13 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 			sum2 := addNode(Node{
 				Op: root.Op, Typ: root.Typ, Arg0: l0, Arg1: l1, Arg2: NoVal,
 			})
-			resID = addNode(Node{
-				Op: root.Op, Typ: root.Typ, Arg0: accID, Arg1: sum2, Arg2: NoVal,
-			})
+			if isTree {
+				resID = sum2
+			} else {
+				resID = addNode(Node{
+					Op: root.Op, Typ: root.Typ, Arg0: accID, Arg1: sum2, Arg2: NoVal,
+				})
+			}
 		}
 
 		for i := 0; i < chainW; i++ {

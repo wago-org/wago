@@ -2603,8 +2603,30 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 				continue
 			}
 			switch nd.Op {
-			case OpCall, OpCallIndirect, OpTailCall, OpGCV6StructAlloc, OpGCV6ArrayAlloc, OpMemGrow, OpMemCopy, OpMemFill:
-				nEnt = 0
+			case OpMemGrow, OpMemCopy, OpMemFill:
+				// Linear memory operations cannot mutate WasmGC heap objects.
+			case OpGCV6StructAlloc, OpGCV6ArrayAlloc:
+				// Allocating a fresh GC object cannot mutate existing fields;
+				// preserve non-GC-ref scalar entries (avoiding extending GC ref
+				// live ranges across allocation safepoints).
+				dst := 0
+				for i := 0; i < nEnt; i++ {
+					if !f.Nodes[tbl[i].val].IsGCRef {
+						tbl[dst] = tbl[i]
+						dst++
+					}
+				}
+				nEnt = dst
+			case OpCall, OpCallIndirect, OpTailCall:
+				// Immutable scalar GC fields cannot be mutated by callees.
+				dst := 0
+				for i := 0; i < nEnt; i++ {
+					if tbl[i].immut && !f.Nodes[tbl[i].val].IsGCRef {
+						tbl[dst] = tbl[i]
+						dst++
+					}
+				}
+				nEnt = dst
 			case OpStore:
 				// Raw OpStore on an OpGCV6ElemAddr may mutate any mutable GC array element.
 				dst := 0
