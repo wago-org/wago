@@ -125,7 +125,7 @@ func installCompilerCompiledFinalizer(c *Compiled) {
 	if c.validateMemo == nil {
 		c.validateMemo = &validateMemo{}
 	}
-	goruntime.SetFinalizer(c, finalizeCompiled)
+	setCompiledFinalizer(c, finalizeCompiled)
 }
 
 func finalizeCompiled(c *Compiled) { _ = c.Close() }
@@ -529,7 +529,7 @@ func (c *Compiled) mapCodeLocked() error {
 	if indexes := c.loadCompileIndexes(); indexes != nil && indexes.pendingFinalizer != nil {
 		owner := indexes.pendingFinalizer
 		indexes.pendingFinalizer = nil
-		goruntime.SetFinalizer(owner, finalizeCompiled)
+		setCompiledFinalizer(owner, finalizeCompiled)
 	}
 	railshotRecordMappedCodeBytes(c, codeLen)
 	// The mapping can be page-rounded; code and artifact sizes must stay exact.
@@ -552,7 +552,7 @@ func (c *Compiled) mapCodeLocked() error {
 // allocateCodeMappingLocked transfers a Linux staging mapping in place. Darwin
 // uses MAP_JIT for executable code, so it copies into that mapping at activation.
 func (c *Compiled) allocateCodeMappingLocked() ([]byte, uintptr, error) {
-	if compilerCodeStaging && goruntime.GOOS == "linux" {
+	if compilerCodeStaging && (goruntime.GOOS == "linux" || goruntime.GOOS == "darwin") {
 		if mem := c.takeCodeStagingLocked(); mem != nil {
 			return mem, uintptr(unsafe.Pointer(unsafe.SliceData(mem))), nil
 		}
@@ -717,6 +717,7 @@ func (c *Compiled) releaseCode() {
 		_ = c.releaseFailedMappingsLocked()
 		_ = railshotRetryNativeTail(c)
 		_ = c.executionView().closeNativeActiveData()
+		_ = c.closeNativeActiveData()
 		c.clearCodeViewsLocked()
 		if c.validateMemo != nil {
 			c.validateMemo.structuralCallIdentities.Store(nil)
@@ -894,7 +895,7 @@ func (c *Compiled) Close() error {
 	if indexes := c.loadCompileIndexes(); indexes != nil && indexes.pendingFinalizer != nil {
 		indexes.pendingFinalizer = nil
 	} else {
-		goruntime.SetFinalizer(c, nil)
+		setCompiledFinalizer(c, nil)
 	}
 	if cc.refs != 0 {
 		return nil
@@ -920,7 +921,7 @@ func (c *Compiled) Close() error {
 	if compilerCodeStaging {
 		err = errors.Join(err, c.releaseCodeStagingLocked())
 	}
-	return errors.Join(err, c.releaseHostThunksLocked(), c.releaseFailedMappingsLocked(), railshotRetryNativeTail(c), c.executionView().closeNativeActiveData())
+	return errors.Join(err, c.releaseHostThunksLocked(), c.releaseFailedMappingsLocked(), railshotRetryNativeTail(c), c.executionView().closeNativeActiveData(), c.closeNativeActiveData())
 }
 
 func (c *Compiled) hasOpaqueExternFrames() bool {

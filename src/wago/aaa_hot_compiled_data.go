@@ -12,8 +12,10 @@ import (
 	"fmt"
 	sha256 "github.com/wago-org/wago/internal/sha256lite"
 	goruntime "runtime"
+	"sync/atomic"
 	"unsafe"
 
+	"github.com/wago-org/wago/src/core/compiler/wasm"
 	coreruntime "github.com/wago-org/wago/src/core/runtime"
 	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
 )
@@ -174,6 +176,7 @@ func rv64RootedTypeDigest(c *Compiled) ([32]byte, bool) {
 // DataInit metadata remains unchanged and independently mutable. Common constant
 // offsets need neither a global index nor an expression slice in every record.
 type compactActiveData struct {
+	refs              atomic.Int32
 	records           []compactDataRecord
 	bytes             []byte
 	arena             *coreruntime.Arena
@@ -225,14 +228,22 @@ func (c *Compiled) validateCompactData() error {
 func (c *Compiled) closeNativeActiveData() error {
 	// The standalone generator embeds the payload bytes and omits the
 	// compiler process's arena.
-	if standaloneBareImage || c.compactData == nil || c.compactData.arena == nil {
+	if standaloneBareImage || c.compactData == nil {
 		return nil
 	}
-	if err := c.compactData.arena.Close(); err != nil {
+	d := c.compactData
+	c.compactData = nil
+	if d.refs.Add(-1) > 0 {
+		return nil
+	}
+	if d.arena == nil {
+		return nil
+	}
+	if err := d.arena.Close(); err != nil {
 		return err
 	}
-	c.compactData.arena = nil
-	c.compactData.bytes = nil
+	d.arena = nil
+	d.bytes = nil
 	return nil
 }
 
@@ -258,7 +269,13 @@ func (c *Compiled) activeDataInfoAt(index int) (DataInit, int) {
 // It is consulted only at physical release of a privately owned memory.
 func (c *Compiled) residentInitializerRange() (int, int) {
 	count := c.activeDataCount()
-	if count == 0 || c.memoryCount() != 1 {
+	memCount := 0
+	if c.memoryDir != nil && len(c.memoryDir.defs) != 0 {
+		memCount = len(c.memoryDir.defs)
+	} else if c.HasMemory || c.memoryImport != "" {
+		memCount = 1
+	}
+	if count == 0 || memCount != 1 {
 		return 0, 0
 	}
 	if data := c.compactData; data != nil {
@@ -275,11 +292,22 @@ func (c *Compiled) residentInitializerRange() (int, int) {
 	}
 	low, high, payload := maxInt(), 0, uint64(0)
 	for i := 0; i < count; i++ {
-		d, size := c.activeDataInfoAt(i)
-		if size == 0 || d.Offset.HasGlobal || len(d.Offset.Expr) != 0 {
+		var start, size int
+		if cd := c.compactData; cd != nil {
+			r := cd.records[i]
+			start = int(r.offset)
+			size = int(r.end - r.start)
+		} else {
+			d := c.Data[i]
+			if d.Offset.HasGlobal || len(d.Offset.Expr) != 0 {
+				continue
+			}
+			start = int(d.Offset.Base)
+			size = len(d.Bytes)
+		}
+		if size == 0 {
 			continue
 		}
-		start := int(d.Offset.Base)
 		low, high = min(low, start), max(high, start+size)
 		payload += uint64(size)
 	}
@@ -1045,7 +1073,9 @@ func planCompactActiveData(c *Compiled) (compactActiveDataPlan, bool) {
 	if len(c.Data) < minLargeActiveDataSegments {
 		return compactActiveDataPlan{}, false
 	}
-	dense := denseActiveDataEnabled && c.HasMemory && c.memoryImport == "" && c.memoryCount() == 1 && !c.threadedMemory0()
+	dense := denseActiveDataEnabled && c.HasMemory && c.memoryImport == "" &&
+		(c.memoryDir == nil || len(c.memoryDir.defs) <= 1) &&
+		(!sharedMemoryRuntimeBuilt || !c.requiredFeatures.IsEnabled(CoreFeatureThreads) || (c.memoryDir == nil || len(c.memoryDir.defs) == 0 || !c.memoryDir.defs[0].Shared))
 	base := uint64(c.Data[0].Offset.Base)
 	last := base
 	var size uint64
@@ -1098,12 +1128,19 @@ func cloneCompactActiveData(out *compactActiveData, c *Compiled, plan compactAct
 		data = make([]byte, plan.size)
 	}
 	*out = compactActiveData{records: records, bytes: data, arena: arena, dense: plan.dense, denseOffset: plan.offset}
+	out.refs.Store(1)
 	if arena != nil {
 		out.nativePayloadSize = plan.size
 	}
 	next := 0
 	for i := range out.records {
-		d := c.activeDataAt(i)
+		var d DataInit
+		if c.compactData == nil {
+			d = c.Data[i]
+		} else {
+			r := c.compactData.records[i]
+			d = DataInit{MemoryIndex: r.memoryIndex, Offset: OffsetInit{Base: r.offset}, Bytes: c.compactData.bytes[r.start:r.end:r.end]}
+		}
 		start := next
 		if plan.dense {
 			start = int(d.Offset.Base - plan.offset)
@@ -1113,4 +1150,116 @@ func cloneCompactActiveData(out *compactActiveData, c *Compiled, plan compactAct
 		out.records[i] = compactDataRecord{memoryIndex: d.MemoryIndex, offset: d.Offset.Base, start: uint32(start), end: uint32(end)}
 		next = end
 	}
+}
+
+// compileDirectCompactActiveData builds c.compactData directly from the decoded
+// module without materializing the pointer-rich []DataInit slice on modules with
+// thousands of active segments (e.g., Go/Clang outputs). Returns (false, nil) if
+// any segment uses memory64, a global/non-constant offset, or exceeds 32-bit
+// payload bounds, letting the caller fall back to c.Data.
+func compileDirectCompactActiveData(c *Compiled, constExprCtx *constExprCompileContext, activeData int) (bool, error) {
+	m := constExprCtx.module
+	numSegs := m.NumDataSegments()
+	dense := denseActiveDataEnabled && c.HasMemory && c.memoryImport == "" &&
+		(c.memoryDir == nil || len(c.memoryDir.defs) <= 1) &&
+		(!sharedMemoryRuntimeBuilt || !c.requiredFeatures.IsEnabled(CoreFeatureThreads) || (c.memoryDir == nil || len(c.memoryDir.defs) == 0 || !c.memoryDir.defs[0].Shared))
+	records := make([]compactDataRecord, 0, activeData)
+	var base, last, size uint64
+	first := true
+	for i := 0; i < numSegs; i++ {
+		d := m.DataSegment(i)
+		if d.Mode.Kind == wasm.DataPassive {
+			continue
+		}
+		if mt, ok := m.MemoryType(uint32(d.Mode.Mem)); ok && mt.Limits.Addr64 {
+			return false, nil
+		}
+		off, err := evalConstExprWithContext(d.Mode.Offset, wasm.I32, constExprCtx)
+		if err != nil {
+			return false, fmt.Errorf("data %d offset: %w", i, err)
+		}
+		var oi OffsetInit
+		applyOffsetInit(&oi, off.Init())
+		if oi.HasGlobal || oi.Global != 0 || oi.Expr != nil || d.Init == nil {
+			return false, nil
+		}
+		segBase := uint64(oi.Base)
+		segLen := uint64(len(d.Init))
+		if first {
+			base = segBase
+			last = segBase
+			first = false
+		}
+		size += segLen
+		if size > uint64(^uint32(0)) || size > uint64(maxInt()) {
+			return false, nil
+		}
+		if dense {
+			if d.Mode.Mem != 0 || segBase < last {
+				dense = false
+			} else {
+				last = segBase + segLen
+			}
+		}
+		records = append(records, compactDataRecord{
+			memoryIndex: uint32(d.Mode.Mem),
+			offset:      oi.Base,
+			end:         uint32(segLen),
+		})
+	}
+	span := last - base
+	recordSavings := uint64(len(records)) * uint64(unsafe.Sizeof(DataInit{})-unsafe.Sizeof(compactDataRecord{}))
+	useDense := dense && size != 0 && span <= uint64(^uint32(0)) && span <= uint64(maxInt()) &&
+		span-size <= min(size/8+4096, recordSavings)
+	allocSize := int(size)
+	if useDense {
+		allocSize = int(span)
+	}
+	native := goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && goruntime.GOOS == "linux"
+	var data []byte
+	var arena *coreruntime.Arena
+	if native && allocSize >= minLargeActiveDataBytes {
+		if a, err := coreruntime.NewArena(allocSize); err == nil {
+			arena = a
+			data = a.AllocNoZero(allocSize)
+			if useDense {
+				clear(data)
+			}
+		}
+	}
+	if data == nil {
+		data = make([]byte, allocSize)
+	}
+	out := &compactActiveData{
+		records:     records,
+		bytes:       data,
+		arena:       arena,
+		dense:       useDense,
+		denseOffset: uint32(base),
+	}
+	out.refs.Store(1)
+	if arena != nil {
+		out.nativePayloadSize = allocSize
+	}
+	next := 0
+	recIdx := 0
+	for i := 0; i < numSegs; i++ {
+		d := m.DataSegment(i)
+		if d.Mode.Kind == wasm.DataPassive {
+			continue
+		}
+		rec := &out.records[recIdx]
+		start := next
+		if useDense {
+			start = int(rec.offset - out.denseOffset)
+		}
+		end := start + len(d.Init)
+		copy(out.bytes[start:end], d.Init)
+		rec.start = uint32(start)
+		rec.end = uint32(end)
+		next = end
+		recIdx++
+	}
+	c.compactData = out
+	return true, nil
 }

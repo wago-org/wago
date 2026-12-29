@@ -16,7 +16,7 @@ import (
 
 // Compose with the established immutable-GP and transfer observers. The graph
 // owns no production state and restores both enclosing observers on every exit.
-func (f *fn) ObserveScalarGraph(effect func(regalloccheck.Effect), writes func(uint32)) func() {
+func (f *zT1Fn) ObserveScalarGraph(effect func(regalloccheck.Effect), writes func(uint32)) func() {
 	var previousEffect func(regalloccheck.Effect)
 	previousEffect = f.a.ObserveRegalloc(func(e regalloccheck.Effect) {
 		if previousEffect != nil {
@@ -33,15 +33,15 @@ func (f *fn) ObserveScalarGraph(effect func(regalloccheck.Effect), writes func(u
 	})
 	return func() { f.a.ObserveRegalloc(previousEffect); f.a.ObserveGPWrites(previousWrites) }
 }
-func (f *fn) ScalarGraphReturnLocation() regalloccheck.Location {
+func (f *zT1Fn) ScalarGraphReturnLocation() regalloccheck.Location {
 	if f.singleRegResult {
 		return regalloccheck.Register(regalloccheck.GP, uint8(X0))
 	}
 	return regalloccheck.Slot(f.spillOff(0))
 }
 
-func (f *fn) ScalarGraphLocalOffset(i int) int32 { return f.localOff(i) }
-func (f *fn) ScalarGraphBranchDestination(site int) (int, bool, bool) {
+func (f *zT1Fn) ScalarGraphLocalOffset(i int) int32 { return f.localOff(i) }
+func (f *zT1Fn) ScalarGraphBranchDestination(site int) (int, bool, bool) {
 	if site < 0 || site > len(f.a.B)-4 || site%4 != 0 {
 		return 0, false, false
 	}

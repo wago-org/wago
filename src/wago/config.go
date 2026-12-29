@@ -349,6 +349,13 @@ func NewRuntimeConfig() *RuntimeConfig {
 	return config
 }
 
+func (c *RuntimeConfig) optEnabled(name string) bool {
+	if c == nil || c.optimizations == nil {
+		return true
+	}
+	return c.optimizations[name]
+}
+
 // WithCoreFeatures sets the accepted WebAssembly feature set. Validated on use.
 func (c *RuntimeConfig) WithCoreFeatures(features CoreFeatures) *RuntimeConfig {
 	n := *c

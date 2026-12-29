@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build arm64
+//go:build arm64 && !(tinygo && wago_lean)
 
 package arm64
 
@@ -19,9 +19,6 @@ func init() {
 
 //go:noinline
 func applyARM64EnvOverrides() {
-	additiveRecurrenceEnabled = os.Getenv("WAGO_ARM64_NO_ADDITIVE_RECURRENCE") != "1"
-	affineBoundsKeepEnds = os.Getenv("WAGO_ARM64_AFFINE_BOUNDS_KEEP_ENDS") == "1"
-	affineBoundsLoopEnabled = os.Getenv("WAGO_ARM64_NO_AFFINE_BOUNDS_LOOP") != "1"
 	affineSwapForwardEnabled = os.Getenv("WAGO_ARM64_NO_AFFINE_SWAP_FORWARD") != "1"
 	arithmeticTeeBranchEnabled = os.Getenv("WAGO_ARM64_NO_ARITHMETIC_TEE_BRANCH") != "1"
 	borrowedDivRemEnabled = os.Getenv("WAGO_ARM64_NO_BORROWED_DIV_REM") != "1" && os.Getenv("WAGO_ARM64_EXPERIMENT_BORROWED_DIV_REM") != "0"
@@ -81,32 +78,17 @@ func applyARM64EnvOverrides() {
 	floatConstSlotRankingEnabled = os.Getenv("WAGO_ARM64_NO_FP_CONST_SLOT_RANKING") != "1"
 	guardedBooleanXorEnabled = os.Getenv("WAGO_ARM64_NO_GUARDED_BOOLEAN_XOR") != "1"
 	blockEntryInitEnabled = os.Getenv("WAGO_ARM64_NO_BLOCK_ENTRY_INIT") != "1"
-	inlineDeadBodyEnabled = os.Getenv("WAGO_INLINE_DEAD_BODY") != "0"
-	inlineEnabled = envDefaultOn(os.Getenv("WAGO_INLINE"))
-	recursiveInlineEnabled = envDefaultOn(os.Getenv("WAGO_RECURSIVE_INLINE"))
 	integerSelectLocalReadEnabled = os.Getenv("WAGO_ARM64_NO_INTEGER_SELECT_LOCAL_READ") != "1"
-	regionalConditionFusionEnabled = os.Getenv("WAGO_ARM64_NO_REGIONAL_CONDITION_FUSION") != "1"
-	wideReusePinsEnabled = os.Getenv("WAGO_ARM64_NO_WIDE_REUSE_PINS") != "1" && os.Getenv("WAGO_ARM64_EXPERIMENT_WIDE_REUSE_PINS") != "0"
-	intervalCallRegionsEnabled = os.Getenv("WAGO_ARM64_NO_INTERVAL_CALL_REGIONS") != "1" && os.Getenv("WAGO_ARM64_EXPERIMENT_INTERVAL_CALL_REGIONS") != "0"
-	intervalControlsEnabled = os.Getenv("WAGO_ARM64_INTERVAL_CONTROLS") != "0"
-	intervalWritebackCostEnabled = os.Getenv("WAGO_ARM64_NO_INTERVAL_WRITEBACK_COST") != "1"
 	localShiftSnapshotEnabled = os.Getenv("WAGO_ARM64_NO_LOCAL_SHIFT_SNAPSHOT") != "1"
 	localSquareSnapshotEnabled = os.Getenv("WAGO_ARM64_NO_LOCAL_SQUARE_SNAPSHOT") != "1"
 	registerOnlyMergeEnabled = os.Getenv("WAGO_ARM64_NO_REGISTER_ONLY_MERGE") != "1"
 	implicitEntryRegisterMergeEnabled = os.Getenv("WAGO_ARM64_NO_IMPLICIT_ENTRY_REGISTER_MERGE") != "1"
 	registerMergeLoopLimitEnabled = os.Getenv("WAGO_ARM64_NO_REGISTER_MERGE_LOOP_LIMIT") != "1"
-	loopLocalLeaseEnabled = os.Getenv("WAGO_ARM64_NO_LOOP_LOCAL_LEASE") != "1"
-	temporaryLoopLeaseEnabled = os.Getenv("WAGO_ARM64_NO_TEMP_LOOP_LEASE") != "1"
 	loopMemoryBaseEnabled = os.Getenv("WAGO_ARM64_NO_LOOP_MEMORY_BASE") != "1"
-	signedQuotientDirectEnabled = os.Getenv("WAGO_ARM64_NO_SIGNED_QUOTIENT_DIRECT") != "1"
-	wideQuotientSinkEnabled = os.Getenv("WAGO_ARM64_NO_WIDE_QUOTIENT_SINK") != "1"
 	maskedZeroCompareEnabled = os.Getenv("WAGO_ARM64_NO_MASKED_ZERO_COMPARE") != "1"
 	directByteBoundsAlignEnabled = os.Getenv("WAGO_ARM64_NO_DIRECT_BYTE_BOUNDS_ALIGN") != "1"
 	directByteBoundsEnabled = os.Getenv("WAGO_ARM64_NO_DIRECT_BYTE_BOUNDS") != "1"
 	wideZeroStoreEnabled = os.Getenv("WAGO_ARM64_NO_WIDE_ZERO_STORE") != "1"
-	nativeLoopConstEnabled = os.Getenv("WAGO_ARM64_NO_NATIVE_LOOP_CONST") != "1"
-	nativeLoopConstLayoutOnly = os.Getenv("WAGO_ARM64_NATIVE_LOOP_CONST_LAYOUT_ONLY") == "1"
-	newtonSqrtFoldEnabled = os.Getenv("WAGO_ARM64_NO_NEWTON_SQRT") != "1"
 	ordinaryShiftedImmediateEnabled = os.Getenv("WAGO_ARM64_NO_ORDINARY_SHIFTED_IMMEDIATE") != "1" && os.Getenv("WAGO_ARM64_EXPERIMENT_ORDINARY_SHIFTED_IMMEDIATE") != "0"
 	shiftedALUComparePaddingEnabled = os.Getenv("WAGO_ARM64_NO_SHIFTED_ALU_COMPARE_PADDING") != "1"
 	shiftedALUImmediateEnabled = os.Getenv("WAGO_ARM64_NO_SHIFTED_ALU_IMMEDIATE") != "1"
@@ -120,9 +102,6 @@ func applyARM64EnvOverrides() {
 	regionalMemoryReadEnabled = os.Getenv("WAGO_ARM64_NO_REGIONAL_MEMORY_READ") != "1" && os.Getenv("WAGO_ARM64_EXPERIMENT_REGIONAL_MEMORY_READ") != "0"
 	repeatedNativeAddressEnabled = os.Getenv("WAGO_ARM64_NO_REPEATED_NATIVE_ADDRESS") != "1"
 	repeatedStoreRegionEnabled = os.Getenv("WAGO_ARM64_NO_REPEATED_STORE_REGION") != "1"
-	scalarLoopUnrollLayoutOnly = os.Getenv("WAGO_ARM64_SCALAR_LOOP_UNROLL_LAYOUT_ONLY") == "1"
-	scalarGroupSumEnabled = os.Getenv("WAGO_ARM64_NO_SCALAR_GROUP_SUM") != "1"
-	scalarLoopUnrollEnabled = os.Getenv("WAGO_ARM64_NO_SCALAR_LOOP_UNROLL") != "1"
 	conditionalBoundsEnabled = os.Getenv("WAGO_ARM64_NO_CONDITIONAL_BOUNDS") != "1"
 	wideScopedLoopConstsEnabled = os.Getenv("WAGO_ARM64_NO_WIDE_SCOPED_CONST") != "1"
 	scopedLoopConstsEnabled = os.Getenv("WAGO_ARM64_EXPERIMENT_SCOPED_LOOP_CONST") != "0"

@@ -73,7 +73,7 @@ func checkReg(reg Reg, fp bool) regalloccheck.Location {
 
 // Only register and frame homes provide input facts. Constants, deferred
 // results and non-frame loads rely on trusted semantic definitions instead.
-func (f *fn) checkLocation(e *elem) (regalloccheck.Location, bool) {
+func (f *zT1Fn) checkLocation(e *elem) (regalloccheck.Location, bool) {
 	if e.isDeferred() {
 		return regalloccheck.Location{}, false
 	}
@@ -89,7 +89,7 @@ func (f *fn) checkLocation(e *elem) (regalloccheck.Location, bool) {
 	}
 	return regalloccheck.Location{}, false
 }
-func (f *fn) checkSeed(e *elem) {
+func (f *zT1Fn) checkSeed(e *elem) {
 	if e == nil {
 		return
 	}
@@ -117,11 +117,11 @@ func (f *fn) checkSeed(e *elem) {
 // checkBeginFlush trusts the incoming value locations, then checks the whole
 // canonicalization without reseeding after spills, reloads or slot overwrites.
 // Arithmetic definitions are trusted; transfer effects come from the encoders.
-func (f *fn) checkBeginFlush(roots []nodeID) bool {
+func (f *zT1Fn) checkBeginFlush(roots []nodeID) bool {
 	return f.checkBeginFlushMasked(roots, 0)
 }
 
-func (f *fn) checkBeginFlushMasked(roots []nodeID, skipMask uint64) bool {
+func (f *zT1Fn) checkBeginFlushMasked(roots []nodeID, skipMask uint64) bool {
 	if f.allocationCheck != nil {
 		panic("regalloccheck: nested canonicalization")
 	}
@@ -197,7 +197,7 @@ func (c *allocationRegion) observe(effect regalloccheck.Effect) {
 // Restore the enclosing observer on every exit. Preserve an existing panic
 // rather than checking incomplete emission; otherwise verify the final image
 // and every protected suffix value still present on the physical stack.
-func (f *fn) checkEndFlush() {
+func (f *zT1Fn) checkEndFlush() {
 	c := f.allocationCheck
 	f.a.ObserveRegalloc(c.previous)
 	f.allocationCheck = nil
@@ -219,7 +219,7 @@ func (f *fn) checkEndFlush() {
 
 // Check concrete leaves before condensation consumes or rewrites the deferred
 // tree. The result identity must not hide a corrupted input.
-func (f *fn) checkInputs(e *elem) {
+func (f *zT1Fn) checkInputs(e *elem) {
 	if f.allocationCheck == nil || e == nil {
 		return
 	}
@@ -230,7 +230,7 @@ func (f *fn) checkInputs(e *elem) {
 		f.checkUse(e)
 	}
 }
-func (f *fn) checkUse(e *elem) {
+func (f *zT1Fn) checkUse(e *elem) {
 	c := f.allocationCheck
 	if c == nil {
 		return
@@ -247,7 +247,7 @@ func (f *fn) checkUse(e *elem) {
 // Run after emission but before storage or register ownership is rewritten.
 // Concrete inputs must already reach the emitted destination; only semantic
 // definitions may install an identity.
-func (f *fn) checkOccupy(e *elem, reg Reg, fp bool) {
+func (f *zT1Fn) checkOccupy(e *elem, reg Reg, fp bool) {
 	c := f.allocationCheck
 	if c == nil {
 		return
@@ -267,7 +267,7 @@ func (f *fn) checkOccupy(e *elem, reg Reg, fp bool) {
 
 // checkBeginSlots verifies an edge's simultaneous slot assignment, including
 // overlap. A nested staged-flush copy inherits the existing physical state.
-func (f *fn) checkBeginSlots(from, to, n int) func() {
+func (f *zT1Fn) checkBeginSlots(from, to, n int) func() {
 	c := f.allocationCheck
 	owned := c == nil
 	if owned {
@@ -299,7 +299,7 @@ func (f *fn) checkBeginSlots(from, to, n int) func() {
 
 // Immutable caches are defined at their actual preload, not seeded at a call.
 // They have no spill/reload protocol and must survive until function exit.
-func (f *fn) checkImmutable(reg Reg, fp bool, size int) {
+func (f *zT1Fn) checkImmutable(reg Reg, fp bool, size int) {
 	if fp && (size > 16 || uint8(reg) >= 32) {
 		panic("regalloccheck: unsupported immutable FP reservation")
 	}
@@ -319,7 +319,7 @@ func (f *fn) checkImmutable(reg Reg, fp bool, size int) {
 // Read guards cover operand preparation, ending before the consumer writes.
 type regallocReadMask struct{ gp, gp32, fp uint32 }
 
-func checkProtectRead(f *fn, reg Reg, fp, wide bool) regallocReadMask {
+func checkProtectRead(f *zT1Fn, reg Reg, fp, wide bool) regallocReadMask {
 	saved := f.readCheck
 	bit := uint32(1) << uint8(reg)
 	if fp {
@@ -336,17 +336,17 @@ func checkProtectRead(f *fn, reg Reg, fp, wide bool) regallocReadMask {
 	return saved
 }
 
-func checkRestoreRead(f *fn, saved regallocReadMask) { f.readCheck = saved }
+func checkRestoreRead(f *zT1Fn, saved regallocReadMask) { f.readCheck = saved }
 
 // Enable only after a real cache definition; zero-value test functions have reg 0.
-func checkGlobalCell(f *fn) {
+func checkGlobalCell(f *zT1Fn) {
 	f.globalCellCheck = f.globalCellReg != regNone
 	if f.globalCellCheck {
 		f.checkObserveGPWrites()
 	}
 }
 
-func (f *fn) checkObserveFPWrites() {
+func (f *zT1Fn) checkObserveFPWrites() {
 	if f.fpObserverActive || f.a == nil {
 		return
 	}
@@ -364,7 +364,7 @@ func (f *fn) checkObserveFPWrites() {
 	})
 }
 
-func (f *fn) checkPauseSaveRestore(body func()) {
+func (f *zT1Fn) checkPauseSaveRestore(body func()) {
 	if f.a == nil {
 		body()
 		return
@@ -376,7 +376,7 @@ func (f *fn) checkPauseSaveRestore(body func()) {
 	f.a.ObserveFPWrites(prevFP)
 }
 
-func (f *fn) checkObserveGPWrites() {
+func (f *zT1Fn) checkObserveGPWrites() {
 	if f.gpObserverActive || f.a == nil {
 		return
 	}
@@ -409,7 +409,7 @@ func (f *fn) checkObserveGPWrites() {
 
 // Keep diagnostic liveness outside operand metadata, which carries source
 // proofs in every build. Detached nodes remain live until consumed.
-func (f *fn) checkTrackMemRef(e *elem) {
+func (f *zT1Fn) checkTrackMemRef(e *elem) {
 	if e.elemKind() == ekValue && e.st.kind == stMemRef {
 		if f.liveMemoryRefs == nil {
 			f.liveMemoryRefs = make(map[nodeID]struct{})
@@ -422,7 +422,7 @@ func (f *fn) checkTrackMemRef(e *elem) {
 
 // Retire only this load, before the instruction that reads its address. Other
 // loads can still borrow the same register and must retain their protection.
-func (f *fn) checkConsumeMemRef(e *elem) {
+func (f *zT1Fn) checkConsumeMemRef(e *elem) {
 	if f.liveMemoryRefs != nil {
 		delete(f.liveMemoryRefs, f.s.id(e))
 	}
@@ -430,7 +430,7 @@ func (f *fn) checkConsumeMemRef(e *elem) {
 
 // An earlier memory32 load already zero-extended this address. Repeating that
 // normalization preserves every pending address on the same register.
-func (f *fn) checkZeroExtendMemAddr(reg Reg) {
+func (f *zT1Fn) checkZeroExtendMemAddr(reg Reg) {
 	saved := f.deferredGPMask
 	saved32 := f.readCheck.gp32
 	f.readCheck.gp32 &^= uint32(1) << uint8(reg)
@@ -439,7 +439,7 @@ func (f *fn) checkZeroExtendMemAddr(reg Reg) {
 	f.a.MovReg32(reg, reg)
 }
 
-func (f *fn) checkDeferredGPWrites(mask uint32) {
+func (f *zT1Fn) checkDeferredGPWrites(mask uint32) {
 	var live uint32
 	for index := 0; index <= int(f.s.cur); index++ {
 		chunk := *f.s.chunk(index)
@@ -465,14 +465,14 @@ func (f *fn) checkDeferredGPWrites(mask uint32) {
 // Invoke at every physical call in a cache-bearing function, including helper
 // and alternate paths. Call-presence hints cannot prove preservation: this
 // rejects bad cache admission, not arbitrary non-call register clobbers.
-func (f *fn) checkCallClobber() {
+func (f *zT1Fn) checkCallClobber() {
 	f.immutableCheck.Apply(regalloccheck.Effect{Kind: regalloccheck.Call})
 	for _, goal := range f.immutableValues {
 		f.immutableCheck.Expect(fmt.Sprintf("function %d pc %d: immutable cache across physical call", f.traceFuncIdx, f.wasmPC), goal.loc, goal.value)
 	}
 }
 
-func (f *fn) checkCallClobberPreservingPins() {
+func (f *zT1Fn) checkCallClobberPreservingPins() {
 	f.immutableCheck.Apply(regalloccheck.Effect{Kind: regalloccheck.Call})
 	for _, goal := range f.immutableValues {
 		if goal.loc.Bank == regalloccheck.GP && callerPinPreservedReg(Reg(goal.loc.Index)) {
@@ -489,7 +489,7 @@ func (f *fn) checkCallClobberPreservingPins() {
 // the actual encoder transfers. Requested resolver operations never update state.
 // Close immediately after the shuffle, before argument materialization or calls;
 // also defer the idempotent closer to restore the observer on failure.
-func (f *fn) checkBeginRegMoves(moves []regMove, fp bool) func() {
+func (f *zT1Fn) checkBeginRegMoves(moves []regMove, fp bool) func() {
 	var state regalloccheck.State
 	for _, m := range moves {
 		state.Seed(checkReg(m.src, fp), 8)
@@ -524,7 +524,7 @@ func (f *fn) checkBeginRegMoves(moves []regMove, fp bool) func() {
 // checkHostSyncHomes verifies that operands and every pin the selected bridge
 // clobbers have canonical homes. It does not certify implicit context/global
 // registers or the bridge's preservation contract itself.
-func (f *fn) checkHostSyncHomes(gpClobbers, fpClobbers regMask) {
+func (f *zT1Fn) checkHostSyncHomes(gpClobbers, fpClobbers regMask) {
 	slot := 0
 	for _, id := range f.rootsBottomToTop() {
 		root := f.s.node(id)
@@ -552,7 +552,7 @@ func (f *fn) checkHostSyncHomes(gpClobbers, fpClobbers regMask) {
 
 // A reservation forbids every physical write until its lifetime ends. This
 // path-independent rule cannot be repaired by copying a value from another arm.
-func (f *fn) checkEndLifetimes() {
+func (f *zT1Fn) checkEndLifetimes() {
 	// Close nested observers before restoring the enclosing write observers.
 	checkSourceClose(f)
 	if f.gpObserverActive {
@@ -581,7 +581,7 @@ type regallocWriteMask struct {
 	terminal         bool
 }
 
-func (f *fn) checkTerminalWrites() regallocWriteMask {
+func (f *zT1Fn) checkTerminalWrites() regallocWriteMask {
 	saved := regallocWriteMask{f.immutableGPMask, f.immutableFPMask, f.deferredGPMask, f.readCheck, f.terminalWrites}
 	f.immutableGPMask = 0
 	f.immutableFPMask = 0
@@ -590,13 +590,13 @@ func (f *fn) checkTerminalWrites() regallocWriteMask {
 	f.terminalWrites = true
 	return saved
 }
-func (f *fn) checkRestoreWrites(saved regallocWriteMask) {
+func (f *zT1Fn) checkRestoreWrites(saved regallocWriteMask) {
 	f.immutableGPMask, f.immutableFPMask = saved.gp, saved.fp
 	f.deferredGPMask = saved.deferred
 	f.readCheck, f.terminalWrites = saved.reads, saved.terminal
 }
 
-func (f *fn) checkReleaseImmutableGP(reg Reg) {
+func (f *zT1Fn) checkReleaseImmutableGP(reg Reg) {
 	loc := checkReg(reg, false)
 	kept := f.immutableValues[:0]
 	for _, goal := range f.immutableValues {
@@ -608,7 +608,7 @@ func (f *fn) checkReleaseImmutableGP(reg Reg) {
 	f.immutableGPMask &^= uint32(1) << uint8(reg)
 }
 
-func (f *fn) checkReleaseImmutableFP(reg Reg) {
+func (f *zT1Fn) checkReleaseImmutableFP(reg Reg) {
 	loc := checkReg(reg, true)
 	kept := f.immutableValues[:0]
 	for _, goal := range f.immutableValues {

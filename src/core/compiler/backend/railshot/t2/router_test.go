@@ -11,17 +11,17 @@ import "testing"
 
 func TestPlanModuleTiersSmallModuleGenerousAdmission(t *testing.T) {
 	infos := []FuncRouteInfo{
-		{BodyLen: 24, NLocals: 2},                                      // tiny leaf -> T1
-		{BodyLen: 64, NLocals: 4},                                      // medium acyclic -> T3
-		{BodyLen: 300, NLocals: 8, HasLoop: true, HasCall: true},       // loop w/ call -> T3
-		{BodyLen: 500, NLocals: 10, HasLoop: true, Disqualified: true}, // EH/disqualified -> T1
-		{BodyLen: 120, NLocals: 6, HasCall: true, CallsImport: true},   // small mod import caller -> T3
+		{BodyLen: 24, NLocals: 2},                                            // tiny leaf -> T3 (keeps T1 __TEXT cold and enables diamond CSEL)
+		{BodyLen: 64, NLocals: 4},                                            // medium acyclic -> T3
+		{BodyLen: 300, NLocals: 8, Flags: RouteHasLoop | RouteHasCall},       // loop w/ call -> T3
+		{BodyLen: 500, NLocals: 10, Flags: RouteHasLoop | RouteDisqualified}, // EH/disqualified -> T1
+		{BodyLen: 120, NLocals: 6, Flags: RouteHasCall | RouteCallsImport},   // small mod import caller -> T3
 	}
 	plan := PlanModuleTiers(infos, false)
 	if !plan.SmallModule {
 		t.Fatal("expected SmallModule=true")
 	}
-	want := []Tier{TierT1, TierT3, TierT3, TierT1, TierT3}
+	want := []Tier{TierT3, TierT3, TierT3, TierT1, TierT3}
 	for i, w := range want {
 		if plan.Tiers[i] != w {
 			t.Fatalf("func[%d]: got %s, want %s", i, plan.Tiers[i], w)
@@ -43,16 +43,14 @@ func TestPlanModuleTiersLargeModuleByteBudgetAndDensity(t *testing.T) {
 			BodyLen:    1024,
 			NLocals:    12,
 			ImmFreeOps: 400,
-			HasLoop:    true,
-			HasLoopMem: true,
+			Flags:      RouteHasLoop | RouteHasLoopMem,
 		})
 	}
 	for i := 0; i < 200; i++ {
 		infos = append(infos, FuncRouteInfo{
 			BodyLen:   10240,
 			NLocals:   20,
-			HasLoop:   true,
-			HasCall:   true,
+			Flags:     RouteHasLoop | RouteHasCall,
 			CallSites: 600,
 		})
 	}

@@ -25,7 +25,7 @@ type codeStagingFile struct {
 }
 
 func newCodeStagingFile(capacity int) (*codeStagingFile, []byte) {
-	if capacity < 8<<20 {
+	if capacity < 2<<20 {
 		return nil, nil
 	}
 	file, err := os.CreateTemp("", "wago-code-*")
@@ -64,7 +64,7 @@ func (f *codeStagingFile) mapCode(capacity int) ([]byte, error) {
 func (f *codeStagingFile) reclaimPrefix(mem []byte, used int) {
 	const keep = 32 << 10
 	end := max(0, min(used, len(mem))-keep) & -syscall.Getpagesize()
-	if end-f.retired >= 4<<20 && unix.Msync(mem[f.retired:end], unix.MS_ASYNC|unix.MS_INVALIDATE) == nil {
+	if end-f.retired >= 256<<10 && unix.Msync(mem[f.retired:end], unix.MS_ASYNC|unix.MS_INVALIDATE) == nil {
 		f.retired = end
 	}
 }

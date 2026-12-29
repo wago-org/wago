@@ -34,7 +34,7 @@ var scalarRegisterOrder = func() []uint8 {
 	return r
 }()
 
-func (f *fn) admitScalar(c *wasm.Func) shared.ScalarSummary {
+func (f *zT1Fn) admitScalar(c *wasm.Func) shared.ScalarSummary {
 	if !sharedScalarEnabled || f.nLocals > 256 || f.moduleEH || f.gcFrameRoots != nil || len(f.gcTypeLayouts) != 0 || len(f.customInstructions) != 0 {
 		return shared.ScalarSummary{}
 	}
@@ -53,7 +53,7 @@ func (f *fn) admitScalar(c *wasm.Func) shared.ScalarSummary {
 	}
 	return summary
 }
-func (f *fn) scalarBody() error {
+func (f *zT1Fn) scalarBody() error {
 	var widths [256]bool
 	for i, t := range f.localType {
 		widths[i] = t == mtI64
@@ -68,10 +68,10 @@ func (f *fn) scalarBody() error {
 	}
 	return err
 }
-func (f *fn) Registers() ([]uint8, uint64) {
+func (f *zT1Fn) Registers() ([]uint8, uint64) {
 	return scalarRegisterOrder, uint64(f.reserved.union(f.pinned))
 }
-func (f *fn) ParameterRegister(local int) (uint8, bool) {
+func (f *zT1Fn) ParameterRegister(local int) (uint8, bool) {
 	// Compact headers are used only by register-ABI entries. Admission already
 	// excludes calls, effects and noninteger parameters. No target local pin
 	// owns these registers: CompileScalar becomes their sole allocator.
@@ -80,18 +80,18 @@ func (f *fn) ParameterRegister(local int) (uint8, bool) {
 	}
 	return 0, false
 }
-func (f *fn) SpillOffset(slot int) int32 { return f.spillOff(slot) }
-func (f *fn) Position() int              { return f.a.Len() }
+func (f *zT1Fn) SpillOffset(slot int) int32 { return f.spillOff(slot) }
+func (f *zT1Fn) Position() int              { return f.a.Len() }
 
-func (f *fn) LocalOffset(local int) int32 { return f.localOff(local) }
-func (f *fn) Constant(r uint8, v int64, w bool) {
+func (f *zT1Fn) LocalOffset(local int) int32 { return f.localOff(local) }
+func (f *zT1Fn) Constant(r uint8, v int64, w bool) {
 	if w {
 		f.a.MovImm64(Reg(r), uint64(v))
 	} else {
 		f.a.MovImm32(Reg(r), int32(v))
 	}
 }
-func (f *fn) Move(d, s uint8, w bool) {
+func (f *zT1Fn) Move(d, s uint8, w bool) {
 	if d != s {
 		if w {
 			f.a.MovReg64(Reg(d), Reg(s))
@@ -100,8 +100,8 @@ func (f *fn) Move(d, s uint8, w bool) {
 		}
 	}
 }
-func (f *fn) NormalizeI32(r uint8) { f.a.MovReg32(Reg(r), Reg(r)) }
-func (f *fn) Load(r uint8, off int32, w bool) {
+func (f *zT1Fn) NormalizeI32(r uint8) { f.a.MovReg32(Reg(r), Reg(r)) }
+func (f *zT1Fn) Load(r uint8, off int32, w bool) {
 	f.scalarFrameUsed = true
 	if w {
 		f.ld64(Reg(r), SP, off)
@@ -109,7 +109,7 @@ func (f *fn) Load(r uint8, off int32, w bool) {
 		f.ld32(Reg(r), SP, off)
 	}
 }
-func (f *fn) Store(off int32, r uint8, w bool) {
+func (f *zT1Fn) Store(off int32, r uint8, w bool) {
 	f.scalarFrameUsed = true
 	if w {
 		f.st64(SP, off, Reg(r))
@@ -117,21 +117,21 @@ func (f *fn) Store(off int32, r uint8, w bool) {
 		f.st32(SP, off, Reg(r))
 	}
 }
-func (f *fn) Clobbers(op shared.IntOp) uint64 { return 0 }
-func (f *fn) Operand(op shared.IntOp, w bool, o shared.ScalarOperand) bool {
+func (f *zT1Fn) Clobbers(op shared.IntOp) uint64 { return 0 }
+func (f *zT1Fn) Operand(op shared.IntOp, w bool, o shared.ScalarOperand) bool {
 	return o.Kind == shared.ScalarRegister || o.Kind == shared.ScalarConstant && (op == shared.IntAdd || op == shared.IntSub) && o.Constant >= 0 && o.Constant < 4096
 }
 func scalarCondition(op shared.IntOp) Cond {
 	return []Cond{condE, condNE, condL, condB, condG, condA, condLE, condBE, condGE, condAE}[op-shared.IntEq]
 }
-func (f *fn) scalarCmp(w bool, l Reg, r shared.ScalarOperand) {
+func (f *zT1Fn) scalarCmp(w bool, l Reg, r shared.ScalarOperand) {
 	if w {
 		f.a.CmpReg64(l, Reg(r.Reg))
 	} else {
 		f.a.CmpReg32(l, Reg(r.Reg))
 	}
 }
-func (f *fn) Binary(op shared.IntOp, w bool, d, l uint8, r shared.ScalarOperand) {
+func (f *zT1Fn) Binary(op shared.IntOp, w bool, d, l uint8, r shared.ScalarOperand) {
 	dst, left, right := Reg(d), Reg(l), Reg(r.Reg)
 	if op >= shared.IntEq && op <= shared.IntGeU {
 		f.scalarCmp(w, left, r)
@@ -198,13 +198,13 @@ func (f *fn) Binary(op shared.IntOp, w bool, d, l uint8, r shared.ScalarOperand)
 		}
 	}
 }
-func (f *fn) BranchZero(r uint8) int { return f.a.Cbz32(Reg(r)) }
-func (f *fn) BranchCompare(op shared.IntOp, w bool, l uint8, r shared.ScalarOperand) int {
+func (f *zT1Fn) BranchZero(r uint8) int { return f.a.Cbz32(Reg(r)) }
+func (f *zT1Fn) BranchCompare(op shared.IntOp, w bool, l uint8, r shared.ScalarOperand) int {
 	f.scalarCmp(w, Reg(l), r)
 	return f.a.Bcond(scalarCondition(op) ^ 1)
 }
-func (f *fn) Jump() int { return f.a.Branch() }
-func (f *fn) Patch(site, pos int) error {
+func (f *zT1Fn) Jump() int { return f.a.Branch() }
+func (f *zT1Fn) Patch(site, pos int) error {
 	var ok bool
 	op := binary.LittleEndian.Uint32(f.a.B[site:])
 	if op&0xfc000000 == 0x14000000 {
@@ -217,7 +217,7 @@ func (f *fn) Patch(site, pos int) error {
 	}
 	return nil
 }
-func (f *fn) Return(r uint8, w bool, slots int) {
+func (f *zT1Fn) Return(r uint8, w bool, slots int) {
 	if f.singleRegResult {
 		f.Move(uint8(X0), r, w)
 	} else {
@@ -228,7 +228,7 @@ func (f *fn) Return(r uint8, w bool, slots int) {
 	}
 }
 
-func (f *fn) ScaledAdd(wide bool, d, l, r, shift uint8) bool {
+func (f *zT1Fn) ScaledAdd(wide bool, d, l, r, shift uint8) bool {
 	// Shared width is is64; the encoder's final argument selects W registers.
 	f.a.AddShifted(Reg(d), Reg(l), Reg(r), shift, !wide)
 	return true

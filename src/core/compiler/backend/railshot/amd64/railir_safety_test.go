@@ -71,7 +71,7 @@ func TestAMD64NodePreservesFlagsAudit(t *testing.T) {
 			RPO:    []uint16{0},
 		}
 		var asm enc.Asm
-		host := &fn{a: &asm, guardMode: true}
+		host := &zT1Fn{a: &asm, guardMode: true}
 		em := irEmitter{
 			f:           host,
 			ir:          ir,

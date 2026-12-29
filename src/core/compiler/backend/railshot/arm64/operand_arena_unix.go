@@ -43,7 +43,7 @@ func (arena *operandArena) close() {
 		return
 	}
 	if err := syscall.Munmap(arena.mapping); err != nil {
-		runtime.SetFinalizer(arena, finalizeOperandArena)
+		setOperandArenaFinalizer(arena, finalizeOperandArena)
 		return
 	}
 	arena.mapping = nil

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build amd64
+//go:build amd64 && !(tinygo && wago_lean)
 
 package amd64
 
@@ -63,7 +63,6 @@ func applyAMD64EnvOverrides() {
 	capturedBoundsEnabled = os.Getenv("WAGO_AMD64_CAPTURED_BOUNDS") != "0"
 	smallFrameElideEnabled = os.Getenv("WAGO_AMD64_NO_FRAME_ELIDE") != "1"
 	constantFloatDivisionEnabled = os.Getenv("WAGO_AMD64_NO_CONST_FLOAT_DIV") != "1"
-	divRemConstPairEnabled = os.Getenv("WAGO_AMD64_DIVREM_CONST_PAIR") != "0"
 	teeSlotPredicateEnabled = os.Getenv("WAGO_AMD64_TEE_SLOT_PREDICATE") != "0"
 	selectLocalSinkEnabled = os.Getenv("WAGO_AMD64_NO_SELECT_LOCAL_SINK") != "1"
 	selectConditionBorrowEnabled = os.Getenv("WAGO_AMD64_NO_SELECT_CONDITION_BORROW") != "1"
@@ -75,19 +74,13 @@ func applyAMD64EnvOverrides() {
 	partialHoleCompactionEnabled = os.Getenv("WAGO_AMD64_NO_PARTIAL_HOLE_COMPACTION") != "1"
 	floatConstRankingEnabled = os.Getenv("WAGO_AMD64_FLOAT_CONST_RANKING") != "0"
 	ifPrefixRematEnabled = os.Getenv("WAGO_AMD64_IF_PREFIX_REMAT") != "0"
-	inlineDeadBodyEnabled = os.Getenv("WAGO_INLINE_DEAD_BODY") != "0"
-	inlineEnabled = envDefaultOn(os.Getenv("WAGO_INLINE"))
-	recursiveInlineEnabled = envDefaultOn(os.Getenv("WAGO_RECURSIVE_INLINE"))
-	intervalRSILeaseEnabled = os.Getenv("WAGO_AMD64_INTERVAL_RSI_LEASE") != "0"
 	linearSumSignalsEnabled = os.Getenv("WAGO_AMD64_LINEAR_SUM_SIGNALS") != "0"
 	lonePredicateEnabled = os.Getenv("WAGO_AMD64_LONE_PREDICATE") != "0"
 	borrowedPredicateEnabled = os.Getenv("WAGO_AMD64_BORROWED_PREDICATE") != "0"
-	loopFreePinEnabled = os.Getenv("WAGO_AMD64_NO_LOOP_FREE_PIN") != "1"
 	storeValueLoadFoldEnabled = os.Getenv("WAGO_AMD64_NO_STORE_VALUE_LOAD_FOLD") != "1"
 	fallthroughBoundsEnabled = os.Getenv("WAGO_AMD64_NO_FALLTHROUGH_BOUNDS") != "1"
 	teeMinimumRangeEnabled = os.Getenv("WAGO_AMD64_NO_TEE_MIN_RANGE") != "1"
 	modularLoadGroupEnabled = os.Getenv("WAGO_AMD64_MODULAR_LOAD_GROUP") != "0"
-	newtonSqrtFoldEnabled = os.Getenv("WAGO_AMD64_NO_NEWTON_SQRT") != "1"
 	branchFoldEnabled = os.Getenv("WAGO_AMD64_NOBRFOLD") != "1"
 	predicateShiftEnabled = os.Getenv("WAGO_AMD64_PREDICATE_SHIFT") != "0"
 	pureSelectEnabled = os.Getenv("WAGO_AMD64_PURE_SELECT") != "0"

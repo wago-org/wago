@@ -85,8 +85,8 @@ func TestDarwinStreamingWriteFailureFallsBack(t *testing.T) {
 	if !b.StreamingStaging() {
 		t.Skip("file-backed staging is unavailable")
 	}
-	first := bytes.Repeat([]byte{0x19}, 200<<10)
-	second := bytes.Repeat([]byte{0x83}, 100<<10)
+	first := bytes.Repeat([]byte{0x19}, 80<<10)
+	second := bytes.Repeat([]byte{0x83}, 80<<10)
 	if err := b.AppendStreamed(first); err != nil {
 		t.Fatal(err)
 	}

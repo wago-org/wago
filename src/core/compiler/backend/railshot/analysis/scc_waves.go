@@ -198,6 +198,7 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 	n := len(m.Code)
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	edges := make([][]int, n)
+	edgePool := make([]int, 0, n*3)
 	ownWG := make([]uint64, n)
 	ownWH := make([]bool, n)
 	failed := make([]bool, n)
@@ -218,7 +219,7 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 		}
 		r := wasm.NewReader(body)
 		var imm wasm.InstructionImmediate
-		var callees []int
+		edgeStart := len(edgePool)
 		for r.HasNext() {
 			op, err := r.Byte()
 			if err != nil {
@@ -254,14 +255,14 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 					}
 				} else if local < n && needCalls {
 					dup := false
-					for _, prev := range callees {
+					for _, prev := range edgePool[edgeStart:] {
 						if prev == local {
 							dup = true
 							break
 						}
 					}
 					if !dup {
-						callees = append(callees, local)
+						edgePool = append(edgePool, local)
 					}
 				}
 				continue
@@ -271,21 +272,38 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 				break
 			}
 		}
-		if !failed[i] && (!recordCallsImport || !callsImport[i]) && needCalls {
-			edges[i] = callees
+		if !failed[i] && (!recordCallsImport || !callsImport[i]) && needCalls && len(edgePool) > edgeStart {
+			edges[i] = edgePool[edgeStart:len(edgePool):len(edgePool)]
+		} else {
+			edgePool = edgePool[:edgeStart]
 		}
 	}
 
 	waves, numWaves := shared.ComputeSCCWaves(n, edges)
-	waveLists := make([][]int, numWaves)
+	// Pack waveLists into a single contiguous backing slice (zero per-wave appends).
+	waveCounts := make([]int, numWaves)
 	for i := 0; i < n; i++ {
-		waveLists[waves[i]] = append(waveLists[waves[i]], i)
+		waveCounts[waves[i]]++
+	}
+	waveFlat := make([]int, n)
+	waveOff := make([]int, numWaves)
+	cur := 0
+	for w := uint32(0); w < numWaves; w++ {
+		waveOff[w] = cur
+		cur += waveCounts[w]
+	}
+	wavePos := make([]int, numWaves)
+	copy(wavePos, waveOff)
+	for i := 0; i < n; i++ {
+		w := waves[i]
+		waveFlat[wavePos[w]] = i
+		wavePos[w]++
 	}
 	wgArr := make([]uint64, n)
 	whArr := make([]bool, n)
 	okArr := make([]bool, n)
 	for w := uint32(0); w < numWaves; w++ {
-		wl := waveLists[w]
+		wl := waveFlat[waveOff[w] : waveOff[w]+waveCounts[w]]
 		hasIntra := false
 		for _, i := range wl {
 			if failed[i] || infos[i].OpaqueGlobals || (recordCallsImport && callsImport[i]) {

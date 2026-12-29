@@ -26,10 +26,14 @@ func TestR2P1CallingLoopNoHotBrIfOrReadOnlyRespill(t *testing.T) {
 	}
 	funcSec := []byte{3, 0, 0, 1}
 
-	// func 0: non-inlined integer helper (>48B, with a loop so it does not preserve caller pins)
+	// func 0: non-inlined integer helper (> T3 inline threshold, with a loop so it does not preserve caller pins)
 	var helperCode []byte
 	helperCode = append(helperCode, 0x03, 0x40)
-	helperCode = append(helperCode, 0x20, 0x01, 0x20, 0x00, 0x6a, 0x21, 0x01)
+	helperCode = append(helperCode, 0x20, 0x01, 0x20, 0x00, 0x6a)
+	for i := 0; i < 160; i++ {
+		helperCode = append(helperCode, 0x41, byte((i%30)+3), 0x6c, 0x41, byte((i%30)+7), 0x73)
+	}
+	helperCode = append(helperCode, 0x21, 0x01)
 	helperCode = append(helperCode, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00)
 	helperCode = append(helperCode, 0x0b, 0x20, 0x01, 0x0b)
 

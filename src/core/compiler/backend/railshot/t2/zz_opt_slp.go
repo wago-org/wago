@@ -1,0 +1,1422 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 Wago authors and contributors
+
+//go:build !(tinygo && wago_lean)
+
+package t2
+
+import (
+	"encoding/binary"
+	"math"
+)
+
+// runSLPVectorize performs sound straight-line Superword-Level Parallelism
+// (SLP) vectorization on 128-bit packs (4x f32, 2x f64, 4x i32, 2x i64) of:
+//  1. Adjacent constant-offset stores within a single basic block (supporting
+//     plain, MemHostBaseFlag, MemConstBaseFlag, proven-non-wrapping Add(base, c),
+//     and static OpConstI32 addresses).
+//  2. Horizontal reduction chains (4-way i32 / 2-way i64 add/xor/or/and, and
+//     exact IEEE-754 left-to-right 4-way f32 / 2-way f64 dot-product reductions).
+//
+// Soundness invariants:
+//   - Only operates in GuardMode on targets with SupportsV128.
+//   - Every packed load/store group shares the exact same canonical base and
+//     consecutive constant byte offsets off + 0, off + elemSz, ..., off + (W-1)*elemSz
+//     with uint64(off) + 16 <= 0xFFFFFFFF (exact Wasm 64-bit effective-address equivalence).
+//   - Zero UB aliasing assumptions: no non-pack store, call, memory op, global.set,
+//     or trap may appear between the earliest participating node and the final store/reduce
+//     in the pack. Loads appearing after the first pack store are admitted ONLY when
+//     proven same-base identical (in-place lane k -> lane k) or same-base disjoint.
+//
+//go:noinline
+func (f *zRareFunc) runSLPVectorize(allowFullSIMD bool) bool {
+	tgt := f.target()
+	if (!tgt.Caps.SupportsV128 && tgt.Arch != ArchAMD64) || f.OpFlags&FlagMem == 0 || len(f.Nodes) > MaxNodes-64 {
+		return false
+	}
+	// Skip SLP only for loop blocks that already match a dedicated NEON/AVX2
+	// loop vectorizer (never bail out of the whole function — other loops in
+	// multi-loop functions still benefit from intra-block SLP!).
+	slpMark := f.TmpSlab.Mark()
+	defer f.TmpSlab.Rewind(slpMark)
+	var skipVecLoop []bool
+	if f.HasAnyLoop {
+		for _, bid := range f.RPO {
+			if !f.Blocks[bid].IsLoopHdr {
+				continue
+			}
+			if f.VecPlanFor(bid) != nil || (f.VecLoopMatcher != nil && f.VecLoopMatcher(f.Func, bid)) {
+				if skipVecLoop == nil {
+					skipVecLoop = SlabMake[bool](f.TmpSlab, len(f.Blocks))
+				}
+				skipVecLoop[bid] = true
+			}
+		}
+	}
+
+	// Count total uses of every node so we only vectorize scalar trees whose
+	// intermediate ops/loads become dead (avoiding duplicate scalar + vector work).
+	nNodes := len(f.Nodes)
+	mark := f.TmpSlab.Mark()
+	defer f.TmpSlab.Rewind(mark)
+	uses := SlabMake[uint16](f.TmpSlab, nNodes)
+	for i := range f.Nodes {
+		nd := &f.Nodes[i]
+		if nd.Dead || nd.Op == OpPhi {
+			continue
+		}
+		f.RemapNodeArgs(nd, func(arg uint16) uint16 {
+			if arg != NoVal && int(arg) < nNodes {
+				uses[arg]++
+			}
+			return arg
+		})
+	}
+	for pi := range f.Phis {
+		p := &f.Phis[pi]
+		if f.Nodes[p.ValID].Dead || f.Nodes[p.ValID].Op != OpPhi {
+			continue
+		}
+		for k := uint16(0); k < p.InCount; k++ {
+			v := f.PhiInputs[p.InStart+uint32(k)].Val
+			if v != NoVal && int(v) < nNodes {
+				uses[v]++
+			}
+		}
+	}
+	for _, bid := range f.RPO {
+		if skipVecLoop != nil && skipVecLoop[bid] {
+			continue
+		}
+		b := &f.Blocks[bid]
+		if b.TermCond != NoVal && int(b.TermCond) < nNodes {
+			uses[b.TermCond]++
+		}
+	}
+
+	posInBlk := SlabMake[int32](f.TmpSlab, nNodes)
+	for i := range posInBlk {
+		posInBlk[i] = -1
+	}
+
+	anyChanged := false
+	for _, bid := range f.RPO {
+		if skipVecLoop != nil && skipVecLoop[bid] {
+			continue
+		}
+		b := &f.Blocks[bid]
+		if len(b.Nodes) < 2 || len(f.Nodes) > MaxNodes-48 {
+			continue
+		}
+		storeCount := 0
+		loadCount := 0
+		for idx, nid := range b.Nodes {
+			if int(nid) < len(posInBlk) {
+				posInBlk[nid] = int32(idx)
+			}
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			if nd.Op == OpStore || nd.Op == OpLoad {
+				flags := nd.Sub & MemFlagMask
+				if flags == 0 || flags == MemHostBaseFlag || flags == MemConstBaseFlag {
+					baseSub := nd.Sub &^ MemFlagMask
+					if baseSub == MemF32 || baseSub == MemF64 || baseSub == MemI32 || baseSub == MemI64 {
+						if nd.Op == OpStore {
+							storeCount++
+						} else {
+							loadCount++
+						}
+					}
+				}
+			}
+		}
+		blkChanged := false
+		if storeCount >= 2 {
+			if f.slpVectorizeBlock(bid, uses, posInBlk, allowFullSIMD) {
+				blkChanged = true
+			}
+		}
+		if allowFullSIMD && loadCount >= 2 && len(f.Nodes) < MaxNodes-48 {
+			// Refresh posInBlk if store SLP mutated b.Nodes.
+			if blkChanged {
+				for _, nid := range b.Nodes {
+					if int(nid) < len(posInBlk) {
+						posInBlk[nid] = -1
+					}
+				}
+				for idx, nid := range b.Nodes {
+					if int(nid) < len(posInBlk) {
+						posInBlk[nid] = int32(idx)
+					}
+				}
+			}
+			if f.slpVectorizeReductions(bid, uses, posInBlk, allowFullSIMD) {
+				blkChanged = true
+			}
+		}
+		for _, nid := range b.Nodes {
+			if int(nid) < len(posInBlk) {
+				posInBlk[nid] = -1
+			}
+		}
+		if blkChanged {
+			anyChanged = true
+		}
+	}
+	return anyChanged
+}
+
+type slpLaneKind uint8
+
+const (
+	slpNone slpLaneKind = iota
+	slpF32x4
+	slpF32x2
+	slpF64x2
+	slpI32x4
+	slpI32x2
+	slpI64x2
+)
+
+func slpKindForStoreSub(sub uint8) (slpLaneKind, int, uint32) {
+	switch sub {
+	case MemF32:
+		return slpF32x4, 4, 4
+	case MemF64:
+		return slpF64x2, 2, 8
+	case MemI32:
+		return slpI32x4, 4, 4
+	case MemI64:
+		return slpI64x2, 2, 8
+	default:
+		return slpNone, 0, 0
+	}
+}
+
+func slpSplatSubOp(k slpLaneKind) uint32 {
+	switch k {
+	case slpF32x4, slpF32x2:
+		return 19 // f32x4.splat
+	case slpF64x2:
+		return 20 // f64x2.splat
+	case slpI32x4, slpI32x2:
+		return 17 // i32x4.splat
+	case slpI64x2:
+		return 18 // i64x2.splat
+	}
+	return 0
+}
+
+func slpBinarySubOp(arch Arch, allowFullSIMD bool, k slpLaneKind, op Op) (uint32, bool) {
+	switch k {
+	case slpF32x4, slpF32x2:
+		switch op {
+		case OpF32Add:
+			return 228, true
+		case OpF32Sub:
+			return 229, true
+		case OpF32Mul:
+			return 230, true
+		case OpF32Div:
+			return 231, true
+		case OpF32Min:
+			return 232, true
+		case OpF32Max:
+			return 233, true
+		}
+	case slpF64x2:
+		switch op {
+		case OpF64Add:
+			return 240, true
+		case OpF64Sub:
+			return 241, true
+		case OpF64Mul:
+			return 242, true
+		case OpF64Div:
+			return 243, true
+		case OpF64Min:
+			return 244, true
+		case OpF64Max:
+			return 245, true
+		}
+	case slpI32x4, slpI32x2:
+		switch op {
+		case OpI32Add:
+			return 174, true
+		case OpI32Sub:
+			return 177, true
+		case OpI32Mul:
+			if arch == ArchAMD64 && !allowFullSIMD {
+				return 0, false
+			}
+			return 181, true
+		case OpI32And:
+			return 78, true
+		case OpI32Or:
+			return 80, true
+		case OpI32Xor:
+			return 81, true
+		}
+	case slpI64x2:
+		switch op {
+		case OpI64Add:
+			return 206, true
+		case OpI64Sub:
+			return 209, true
+		case OpI64And:
+			return 78, true
+		case OpI64Or:
+			return 80, true
+		case OpI64Xor:
+			return 81, true
+		}
+	}
+	return 0, false
+}
+
+func slpUnarySubOp(k slpLaneKind, op Op) (uint32, bool) {
+	switch k {
+	case slpF32x4, slpF32x2:
+		switch op {
+		case OpF32Abs:
+			return 224, true
+		case OpF32Neg:
+			return 225, true
+		case OpF32Sqrt:
+			return 227, true
+		}
+	case slpF64x2:
+		switch op {
+		case OpF64Abs:
+			return 236, true
+		case OpF64Neg:
+			return 237, true
+		case OpF64Sqrt:
+			return 239, true
+		}
+	}
+	return 0, false
+}
+
+func slpOpMayBarrier(op Op) bool {
+	switch op {
+	case OpStore, OpCall, OpCallIndirect, OpMemCopy, OpMemFill, OpMemGrow, OpGlobalSet, OpUnreachable:
+		return true
+	}
+	return !op.IsPure() && op != OpLoad
+}
+
+// slpAddr describes a canonical memory address for SLP adjacency matching.
+type slpAddr struct {
+	flags    uint8  // 0 (plain/const), MemHostBaseFlag, MemConstBaseFlag
+	isConst  bool   // true when plain address has OpConstI32 Arg0
+	base     uint16 // canonical SSA base (or NoVal if isConst)
+	off      uint64 // effective byte offset (for adjacency & disjointness checks)
+	emitArg0 uint16 // Arg0 to emit on lane 0
+	emitArg2 uint16 // Arg2 to emit on lane 0 (for MemConstBaseFlag)
+	emitImm  uint32 // Imm32 to emit on lane 0
+}
+
+func (f *zRareFunc) slpDecomposeAddr(nd *Node) (slpAddr, bool) {
+	flags := nd.Sub & MemFlagMask
+	if f.MemAddr64 && flags != MemHostBaseFlag {
+		return slpAddr{}, false
+	}
+	switch flags {
+	case MemHostBaseFlag:
+		if nd.Arg0 == NoVal {
+			return slpAddr{}, false
+		}
+		return slpAddr{
+			flags:    MemHostBaseFlag,
+			base:     nd.Arg0,
+			off:      uint64(nd.Imm32),
+			emitArg0: nd.Arg0,
+			emitArg2: NoVal,
+			emitImm:  nd.Imm32,
+		}, true
+	case MemConstBaseFlag:
+		if nd.Arg0 == NoVal || nd.Arg2 == NoVal || int(nd.Arg2) >= len(f.Nodes) {
+			return slpAddr{}, false
+		}
+		cb := &f.Nodes[nd.Arg2]
+		if cb.Op != OpHostConstBase {
+			return slpAddr{}, false
+		}
+		if f.target().Arch == ArchARM64 && nd.Imm32 != 0 {
+			return slpAddr{}, false
+		}
+		effOff := uint64(cb.Imm32) + uint64(nd.Imm32)
+		if effOff > math.MaxUint32 {
+			return slpAddr{}, false
+		}
+		return slpAddr{
+			flags:    MemConstBaseFlag,
+			base:     nd.Arg0,
+			off:      effOff,
+			emitArg0: nd.Arg0,
+			emitArg2: nd.Arg2,
+			emitImm:  nd.Imm32,
+		}, true
+	case 0:
+		if nd.Arg0 == NoVal || int(nd.Arg0) >= len(f.Nodes) {
+			return slpAddr{}, false
+		}
+		aNd := &f.Nodes[nd.Arg0]
+		if aNd.Op == OpConstI32 {
+			effOff := uint64(uint32(aNd.Imm64)) + uint64(nd.Imm32)
+			if effOff > math.MaxUint32 {
+				return slpAddr{}, false
+			}
+			return slpAddr{
+				flags:    0,
+				isConst:  true,
+				base:     NoVal,
+				off:      effOff,
+				emitArg0: nd.Arg0,
+				emitArg2: NoVal,
+				emitImm:  nd.Imm32,
+			}, true
+		}
+		// Peel proven-non-wrapping OpI32Add(b, c) so base+4, base+8, base+12
+		// unify onto base with consecutive offsets.
+		if aNd.Op == OpI32Add && aNd.Arg0 != NoVal && aNd.Arg1 != NoVal {
+			var bV uint16
+			var cVal uint32
+			okAdd := false
+			if f.Nodes[aNd.Arg1].Op == OpConstI32 && !f.Nodes[aNd.Arg0].Op.IsConst() {
+				bV, cVal, okAdd = aNd.Arg0, uint32(f.Nodes[aNd.Arg1].Imm64), true
+			} else if f.Nodes[aNd.Arg0].Op == OpConstI32 && !f.Nodes[aNd.Arg1].Op.IsConst() {
+				bV, cVal, okAdd = aNd.Arg1, uint32(f.Nodes[aNd.Arg0].Imm64), true
+			}
+			if okAdd && cVal > 0 && cVal < 0x80000000 {
+				noWrap := f.irKnownLZ32(bV) >= 1
+				if !noWrap {
+					if tz := f.irKnownTZ32(bV, 0); tz >= 32 || (tz >= 1 && cVal < (uint32(1)<<uint(tz))) {
+						noWrap = true
+					}
+				}
+				if noWrap {
+					effOff := uint64(nd.Imm32) + uint64(cVal)
+					if effOff <= math.MaxUint32 {
+						return slpAddr{
+							flags:    0,
+							base:     bV,
+							off:      effOff,
+							emitArg0: nd.Arg0,
+							emitArg2: NoVal,
+							emitImm:  nd.Imm32,
+						}, true
+					}
+				}
+			}
+		}
+		return slpAddr{
+			flags:    0,
+			base:     nd.Arg0,
+			off:      uint64(nd.Imm32),
+			emitArg0: nd.Arg0,
+			emitArg2: NoVal,
+			emitImm:  nd.Imm32,
+		}, true
+	default:
+		return slpAddr{}, false
+	}
+}
+
+func (a slpAddr) sameBase(b slpAddr) bool {
+	return a.flags == b.flags && a.isConst == b.isConst && a.base == b.base
+}
+
+type slpOpSpec struct {
+	kind     uint8 // 0=load, 1=const, 2=splat, 3=unary, 4=binary
+	memSub   uint8 // MemV128 (default if 0) or MemV128Load64Zero
+	memFlags uint8
+	base     uint16
+	arg2     uint16
+	off      uint32
+	subOp    uint32
+	cLo, cHi uint64
+	arg0     int
+	arg1     int
+	scalar   uint16
+}
+
+func (f *zRareFunc) slpEmitSpecs(bid uint16, specs []slpOpSpec) ([]uint16, [16]uint16) {
+	var specID [16]uint16
+	emitted := make([]uint16, 0, len(specs)+6)
+	for si, sp := range specs {
+		var nd Node
+		switch sp.kind {
+		case 0: // OpLoad(MemV128 or MemV128Load64Zero)
+			ms := sp.memSub
+			if ms == 0 {
+				ms = MemV128
+			}
+			nd = Node{
+				Op: OpLoad, Typ: MtV128, Block: bid,
+				Arg0: sp.base, Arg1: NoVal, Arg2: sp.arg2,
+				Sub: ms | sp.memFlags, Imm32: sp.off, HomeSlot: NoSlot,
+			}
+		case 1: // OpConstV128
+			cIdx := uint32(len(f.V128Consts))
+			f.V128Consts = append(f.V128Consts, [2]uint64{sp.cLo, sp.cHi})
+			nd = Node{
+				Op: OpConstV128, Typ: MtV128, Block: bid,
+				Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+				Imm32: cIdx, HomeSlot: NoSlot,
+			}
+		case 2: // OpV128Unary(splat)
+			nd = Node{
+				Op: OpV128Unary, Typ: MtV128, Block: bid,
+				Arg0: sp.scalar, Arg1: NoVal, Arg2: NoVal,
+				Imm32: sp.subOp, HomeSlot: NoSlot,
+			}
+		case 3: // OpV128Unary(op)
+			nd = Node{
+				Op: OpV128Unary, Typ: MtV128, Block: bid,
+				Arg0: specID[sp.arg0], Arg1: NoVal, Arg2: NoVal,
+				Imm32: sp.subOp, HomeSlot: NoSlot,
+			}
+		case 4: // OpV128Binary(op)
+			nd = Node{
+				Op: OpV128Binary, Typ: MtV128, Block: bid,
+				Arg0: specID[sp.arg0], Arg1: specID[sp.arg1], Arg2: NoVal,
+				Imm32: sp.subOp, HomeSlot: NoSlot,
+			}
+		}
+		nid := uint16(len(f.Nodes))
+		f.Nodes = SlabAppendOne(f.Slab,
+
+			f.Nodes, nd)
+		specID[si] = nid
+		emitted = append(emitted, nid)
+	}
+	return emitted, specID
+}
+
+func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int32, allowFullSIMD bool) bool {
+	b := &f.Blocks[bid]
+	nOrig := len(b.Nodes)
+	mark := f.TmpSlab.Mark()
+	defer f.TmpSlab.Rewind(mark)
+	usedStore := SlabMake[bool](f.TmpSlab, nOrig)
+	type slpPlan struct {
+		insertAfter int32
+		newNodes    []uint16
+		deadStores  [4]uint16
+		w           int
+	}
+	var plans []slpPlan
+
+	for idx := 0; idx < nOrig; idx++ {
+		if usedStore[idx] || len(f.Nodes) > MaxNodes-32 {
+			continue
+		}
+		st0ID := b.Nodes[idx]
+		st0 := &f.Nodes[st0ID]
+		if st0.Dead || st0.Op != OpStore {
+			continue
+		}
+		st0Addr, okAddr0 := f.slpDecomposeAddr(st0)
+		if !okAddr0 {
+			continue
+		}
+		stBaseSub := st0.Sub &^ MemFlagMask
+		kind, w, elemSz := slpKindForStoreSub(stBaseSub)
+		if kind == slpNone {
+			continue
+		}
+
+		tryPack := func(kind slpLaneKind, w int, elemSz uint32) bool {
+			packBytes := uint64(w) * uint64(elemSz)
+			loadMemSub := MemV128
+			storeMemSub := MemV128
+			if packBytes == 8 {
+				loadMemSub = MemV128Load64Zero
+				storeMemSub = MemV128Store64
+			}
+
+			// Collect up to w stores sharing canonical base and element type within a
+			// local window with zero intervening barriers (other stores/calls/traps).
+			var candPos [4]int32
+			var candID [4]uint16
+			var candAddr [4]slpAddr
+			nCand := 1
+			candPos[0] = int32(idx)
+			candID[0] = st0ID
+			candAddr[0] = st0Addr
+
+			const maxWindow = 96
+			for j := idx + 1; j < nOrig && j <= idx+maxWindow && nCand < w; j++ {
+				nid := b.Nodes[j]
+				nd := &f.Nodes[nid]
+				if nd.Dead {
+					continue
+				}
+				if nd.Op == OpStore {
+					if !usedStore[j] && (nd.Sub&^MemFlagMask) == stBaseSub {
+						if ca, ok := f.slpDecomposeAddr(nd); ok && ca.sameBase(st0Addr) {
+							candPos[nCand] = int32(j)
+							candID[nCand] = nid
+							candAddr[nCand] = ca
+							nCand++
+							continue
+						}
+					}
+					break
+				}
+				if slpOpMayBarrier(nd.Op) {
+					break
+				}
+			}
+			if nCand != w {
+				return false
+			}
+
+			// Sort lanes by effective byte offset and verify exact contiguous range
+			// [minOff, minOff + packBytes) with no 32-bit offset overflow.
+			for i := 1; i < w; i++ {
+				cp, ci, ca := candPos[i], candID[i], candAddr[i]
+				k := i - 1
+				for k >= 0 && candAddr[k].off > ca.off {
+					candPos[k+1], candID[k+1], candAddr[k+1] = candPos[k], candID[k], candAddr[k]
+					k--
+				}
+				candPos[k+1], candID[k+1], candAddr[k+1] = cp, ci, ca
+			}
+			dst0 := candAddr[0]
+			if dst0.off+packBytes > math.MaxUint32 {
+				return false
+			}
+			for i := 1; i < w; i++ {
+				if candAddr[i].off != dst0.off+uint64(i)*uint64(elemSz) {
+					return false
+				}
+			}
+
+			firstStPos := candPos[0]
+			lastStPos := candPos[0]
+			for i := 1; i < w; i++ {
+				if candPos[i] < firstStPos {
+					firstStPos = candPos[i]
+				}
+				if candPos[i] > lastStPos {
+					lastStPos = candPos[i]
+				}
+			}
+			// Ensure lane 0's emitArg0/emitArg2 dominate lastStPos.
+			if dst0.emitArg0 != NoVal && f.Nodes[dst0.emitArg0].Block == bid {
+				if int(dst0.emitArg0) >= len(posInBlk) || posInBlk[dst0.emitArg0] < 0 || posInBlk[dst0.emitArg0] > lastStPos {
+					return false
+				}
+			}
+			if dst0.emitArg2 != NoVal && f.Nodes[dst0.emitArg2].Block == bid {
+				if int(dst0.emitArg2) >= len(posInBlk) || posInBlk[dst0.emitArg2] < 0 || posInBlk[dst0.emitArg2] > lastStPos {
+					return false
+				}
+			}
+
+			var valLanes [4]uint16
+			for i := 0; i < w; i++ {
+				valLanes[i] = f.Nodes[candID[i]].Arg1
+			}
+
+			var specs [16]slpOpSpec
+			nSpecs := 0
+			earliestPos := firstStPos
+			hasArith := false
+			hasLoad := false
+			isConstOrSplat := false
+
+			isPackStore := func(p int32) bool {
+				for i := 0; i < w; i++ {
+					if candPos[i] == p {
+						return true
+					}
+				}
+				return false
+			}
+			noBarriersFrom := func(startPos int32) bool {
+				for p := startPos; p < lastStPos; p++ {
+					if isPackStore(p) {
+						continue
+					}
+					nd := &f.Nodes[b.Nodes[p]]
+					if nd.Dead {
+						continue
+					}
+					if slpOpMayBarrier(nd.Op) {
+						return false
+					}
+				}
+				return true
+			}
+
+			var matchTree func(lanes [4]uint16, depth int) (int, bool)
+			matchTree = func(lanes [4]uint16, depth int) (int, bool) {
+				if depth > 4 || nSpecs >= len(specs) {
+					return -1, false
+				}
+				for i := 0; i < w; i++ {
+					if lanes[i] == NoVal || int(lanes[i]) >= len(f.Nodes) || f.Nodes[lanes[i]].Dead {
+						return -1, false
+					}
+				}
+				// 1. Uniform scalar splat (all lanes identical node).
+				allSame := true
+				for i := 1; i < w; i++ {
+					if lanes[i] != lanes[0] {
+						allSame = false
+						break
+					}
+				}
+				if allSame {
+					n0 := &f.Nodes[lanes[0]]
+					if n0.Op == OpConstF32 || n0.Op == OpConstI32 || n0.Op == OpConstF64 || n0.Op == OpConstI64 {
+						var lo, hi uint64
+						if elemSz == 4 {
+							v32 := uint64(uint32(n0.Imm64))
+							lo = v32 | (v32 << 32)
+							hi = lo
+						} else {
+							lo = n0.Imm64
+							hi = n0.Imm64
+						}
+						idx := nSpecs
+						specs[idx] = slpOpSpec{kind: 1, cLo: lo, cHi: hi}
+						nSpecs++
+						if depth == 0 && packBytes == 16 {
+							isConstOrSplat = true
+						}
+						return idx, true
+					}
+					if n0.Block == bid && (int(lanes[0]) >= len(posInBlk) || posInBlk[lanes[0]] < 0 || posInBlk[lanes[0]] > lastStPos) {
+						return -1, false
+					}
+					idx := nSpecs
+					specs[idx] = slpOpSpec{kind: 2, subOp: slpSplatSubOp(kind), scalar: lanes[0]}
+					nSpecs++
+					if depth == 0 && w == 4 {
+						isConstOrSplat = true
+					}
+					return idx, true
+				}
+
+				// 2. Pack of distinct scalar constants -> OpConstV128.
+				allConst := true
+				wantConstOp := OpConstF32
+				switch kind {
+				case slpF64x2:
+					wantConstOp = OpConstF64
+				case slpI32x4, slpI32x2:
+					wantConstOp = OpConstI32
+				case slpI64x2:
+					wantConstOp = OpConstI64
+				}
+				for i := 0; i < w; i++ {
+					if f.Nodes[lanes[i]].Op != wantConstOp {
+						allConst = false
+						break
+					}
+				}
+				if allConst {
+					var lo, hi uint64
+					if w == 4 {
+						lo = uint64(uint32(f.Nodes[lanes[0]].Imm64)) | (uint64(uint32(f.Nodes[lanes[1]].Imm64)) << 32)
+						hi = uint64(uint32(f.Nodes[lanes[2]].Imm64)) | (uint64(uint32(f.Nodes[lanes[3]].Imm64)) << 32)
+					} else if elemSz == 4 {
+						lo = uint64(uint32(f.Nodes[lanes[0]].Imm64)) | (uint64(uint32(f.Nodes[lanes[1]].Imm64)) << 32)
+						hi = lo
+					} else {
+						lo = f.Nodes[lanes[0]].Imm64
+						hi = f.Nodes[lanes[1]].Imm64
+					}
+					idx := nSpecs
+					specs[idx] = slpOpSpec{kind: 1, cLo: lo, cHi: hi}
+					nSpecs++
+					if depth == 0 && w == 4 {
+						isConstOrSplat = true
+					}
+					return idx, true
+				}
+
+				// 3. Adjacent constant-offset OpLoad pack in the same block.
+				op0 := f.Nodes[lanes[0]].Op
+				for i := 1; i < w; i++ {
+					if f.Nodes[lanes[i]].Op != op0 {
+						return -1, false
+					}
+				}
+				for i := 0; i < w; i++ {
+					id := lanes[i]
+					if f.Nodes[id].Block != bid || int(id) >= len(uses) || uses[id] != 1 {
+						return -1, false
+					}
+					for j := 0; j < i; j++ {
+						if lanes[j] == id {
+							return -1, false
+						}
+					}
+				}
+
+				if op0 == OpLoad {
+					ld0 := &f.Nodes[lanes[0]]
+					if (ld0.Sub &^ MemFlagMask) != stBaseSub {
+						return -1, false
+					}
+					ld0Addr, okLd0 := f.slpDecomposeAddr(ld0)
+					if !okLd0 || ld0Addr.off+packBytes > math.MaxUint32 {
+						return -1, false
+					}
+					if ld0Addr.emitArg0 != NoVal && f.Nodes[ld0Addr.emitArg0].Block == bid {
+						if int(ld0Addr.emitArg0) >= len(posInBlk) || posInBlk[ld0Addr.emitArg0] < 0 || posInBlk[ld0Addr.emitArg0] > lastStPos {
+							return -1, false
+						}
+					}
+					if ld0Addr.emitArg2 != NoVal && f.Nodes[ld0Addr.emitArg2].Block == bid {
+						if int(ld0Addr.emitArg2) >= len(posInBlk) || posInBlk[ld0Addr.emitArg2] < 0 || posInBlk[ld0Addr.emitArg2] > lastStPos {
+							return -1, false
+						}
+					}
+					minLdPos := posInBlk[lanes[0]]
+					maxLdPos := minLdPos
+					for i := 0; i < w; i++ {
+						ld := &f.Nodes[lanes[i]]
+						if (ld.Sub &^ MemFlagMask) != stBaseSub {
+							return -1, false
+						}
+						la, okLa := f.slpDecomposeAddr(ld)
+						if !okLa || !la.sameBase(ld0Addr) || la.off != ld0Addr.off+uint64(i)*uint64(elemSz) {
+							return -1, false
+						}
+						p := posInBlk[lanes[i]]
+						if p < 0 || p > lastStPos {
+							return -1, false
+						}
+						if p < minLdPos {
+							minLdPos = p
+						}
+						if p > maxLdPos {
+							maxLdPos = p
+						}
+					}
+					// Alias soundness: if any load appears AFTER the first store in our pack,
+					// require proven same-base non-cross-lane aliasing:
+					//   either exact in-place [ldOff, ldOff+packBytes) == [dstOff, dstOff+packBytes)
+					//   or proven same-base disjoint ranges.
+					if maxLdPos > firstStPos {
+						if !ld0Addr.sameBase(dst0) {
+							return -1, false
+						}
+						disjoint := ld0Addr.off+packBytes <= dst0.off || dst0.off+packBytes <= ld0Addr.off
+						inPlace := ld0Addr.off == dst0.off
+						if inPlace {
+							for i := 0; i < w; i++ {
+								if posInBlk[lanes[i]] >= candPos[i] {
+									inPlace = false
+									break
+								}
+							}
+						}
+						if !disjoint && !inPlace {
+							return -1, false
+						}
+					}
+					if minLdPos < earliestPos {
+						earliestPos = minLdPos
+					}
+					idx := nSpecs
+					specs[idx] = slpOpSpec{
+						kind:     0,
+						memSub:   loadMemSub,
+						memFlags: ld0Addr.flags,
+						base:     ld0Addr.emitArg0,
+						arg2:     ld0Addr.emitArg2,
+						off:      ld0Addr.emitImm,
+					}
+					nSpecs++
+					hasLoad = true
+					return idx, true
+				}
+
+				// 4. Vectorizable unary op.
+				if uSub, ok := slpUnarySubOp(kind, op0); ok {
+					var a0 [4]uint16
+					for i := 0; i < w; i++ {
+						a0[i] = f.Nodes[lanes[i]].Arg0
+					}
+					r0, ok0 := matchTree(a0, depth+1)
+					if !ok0 || nSpecs >= len(specs) {
+						return -1, false
+					}
+					idx := nSpecs
+					specs[idx] = slpOpSpec{kind: 3, subOp: uSub, arg0: r0}
+					nSpecs++
+					hasArith = true
+					return idx, true
+				}
+
+				// 5. Vectorizable binary op.
+				if bSub, ok := slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, op0); ok {
+					var a0, a1 [4]uint16
+					for i := 0; i < w; i++ {
+						a0[i] = f.Nodes[lanes[i]].Arg0
+						a1[i] = f.Nodes[lanes[i]].Arg1
+					}
+					r0, ok0 := matchTree(a0, depth+1)
+					if !ok0 {
+						return -1, false
+					}
+					r1, ok1 := matchTree(a1, depth+1)
+					if !ok1 || nSpecs >= len(specs) {
+						return -1, false
+					}
+					idx := nSpecs
+					specs[idx] = slpOpSpec{kind: 4, subOp: bSub, arg0: r0, arg1: r1}
+					nSpecs++
+					hasArith = true
+					return idx, true
+				}
+
+				return -1, false
+			}
+
+			rootSpec, ok := matchTree(valLanes, 0)
+			if !ok || (!hasArith && !hasLoad && !isConstOrSplat) {
+				return false
+			}
+			if !noBarriersFrom(earliestPos) {
+				return false
+			}
+			if len(f.Nodes)+nSpecs+2 >= MaxNodes {
+				return false
+			}
+
+			emitted, specID := f.slpEmitSpecs(bid, specs[:nSpecs])
+			stNID := uint16(len(f.Nodes))
+			f.Nodes = SlabAppendOne(f.Slab,
+
+				f.Nodes, Node{
+					Op: OpStore, Typ: MtNone, Block: bid,
+					Arg0: dst0.emitArg0, Arg1: specID[rootSpec], Arg2: dst0.emitArg2,
+					Sub: storeMemSub | dst0.flags, Imm32: dst0.emitImm, HomeSlot: NoSlot,
+				})
+			emitted = append(emitted, stNID)
+
+			for i := 0; i < w; i++ {
+				usedStore[candPos[i]] = true
+			}
+			plans = append(plans, slpPlan{
+				insertAfter: lastStPos,
+				newNodes:    emitted,
+				deadStores:  candID,
+				w:           w,
+			})
+			return true
+		}
+
+		if !tryPack(kind, w, elemSz) {
+			if stBaseSub == MemF32 {
+				tryPack(slpF32x2, 2, 4)
+			} else if stBaseSub == MemI32 {
+				tryPack(slpI32x2, 2, 4)
+			}
+		}
+	}
+
+	if len(plans) == 0 {
+		return false
+	}
+
+	planAt := make(map[int32]int, len(plans))
+	extraLen := 0
+	for pi := range plans {
+		p := &plans[pi]
+		for i := 0; i < p.w; i++ {
+			f.Nodes[p.deadStores[i]].Dead = true
+		}
+		planAt[p.insertAfter] = pi
+		extraLen += len(p.newNodes)
+	}
+	newList := SlabCap[uint16](f.Slab, len(b.Nodes)+extraLen)
+	for pos, nid := range b.Nodes {
+		if !f.Nodes[nid].Dead {
+			newList = SlabAppendOne(f.Slab, newList, nid)
+		}
+		if pi, ok := planAt[int32(pos)]; ok {
+			newList = SlabAppendSlice(f.Slab, newList, plans[pi].newNodes)
+		}
+	}
+	b.Nodes = newList
+	f.HasV128 = true
+	return true
+}
+
+// slpVectorizeReductions recognizes 4-way i32 / 2-way i64 associative reduction
+// chains (add/xor/or/and) and strict IEEE-754 left-to-right 4-way f32 / 2-way f64
+// dot-product/arithmetic reduction chains inside a basic block, vectorizing the
+// operand trees into 128-bit loads + SIMD arithmetic.
+func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk []int32, allowFullSIMD bool) bool {
+	b := &f.Blocks[bid]
+	nOrig := len(b.Nodes)
+	mark := f.TmpSlab.Mark()
+	defer f.TmpSlab.Rewind(mark)
+	usedRed := SlabMake[bool](f.TmpSlab, nOrig)
+
+	type redPlan struct {
+		insertAfter int32
+		oldRoot     uint16
+		newRoot     uint16
+		deadChain   [4]uint16
+		w           int
+		newNodes    []uint16
+	}
+	var plans []redPlan
+
+	// Scan backwards from the end of the block so we find the outermost root
+	// of each 4-step (or 2-step) reduction chain.
+	for idx := nOrig - 1; idx >= 1; idx-- {
+		if usedRed[idx] || len(f.Nodes) > MaxNodes-48 {
+			continue
+		}
+		rootID := b.Nodes[idx]
+		root := &f.Nodes[rootID]
+		if root.Dead {
+			continue
+		}
+		var kind slpLaneKind
+		var w int
+		var elemSz uint32
+		var memSub uint8
+		var isFP bool
+		var extractSub uint32
+		var vecBinSub uint32
+		switch root.Op {
+		case OpI32Add, OpI32Xor, OpI32Or, OpI32And:
+			kind, w, elemSz, memSub, extractSub = slpI32x4, 4, 4, MemI32, 27
+			vecBinSub, _ = slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, root.Op)
+		case OpI64Add, OpI64Xor, OpI64Or, OpI64And:
+			kind, w, elemSz, memSub, extractSub = slpI64x2, 2, 8, MemI64, 29
+			vecBinSub, _ = slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, root.Op)
+		case OpF32Add:
+			kind, w, elemSz, memSub, extractSub, isFP = slpF32x4, 4, 4, MemF32, 31, true
+		case OpF64Add:
+			kind, w, elemSz, memSub, extractSub, isFP = slpF64x2, 2, 8, MemF64, 33, true
+		default:
+			continue
+		}
+
+		// Peel w chained nodes of identical op: t_{w-1} -> ... -> t_0 -> acc.
+		var chain [4]uint16
+		var chainPos [4]int32
+		var elem [4]uint16
+		chain[w-1] = rootID
+		chainPos[w-1] = int32(idx)
+		cur := rootID
+		okChain := true
+		for step := w - 1; step >= 1; step-- {
+			cn := &f.Nodes[cur]
+			var prevLink, laneVal uint16 = NoVal, NoVal
+			checkLink := func(cand, other uint16) bool {
+				if cand == NoVal || int(cand) >= len(f.Nodes) || int(cand) >= len(uses) {
+					return false
+				}
+				pn := &f.Nodes[cand]
+				if pn.Dead || pn.Block != bid || pn.Op != root.Op || uses[cand] != 1 {
+					return false
+				}
+				p := posInBlk[cand]
+				if p < 0 || p >= chainPos[step] || usedRed[p] {
+					return false
+				}
+				prevLink = cand
+				laneVal = other
+				return true
+			}
+			if !checkLink(cn.Arg0, cn.Arg1) && !checkLink(cn.Arg1, cn.Arg0) {
+				okChain = false
+				break
+			}
+			elem[step] = laneVal
+			chain[step-1] = prevLink
+			chainPos[step-1] = posInBlk[prevLink]
+			cur = prevLink
+		}
+		if !okChain {
+			continue
+		}
+		// At step 0, one operand of chain[0] is acc and the other is elem[0].
+		// Try both orientations (preferring the one that matches the SLP tree).
+		c0 := &f.Nodes[chain[0]]
+		var accID uint16 = NoVal
+		var specs [16]slpOpSpec
+		nSpecs := 0
+		earliestPos := chainPos[0]
+		hasArith := false
+		hasLoad := false
+
+		tryMatchReduction := func(candAcc, candE0 uint16) (int, bool) {
+			if candAcc == NoVal || candE0 == NoVal {
+				return -1, false
+			}
+			if f.Nodes[candAcc].Block == bid && (int(candAcc) >= len(posInBlk) || posInBlk[candAcc] < 0 || posInBlk[candAcc] > chainPos[w-1]) {
+				return -1, false
+			}
+			var lanes [4]uint16
+			lanes[0] = candE0
+			for i := 1; i < w; i++ {
+				lanes[i] = elem[i]
+			}
+			nSpecs = 0
+			earliestPos = chainPos[0]
+			hasArith = false
+			hasLoad = false
+
+			var matchTree func(ls [4]uint16, depth int) (int, bool)
+			matchTree = func(ls [4]uint16, depth int) (int, bool) {
+				if depth > 4 || nSpecs >= len(specs) {
+					return -1, false
+				}
+				for i := 0; i < w; i++ {
+					if ls[i] == NoVal || int(ls[i]) >= len(f.Nodes) || f.Nodes[ls[i]].Dead {
+						return -1, false
+					}
+				}
+				// Splat
+				allSame := true
+				for i := 1; i < w; i++ {
+					if ls[i] != ls[0] {
+						allSame = false
+						break
+					}
+				}
+				if allSame {
+					n0 := &f.Nodes[ls[0]]
+					if n0.Op == OpConstF32 || n0.Op == OpConstI32 || n0.Op == OpConstF64 || n0.Op == OpConstI64 {
+						var lo, hi uint64
+						if w == 4 {
+							v32 := uint64(uint32(n0.Imm64))
+							lo = v32 | (v32 << 32)
+							hi = lo
+						} else {
+							lo = n0.Imm64
+							hi = n0.Imm64
+						}
+						idx := nSpecs
+						specs[idx] = slpOpSpec{kind: 1, cLo: lo, cHi: hi}
+						nSpecs++
+						return idx, true
+					}
+					if n0.Block == bid && (int(ls[0]) >= len(posInBlk) || posInBlk[ls[0]] < 0 || posInBlk[ls[0]] > chainPos[w-1]) {
+						return -1, false
+					}
+					idx := nSpecs
+					specs[idx] = slpOpSpec{kind: 2, subOp: slpSplatSubOp(kind), scalar: ls[0]}
+					nSpecs++
+					return idx, true
+				}
+				op0 := f.Nodes[ls[0]].Op
+				for i := 1; i < w; i++ {
+					if f.Nodes[ls[i]].Op != op0 {
+						return -1, false
+					}
+				}
+				for i := 0; i < w; i++ {
+					id := ls[i]
+					if f.Nodes[id].Block != bid || int(id) >= len(uses) || uses[id] != 1 {
+						return -1, false
+					}
+					for j := 0; j < i; j++ {
+						if ls[j] == id {
+							return -1, false
+						}
+					}
+				}
+				if op0 == OpLoad {
+					ld0 := &f.Nodes[ls[0]]
+					if (ld0.Sub &^ MemFlagMask) != memSub {
+						return -1, false
+					}
+					ld0Addr, okLd0 := f.slpDecomposeAddr(ld0)
+					if !okLd0 || ld0Addr.off+16 > math.MaxUint32 {
+						return -1, false
+					}
+					if ld0Addr.emitArg0 != NoVal && f.Nodes[ld0Addr.emitArg0].Block == bid {
+						if int(ld0Addr.emitArg0) >= len(posInBlk) || posInBlk[ld0Addr.emitArg0] < 0 || posInBlk[ld0Addr.emitArg0] > chainPos[w-1] {
+							return -1, false
+						}
+					}
+					if ld0Addr.emitArg2 != NoVal && f.Nodes[ld0Addr.emitArg2].Block == bid {
+						if int(ld0Addr.emitArg2) >= len(posInBlk) || posInBlk[ld0Addr.emitArg2] < 0 || posInBlk[ld0Addr.emitArg2] > chainPos[w-1] {
+							return -1, false
+						}
+					}
+					minLdPos := posInBlk[ls[0]]
+					for i := 0; i < w; i++ {
+						ld := &f.Nodes[ls[i]]
+						if (ld.Sub &^ MemFlagMask) != memSub {
+							return -1, false
+						}
+						la, okLa := f.slpDecomposeAddr(ld)
+						if !okLa || !la.sameBase(ld0Addr) || la.off != ld0Addr.off+uint64(i)*uint64(elemSz) {
+							return -1, false
+						}
+						p := posInBlk[ls[i]]
+						if p < 0 || p > chainPos[w-1] {
+							return -1, false
+						}
+						if p < minLdPos {
+							minLdPos = p
+						}
+					}
+					if minLdPos < earliestPos {
+						earliestPos = minLdPos
+					}
+					idx := nSpecs
+					specs[idx] = slpOpSpec{
+						kind:     0,
+						memFlags: ld0Addr.flags,
+						base:     ld0Addr.emitArg0,
+						arg2:     ld0Addr.emitArg2,
+						off:      ld0Addr.emitImm,
+					}
+					nSpecs++
+					hasLoad = true
+					return idx, true
+				}
+				if uSub, ok := slpUnarySubOp(kind, op0); ok {
+					var a0 [4]uint16
+					for i := 0; i < w; i++ {
+						a0[i] = f.Nodes[ls[i]].Arg0
+					}
+					r0, ok0 := matchTree(a0, depth+1)
+					if !ok0 || nSpecs >= len(specs) {
+						return -1, false
+					}
+					idx := nSpecs
+					specs[idx] = slpOpSpec{kind: 3, subOp: uSub, arg0: r0}
+					nSpecs++
+					hasArith = true
+					return idx, true
+				}
+				if bSub, ok := slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, op0); ok {
+					var a0, a1 [4]uint16
+					for i := 0; i < w; i++ {
+						a0[i] = f.Nodes[ls[i]].Arg0
+						a1[i] = f.Nodes[ls[i]].Arg1
+					}
+					r0, ok0 := matchTree(a0, depth+1)
+					if !ok0 {
+						return -1, false
+					}
+					r1, ok1 := matchTree(a1, depth+1)
+					if !ok1 || nSpecs >= len(specs) {
+						return -1, false
+					}
+					idx := nSpecs
+					specs[idx] = slpOpSpec{kind: 4, subOp: bSub, arg0: r0, arg1: r1}
+					nSpecs++
+					hasArith = true
+					return idx, true
+				}
+				return -1, false
+			}
+
+			rSpec, ok := matchTree(lanes, 0)
+			if !ok || !hasLoad {
+				return -1, false
+			}
+			// For FP reductions (strict IEEE-754 left-to-right), require arithmetic
+			// (e.g. dot product a[i]*b[i]) so vectorizing saves loads AND muls.
+			if isFP && !hasArith {
+				return -1, false
+			}
+			// For integer 2-way i64 without arithmetic, 2 scalar loads + 2 adds is
+			// already cheap vs v128.load + 2 extracts + 2 adds; require arith for i64.
+			if kind == slpI64x2 && !hasArith {
+				return -1, false
+			}
+			// Verify no barrier (store/call/trap) between earliestPos and root.
+			for p := earliestPos; p < chainPos[w-1]; p++ {
+				nd := &f.Nodes[b.Nodes[p]]
+				if !nd.Dead && slpOpMayBarrier(nd.Op) {
+					return -1, false
+				}
+			}
+			return rSpec, true
+		}
+
+		rootSpec, okMatch := tryMatchReduction(c0.Arg0, c0.Arg1)
+		if okMatch {
+			accID = c0.Arg0
+		} else {
+			rootSpec, okMatch = tryMatchReduction(c0.Arg1, c0.Arg0)
+			if okMatch {
+				accID = c0.Arg1
+			}
+		}
+		if !okMatch {
+			continue
+		}
+		if len(f.Nodes)+nSpecs+12 >= MaxNodes {
+			continue
+		}
+
+		emitted, specID := f.slpEmitSpecs(bid, specs[:nSpecs])
+		vecID := specID[rootSpec]
+		addNode := func(nd Node) uint16 {
+			nd.Block = bid
+			nd.PhysReg = RegNone
+			nd.HomeSlot = NoSlot
+			id := uint16(len(f.Nodes))
+			f.Nodes = SlabAppendOne(f.Slab,
+
+				f.Nodes, nd)
+			emitted = append(emitted, id)
+			return id
+		}
+
+		var resID uint16
+		if isFP {
+			// Exact left-to-right IEEE-754 order: (((acc + v[0]) + v[1]) + v[2]) + v[3]
+			curAcc := accID
+			for lane := uint8(0); lane < uint8(w); lane++ {
+				lID := addNode(Node{
+					Op: OpV128Unary, Typ: root.Typ, Sub: lane, Imm32: extractSub,
+					Arg0: vecID, Arg1: NoVal, Arg2: NoVal,
+				})
+				curAcc = addNode(Node{
+					Op: root.Op, Typ: root.Typ, Arg0: curAcc, Arg1: lID, Arg2: NoVal,
+				})
+			}
+			resID = curAcc
+		} else if w == 4 {
+			// Associative i32x4 reduction: swap 64-bit halves, vector op, extract lanes 0 & 1.
+			swapLanes := [16]byte{8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7}
+			cIdx := uint32(len(f.V128Consts))
+			f.V128Consts = append(f.V128Consts, [2]uint64{
+				binary.LittleEndian.Uint64(swapLanes[0:8]),
+				binary.LittleEndian.Uint64(swapLanes[8:16]),
+			})
+			vSwap := addNode(Node{
+				Op: OpV128Binary, Typ: MtV128, Imm32: 13, Imm64: uint64(cIdx),
+				Arg0: vecID, Arg1: vecID, Arg2: NoVal,
+			})
+			vPair := addNode(Node{
+				Op: OpV128Binary, Typ: MtV128, Imm32: vecBinSub,
+				Arg0: vecID, Arg1: vSwap, Arg2: NoVal,
+			})
+			l0 := addNode(Node{
+				Op: OpV128Unary, Typ: MtI32, Sub: 0, Imm32: extractSub,
+				Arg0: vPair, Arg1: NoVal, Arg2: NoVal,
+			})
+			l1 := addNode(Node{
+				Op: OpV128Unary, Typ: MtI32, Sub: 1, Imm32: extractSub,
+				Arg0: vPair, Arg1: NoVal, Arg2: NoVal,
+			})
+			sum4 := addNode(Node{
+				Op: root.Op, Typ: MtI32, Arg0: l0, Arg1: l1, Arg2: NoVal,
+			})
+			resID = addNode(Node{
+				Op: root.Op, Typ: MtI32, Arg0: accID, Arg1: sum4, Arg2: NoVal,
+			})
+		} else {
+			// Associative i64x2 reduction: extract lanes 0 & 1, scalar op, combine with acc.
+			l0 := addNode(Node{
+				Op: OpV128Unary, Typ: MtI64, Sub: 0, Imm32: extractSub,
+				Arg0: vecID, Arg1: NoVal, Arg2: NoVal,
+			})
+			l1 := addNode(Node{
+				Op: OpV128Unary, Typ: MtI64, Sub: 1, Imm32: extractSub,
+				Arg0: vecID, Arg1: NoVal, Arg2: NoVal,
+			})
+			sum2 := addNode(Node{
+				Op: root.Op, Typ: MtI64, Arg0: l0, Arg1: l1, Arg2: NoVal,
+			})
+			resID = addNode(Node{
+				Op: root.Op, Typ: MtI64, Arg0: accID, Arg1: sum2, Arg2: NoVal,
+			})
+		}
+
+		for i := 0; i < w; i++ {
+			usedRed[chainPos[i]] = true
+		}
+		plans = append(plans, redPlan{
+			insertAfter: chainPos[w-1],
+			oldRoot:     rootID,
+			newRoot:     resID,
+			deadChain:   chain,
+			w:           w,
+			newNodes:    emitted,
+		})
+	}
+
+	if len(plans) == 0 {
+		return false
+	}
+
+	remap := make(map[uint16]uint16, len(plans))
+	planAt := make(map[int32]int, len(plans))
+	extraLen := 0
+	for pi := range plans {
+		p := &plans[pi]
+		for i := 0; i < p.w; i++ {
+			f.Nodes[p.deadChain[i]].Dead = true
+		}
+		remap[p.oldRoot] = p.newRoot
+		planAt[p.insertAfter] = pi
+		extraLen += len(p.newNodes)
+	}
+	sub := func(v uint16) uint16 {
+		if nv, ok := remap[v]; ok {
+			return nv
+		}
+		return v
+	}
+	// Splice emitted vector reduction nodes at each oldRoot's position.
+	newList := SlabCap[uint16](f.Slab, len(b.Nodes)+extraLen)
+	for pos, nid := range b.Nodes {
+		if !f.Nodes[nid].Dead {
+			newList = SlabAppendOne(f.Slab, newList, nid)
+		}
+		if pi, ok := planAt[int32(pos)]; ok {
+			newList = SlabAppendSlice(f.Slab, newList, plans[pi].newNodes)
+		}
+	}
+	b.Nodes = newList
+
+	// Rewrite all references to replaced reduction roots across the function.
+	for i := range f.Nodes {
+		nd := &f.Nodes[i]
+		if nd.Dead || nd.Op == OpPhi {
+			continue
+		}
+		f.RemapNodeArgs(nd, sub)
+	}
+	for pi := range f.Phis {
+		pd := &f.Phis[pi]
+		if f.Nodes[pd.ValID].Dead {
+			continue
+		}
+		for k := uint16(0); k < pd.InCount; k++ {
+			inp := &f.PhiInputs[pd.InStart+uint32(k)]
+			if inp.Val != NoVal {
+				inp.Val = sub(inp.Val)
+			}
+		}
+	}
+	for i := range f.Blocks {
+		if f.Blocks[i].TermCond != NoVal {
+			f.Blocks[i].TermCond = sub(f.Blocks[i].TermCond)
+		}
+	}
+	f.HasV128 = true
+	return true
+}

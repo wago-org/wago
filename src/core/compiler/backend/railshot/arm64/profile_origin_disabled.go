@@ -14,22 +14,22 @@ import "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 type profileFnState struct{}
 type profileOrigin struct{}
 
-func (*fn) recordProfileCodeSite(int, string)         {}
-func (*fn) profileCodeSites() []shared.NativeCodeSite { return nil }
+func (*zT1Fn) recordProfileCodeSite(int, string)         {}
+func (*zT1Fn) profileCodeSites() []shared.NativeCodeSite { return nil }
 
-func (*fn) rememberProfileNode(*elem)                    {}
-func (*fn) enterProfileNode(*elem) profileOrigin         { return profileOrigin{} }
-func (*fn) recordProfileTrap(int)                        {}
-func (*fn) profileTrapOrigin(int) (uint32, uint32, bool) { return 0, 0, false }
+func (*zT1Fn) rememberProfileNode(*elem)                    {}
+func (*zT1Fn) enterProfileNode(*elem) profileOrigin         { return profileOrigin{} }
+func (*zT1Fn) recordProfileTrap(int)                        {}
+func (*zT1Fn) profileTrapOrigin(int) (uint32, uint32, bool) { return 0, 0, false }
 
-func (*fn) rewindProfileEmission(int)                         {}
-func (*fn) profileEmissionRanges() []shared.NativeSourceRange { return nil }
+func (*zT1Fn) rewindProfileEmission(int)                         {}
+func (*zT1Fn) profileEmissionRanges() []shared.NativeSourceRange { return nil }
 
-func (*fn) switchProfileOrigin(profileOrigin) {}
+func (*zT1Fn) switchProfileOrigin(profileOrigin) {}
 
-func (*fn) enterProfileInline() uint32                      { return 0 }
-func (*fn) leaveProfileInline(uint32)                       {}
-func (*fn) profileTrapCaller(int) uint32                    { return 0 }
-func (*fn) profileInlineFrames() []shared.NativeInlineFrame { return nil }
+func (*zT1Fn) enterProfileInline() uint32                      { return 0 }
+func (*zT1Fn) leaveProfileInline(uint32)                       {}
+func (*zT1Fn) profileTrapCaller(int) uint32                    { return 0 }
+func (*zT1Fn) profileInlineFrames() []shared.NativeInlineFrame { return nil }
 
-func (*fn) enterProfileInstruction() profileOrigin { return profileOrigin{} }
+func (*zT1Fn) enterProfileInstruction() profileOrigin { return profileOrigin{} }

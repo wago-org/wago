@@ -143,7 +143,7 @@ func TestARM64OpPreservesFlagsAudit(t *testing.T) {
 			RPO:    []uint16{0},
 		}
 		var asm a64.Asm
-		host := &fn{a: &asm, guardMode: true}
+		host := &zT1Fn{a: &asm, guardMode: true}
 		em := irEmitter{
 			f:            host,
 			ir:           ir,
@@ -199,7 +199,7 @@ func TestARM64FlagsOnlyInvalidatedAcrossFusedABS(t *testing.T) {
 	ir.MarkPreRegAllocFusions()
 	var asm a64.Asm
 	em := irEmitter{
-		f:  &fn{a: &asm, guardMode: true},
+		f:  &zT1Fn{a: &asm, guardMode: true},
 		ir: ir,
 	}
 	em.computeUsesAndFusions()

@@ -57,7 +57,7 @@ func v6StorageKind(k StorageKind) v6types.StorageKind {
 		return v6types.StorageI16
 	case StorageI32:
 		return v6types.StorageI32
-	case StorageI64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
+	case StorageI64, StorageFuncRef, StorageFuncRefNull:
 		return v6types.StorageI64
 	case StorageF32:
 		return v6types.StorageF32
@@ -65,7 +65,7 @@ func v6StorageKind(k StorageKind) v6types.StorageKind {
 		return v6types.StorageF64
 	case StorageV128:
 		return v6types.StorageV128
-	case StorageRef, StorageRefNull:
+	case StorageRef, StorageRefNull, StorageExternRef, StorageExternRefNull:
 		return v6types.StorageGCWord
 	default:
 		return v6types.StorageI32
@@ -604,6 +604,17 @@ func (c *Collector) V6LeaveRunning(acquired bool) {
 	c.v6LeaveDredge(acquired)
 }
 
+func isV6TracedStorageKind(k StorageKind) bool {
+	return isCollectorRefKind(k) || k == StorageExternRef || k == StorageExternRefNull
+}
+
+func v6StorageRefOf(k StorageKind, v Value) Ref {
+	if isCollectorRefKind(k) {
+		return v.Ref
+	}
+	return Ref(uint32(v.Bits))
+}
+
 func (c *Collector) v6WriteField(addr uintptr, f FieldDesc, v6Off uint32, v Value) error {
 	if err := checkFieldValue(f.Kind, v); err != nil {
 		return err
@@ -616,7 +627,7 @@ func (c *Collector) v6WriteField(addr uintptr, f FieldDesc, v6Off uint32, v Valu
 		binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 2), uint16(v.Bits))
 	case StorageI32, StorageF32:
 		binary.LittleEndian.PutUint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4), uint32(v.Bits))
-	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
+	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull:
 		binary.LittleEndian.PutUint64(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 8), v.Bits)
 	case StorageV128:
 		b := unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 16)
@@ -627,6 +638,11 @@ func (c *Collector) v6WriteField(addr uintptr, f FieldDesc, v6Off uint32, v Valu
 			return errors.New("gc: cannot store null in non-null ref slot")
 		}
 		c.v6.store.WriteRefSlot(slotAddr, v6types.WasmRef(v.Ref))
+	case StorageExternRef, StorageExternRefNull:
+		if v.Bits == 0 && f.Kind == StorageExternRef {
+			return errors.New("gc: cannot store null in non-null externref slot")
+		}
+		c.v6.store.WriteRefSlot(slotAddr, v6types.WasmRef(uint32(v.Bits)))
 	}
 	return nil
 }
@@ -642,7 +658,7 @@ func (c *Collector) v6ReadField(addr uintptr, f FieldDesc, v6Off uint32) Value {
 		return Value{Kind: StorageI32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4)))}
 	case StorageF32:
 		return Value{Kind: StorageF32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4)))}
-	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
+	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull:
 		return Value{Kind: f.Kind, Bits: binary.LittleEndian.Uint64(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 8))}
 	case StorageV128:
 		b := unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 16)
@@ -650,6 +666,9 @@ func (c *Collector) v6ReadField(addr uintptr, f FieldDesc, v6Off uint32) Value {
 	case StorageRef, StorageRefNull:
 		r := *(*v6types.WasmRef)(cage.Ptr(slotAddr))
 		return Value{Kind: f.Kind, Ref: Ref(r)}
+	case StorageExternRef, StorageExternRefNull:
+		r := *(*v6types.WasmRef)(cage.Ptr(slotAddr))
+		return Value{Kind: f.Kind, Bits: uint64(r)}
 	default:
 		return Value{}
 	}
@@ -683,9 +702,10 @@ func (c *Collector) v6NewStruct(typeID TypeID, fields []Value, checkDef bool, ro
 	}
 	// If fields contains refs, root them across allocation in case Minor GC moves them!
 	var fieldRefs []Ref
-	for _, fv := range fields {
-		if isCollectorRefKind(fv.Kind) || fv.Ref != 0 {
-			fieldRefs = append(fieldRefs, fv.Ref)
+	for i, fv := range fields {
+		fk := d.Fields[i].Kind
+		if isV6TracedStorageKind(fk) || fv.Ref != 0 {
+			fieldRefs = append(fieldRefs, v6StorageRefOf(fk, fv))
 		}
 	}
 	var combinedRoots RootSet = roots
@@ -709,8 +729,12 @@ func (c *Collector) v6NewStruct(typeID TypeID, fields []Value, checkDef bool, ro
 			refIdx := 0
 			for i, f := range d.Fields {
 				fv := fields[i]
-				if isCollectorRefKind(fv.Kind) || fv.Ref != 0 {
-					fv.Ref = fieldRefs[refIdx]
+				if isV6TracedStorageKind(f.Kind) || fv.Ref != 0 {
+					if isCollectorRefKind(f.Kind) {
+						fv.Ref = fieldRefs[refIdx]
+					} else {
+						fv.Bits = uint64(fieldRefs[refIdx])
+					}
 					refIdx++
 				}
 				if err := c.v6WriteField(addr, f, v6Desc.Fields[i].Offset, fv); err != nil {
@@ -771,23 +795,25 @@ func (c *Collector) v6NewArray(typeID TypeID, length uint32, initVal *Value, fix
 		return Null(), err
 	}
 	var tempRefs []Ref
-	if initVal != nil && isCollectorRefKind(d.Elem) {
-		if d.Elem == StorageRef && initVal.Ref.IsNull() {
+	if initVal != nil && isV6TracedStorageKind(d.Elem) {
+		r := v6StorageRefOf(d.Elem, *initVal)
+		if (d.Elem == StorageRef || d.Elem == StorageExternRef) && r.IsNull() {
 			return Null(), errors.New("gc: cannot store null in non-null ref slot")
 		}
-		c.v6.tempRefBuf[0] = initVal.Ref
+		c.v6.tempRefBuf[0] = r
 		tempRefs = c.v6.tempRefBuf[:1]
-	} else if fixed != nil && isCollectorRefKind(d.Elem) {
+	} else if fixed != nil && isV6TracedStorageKind(d.Elem) {
 		if len(fixed) <= len(c.v6.tempRefBuf) {
 			tempRefs = c.v6.tempRefBuf[:len(fixed)]
 		} else {
 			tempRefs = make([]Ref, len(fixed))
 		}
 		for i, fv := range fixed {
-			if d.Elem == StorageRef && fv.Ref.IsNull() {
+			r := v6StorageRefOf(d.Elem, fv)
+			if (d.Elem == StorageRef || d.Elem == StorageExternRef) && r.IsNull() {
 				return Null(), errors.New("gc: cannot store null in non-null ref slot")
 			}
-			tempRefs[i] = fv.Ref
+			tempRefs[i] = r
 		}
 	}
 
@@ -807,7 +833,7 @@ func (c *Collector) v6NewArray(typeID TypeID, length uint32, initVal *Value, fix
 		addr := c.v6.engine.Cage.RefToAddr(outRef)
 		if initVal != nil && length > 0 {
 			iv := *initVal
-			if isCollectorRefKind(d.Elem) {
+			if isV6TracedStorageKind(d.Elem) {
 				wr := v6types.WasmRef(tempRefs[0])
 				base := addr + v6types.ArrayPayloadOffset
 				slots := unsafe.Slice((*v6types.WasmRef)(cage.Ptr(base)), length)
@@ -833,7 +859,7 @@ func (c *Collector) v6NewArray(typeID TypeID, length uint32, initVal *Value, fix
 				v6FillScalarSlice(addr, d.Elem, v6Desc.ElemSize, 0, length, iv.Bits)
 			}
 		} else if fixed != nil && length > 0 {
-			if isCollectorRefKind(d.Elem) {
+			if isV6TracedStorageKind(d.Elem) {
 				base := addr + v6types.ArrayPayloadOffset
 				slots := unsafe.Slice((*v6types.WasmRef)(cage.Ptr(base)), length)
 				hasHeapRef := false
@@ -885,7 +911,7 @@ func (c *Collector) v6WriteElem(addr uintptr, kind StorageKind, elemSize, index 
 		binary.LittleEndian.PutUint16(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 2), uint16(v.Bits))
 	case StorageI32, StorageF32:
 		binary.LittleEndian.PutUint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4), uint32(v.Bits))
-	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
+	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull:
 		binary.LittleEndian.PutUint64(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 8), v.Bits)
 	case StorageV128:
 		b := unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 16)
@@ -896,6 +922,11 @@ func (c *Collector) v6WriteElem(addr uintptr, kind StorageKind, elemSize, index 
 			return errors.New("gc: cannot store null in non-null ref slot")
 		}
 		c.v6.store.WriteRefSlot(slotAddr, v6types.WasmRef(v.Ref))
+	case StorageExternRef, StorageExternRefNull:
+		if v.Bits == 0 && kind == StorageExternRef {
+			return errors.New("gc: cannot store null in non-null externref slot")
+		}
+		c.v6.store.WriteRefSlot(slotAddr, v6types.WasmRef(uint32(v.Bits)))
 	}
 	return nil
 }
@@ -911,7 +942,7 @@ func (c *Collector) v6ReadElem(addr uintptr, kind StorageKind, elemSize, index u
 		return Value{Kind: StorageI32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4)))}
 	case StorageF32:
 		return Value{Kind: StorageF32, Bits: uint64(binary.LittleEndian.Uint32(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 4)))}
-	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
+	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull:
 		return Value{Kind: kind, Bits: binary.LittleEndian.Uint64(unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 8))}
 	case StorageV128:
 		b := unsafe.Slice((*byte)(cage.Ptr(slotAddr)), 16)
@@ -919,6 +950,9 @@ func (c *Collector) v6ReadElem(addr uintptr, kind StorageKind, elemSize, index u
 	case StorageRef, StorageRefNull:
 		r := *(*v6types.WasmRef)(cage.Ptr(slotAddr))
 		return Value{Kind: kind, Ref: Ref(r)}
+	case StorageExternRef, StorageExternRefNull:
+		r := *(*v6types.WasmRef)(cage.Ptr(slotAddr))
+		return Value{Kind: kind, Bits: uint64(r)}
 	default:
 		return Value{}
 	}
@@ -1007,7 +1041,7 @@ func v6FillScalarSlice(addr uintptr, kind StorageKind, elemSize, start, length u
 				copy(s[n:], s[:n])
 			}
 		}
-	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
+	case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull:
 		s := unsafe.Slice((*uint64)(basePtr), int(length))
 		if bits == 0 {
 			clear(s)
@@ -1036,11 +1070,12 @@ func (c *Collector) v6ArrayFill(ref Ref, start uint32, v Value, length uint32) e
 	if length == 0 {
 		return nil
 	}
-	if isCollectorRefKind(d.Elem) {
-		if v.Ref.IsNull() && d.Elem == StorageRef {
+	if isV6TracedStorageKind(d.Elem) {
+		r := v6StorageRefOf(d.Elem, v)
+		if r.IsNull() && (d.Elem == StorageRef || d.Elem == StorageExternRef) {
 			return errors.New("gc: cannot store null in non-null ref slot")
 		}
-		return c.v6.store.ArrayFillRef(v6types.WasmRef(ref), start, v6types.WasmRef(v.Ref), length)
+		return c.v6.store.ArrayFillRef(v6types.WasmRef(ref), start, v6types.WasmRef(r), length)
 	}
 	if d.Elem == StorageV128 {
 		for i := uint32(0); i < length; i++ {
@@ -1073,7 +1108,7 @@ func (c *Collector) v6ArrayCopy(dst Ref, dstStart uint32, src Ref, srcStart uint
 	if length == 0 {
 		return nil
 	}
-	if isCollectorRefKind(dstD.Elem) && isCollectorRefKind(srcD.Elem) {
+	if isV6TracedStorageKind(dstD.Elem) && isV6TracedStorageKind(srcD.Elem) {
 		return c.v6.store.ArrayCopyRef(v6types.WasmRef(dst), dstStart, v6types.WasmRef(src), srcStart, length)
 	}
 	elemBytes := uintptr(dstV6.ElemSize)
@@ -1261,14 +1296,14 @@ func (c *Collector) v6NewStructWords(typeID TypeID, words []uint64, roots RootSe
 			case StorageI32, StorageF32:
 				*(*uint32)(cage.Ptr(slotAddr)) = uint32(words[wCursor])
 				wCursor++
-			case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
+			case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull:
 				*(*uint64)(cage.Ptr(slotAddr)) = words[wCursor]
 				wCursor++
 			case StorageV128:
 				*(*uint64)(cage.Ptr(slotAddr)) = words[wCursor]
 				*(*uint64)(cage.Ptr(slotAddr + 8)) = words[wCursor+1]
 				wCursor += 2
-			case StorageRef, StorageRefNull:
+			case StorageRef, StorageRefNull, StorageExternRef, StorageExternRefNull:
 				*(*v6types.WasmRef)(cage.Ptr(slotAddr)) = v6types.WasmRef(uint32(words[wCursor]))
 				wCursor++
 			}
@@ -1292,7 +1327,7 @@ func (c *Collector) v6NewStructWords(typeID TypeID, words []uint64, roots RootSe
 				return Null(), errors.New("gc: insufficient struct words for v128")
 			}
 			cursor += 2
-		case StorageRef, StorageRefNull:
+		case StorageRef, StorageRefNull, StorageExternRef, StorageExternRefNull:
 			if cursor >= len(words) {
 				return Null(), errors.New("gc: insufficient struct words")
 			}
@@ -1348,18 +1383,18 @@ func (c *Collector) v6NewStructWords(typeID TypeID, words []uint64, roots RootSe
 			case StorageI32, StorageF32:
 				*(*uint32)(cage.Ptr(slotAddr)) = uint32(words[wCursor])
 				wCursor++
-			case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull, StorageExternRef, StorageExternRefNull:
+			case StorageI64, StorageF64, StorageFuncRef, StorageFuncRefNull:
 				*(*uint64)(cage.Ptr(slotAddr)) = words[wCursor]
 				wCursor++
 			case StorageV128:
 				*(*uint64)(cage.Ptr(slotAddr)) = words[wCursor]
 				*(*uint64)(cage.Ptr(slotAddr + 8)) = words[wCursor+1]
 				wCursor += 2
-			case StorageRef, StorageRefNull:
+			case StorageRef, StorageRefNull, StorageExternRef, StorageExternRefNull:
 				r := tempRefs[refIdx]
 				refIdx++
 				wCursor++
-				if r.IsNull() && f.Kind == StorageRef {
+				if r.IsNull() && (f.Kind == StorageRef || f.Kind == StorageExternRef) {
 					allocErr = errors.New("gc: cannot store null in non-null ref slot")
 					break
 				}

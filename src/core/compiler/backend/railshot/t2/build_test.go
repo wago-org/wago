@@ -205,29 +205,28 @@ func TestBuildV128TargetGating(t *testing.T) {
 		t.Fatalf("ParseModule: %v", err)
 	}
 
-	// ARM64 supports V128
-	fnARM, err := buildFuncForTest(t, &TargetARM64, m, 0, false)
-	if err != nil {
-		t.Fatalf("ARM64 V128 Build failed: %v", err)
-	}
-	if !fnARM.HasV128 {
-		t.Fatalf("expected HasV128=true on ARM64")
-	}
-	fnARM.ComputeRPO()
-	if err := fnARM.Verify(); err != nil {
-		t.Fatalf("ARM64 V128 Verify failed: %v\n%s", err, fnARM.String())
-	}
-	ReleaseFunc(fnARM)
-
-	// AMD64 and RISCV64 currently gate V128 -> ErrFallback
-	for _, tgt := range []*Target{&TargetAMD64, &TargetRISCV64} {
+	// ARM64 and AMD64 support V128
+	for _, tgt := range []*Target{&TargetARM64, &TargetAMD64} {
 		fn, err := buildFuncForTest(t, tgt, m, 0, false)
-		if !errors.Is(err, ErrFallback) {
-			if fn != nil {
-				ReleaseFunc(fn)
-			}
-			t.Fatalf("target=%s: expected ErrFallback for V128, got err=%v", tgt.Arch, err)
+		if err != nil {
+			t.Fatalf("%s V128 Build failed: %v", tgt.Arch, err)
 		}
+		if !fn.HasV128 {
+			t.Fatalf("expected HasV128=true on %s", tgt.Arch)
+		}
+		fn.ComputeRPO()
+		if err := fn.Verify(); err != nil {
+			t.Fatalf("%s V128 Verify failed: %v\n%s", tgt.Arch, err, fn.String())
+		}
+		ReleaseFunc(fn)
+	}
+
+	// RISCV64 currently gates V128 -> ErrFallback
+	if fn, err := buildFuncForTest(t, &TargetRISCV64, m, 0, false); !errors.Is(err, ErrFallback) {
+		if fn != nil {
+			ReleaseFunc(fn)
+		}
+		t.Fatalf("target=riscv64: expected ErrFallback for V128, got err=%v", err)
 	}
 }
 

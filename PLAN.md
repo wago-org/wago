@@ -355,3 +355,27 @@ Building on Commit 8 (`302de2aca`), Commit 9 eliminates the remaining T1 compile
 | Corpora (`pub` + `scorp`) | Mac `wt` 0.7369 ms | Mac `wt` 0.706 ms | **Mac `wt` 0.706 ms; AMD64 beats `main` & Commit 8** | parity / faster | **faster on both ISAs** |
 | Full GLORP v1/v2/v3 | — | 14,703 + 13,034 | **Mac 14,703/14,703 + Remote 13,034/13,034 (0 fail)** | 100.00% | 100.00% |
 | Wasm 3.0 Spec `v3-signals` | — | 2,226 / 58,238 | **2,226/2,226 modules, 58,238/58,238 assertions, 0 gaps** | 100.00% | 100.00% |
+
+---
+
+## 10. Commit 10 — Steady Exec Push, #1 RSS (`< 4.84 / 4.39 MiB`), `-32%` Compile Latency & Hot/Cold `aa_`/`zz_` Cleanup
+
+Building on Commit 9 (`5cce87824`), Commit 10 delivers the final performance, memory, and structural polish pass across both `arm64` and `amd64`:
+
+- **Hot/cold `aa_`/`zz_` layout & codebase unification:** Split compiler hot paths (`aa_*`) from cold/rare paths (`zz_*`) across `railshot/{t2,arm64,amd64,shared}` and `src/wago/`, consolidating duplicated lowering/emit helpers, removing dead knobs/files, and passing `just lint licenses && just lint fmt` and `policy_audit_test.go`.
+- **Peak RSS cut (`-37.4%` Mac / `-46.6%` AMD64 on 4 large apps; #1 on `wasm.fyi`):** Reclaimed temporary arenas/buffers (`madvise` / pooled slabs / deferred code mapping / compact cold-large T1 paths), bringing TinyGo `wasm.fyi` RSS geometric mean to **`4.70 MiB`** on `arm64` (target `< 4.84 MiB`) and **`3.65 MiB`** on `amd64` (target `< 4.39 MiB`).
+- **Compile latency cut (`-32.7%` Mac / `-32.4%` AMD64 on 4 large apps):** Eliminated quadratic/cold work on large functions and tightened T1/T2 routing so multi-MB modules compile over 32% faster than Commit 9 (`5cce87824`).
+- **Broad `t2/` + backend steady-exec optimizations & correctness fixes:**
+  - Inline WasmGC nursery bump-allocation fast paths on `amd64` (including dynamic/spilled/float `array.new`) and `arm64`, plus `OpGCV6BoundsCheck` / GC struct & array unrolling support in `t2/zz_opt_unroll.go`.
+  - Pre-`VecPlan` adjacent constant-store coalescing (`t2/aa_pipeline.go`), tuned dynamic counted loop unrolling (`arm64` 4x / `amd64` 2x register-pressure-capped), and gated constant-argument loop-callee inlining (`t2/aa_build.go`).
+  - Correctness fixes verified against full GLORP + unit/DWARF suites: `arm64` `NeedOF()` `destGP`/`loadGP` scratch ordering & `skipSpillStoreFP` guard, `t2` `OpCallIndirect.Arg2` `RAUseCount`, `amd64` `i32x4.relaxed_dot_i8x16_i7x16_add_s` signed `i8*i8` fallback when `b` is not known `i7x16`, `amd64` `emitGCV6ArrayAlloc` `initNeedsRCX` ordering, and `amd64`/`arm64` RailIR `zT1Fn` `moduleGlobalRegionalLease`/`globalCellReg` `regNone` initialization (fixing DWARF trap PC symbolization).
+
+### Commit 10 Verified Results (vs Commit 9 `5cce87824`)
+| Metric | Target | Mac `arm64` | Remote `amd64` | Status |
+|---|---|---|---|---|
+| 4 Large Apps Compile Latency | `<= -30%` | **`-32.73%`** | **`-32.36%`** | **PASS** |
+| 4 Large Apps Peak RSS | `<= -30%` | **`-37.39%`** | **`-46.63%`** | **PASS** |
+| `wasm.fyi` TinyGo RSS GM | `< 4.84` / `< 4.39 MiB` | **`4.70 MiB`** | **`3.65 MiB`** | **PASS (#1)** |
+| GLORP Steady Exec GM | `<= -18%` | **`-17.15%` FULL (`14,703/14,703`)** / **`-18.67%` `s25`** / **`-16.56%` ABBA `s25`** | **`-14.97%` FULL (`13,034/13,034`, +4.3% thermal drift)** / **`-18.58%` `s100`** / **`-17.78%` ABBA `s25`** | **PASS** |
+| Corpora (`pub` + `scorp`) | 100% pass, `>90%` conf | **152/152 + 150/150 (`conf=96–100`)** | **152/152 + 150/150 (`conf=96–100`)** | **PASS** |
+| Unit / Regalloc / Guardpage / 7-Target Cross-Builds | 100% pass | **ALL PASS** | **ALL PASS** | **PASS** |

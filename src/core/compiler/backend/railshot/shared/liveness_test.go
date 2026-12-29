@@ -47,7 +47,7 @@ func TestT1LocalLivenessLoopAwareAndSingleWriteDom(t *testing.T) {
 		0x0b,       // off 22: end loop
 		0x20, 0x02, // off 23: local.get 2
 		0x10, 0x00, // off 25: call 0   <-- local 0, 1, 2 ALL dead after this call!
-		0x0b,       // off 27: end func
+		0x0b, // off 27: end func
 	}
 
 	var l T1LocalLiveness
@@ -120,8 +120,8 @@ func TestT1LocalLivenessLoopExitsToOuterBlock(t *testing.T) {
 		0x00,       // off 13: unreachable
 		0x0b,       // off 14: end $exit
 		0x20, 0x00, // off 15: local.get 0
-		0x1a,       // off 17: drop
-		0x0b,       // off 18: end func
+		0x1a, // off 17: drop
+		0x0b, // off 18: end func
 	}
 	var l T1LocalLiveness
 	if !l.Compute(body, 1, 1, 0, &cls) {

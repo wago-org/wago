@@ -48,7 +48,7 @@ func TestSLPVectorizeF32x4AddAndSoundAliasing(t *testing.T) {
 	f.Blocks = []Block{{ID: 0, Nodes: blkNodes, Term: TermReturn, TermCond: NoVal, Succ0: NoBlock, Succ1: NoBlock}}
 	f.ComputeRPO()
 
-	if !f.runSLPVectorize() {
+	if !(&zRareFunc{f}).runSLPVectorize(true) {
 		t.Fatalf("expected SLP to vectorize straight-line f32x4 add")
 	}
 	f.runDCE()
@@ -97,7 +97,7 @@ func TestSLPAliasSoundnessRejectsCrossStoreUnknownBase(t *testing.T) {
 	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5}, Term: TermReturn, TermCond: NoVal, Succ0: NoBlock, Succ1: NoBlock}}
 	f.ComputeRPO()
 
-	if f.runSLPVectorize() {
+	if (&zRareFunc{f}).runSLPVectorize(true) {
 		t.Fatalf("SOUNDNESS BUG: SLP vectorized interleaved load-after-store with distinct unknown bases!")
 	}
 }

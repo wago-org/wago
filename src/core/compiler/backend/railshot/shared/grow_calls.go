@@ -56,6 +56,14 @@ func (s *GrowCallSummary) Record(caller, callee uint32) {
 		s.overflow = true
 		return
 	}
+	// Record is called monotonically in caller order, so repeated calls from the
+	// same caller to the same callee always match the current list head.
+	if head := s.heads[callee]; head != 0 {
+		h := head - 1
+		if s.edges[h/growCallChunk][h%growCallChunk].caller == caller {
+			return
+		}
+	}
 	if s.edgeCount%growCallChunk == 0 {
 		s.edges = append(s.edges, make([]growCallEdge, growCallChunk))
 	}
