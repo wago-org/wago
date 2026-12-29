@@ -1354,7 +1354,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			if err != nil {
 				return err
 			}
-			b.fn.Nodes[res].RefKind = 2
+			b.fn.Nodes[res].RefKind = 3
 			b.pushVal(res)
 			return nil
 		}
@@ -1370,7 +1370,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		if err != nil {
 			return err
 		}
-		res, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: tagged, Arg1: NoVal, RefKind: 2}, false)
+		res, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: tagged, Arg1: NoVal, RefKind: 3}, false)
 		if err != nil {
 			return err
 		}
