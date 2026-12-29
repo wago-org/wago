@@ -879,7 +879,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			b.noDataDropChecked = true
 			b.noDataDrop = true
 			for fi := range b.m.Code {
-				if bytes.Index(b.m.Code[fi].BodyBytes, []byte{0xfc, 0x09}) >= 0 {
+				if bytes.Contains(b.m.Code[fi].BodyBytes, []byte{0xfc, 0x09}) {
 					b.noDataDrop = false
 					break
 				}
