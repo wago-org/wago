@@ -2299,29 +2299,35 @@ func (f *Func) foldKnownBoundOffsets() {
 //go:noinline
 func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 	f := zr.Func
-	if len(f.Nodes) > MaxNodes-64 {
+	if f.OpFlags&FlagShift == 0 || len(f.Nodes) > MaxNodes-64 {
 		return false
 	}
 	nNodes := len(f.Nodes)
-	hasNarrowLoad, hasOr := false, false
+	hasByteLoad, hasHalfLoad, hasI32Load, hasI32Or, hasI64Or := false, false, false, false, false
 	for i := 0; i < nNodes; i++ {
 		nd := &f.Nodes[i]
 		if nd.Dead {
 			continue
 		}
 		if nd.Op == OpLoad && nd.Typ == MtI32 {
-			raw := nd.Sub &^ MemFlagMask
-			if raw == MemI8U || raw == MemI16U || raw == MemI32 {
-				hasNarrowLoad = true
+			switch nd.Sub &^ MemFlagMask {
+			case MemI8U:
+				hasByteLoad = true
+			case MemI16U:
+				hasHalfLoad = true
+			case MemI32:
+				hasI32Load = true
 			}
-		} else if nd.Op == OpI32Or || nd.Op == OpI32Add || nd.Op == OpI64Or || nd.Op == OpI64Add {
-			hasOr = true
-		}
-		if hasNarrowLoad && hasOr {
-			break
+		} else if nd.Op == OpI32Or {
+			hasI32Or = true
+		} else if nd.Op == OpI64Or {
+			hasI64Or = true
 		}
 	}
-	if !hasNarrowLoad || !hasOr {
+	doPhase1 := hasByteLoad && hasI32Or
+	doPhase2 := (hasByteLoad || hasHalfLoad) && hasI32Or
+	doPhase3 := hasI32Load && hasI64Or
+	if !doPhase1 && !doPhase2 && !doPhase3 {
 		return false
 	}
 	tgt := f.target()
@@ -2369,9 +2375,10 @@ func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 			continue
 		}
 		// Phase 1: 4-byte LE/BE combining (before 2-byte combining rewrites sub-trees).
-		epoch++
 		var newNodes []uint16
-		for i, nid := range b.Nodes {
+		if doPhase1 {
+			epoch++
+			for i, nid := range b.Nodes {
 			nd := &f.Nodes[nid]
 			if nd.Dead {
 				if newNodes != nil {
@@ -2503,14 +2510,16 @@ func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 				newNodes = SlabAppendOne(f.Slab, newNodes, nid)
 			}
 		}
-		if newNodes != nil {
-			b.Nodes = SlabOwnU16(f.Slab, newNodes)
-			newNodes = nil
+			if newNodes != nil {
+				b.Nodes = SlabOwnU16(f.Slab, newNodes)
+				newNodes = nil
+			}
 		}
 
 		// Phase 2: 2-element combining (2x MemI8U -> MemI16U LE/BE, 2x MemI16U -> MemI32 LE).
-		epoch++
-		for i, nid := range b.Nodes {
+		if doPhase2 {
+			epoch++
+			for i, nid := range b.Nodes {
 			nd := &f.Nodes[nid]
 			if nd.Dead {
 				if newNodes != nil {
@@ -2678,14 +2687,16 @@ func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 				newNodes = SlabAppendOne(f.Slab, newNodes, nid)
 			}
 		}
-		if newNodes != nil {
-			b.Nodes = SlabOwnU16(f.Slab, newNodes)
-			newNodes = nil
+			if newNodes != nil {
+				b.Nodes = SlabOwnU16(f.Slab, newNodes)
+				newNodes = nil
+			}
 		}
 
 		// Phase 3: 8-byte combining (2x MemI32 -> MemI64 LE, or 2x bswap32(MemI32) -> MemI64 + OpI64Bswap BE).
-		epoch++
-		for i, nid := range b.Nodes {
+		if doPhase3 || (doPhase1 && hasI64Or) {
+			epoch++
+			for i, nid := range b.Nodes {
 			nd := &f.Nodes[nid]
 			if nd.Dead {
 				if newNodes != nil {
@@ -2792,8 +2803,9 @@ func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 				newNodes = SlabAppendOne(f.Slab, newNodes, nid)
 			}
 		}
-		if newNodes != nil {
-			b.Nodes = SlabOwnU16(f.Slab, newNodes)
+			if newNodes != nil {
+				b.Nodes = SlabOwnU16(f.Slab, newNodes)
+			}
 		}
 	}
 	return changed
