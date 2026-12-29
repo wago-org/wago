@@ -27,8 +27,8 @@ const (
 	// RBP is excluded because AMD64 inline/scalar-loop paths use it directly.
 	calleeSavedGPBaseMask  regMask = 1<<R12 | 1<<R13 | 1<<R14
 	calleeSavedGPGuardMask regMask = calleeSavedGPBaseMask | 1<<R15
-	// XMM12..XMM15 are preserved across internal Wasm-to-Wasm calls for scalar
-	// (non-SIMD) modules so hot FP values survive calls without spilling.
+	// XMM12..XMM15 are preserved across internal Wasm-to-Wasm calls so hot FP
+	// and SIMD values survive in-loop calls without spilling.
 	calleeSavedFPBaseMask regMask = 1<<12 | 1<<13 | 1<<14 | 1<<15
 )
 

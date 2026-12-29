@@ -3520,7 +3520,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		// 50-75% of recursive call frames in tree/DFS/quicksort/AST/Scheme/OCaml/C/Rust).
 		allowSelfOnce := isSelfRec && (!b.v6GCMode || !b.v6AllocMode) &&
 			(b.LoopDepth == 0 || (b.inlineDepth == 0 && (b.target.Arch != ArchARM64 || len(ft.Params) <= 3))) &&
-			((b.inlineDepth == 0 && len(c.BodyBytes) <= 320 && len(b.fn.Nodes) < 3072 && (eagerFull || b.inHotCaller || b.LoopDepth > 0 || len(b.m.Code) <= 512)) ||
+			((b.inlineDepth == 0 && len(c.BodyBytes) <= 512 && len(b.fn.Nodes) < 3072 && (eagerFull || b.inHotCaller || b.LoopDepth > 0 || len(b.m.Code) <= 512)) ||
 				(b.inlineDepth == 1 && !b.inTailInline && len(c.BodyBytes) <= 128 && len(b.fn.Nodes) < 1024 && (eagerFull || b.inHotCaller || len(b.m.Code) <= 256)))
 		if allowSelfOnce {
 			isRec = false
@@ -3539,7 +3539,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		if b.inlineDepth >= 3 {
 			maxInlineBytes = 96
 		} else if allowSelfOnce {
-			maxInlineBytes = 320
+			maxInlineBytes = 512
 		} else if b.LoopDepth == 0 && !b.inHotCaller && !eagerFull && len(b.m.Code) >= 32 {
 			if b.inlineDepth == 0 {
 				maxInlineBytes = 64
