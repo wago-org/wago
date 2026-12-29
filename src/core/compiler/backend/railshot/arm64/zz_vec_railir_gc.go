@@ -198,7 +198,7 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 		e.commitGP(nd, d)
 
 	case irGCV6ArrayLen:
-		rAddr := e.loadGP(nd.Arg0, X16)
+		rAddr := e.loadGCV6Base(nd.Arg0)
 		d := e.destGP(nd, X1)
 		e.f.ld32(d, rAddr, 4)
 		e.commitGP(nd, d)
@@ -489,12 +489,27 @@ func (e *zColdEmitter) emitV6LoadExpectedHeaderInline(dst Reg, typeIndex uint32)
 	}
 }
 
+func (e *zColdEmitter) loadGCV6Base(arg0 uint16) Reg {
+	if int(arg0) < len(e.fused) && e.fused[arg0] && e.ir.Nodes[arg0].Op == irGCV6Decode {
+		refID := e.ir.Nodes[arg0].Arg0
+		if e.x16DecodeVal != railIRNoVal && e.x16DecodeVal == refID {
+			return X16
+		}
+		rRef := e.loadGP(refID, X16)
+		e.clobberX16()
+		e.f.a.AddShifted(X16, gcCageBaseReg, rRef, 2, false)
+		e.x16DecodeVal = refID
+		return X16
+	}
+	return e.loadGP(arg0, X16)
+}
+
 func (e *zColdEmitter) emitGCV6StructGet(nd *irNode) {
 	a := e.f.a
 	sub := nd.Sub &^ irMemFlagMask
 	size := irMemSizeBytes(sub)
 	disp := int32(nd.Imm32)
-	base := e.loadGP(nd.Arg0, X16)
+	base := e.loadGCV6Base(nd.Arg0)
 	signed, wide := irMemSignedWide(sub)
 	needsUnscaled := size > 1 && disp%int32(size) != 0
 	canUseUnscaled := !signed && (size == 4 || size == 8) && sub != irMemF32 && sub != irMemF64 && disp >= -256 && disp <= 255
@@ -640,7 +655,7 @@ func (e *zColdEmitter) emitGCV6StructSet(nd *irNode) {
 		return
 	}
 	disp := int32(nd.Imm32)
-	base := e.loadGP(nd.Arg0, X16)
+	base := e.loadGCV6Base(nd.Arg0)
 	needsUnscaled := size > 1 && disp%int32(size) != 0
 	canUseUnscaled := (size == 4 || size == 8) && sub != irMemF32 && sub != irMemF64 && disp >= -256 && disp <= 255
 	if disp < 0 || disp > 4095*int32(size) || (needsUnscaled && !canUseUnscaled) {

@@ -79,7 +79,12 @@ func (e *zColdEmitter) emitV128ConstBits(dst Reg, lo, hi uint64) {
 		}
 		return
 	}
-	site := e.f.a.MovdquRipPlaceholder(dst)
+	var site int
+	if e.f.cpuHas(shared.AMD64AVX) {
+		site = e.f.a.VMovdquRipPlaceholder(dst)
+	} else {
+		site = e.f.a.MovdquRipPlaceholder(dst)
+	}
 	e.f.recordV128Const(lo, hi, site)
 }
 
@@ -709,10 +714,24 @@ func (e *zColdEmitter) emitV128Binary(nd *irNode) {
 		if d == 0 {
 			e.xmm0Val = railIRNoVal
 		}
+		lane := nd.Sub
+		if f.cpuHas(shared.AMD64AVX | shared.AMD64SSE41) {
+			switch sub {
+			case 23:
+				a.VPinsrb(d, rV, rS, lane)
+			case 26:
+				a.VPinsrw(d, rV, rS, lane)
+			case 28:
+				a.VPinsrd(d, rV, rS, lane)
+			case 30:
+				a.VPinsrq(d, rV, rS, lane)
+			}
+			e.commitFP(nd, d)
+			return
+		}
 		if d != rV {
 			f.mov128(d, rV)
 		}
-		lane := nd.Sub
 		switch sub {
 		case 23:
 			f.emitPinsrLane(d, rS, lane, 1)
@@ -762,6 +781,88 @@ func (e *zColdEmitter) emitV128Binary(nd *irNode) {
 	case 107, 108, 109, 139, 140, 141, 171, 172, 173, 203, 204, 205:
 		e.emitV128Shift(nd)
 		return
+	}
+
+	// VEX spilled-operand memory folding: fold [RSP+off] directly into single-op
+	// AVX instructions, saving a vmovdqu reload + scratch XMM dependency.
+	if f.cpuHas(shared.AMD64AVX) {
+		var memMap, memPP, memOp byte
+		var comm bool
+		var needFeat shared.AMD64Features
+		canFold := true
+		switch sub {
+		case 78:
+			memPP, memOp, comm = 1, 0xDB, true
+		case 80:
+			memPP, memOp, comm = 1, 0xEB, true
+		case 81:
+			memPP, memOp, comm = 1, 0xEF, true
+		case 110:
+			memPP, memOp, comm = 1, 0xFC, true
+		case 113:
+			memPP, memOp = 1, 0xF8
+		case 142:
+			memPP, memOp, comm = 1, 0xFD, true
+		case 145:
+			memPP, memOp = 1, 0xF9
+		case 149:
+			memPP, memOp, comm = 1, 0xD5, true
+		case 174:
+			memPP, memOp, comm = 1, 0xFE, true
+		case 177:
+			memPP, memOp = 1, 0xFA
+		case 181:
+			memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x40, true, shared.AMD64SSE41
+		case 206:
+			memPP, memOp, comm = 1, 0xD4, true
+		case 209:
+			memPP, memOp = 1, 0xFB
+		case 228:
+			memPP, memOp, comm = 0, 0x58, true
+		case 229:
+			memPP, memOp = 0, 0x5C
+		case 230:
+			memPP, memOp, comm = 0, 0x59, true
+		case 231:
+			memPP, memOp = 0, 0x5E
+		case 240:
+			memPP, memOp, comm = 1, 0x58, true
+		case 241:
+			memPP, memOp = 1, 0x5C
+		case 242:
+			memPP, memOp, comm = 1, 0x59, true
+		case 243:
+			memPP, memOp = 1, 0x5E
+		default:
+			canFold = false
+		}
+		if canFold && (needFeat == 0 || f.cpuHas(needFeat)) {
+			isSpilled := func(v uint16) bool {
+				vn := &e.ir.Nodes[v]
+				return vn.PhysReg == t2.RegNone && !vn.Op.IsConst() && !(vn.Op == irConstV128 && vn.Remat) && vn.HomeSlot != t2.NoSlot && v != e.xmm0Val && v != e.xmm1Val
+			}
+			a0Spill, a1Spill := isSpilled(nd.Arg0), isSpilled(nd.Arg1)
+			if a1Spill && !a0Spill {
+				r0 := e.loadFP(nd.Arg0, 0)
+				d := e.destFP(nd, 0)
+				if d == 0 {
+					e.xmm0Val = railIRNoVal
+				}
+				a.VexMapMemDisp(memMap, memPP, memOp, d, r0, RSP, e.spillOff(e.ir.Nodes[nd.Arg1].HomeSlot))
+				e.commitFP(nd, d)
+				return
+			}
+			if comm && a0Spill && !a1Spill {
+				r1 := e.loadFP(nd.Arg1, 0)
+				d := e.destFP(nd, 0)
+				if d == 0 {
+					e.xmm0Val = railIRNoVal
+				}
+				a.VexMapMemDisp(memMap, memPP, memOp, d, r1, RSP, e.spillOff(e.ir.Nodes[nd.Arg0].HomeSlot))
+				e.commitFP(nd, d)
+				return
+			}
+		}
 	}
 
 	r0 := e.loadFP(nd.Arg0, 0)
@@ -1059,6 +1160,20 @@ func (e *zColdEmitter) emitV128Binary(nd *irNode) {
 	case 156, 157, 158, 159: // i16x8.extmul_{low,high}_i8x16_{s,u}
 		signed := sub == 156 || sub == 157
 		high := sub == 157 || sub == 159
+		if !high && f.cpuHas(shared.AMD64SSE41) {
+			e.withSimdTemps(maskOf(d, r0, r1), 2, func(t [3]Reg) {
+				ta, tb := t[0], t[1]
+				if signed {
+					opVPmovsxbw.emit(f, ta, r0)
+					opVPmovsxbw.emit(f, tb, r1)
+				} else {
+					opVPmovzxbw.emit(f, ta, r0)
+					opVPmovzxbw.emit(f, tb, r1)
+				}
+				opVPmullw.emit(f, d, ta, tb)
+			})
+			break
+		}
 		e.withSimdTemps(maskOf(d, r0, r1), 3, func(t [3]Reg) {
 			ta, tb, z := t[0], t[1], t[2]
 			if signed {
@@ -1104,6 +1219,20 @@ func (e *zColdEmitter) emitV128Binary(nd *irNode) {
 	case 188, 189, 190, 191: // i32x4.extmul_{low,high}_i16x8_{s,u}
 		signed := sub == 188 || sub == 189
 		high := sub == 189 || sub == 191
+		if !high && f.cpuHas(shared.AMD64SSE41) {
+			e.withSimdTemps(maskOf(d, r0, r1), 2, func(t [3]Reg) {
+				ta, tb := t[0], t[1]
+				if signed {
+					opVPmovsxwd.emit(f, ta, r0)
+					opVPmovsxwd.emit(f, tb, r1)
+				} else {
+					opVPmovzxwd.emit(f, ta, r0)
+					opVPmovzxwd.emit(f, tb, r1)
+				}
+				opVPmulld.emit(f, d, ta, tb)
+			})
+			break
+		}
 		e.withSimdTemps(maskOf(d, r0, r1), 3, func(t [3]Reg) {
 			ta, tb, z := t[0], t[1], t[2]
 			if signed {

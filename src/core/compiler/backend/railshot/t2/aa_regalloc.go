@@ -1521,6 +1521,17 @@ func (f *Func) markPreRegAllocFusions() {
 			}
 			defEpoch[nid] = epoch
 			switch nd.Op {
+			case OpGCV6ArrayLen, OpGCV6StructGet, OpGCV6StructSet:
+				// Fuse single-use same-epoch OpGCV6Decode(ref) into X16 decode cache,
+				// freeing a GP register and reusing X16 across consecutive accesses.
+				if (nd.Op != OpGCV6StructSet || nd.Sub&MemRefBarrierFlag == 0) &&
+					nd.Arg0 != NoVal && int(nd.Arg0) < n && useCount[nd.Arg0] == 1 && !f.Fused[nd.Arg0] {
+					dn := &f.Nodes[nd.Arg0]
+					if !dn.Dead && dn.Op == OpGCV6Decode && dn.Block == bid && defEpoch[nd.Arg0] == epoch &&
+						dn.Arg0 != NoVal && !hasFusedInput(dn) {
+						f.Fused[nd.Arg0] = true
+					}
+				}
 			case OpSelect:
 				c := nd.Arg2
 				if c != NoVal && int(c) < n && !f.Fused[c] && useCount[c] == 1 && f.Nodes[c].Block == bid && defEpoch[c] == epoch {

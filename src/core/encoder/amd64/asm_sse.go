@@ -896,6 +896,55 @@ func (a *Asm) VMovlhps(dst, s1, s2 Reg) {
 func (a *Asm) VMovsdReg(dst, s1, s2 Reg) {
 	a.vex3RRRMapL(vexMap0F, 0b11, 0x10, dst, s1, s2, 0)
 }
+func (a *Asm) VPinsrb(dst, s1, gpr Reg, imm byte) {
+	a.vex3RRIMapL(vexMap0F3A, 0b01, 0x20, dst, s1, gpr, imm, 0)
+}
+func (a *Asm) VPinsrw(dst, s1, gpr Reg, imm byte) {
+	a.vex3RRIMapL(vexMap0F, 0b01, 0xC4, dst, s1, gpr, imm, 0)
+}
+func (a *Asm) VPinsrd(dst, s1, gpr Reg, imm byte) {
+	a.vex3RRIMapL(vexMap0F3A, 0b01, 0x22, dst, s1, gpr, imm, 0)
+}
+func (a *Asm) VPinsrq(dst, s1, gpr Reg, imm byte) {
+	a.vexRR(vexFormat(vexMap0F3A, 0b01, 0, true), 0x22, dst, s1, gpr)
+	a.emit(imm)
+}
+func (a *Asm) VPextrb(gpr, src Reg, imm byte) {
+	a.vex3RRReservedWL(vexMap0F3A, 0b01, 0x14, src, gpr, false, 0)
+	a.emit(imm)
+}
+func (a *Asm) VPextrw(gpr, src Reg, imm byte) {
+	a.vex3RRReservedWL(vexMap0F, 0b01, 0xC5, gpr, src, false, 0)
+	a.emit(imm)
+}
+func (a *Asm) VPextrd(gpr, src Reg, imm byte) {
+	a.vex3RRReservedWL(vexMap0F3A, 0b01, 0x16, src, gpr, false, 0)
+	a.emit(imm)
+}
+func (a *Asm) VPextrq(gpr, src Reg, imm byte) {
+	a.vex3RRReservedWL(vexMap0F3A, 0b01, 0x16, src, gpr, true, 0)
+	a.emit(imm)
+}
+func (a *Asm) VMovdquRipPlaceholder(dst Reg) int {
+	if regallocCheckEnabled {
+		a.regallocFPWrite(regallocFPRegMask(dst))
+	}
+	a.vex3MemPrefixL(vexMap0F, 0b10, dst, 0, false, RAX, 0, false, 0)
+	a.emit(0x6F, ((byte(dst)&7)<<3)|0x05)
+	a.recordRipAddress()
+	off := a.Len()
+	a.imm32(0)
+	return off
+}
+func (a *Asm) VexMapMemDisp(opcodeMap, pp, op byte, dst, left, base Reg, disp int32) {
+	m := byte(vexMap0F)
+	if opcodeMap == 0x38 {
+		m = vexMap0F38
+	} else if opcodeMap == 0x3a {
+		m = vexMap0F3A
+	}
+	a.vex3MemDisp(m, pp, op, dst, left, true, base, disp)
+}
 
 func (a *Asm) VPadddMemDisp(dst, s1, base Reg, disp int32) {
 	a.vex3MemDisp(vexMap0F, 0b01, 0xFE, dst, s1, true, base, disp)

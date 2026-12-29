@@ -3854,6 +3854,10 @@ const (
 	opVPabsd     simdUnaryOp = 0x1e | 1<<8 | simdUnaryOp(shared.AMD64SSSE3)<<12
 	opVPabsw     simdUnaryOp = 0x1d | 1<<8 | simdUnaryOp(shared.AMD64SSSE3)<<12
 	opVPmovmskb  simdUnaryOp = 0xd7 | 1<<8
+	opVPmovsxbw  simdUnaryOp = 0x20 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
+	opVPmovzxbw  simdUnaryOp = 0x30 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
+	opVPmovsxwd  simdUnaryOp = 0x23 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
+	opVPmovzxwd  simdUnaryOp = 0x33 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
 	opVcvtdq2pd  simdUnaryOp = 0xe6 | 2<<8
 	opVcvtdq2ps  simdUnaryOp = 0x5b
 	opVcvtpd2ps  simdUnaryOp = 0x5a | 1<<8
@@ -4006,6 +4010,17 @@ func (op simdUnaryOp) emit(f *zT1Fn, dst, src Reg) {
 }
 
 func (f *zT1Fn) emitPinsrLane(dst, src Reg, lane byte, width int) {
+	if f.cpuHas(shared.AMD64AVX | shared.AMD64SSE41) {
+		switch width {
+		case 1:
+			f.a.VPinsrb(dst, dst, src, lane)
+		case 4:
+			f.a.VPinsrd(dst, dst, src, lane)
+		case 8:
+			f.a.VPinsrq(dst, dst, src, lane)
+		}
+		return
+	}
 	if f.cpuHas(shared.AMD64SSE41) {
 		switch width {
 		case 1:
@@ -4020,6 +4035,17 @@ func (f *zT1Fn) emitPinsrLane(dst, src Reg, lane byte, width int) {
 	f.insertSIMDLane(dst, src, lane, width)
 }
 func (f *zT1Fn) emitPextrLane(dst, src Reg, lane byte, width int) {
+	if f.cpuHas(shared.AMD64AVX | shared.AMD64SSE41) {
+		switch width {
+		case 1:
+			f.a.VPextrb(dst, src, lane)
+		case 4:
+			f.a.VPextrd(dst, src, lane)
+		case 8:
+			f.a.VPextrq(dst, src, lane)
+		}
+		return
+	}
 	if f.cpuHas(shared.AMD64SSE41) {
 		switch width {
 		case 1:
