@@ -3251,6 +3251,13 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 						}
 					}
 				}
+				// x * 2^k -> x << k (unlocks LEA, ARM64 shifted-operand fusion, UBFX, known-bits).
+				if xID != NoVal && c2 > 1 && (c2&(c2-1)) == 0 {
+					if cid := mkConst32(uint64(bits.TrailingZeros32(c2))); cid != NoVal {
+						nd.Op, nd.Arg0, nd.Arg1 = OpI32Shl, xID, cid
+						return false, true
+					}
+				}
 			}
 		}
 	case OpI64Mul:
@@ -3301,6 +3308,13 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 						}
 					}
 				}
+				// x * 2^k -> x << k.
+				if xID != NoVal && c2 > 1 && (c2&(c2-1)) == 0 {
+					if cid := mkConst64(uint64(bits.TrailingZeros64(c2))); cid != NoVal {
+						nd.Op, nd.Arg0, nd.Arg1 = OpI64Shl, xID, cid
+						return false, true
+					}
+				}
 			}
 		}
 	case OpI32Shl, OpI32ShrU, OpI32ShrS, OpI32Rotl, OpI32Rotr:
@@ -3346,6 +3360,26 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					} else if ((n0.Op == OpI32Extend8S && sh2 >= 24) || (n0.Op == OpI32Extend16S && sh2 >= 16)) && n0.Arg0 != NoVal {
 						nd.Arg0 = resolve(n0.Arg0)
 						return false, true
+					} else if (n0.Op == OpI32ShrU || n0.Op == OpI32ShrS) && n0.Arg0 != NoVal && n0.Arg1 != NoVal {
+						// (x >>{u,s} k) << k -> x & ^((1<<k)-1)
+						if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI32 && (uint32(c1.Imm64)&31) == sh2 {
+							innerX := resolve(n0.Arg0)
+							mask := ^((uint32(1) << sh2) - 1)
+							if cid := mkConst32(uint64(mask)); cid != NoVal {
+								nd.Op, nd.Arg0, nd.Arg1 = OpI32And, innerX, cid
+								return false, true
+							}
+						}
+					}
+				} else if nd.Op == OpI32ShrU && sh2 > 0 && n0.Op == OpI32Shl && n0.Arg0 != NoVal && n0.Arg1 != NoVal {
+					// (x << k) >>u k -> x & ((1<<(32-k))-1)
+					if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI32 && (uint32(c1.Imm64)&31) == sh2 {
+						innerX := resolve(n0.Arg0)
+						mask := uint32(0xFFFFFFFF) >> sh2
+						if cid := mkConst32(uint64(mask)); cid != NoVal {
+							nd.Op, nd.Arg0, nd.Arg1 = OpI32And, innerX, cid
+							return false, true
+						}
 					}
 				}
 				if n0.Arg0 != NoVal && n0.Arg1 != NoVal {
