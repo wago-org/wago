@@ -199,3 +199,52 @@ func TestFoldExactDivisibility(t *testing.T) {
 		t.Fatalf("expected OpI32Mul + OpI32LeU, got:\n%s", f.String())
 	}
 }
+
+func TestCombineAdjacentByteStoresBE4B(t *testing.T) {
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 2
+	f.ResultType = MtNone
+	f.OpFlags = FlagMem | FlagStore | FlagShift
+	// store8[p+0]=x>>24; store8[p+1]=x>>16; store8[p+2]=x>>8; store8[p+3]=x
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                        // 0: p
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                        // 1: x
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 24, Remat: true, HomeSlot: NoSlot}, // 2
+		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot},                                 // 3
+		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 3, Arg2: NoVal, Sub: MemI8U, Imm32: 0, HomeSlot: NoSlot},           // 4
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 16, Remat: true, HomeSlot: NoSlot}, // 5
+		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 5, Arg2: NoVal, HomeSlot: NoSlot},                                 // 6
+		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 6, Arg2: NoVal, Sub: MemI8U, Imm32: 1, HomeSlot: NoSlot},           // 7
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 8, Remat: true, HomeSlot: NoSlot}, // 8
+		{Op: OpI32ShrU, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 8, Arg2: NoVal, HomeSlot: NoSlot},                                 // 9
+		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 9, Arg2: NoVal, Sub: MemI8U, Imm32: 2, HomeSlot: NoSlot},           // 10
+		{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, Sub: MemI8U, Imm32: 3, HomeSlot: NoSlot},           // 11
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, Term: TermReturn, TermCond: NoVal, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+
+	if !(&zRareFunc{f}).combineAdjacentByteStores() {
+		t.Fatalf("expected combineAdjacentByteStores to fold 4B BE store")
+	}
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	sawStore32, sawBswap32 := false, false
+	for _, nid := range f.Blocks[0].Nodes {
+		nd := &f.Nodes[nid]
+		if nd.Dead {
+			continue
+		}
+		if nd.Op == OpStore && nd.Sub == MemI32 && nd.Imm32 == 0 {
+			sawStore32 = true
+		} else if nd.Op == OpI32Bswap {
+			sawBswap32 = true
+		}
+	}
+	if !sawStore32 || !sawBswap32 {
+		t.Fatalf("expected MemI32 store + OpI32Bswap, sawStore32=%v sawBswap32=%v\n%s", sawStore32, sawBswap32, f.String())
+	}
+}

@@ -159,6 +159,7 @@ type irTablePatch struct {
 
 type irJumpTable struct {
 	adrAt      int
+	bid        uint16
 	tableCount uint32
 	tableOff   int
 }
@@ -1724,6 +1725,13 @@ func (e *irEmitter) computeUsesAndFusions() {
 					}
 					if (prevEmit == nd.Arg1 || prevEmit == nd.Arg0) && isConstShift(prevEmit, true) {
 						e.fused[prevEmit] = true
+					} else if nd.Op == irI64Add && (prevEmit == nd.Arg1 || prevEmit == nd.Arg0) && e.useCount[prevEmit] == 1 && e.ir.Nodes[prevEmit].Op == irI64ExtendI32U &&
+						prevPrevEmit != railIRNoVal && e.ir.Nodes[prevEmit].Arg0 == prevPrevEmit && !e.fused[prevPrevEmit] && e.useCount[prevPrevEmit] == 1 &&
+						e.ir.Nodes[prevPrevEmit].Op.IsCompare() && (!e.ir.Nodes[prevPrevEmit].Op.IsFloatCompare() || e.ir.Nodes[prevPrevEmit].Op.IsOrderedFloatCompare()) &&
+						(e.ir.Nodes[prevPrevEmit].Arg0 == railIRNoVal || !e.fused[e.ir.Nodes[prevPrevEmit].Arg0]) &&
+						(e.ir.Nodes[prevPrevEmit].Arg1 == railIRNoVal || !e.fused[e.ir.Nodes[prevPrevEmit].Arg1]) {
+						e.fused[prevEmit] = true
+						e.fused[prevPrevEmit] = true
 					} else if nd.Op == irI64Add && (prevEmit == nd.Arg1 || prevEmit == nd.Arg0) && e.useCount[prevEmit] == 1 && e.ir.Nodes[prevEmit].Op == irI64Mul {
 						pn := &e.ir.Nodes[prevEmit]
 						m0, m1 := pn.Arg0, pn.Arg1
@@ -2566,6 +2574,17 @@ func (e *irEmitter) tryEmitFusedALU(nd *irNode) bool {
 		}
 		d := e.destGP(nd, X1)
 		a.Csinc32(d, rOther, rOther, cc^1)
+		e.commitGP(nd, d)
+		return true
+	}
+	if nd.Op == irI64Add && pn.Op == irI64ExtendI32U && pn.Arg0 != railIRNoVal && e.fused[pn.Arg0] && e.ir.Nodes[pn.Arg0].Op.IsCompare() {
+		cc := e.emitCompareToFlags(pn.Arg0)
+		rOther := e.loadGP(otherID, X16)
+		if rOther == X16 {
+			e.clobberX16()
+		}
+		d := e.destGP(nd, X1)
+		a.Csinc(d, rOther, rOther, cc^1, false)
 		e.commitGP(nd, d)
 		return true
 	}
@@ -7488,6 +7507,36 @@ func (e *irEmitter) addColdStub(pred, succ uint16) int {
 	return idx
 }
 
+func (e *irEmitter) canTailDupBrTable(bid, dstID uint16) bool {
+	if e.inPrefixFast || dstID == bid || dstID == railIRNoBlock || dstID == e.scalarLoopHdr || len(e.ir.Nodes) > 3000 || e.ir.HasGCAlloc || e.f.moduleEH {
+		return false
+	}
+	dst := &e.ir.Blocks[dstID]
+	if dst.Term != irTermBrTable || dst.TermCond == railIRNoVal || dst.TableCount < 8 || dst.TableCount > 256 {
+		return false
+	}
+	if len(dst.Preds) < 4 || len(dst.Preds) > 64 {
+		return false
+	}
+	live := 0
+	for _, nid := range dst.Nodes {
+		nd := &e.ir.Nodes[nid]
+		if nd.Dead || nd.Remat || e.fused[nid] || nd.Op == irParam || nd.Op == irPhi || nd.Op == irNop {
+			continue
+		}
+		switch nd.Op {
+		case irCall, irCallIndirect, irTailCall, irMemGrow, irMemCopy, irMemFill, irThrow,
+			irGCV6StructAlloc, irGCV6ArrayAlloc, irGCV6StructSet, irSpillGap, irReloadGap, irReturn:
+			return false
+		}
+		live++
+		if live > 12 {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 	e.lastFallthroughBlk = railIRNoBlock
 	a := e.f.a
@@ -7504,6 +7553,20 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 	case irTermJump:
 		e.emitEdgeMoves(bid, b.Succ0)
 		if b.Succ0 != nextBlk {
+			if e.canTailDupBrTable(bid, b.Succ0) {
+				dst := &e.ir.Blocks[b.Succ0]
+				e.clobberX16()
+				e.clobberScratchGP()
+				e.clobberScratchFP()
+				e.clobberFlags()
+				e.checked64Len = 0
+				e.emitBlockNodes(dst)
+				e.curEmitNode = railIRNoVal
+				e.curEmitBlk = nil
+				e.curEmitIdx = -1
+				e.emitBlockTerminator(len(e.ir.RPO), b.Succ0)
+				return
+			}
 			e.branchPatches = append(e.branchPatches, irBranchPatch{
 				at: a.Branch(), target: b.Succ0, isB19: false, stubIdx: -1,
 			})
@@ -7872,9 +7935,25 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		a.LdrswIdxUXTWShift2(X17, X16, rIdx)
 		a.Add64(X17, X16, X17)
 		a.Br(X17)
+		shared := false
+		for j := range e.jumpTables {
+			if e.jumpTables[j].bid == bid && e.jumpTables[j].tableCount > 0 {
+				shared = true
+				break
+			}
+		}
+		if shared {
+			e.jumpTables = append(e.jumpTables, irJumpTable{
+				adrAt:      adrAt,
+				bid:        bid,
+				tableCount: 0,
+			})
+			break
+		}
 		jtIdx := len(e.jumpTables)
 		e.jumpTables = append(e.jumpTables, irJumpTable{
 			adrAt:      adrAt,
+			bid:        bid,
 			tableCount: b.TableCount,
 		})
 		for i := uint32(0); i < b.TableCount; i++ {
@@ -8874,9 +8953,24 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 	codeEnd := a.Len()
 
 	// 6d. Out-of-line br_table jump tables (keeps hot dispatch code contiguous in I-cache).
+	// Deduplicate by block ID so tail-duplicated threaded-dispatch sites share one table.
+	var emittedTableOff map[uint16]int
 	for i := range e.jumpTables {
 		jt := &e.jumpTables[i]
+		if jt.tableCount == 0 {
+			jt.tableOff = emittedTableOff[jt.bid]
+			if !a.PatchAdr(jt.adrAt, jt.tableOff) {
+				return 0, errRailIRFallback
+			}
+			continue
+		}
 		jt.tableOff = a.Len()
+		if len(e.jumpTables) > 1 {
+			if emittedTableOff == nil {
+				emittedTableOff = make(map[uint16]int, 4)
+			}
+			emittedTableOff[jt.bid] = jt.tableOff
+		}
 		if !a.PatchAdr(jt.adrAt, jt.tableOff) {
 			return 0, errRailIRFallback
 		}

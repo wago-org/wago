@@ -3692,6 +3692,256 @@ func (f *Func) foldSafeScaledLoads(memBelow4GiB bool) bool {
 // to a single 64-bit store on both ARM64 and AMD64.
 //
 //go:noinline
+// combineAdjacentByteStores folds contiguous byte-by-byte integer serialization
+// sequences (e.g. buf[0]=x; buf[1]=x>>8; buf[2]=x>>16; buf[3]=x>>24, or the
+// big-endian / 64-bit / 16-bit equivalents) into a single wide OpStore (plus
+// OpI32Bswap / OpI64Bswap for big-endian).
+func (zr *zRareFunc) combineAdjacentByteStores() bool {
+	f := zr.Func
+	if f.MemAddr64 || f.OpFlags&FlagMem == 0 || f.OpFlags&FlagStore == 0 || f.OpFlags&FlagShift == 0 || len(f.Nodes) >= MaxNodes-32 {
+		return false
+	}
+	tgt := f.target()
+	canBswap := tgt.Caps.SupportsBswap32
+
+	extractByteShift := func(v uint16) (src uint16, shift uint32, ok bool) {
+		if v == NoVal || int(v) >= len(f.Nodes) {
+			return NoVal, 0, false
+		}
+		for steps := 0; steps < 4; steps++ {
+			nd := &f.Nodes[v]
+			if nd.Dead {
+				return NoVal, 0, false
+			}
+			if nd.Op == OpCopy && nd.Arg0 != NoVal {
+				v = nd.Arg0
+				continue
+			}
+			if nd.Op == OpI32WrapI64 && nd.Arg0 != NoVal {
+				v = nd.Arg0
+				continue
+			}
+			if nd.Op == OpI32And && nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+				if f.Nodes[nd.Arg1].Op == OpConstI32 && (uint32(f.Nodes[nd.Arg1].Imm64)&0xFF) == 0xFF {
+					v = nd.Arg0
+					continue
+				}
+				if f.Nodes[nd.Arg0].Op == OpConstI32 && (uint32(f.Nodes[nd.Arg0].Imm64)&0xFF) == 0xFF {
+					v = nd.Arg1
+					continue
+				}
+			}
+			if nd.Op == OpI64And && nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+				if f.Nodes[nd.Arg1].Op == OpConstI64 && (f.Nodes[nd.Arg1].Imm64&0xFF) == 0xFF {
+					v = nd.Arg0
+					continue
+				}
+				if f.Nodes[nd.Arg0].Op == OpConstI64 && (f.Nodes[nd.Arg0].Imm64&0xFF) == 0xFF {
+					v = nd.Arg1
+					continue
+				}
+			}
+			break
+		}
+		nd := &f.Nodes[v]
+		if nd.Dead || nd.Op.IsConst() {
+			return NoVal, 0, false
+		}
+		switch nd.Op {
+		case OpI32ShrU, OpI32ShrS:
+			if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 {
+				sh := uint32(f.Nodes[nd.Arg1].Imm64) & 31
+				if sh == 8 || sh == 16 || sh == 24 {
+					s := nd.Arg0
+					for f.Nodes[s].Op == OpCopy && f.Nodes[s].Arg0 != NoVal {
+						s = f.Nodes[s].Arg0
+					}
+					if !f.Nodes[s].Dead && f.Nodes[s].Typ == MtI32 {
+						return s, sh, true
+					}
+				}
+			}
+		case OpI64ShrU, OpI64ShrS:
+			if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 {
+				sh := uint32(f.Nodes[nd.Arg1].Imm64 & 63)
+				if sh == 8 || sh == 16 || sh == 24 || sh == 32 || sh == 40 || sh == 48 || sh == 56 {
+					s := nd.Arg0
+					for f.Nodes[s].Op == OpCopy && f.Nodes[s].Arg0 != NoVal {
+						s = f.Nodes[s].Arg0
+					}
+					if !f.Nodes[s].Dead && f.Nodes[s].Typ == MtI64 {
+						return s, sh, true
+					}
+				}
+			}
+		}
+		if nd.Typ == MtI32 || nd.Typ == MtI64 {
+			return v, 0, true
+		}
+		return NoVal, 0, false
+	}
+
+	anyChanged := false
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if len(b.Nodes) < 2 {
+			continue
+		}
+		byteStoreCnt := 0
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if !nd.Dead && nd.Op == OpStore {
+				raw := nd.Sub &^ MemFlagMask
+				if raw == MemI8U || raw == MemI8S {
+					byteStoreCnt++
+				}
+			}
+		}
+		if byteStoreCnt < 2 {
+			continue
+		}
+		type bStore struct {
+			pos   int
+			nid   uint16
+			off   uint32
+			shift uint32
+		}
+		for ni := 0; ni < len(b.Nodes); ni++ {
+			if len(f.Nodes) >= MaxNodes-8 {
+				break
+			}
+			nid0 := b.Nodes[ni]
+			n0 := &f.Nodes[nid0]
+			if n0.Dead || n0.Op != OpStore || n0.Arg0 == NoVal || n0.Arg1 == NoVal {
+				continue
+			}
+			flags := n0.Sub & MemFlagMask
+			if flags != 0 && flags != MemHostBaseFlag {
+				continue
+			}
+			raw0 := n0.Sub &^ MemFlagMask
+			if raw0 != MemI8U && raw0 != MemI8S {
+				continue
+			}
+			src0, sh0, ok0 := extractByteShift(n0.Arg1)
+			if !ok0 {
+				continue
+			}
+			srcTyp := f.Nodes[src0].Typ
+			maxN := 4
+			if srcTyp == MtI64 {
+				maxN = 8
+			}
+			var grp [8]bStore
+			grp[0] = bStore{pos: ni, nid: nid0, off: n0.Imm32, shift: sh0}
+			nGrp := 1
+			minOff, maxOff := n0.Imm32, n0.Imm32
+			for nj := ni + 1; nj < len(b.Nodes) && nGrp < maxN; nj++ {
+				nidj := b.Nodes[nj]
+				njNode := &f.Nodes[nidj]
+				if njNode.Dead {
+					continue
+				}
+				if njNode.Op == OpStore {
+					rawj := njNode.Sub &^ MemFlagMask
+					if (njNode.Sub&MemFlagMask) != flags || njNode.Arg0 != n0.Arg0 || (rawj != MemI8U && rawj != MemI8S) {
+						break
+					}
+					srcj, shj, okj := extractByteShift(njNode.Arg1)
+					if !okj || srcj != src0 {
+						break
+					}
+					// Reject duplicate offsets within the group.
+					dup := false
+					for k := 0; k < nGrp; k++ {
+						if grp[k].off == njNode.Imm32 {
+							dup = true
+							break
+						}
+					}
+					if dup {
+						break
+					}
+					grp[nGrp] = bStore{pos: nj, nid: nidj, off: njNode.Imm32, shift: shj}
+					nGrp++
+					if njNode.Imm32 < minOff {
+						minOff = njNode.Imm32
+					}
+					if njNode.Imm32 > maxOff {
+						maxOff = njNode.Imm32
+					}
+					continue
+				}
+				if !njNode.Op.IsPure() {
+					break
+				}
+			}
+			// Check for valid contiguous group of size 8 (MtI64), 4 (MtI32), or 2 (MtI32).
+			var wantN int
+			var wideSub uint8
+			switch {
+			case nGrp == 8 && srcTyp == MtI64:
+				wantN, wideSub = 8, MemI64
+			case nGrp == 4 && srcTyp == MtI32:
+				wantN, wideSub = 4, MemI32
+			case nGrp == 2 && srcTyp == MtI32:
+				wantN, wideSub = 2, MemI16U
+			default:
+				continue
+			}
+			if uint64(maxOff)-uint64(minOff) != uint64(wantN-1) || uint64(minOff)+uint64(wantN) > 0xFFFF_FFFF {
+				continue
+			}
+			if flags == MemHostBaseFlag && !tgt.OffEncodable(wideSub, minOff) {
+				continue
+			}
+			isLE, isBE := true, true
+			for k := 0; k < wantN; k++ {
+				lane := grp[k].off - minOff
+				if grp[k].shift != lane*8 {
+					isLE = false
+				}
+				if grp[k].shift != (uint32(wantN-1)-lane)*8 {
+					isBE = false
+				}
+			}
+			if !isLE && !(isBE && canBswap && (wantN == 4 || wantN == 8)) {
+				continue
+			}
+			lastPos := grp[wantN-1].pos
+			lastNID := grp[wantN-1].nid
+			storeVal := src0
+			if isBE {
+				bswapOp := OpI32Bswap
+				if wantN == 8 {
+					bswapOp = OpI64Bswap
+				}
+				bsID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: bswapOp, Typ: srcTyp, Arg0: src0, Arg1: NoVal, Arg2: NoVal,
+					Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+				})
+				oldLen := len(b.Nodes)
+				b.Nodes = SlabAppendOne(f.Slab, b.Nodes, bsID)
+				copy(b.Nodes[lastPos+1:], b.Nodes[lastPos:oldLen])
+				b.Nodes[lastPos] = bsID
+				lastPos++
+				storeVal = bsID
+			}
+			st := &f.Nodes[lastNID]
+			st.Sub = wideSub | flags
+			st.Imm32 = minOff
+			st.Arg1 = storeVal
+			for k := 0; k < wantN-1; k++ {
+				f.Nodes[grp[k].nid].Dead = true
+			}
+			ni = lastPos
+			anyChanged = true
+		}
+	}
+	return anyChanged
+}
+
 func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 	f := zr.Func
 	if f.MemAddr64 || len(f.Nodes) >= MaxNodes-64 {

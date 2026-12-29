@@ -1801,6 +1801,15 @@ func (e *irEmitter) computeUsesAndFusions() {
 							e.fused[prevEmit] = true
 						}
 					}
+				} else if (pn.Op == irI32LtU || pn.Op == irI64LtU) && pn.Arg0 != railIRNoVal && pn.Arg1 != railIRNoVal &&
+					!e.ir.Nodes[pn.Arg0].Op.IsConst() && !e.fused[pn.Arg0] && !e.fused[pn.Arg1] {
+					e.fused[prevEmit] = true
+				}
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.Op == irI32Sub && !nd.NeedOF() && prevEmit == nd.Arg1 && e.useCount[prevEmit] == 1 {
+				pn := &e.ir.Nodes[prevEmit]
+				if (pn.Op == irI32LtU || pn.Op == irI64LtU) && pn.Arg0 != railIRNoVal && pn.Arg1 != railIRNoVal &&
+					!e.ir.Nodes[pn.Arg0].Op.IsConst() && !e.fused[pn.Arg0] && !e.fused[pn.Arg1] {
+					e.fused[prevEmit] = true
 				}
 			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.Op == irI64Add && !nd.NeedOF() && (prevEmit == nd.Arg0 || prevEmit == nd.Arg1) && e.useCount[prevEmit] == 1 {
 				pn := &e.ir.Nodes[prevEmit]
@@ -1810,6 +1819,23 @@ func (e *irEmitter) computeUsesAndFusions() {
 						if amt >= 1 && amt <= 3 {
 							e.fused[prevEmit] = true
 						}
+					}
+				} else if pn.Op == irI64ExtendI32U && prevPrevEmit != railIRNoVal && pn.Arg0 == prevPrevEmit && !e.fused[prevPrevEmit] && e.useCount[prevPrevEmit] == 1 {
+					cn := &e.ir.Nodes[prevPrevEmit]
+					if (cn.Op == irI32LtU || cn.Op == irI64LtU) && cn.Arg0 != railIRNoVal && cn.Arg1 != railIRNoVal &&
+						!e.ir.Nodes[cn.Arg0].Op.IsConst() && !e.fused[cn.Arg0] && !e.fused[cn.Arg1] {
+						e.fused[prevEmit] = true
+						e.fused[prevPrevEmit] = true
+					}
+				}
+			} else if prevEmit != railIRNoVal && !e.fused[prevEmit] && !hasFusedArg && nd.Op == irI64Sub && !nd.NeedOF() && prevEmit == nd.Arg1 && e.useCount[prevEmit] == 1 {
+				pn := &e.ir.Nodes[prevEmit]
+				if pn.Op == irI64ExtendI32U && prevPrevEmit != railIRNoVal && pn.Arg0 == prevPrevEmit && !e.fused[prevPrevEmit] && e.useCount[prevPrevEmit] == 1 {
+					cn := &e.ir.Nodes[prevPrevEmit]
+					if (cn.Op == irI32LtU || cn.Op == irI64LtU) && cn.Arg0 != railIRNoVal && cn.Arg1 != railIRNoVal &&
+						!e.ir.Nodes[cn.Arg0].Op.IsConst() && !e.fused[cn.Arg0] && !e.fused[cn.Arg1] {
+						e.fused[prevEmit] = true
+						e.fused[prevPrevEmit] = true
 					}
 				}
 			}
@@ -2684,6 +2710,25 @@ func (e *irEmitter) emitNode(nid uint16) {
 				fV, otherV = nd.Arg0, nd.Arg1
 			}
 			fNd := &e.ir.Nodes[fV]
+			if fNd.Op == irI32LtU || fNd.Op == irI64LtU || (w && fNd.Op == irI64ExtendI32U) {
+				cmpID := fV
+				if fNd.Op == irI64ExtendI32U {
+					cmpID = fNd.Arg0
+				}
+				e.emitIntCompareToFlags(cmpID)
+				rOther := e.loadGPNoFlags(otherV, RAX)
+				if d != rOther {
+					if w {
+						a.MovReg64(d, rOther)
+					} else {
+						a.MovRegReg32(d, rOther)
+					}
+				}
+				a.AluRI(2, d, 0, w) // ADC d, 0
+				e.zfVal, e.zfSignValid, e.cmpFlagVal = railIRNoVal, false, railIRNoVal
+				e.commitGP(nd, d)
+				return
+			}
 			if fNd.Op == irSelect {
 				var cc Cond
 				if e.fused[fNd.Arg2] {
@@ -2934,6 +2979,25 @@ func (e *irEmitter) emitNode(nid uint16) {
 		d := e.destGP(nd, RAX)
 		if e.fused[nd.Arg1] {
 			fNd := &e.ir.Nodes[nd.Arg1]
+			if fNd.Op == irI32LtU || fNd.Op == irI64LtU || (w && fNd.Op == irI64ExtendI32U) {
+				cmpID := nd.Arg1
+				if fNd.Op == irI64ExtendI32U {
+					cmpID = fNd.Arg0
+				}
+				e.emitIntCompareToFlags(cmpID)
+				rOther := e.loadGPNoFlags(nd.Arg0, RAX)
+				if d != rOther {
+					if w {
+						a.MovReg64(d, rOther)
+					} else {
+						a.MovRegReg32(d, rOther)
+					}
+				}
+				a.AluRI(3, d, 0, w) // SBB d, 0
+				e.zfVal, e.zfSignValid, e.cmpFlagVal = railIRNoVal, false, railIRNoVal
+				e.commitGP(nd, d)
+				return
+			}
 			rOther := e.loadGP(nd.Arg0, RAX)
 			rAddr := e.loadGP(fNd.Arg0, RDX)
 			if d != rOther {
@@ -6540,6 +6604,36 @@ func (e *irEmitter) addColdStub(pred, succ uint16) int {
 	return idx
 }
 
+func (e *irEmitter) canTailDupBrTable(bid, dstID uint16) bool {
+	if e.inPrefixFast || dstID == bid || dstID == railIRNoBlock || len(e.ir.Nodes) > 3000 || e.ir.HasGCAlloc || e.f.moduleEH {
+		return false
+	}
+	dst := &e.ir.Blocks[dstID]
+	if dst.Term != irTermBrTable || dst.TermCond == railIRNoVal || dst.TableCount < 8 || dst.TableCount > 256 || dst.LoopScalarOff >= 0 {
+		return false
+	}
+	if len(dst.Preds) < 4 || len(dst.Preds) > 64 {
+		return false
+	}
+	live := 0
+	for _, nid := range dst.Nodes {
+		nd := &e.ir.Nodes[nid]
+		if nd.Dead || nd.Remat || e.fused[nid] || nd.Op == irParam || nd.Op == irPhi || nd.Op == irNop {
+			continue
+		}
+		switch nd.Op {
+		case irCall, irCallIndirect, irTailCall, irMemGrow, irMemCopy, irMemFill, irThrow,
+			irGCV6StructAlloc, irGCV6ArrayAlloc, irGCV6StructSet, irSpillGap, irReloadGap, irReturn:
+			return false
+		}
+		live++
+		if live > 12 {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 	a := e.f.a
 	b := &e.ir.Blocks[bid]
@@ -6629,6 +6723,10 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 	case irTermJump:
 		e.emitEdgeMoves(bid, b.Succ0)
 		if b.Succ0 != nextBid {
+			if e.canTailDupBrTable(bid, b.Succ0) {
+				e.emitBlockNodes(len(e.ir.RPO), b.Succ0, &e.ir.Blocks[b.Succ0], railIRNoBlock)
+				return
+			}
 			emitJmpTo(b.Succ0)
 		}
 
@@ -7658,11 +7756,25 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	a.Ret()
 
 	// 7a. Out-of-line br_table jump tables (keeps hot loop code pure in L1i/OpCache).
+	// Deduplicate by block ID so tail-duplicated threaded-dispatch sites share one table.
+	var emittedTableOff map[uint16]int
 	for _, ot := range e.outTables {
+		if emittedTableOff != nil {
+			if prevOff, ok := emittedTableOff[ot.bid]; ok {
+				a.PatchRel32(ot.leaPatch, prevOff)
+				continue
+			}
+		}
 		for a.Len()&3 != 0 {
 			a.B = append(a.B, 0xCC)
 		}
 		tableOff := a.Len()
+		if len(e.outTables) > 1 {
+			if emittedTableOff == nil {
+				emittedTableOff = make(map[uint16]int, 4)
+			}
+			emittedTableOff[ot.bid] = tableOff
+		}
 		a.PatchRel32(ot.leaPatch, tableOff)
 		for i := uint32(0); i < ot.tableCount; i++ {
 			tgt := e.ir.TableTargets[ot.tableStart+i]

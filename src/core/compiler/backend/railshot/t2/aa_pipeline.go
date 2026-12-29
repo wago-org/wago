@@ -386,6 +386,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		if f.OpFlags&FlagMem != 0 {
 			if !fastTier && f.OpFlags&FlagStore != 0 {
 				(&zRareFunc{f}).coalesceAdjacentConstStores()
+				if f.OpFlags&FlagShift != 0 && (&zRareFunc{f}).combineAdjacentByteStores() {
+					f.runDCE()
+				}
 			}
 			if cfg.GuardMode && !fastTier {
 				f.foldSafeLoadOffsetsMem(memBelow4GiB64K)
@@ -805,6 +808,9 @@ func (zc *zColdFunc) optimizeLoopT3(
 				postDirty = true
 			}
 			if (&zRareFunc{f}).coalesceAdjacentConstStores() {
+				postDirty = true
+			}
+			if f.OpFlags&FlagShift != 0 && (&zRareFunc{f}).combineAdjacentByteStores() {
 				postDirty = true
 			}
 		}
