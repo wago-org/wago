@@ -4130,6 +4130,9 @@ func (e *irEmitter) emitNode(nid uint16) {
 				a.VPandn(0, 0, r0)
 				a.VPor(d, 0, 1)
 			}
+			e.xmm0Val = railIRNoVal
+			e.xmm1Val = railIRNoVal
+			e.xmm1Mask = 0
 		} else {
 			a.MovXmmToGpr(RAX, r0, f64)
 			a.MovXmmToGpr(RDX, r1, f64)
