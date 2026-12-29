@@ -2921,7 +2921,8 @@ func (f *Func) runDomGVN() bool {
 					}
 					slot = (slot + 1) & seenMask
 				}
-				if hit && prev.memEpoch == curMemEpoch && prev.callEpoch == curEpoch &&
+				isImmutGC := (nd.Op == OpGCV6StructGet || nd.Op == OpGCV6ArrayLoad) && nd.Sub&MemConstBaseFlag != 0
+				if hit && (isImmutGC || prev.memEpoch == curMemEpoch) && prev.callEpoch == curEpoch &&
 					prev.loopDepth == b.LoopDepth && domDepth-prev.domDepth <= 4 &&
 					f.Nodes[prev.nid].Typ == nd.Typ && f.Nodes[prev.nid].IsGCRef == nd.IsGCRef {
 					setRemap(nid, prev.nid)

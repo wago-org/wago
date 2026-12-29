@@ -1144,16 +1144,22 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			}
 		}
 		var elemRK uint8
+		isImmutArr := false
 		if st, ok := b.m.TypeSubType(typeIdx); ok && st.Comp.Kind == wasm.CompArray {
+			isImmutArr = st.Comp.Array.Mut() == wasm.Const
 			if ef := st.Comp.Array.Storage(); !ef.Packed() {
 				elemRK = b.concreteHeapRefKind(typeIdx, ef.Val())
 			}
+		}
+		getSub := memKind
+		if isImmutArr {
+			getSub |= MemConstBaseFlag
 		}
 		if idxNd := &b.fn.Nodes[idx]; idxNd.Op == OpConstI32 {
 			elemSize := uint64(MemSizeBytes(memKind))
 			off := 8 + uint64(uint32(idxNd.Imm64))*elemSize
 			if off+elemSize <= 65536 {
-				id, err := b.addNode(Node{Op: OpGCV6StructGet, Typ: resMT, Sub: memKind, Flags: FlagGCArrayAccess, Arg0: addr, Arg1: NoVal, Imm32: uint32(off), IsGCRef: v6types.IsTracedRef(sk), RefKind: elemRK})
+				id, err := b.addNode(Node{Op: OpGCV6StructGet, Typ: resMT, Sub: getSub, Flags: FlagGCArrayAccess, Arg0: addr, Arg1: NoVal, Imm32: uint32(off), IsGCRef: v6types.IsTracedRef(sk), RefKind: elemRK})
 				if err != nil {
 					return err
 				}
@@ -1169,7 +1175,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		if err != nil {
 			return err
 		}
-		id, err := b.addNode(Node{Op: OpGCV6ArrayLoad, Typ: resMT, Sub: memKind, Arg0: payload, Arg1: idx, IsGCRef: v6types.IsTracedRef(sk), RefKind: elemRK})
+		id, err := b.addNode(Node{Op: OpGCV6ArrayLoad, Typ: resMT, Sub: getSub, Arg0: payload, Arg1: idx, IsGCRef: v6types.IsTracedRef(sk), RefKind: elemRK})
 		if err != nil {
 			return err
 		}

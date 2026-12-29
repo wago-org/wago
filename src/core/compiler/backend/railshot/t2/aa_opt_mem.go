@@ -3395,8 +3395,10 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 		return false
 	}
 	tgt := f.target()
+	canV128Zero := tgt.Caps.SupportsV128 || tgt.Arch == ArchAMD64
+	zeroV128Idx := ^uint32(0)
 	anyChanged := false
-	for round := 0; round < 3; round++ {
+	for round := 0; round < 4; round++ {
 		roundChanged := false
 		for _, bid := range f.RPO {
 			b := &f.Blocks[bid]
@@ -3424,13 +3426,21 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 					w, wideRaw = 1, MemI16U
 				case MemI16U, MemI16S:
 					w, wideRaw = 2, MemI32
-				case MemI32, MemI32U, MemI32S:
+				case MemI32, MemI32U, MemI32S, MemF32:
 					w, wideRaw = 4, MemI64
+				case MemI64, MemF64:
+					if !canV128Zero {
+						continue
+					}
+					w, wideRaw = 8, MemV128
 				default:
 					continue
 				}
 				v1 := &f.Nodes[n1.Arg1]
-				if v1.Dead || (v1.Op != OpConstI32 && v1.Op != OpConstI64) {
+				if v1.Dead || !v1.Op.IsConst() {
+					continue
+				}
+				if w == 8 && v1.Imm64 != 0 {
 					continue
 				}
 				type span struct{ off, end uint32 }
@@ -3464,7 +3474,7 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 						}
 						if cn.Sub == n1.Sub && (cOff == end1 || cEnd == off1) &&
 							cn.Arg1 != NoVal && !f.Nodes[cn.Arg1].Dead &&
-							(f.Nodes[cn.Arg1].Op == OpConstI32 || f.Nodes[cn.Arg1].Op == OpConstI64) {
+							f.Nodes[cn.Arg1].Op.IsConst() && (w != 8 || f.Nodes[cn.Arg1].Imm64 == 0) {
 							// Check cn does not overlap any intervening same-base store.
 							blocked := false
 							for j := 0; j < nInter; j++ {
@@ -3549,7 +3559,22 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 								}
 							}
 							var valID uint16
-							if v1.Op == cOp && v1.Imm64 == combined {
+							if w == 8 {
+								if zeroV128Idx == ^uint32(0) {
+									zeroV128Idx = uint32(len(f.V128Consts))
+									f.V128Consts = append(f.V128Consts, [2]uint64{0, 0})
+								}
+								f.HasV128 = true
+								valID = uint16(len(f.Nodes))
+								f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+									Op: OpConstV128, Typ: MtV128, Imm32: zeroV128Idx, Block: bid,
+									PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+								})
+								b.Nodes = SlabAppendOne(f.Slab, b.Nodes, 0)
+								copy(b.Nodes[ni+1:], b.Nodes[ni:])
+								b.Nodes[ni] = valID
+								ni++
+							} else if v1.Op == cOp && v1.Imm64 == combined {
 								valID = n1.Arg1
 							} else {
 								valID = uint16(len(f.Nodes))

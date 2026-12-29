@@ -524,6 +524,45 @@ func slpI32SelectMinMax(f *Func, selID uint16) (uint32, bool) {
 	return 0, false
 }
 
+// slpFloatSelectPMinMax checks if OpSelect(tVal, fVal, cmp) is bit-exact
+// IEEE-754 f32x4/f64x2 pmin or pmax (strict < or > only, preserving exact NaN
+// and signed-zero semantics). Returns (subOp, lhs, rhs, ok) where
+// pmin(lhs, rhs) = rhs < lhs ? rhs : lhs and pmax(lhs, rhs) = lhs < rhs ? rhs : lhs.
+func slpFloatSelectPMinMax(f *Func, kind slpLaneKind, selID uint16) (uint32, uint16, uint16, bool) {
+	if kind != slpF32x4 && kind != slpF64x2 {
+		return 0, NoVal, NoVal, false
+	}
+	sn := &f.Nodes[selID]
+	if sn.Op != OpSelect || sn.Arg0 == NoVal || sn.Arg1 == NoVal || sn.Arg2 == NoVal || int(sn.Arg2) >= len(f.Nodes) {
+		return 0, NoVal, NoVal, false
+	}
+	cn := &f.Nodes[sn.Arg2]
+	if cn.Dead {
+		return 0, NoVal, NoVal, false
+	}
+	var wantLt, wantGt Op
+	var subMin, subMax uint32
+	if kind == slpF32x4 {
+		wantLt, wantGt, subMin, subMax = OpF32Lt, OpF32Gt, 234, 235
+	} else {
+		wantLt, wantGt, subMin, subMax = OpF64Lt, OpF64Gt, 246, 247
+	}
+	same := cn.Arg0 == sn.Arg0 && cn.Arg1 == sn.Arg1
+	swap := cn.Arg0 == sn.Arg1 && cn.Arg1 == sn.Arg0
+	if !same && !swap {
+		return 0, NoVal, NoVal, false
+	}
+	// pmin(fVal, tVal) = tVal < fVal ? tVal : fVal
+	// pmax(fVal, tVal) = fVal < tVal ? tVal : fVal
+	if (cn.Op == wantLt && same) || (cn.Op == wantGt && swap) {
+		return subMin, sn.Arg1, sn.Arg0, true
+	}
+	if (cn.Op == wantLt && swap) || (cn.Op == wantGt && same) {
+		return subMax, sn.Arg1, sn.Arg0, true
+	}
+	return 0, NoVal, NoVal, false
+}
+
 func slpI32SelectAbs(f *Func, selID uint16) (uint16, bool) {
 	sn := &f.Nodes[selID]
 	if sn.Op != OpSelect || sn.Arg0 == NoVal || sn.Arg1 == NoVal || sn.Arg2 == NoVal || int(sn.Arg2) >= len(f.Nodes) {
@@ -1403,8 +1442,54 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					}
 				}
 
-				// 7. Vectorizable OpSelect: i32x4 abs/min/max fast-path or general cmp + v128.bitselect.
+				// 7. Vectorizable OpSelect: i32x4 abs/min/max, f32x4/f64x2 pmin/pmax, or general cmp + v128.bitselect.
 				if allowFullSIMD && op0 == OpSelect {
+					if curKind == slpF32x4 || curKind == slpF64x2 {
+						if pmSub, l0, r0id, okPM := slpFloatSelectPMinMax(f.Func, curKind, lanes[0]); okPM {
+							allPM := true
+							var a0, a1, dec0, dec1 [4]uint16
+							a0[0], a1[0] = l0, r0id
+							for i := 0; i < w; i++ {
+								s2, li, ri, ok2 := slpFloatSelectPMinMax(f.Func, curKind, lanes[i])
+								if !ok2 || s2 != pmSub {
+									allPM = false
+									break
+								}
+								a0[i], a1[i] = li, ri
+								sn := &f.Nodes[lanes[i]]
+								if int(sn.Arg2) < len(uses) && uses[sn.Arg2] == 1 {
+									if int(li) < len(uses) && uses[li] >= 2 {
+										dec0[i] = 1
+									}
+									if int(ri) < len(uses) && uses[ri] >= 2 {
+										dec1[i] = 1
+									}
+								}
+							}
+							if allPM {
+								for i := 0; i < w; i++ {
+									uses[a0[i]] -= dec0[i]
+									uses[a1[i]] -= dec1[i]
+								}
+								r0, ok0 := matchTree(a0, curKind, depth+1)
+								r1, ok1 := -1, false
+								if ok0 {
+									r1, ok1 = matchTree(a1, curKind, depth+1)
+								}
+								for i := 0; i < w; i++ {
+									uses[a0[i]] += dec0[i]
+									uses[a1[i]] += dec1[i]
+								}
+								if ok0 && ok1 && nSpecs < len(specs) {
+									idx := nSpecs
+									specs[idx] = slpOpSpec{kind: 4, subOp: pmSub, arg0: r0, arg1: r1}
+									nSpecs++
+									hasArith = true
+									return idx, true
+								}
+							}
+						}
+					}
 					if curKind == slpI32x4 || curKind == slpI32x2 {
 						if x0, okAbs := slpI32SelectAbs(f.Func, lanes[0]); okAbs {
 							allAbs := true
@@ -2076,6 +2161,52 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 						}
 					}
 					if op0 == OpSelect {
+						if curKind == slpF32x4 || curKind == slpF64x2 {
+							if pmSub, l0, r0id, okPM := slpFloatSelectPMinMax(f.Func, curKind, ls[0]); okPM {
+								allPM := true
+								var a0, a1, dec0, dec1 [4]uint16
+								a0[0], a1[0] = l0, r0id
+								for i := 0; i < curW; i++ {
+									s2, li, ri, ok2 := slpFloatSelectPMinMax(f.Func, curKind, ls[i])
+									if !ok2 || s2 != pmSub {
+										allPM = false
+										break
+									}
+									a0[i], a1[i] = li, ri
+									sn := &f.Nodes[ls[i]]
+									if int(sn.Arg2) < len(uses) && uses[sn.Arg2] == 1 {
+										if int(li) < len(uses) && uses[li] >= 2 {
+											dec0[i] = 1
+										}
+										if int(ri) < len(uses) && uses[ri] >= 2 {
+											dec1[i] = 1
+										}
+									}
+								}
+								if allPM {
+									for i := 0; i < curW; i++ {
+										uses[a0[i]] -= dec0[i]
+										uses[a1[i]] -= dec1[i]
+									}
+									r0, ok0 := matchTree(curKind, a0, depth+1)
+									r1, ok1 := -1, false
+									if ok0 {
+										r1, ok1 = matchTree(curKind, a1, depth+1)
+									}
+									for i := 0; i < curW; i++ {
+										uses[a0[i]] += dec0[i]
+										uses[a1[i]] += dec1[i]
+									}
+									if ok0 && ok1 && nSpecs < len(specs) {
+										idx := nSpecs
+										specs[idx] = slpOpSpec{kind: 4, subOp: pmSub, arg0: r0, arg1: r1}
+										nSpecs++
+										hasArith = true
+										return idx, true
+									}
+								}
+							}
+						}
 						if curKind == slpI32x4 || curKind == slpI32x2 {
 							if x0, okAbs := slpI32SelectAbs(f.Func, ls[0]); okAbs {
 								allAbs := true

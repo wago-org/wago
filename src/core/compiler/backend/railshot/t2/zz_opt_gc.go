@@ -2533,6 +2533,7 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 		val   uint16
 		sub   uint8 // 0 if from StructSet/Store, else MemSub of StructGet/ArrayLoad
 		isArr bool
+		immut bool // immutable GC field/array element (MemConstBaseFlag): never invalidated by stores
 	}
 	var tbl [16]fwdEntry
 
@@ -2561,10 +2562,10 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 			case OpCall, OpCallIndirect, OpTailCall, OpGCV6StructAlloc, OpGCV6ArrayAlloc, OpMemGrow, OpMemCopy, OpMemFill:
 				nEnt = 0
 			case OpStore:
-				// Raw OpStore on an OpGCV6ElemAddr may mutate any GC array element.
+				// Raw OpStore on an OpGCV6ElemAddr may mutate any mutable GC array element.
 				dst := 0
 				for i := 0; i < nEnt; i++ {
-					if !tbl[i].isArr {
+					if !tbl[i].isArr || tbl[i].immut {
 						tbl[dst] = tbl[i]
 						dst++
 					}
@@ -2586,11 +2587,11 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 				}
 			case OpGCV6StructSet:
 				isArr := nd.Flags&FlagGCArrayAccess != 0
-				// Invalidate any entry of the same heap kind (struct vs array) at the
-				// same byte offset, plus dynamic-index array entries on constant-offset array.set.
+				// Invalidate any mutable entry of the same heap kind (struct vs array) at the
+				// same byte offset, plus mutable dynamic-index array entries on constant-offset array.set.
 				dst := 0
 				for i := 0; i < nEnt; i++ {
-					if tbl[i].isArr != isArr || (tbl[i].idx == NoVal && tbl[i].off != nd.Imm32) {
+					if tbl[i].immut || tbl[i].isArr != isArr || (tbl[i].idx == NoVal && tbl[i].off != nd.Imm32) {
 						tbl[dst] = tbl[i]
 						dst++
 					}
@@ -2638,7 +2639,7 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 					}
 				}
 				if nEnt < len(tbl) {
-					tbl[nEnt] = fwdEntry{addr: cAddr, idx: NoVal, off: nd.Imm32, val: nid, sub: getSub, isArr: isArr}
+					tbl[nEnt] = fwdEntry{addr: cAddr, idx: NoVal, off: nd.Imm32, val: nid, sub: getSub, isArr: isArr, immut: nd.Sub&MemConstBaseFlag != 0}
 					nEnt++
 				}
 			case OpGCV6ArrayLoad:
@@ -2671,7 +2672,7 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 					}
 				}
 				if nEnt < len(tbl) {
-					tbl[nEnt] = fwdEntry{addr: nd.Arg0, idx: nd.Arg1, val: nid, sub: getSub, isArr: true}
+					tbl[nEnt] = fwdEntry{addr: nd.Arg0, idx: nd.Arg1, val: nid, sub: getSub, isArr: true, immut: nd.Sub&MemConstBaseFlag != 0}
 					nEnt++
 				}
 			}

@@ -190,7 +190,7 @@ type irEmitter struct {
 	hdrStubs         []irHdrStub
 	x16DecodeVal     uint16 // ValueID whose Decode(val) is currently cached in X16 (railIRNoVal if none)
 	x16Mem64Val      uint16 // ValueID whose linMemReg + rA is currently cached in X16 for MemAddr64
-	checked64        [4]struct {
+	checked64        [8]struct {
 		addr   uint16
 		maxEnd uint64
 	} // ValueIDs proven in-bounds up to maxEnd in current straight-line run
@@ -5810,14 +5810,12 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 			}
 			if !foundC {
 				idx := e.checked64Len
-				if idx < 4 {
+				if int(idx) < len(e.checked64) {
 					e.checked64Len++
 				} else {
 					// Evict oldest slot (shift left) so recent pointers stay hot.
-					e.checked64[0] = e.checked64[1]
-					e.checked64[1] = e.checked64[2]
-					e.checked64[2] = e.checked64[3]
-					idx = 3
+					copy(e.checked64[:len(e.checked64)-1], e.checked64[1:])
+					idx = uint8(len(e.checked64) - 1)
 				}
 				e.checked64[idx].addr = addrVal
 				e.checked64[idx].maxEnd = checkEnd
