@@ -565,6 +565,32 @@ func (e *zColdEmitter) emitGCV6StructGet(nd *irNode) {
 	e.commitGP(nd, d)
 }
 
+func isNonHeapGCRefStore(ir *irFunc, valID uint16) bool {
+	if valID == railIRNoVal || int(valID) >= len(ir.Nodes) {
+		return false
+	}
+	vn := &ir.Nodes[valID]
+	if vn.Op.IsConst() {
+		return vn.Imm64 == 0 || vn.Imm64&1 != 0
+	}
+	if vn.Op == irI64ExtendI32U && vn.Arg0 != railIRNoVal && int(vn.Arg0) < len(ir.Nodes) {
+		inner := &ir.Nodes[vn.Arg0]
+		if inner.Op == irI32Or {
+			if (inner.Arg1 != railIRNoVal && ir.Nodes[inner.Arg1].Op == irConstI32 && ir.Nodes[inner.Arg1].Imm64&1 != 0) ||
+				(inner.Arg0 != railIRNoVal && ir.Nodes[inner.Arg0].Op == irConstI32 && ir.Nodes[inner.Arg0].Imm64&1 != 0) {
+				return true
+			}
+		}
+	}
+	if vn.Op == irI64Or {
+		if (vn.Arg1 != railIRNoVal && ir.Nodes[vn.Arg1].Op == irConstI64 && ir.Nodes[vn.Arg1].Imm64&1 != 0) ||
+			(vn.Arg0 != railIRNoVal && ir.Nodes[vn.Arg0].Op == irConstI64 && ir.Nodes[vn.Arg0].Imm64&1 != 0) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *zColdEmitter) emitGCV6StructSet(nd *irNode) {
 	a := e.f.a
 	sub := nd.Sub &^ irMemFlagMask
@@ -573,10 +599,11 @@ func (e *zColdEmitter) emitGCV6StructSet(nd *irNode) {
 	if needsBarrier {
 		e.clobberFlags()
 		e.clobberX16()
-		isNullStore := e.ir.Nodes[nd.Arg1].Op.IsConst() && e.ir.Nodes[nd.Arg1].Imm64 == 0
-		if isNullStore {
-			// Storing ref.null can never create an old->young or candidate edge;
-			// only MarkActive (SATB oldVal logging) requires the cold barrier stub.
+		isNonHeap := isNonHeapGCRefStore(e.ir, nd.Arg1)
+		if isNonHeap {
+			// Storing ref.null or i31 (tagged immediate) can never create an
+			// old->young heap edge; only MarkActive (SATB oldVal logging) needs
+			// the cold barrier stub.
 			e.f.ld32(X16, gcMutatorCtxReg, v6gc.CtxOffMarkActive)
 		} else {
 			e.f.ld32(X16, gcMutatorCtxReg, v6gc.CtxOffBarrierFlags)
@@ -1776,10 +1803,10 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() error {
 		if !a.PatchBranch19(st.branchAt, a.Len()) {
 			return errRailIRFallback
 		}
-		// X16 holds BarrierFlags (bit 1 = MarkActive) or MarkActive (bit 0 = 1) when isNullStore.
-		isNullVal := e.ir.Nodes[st.valID].Op.IsConst() && e.ir.Nodes[st.valID].Imm64 == 0
+		// X16 holds BarrierFlags (bit 1 = MarkActive) or MarkActive (bit 0 = 1) when isNonHeap.
+		isNonHeap := isNonHeapGCRefStore(e.ir, st.valID)
 		var skipSATB int
-		if !isNullVal {
+		if !isNonHeap {
 			a.TstImm32(X16, 2)
 			skipSATB = a.Bcond(a64.CondEQ)
 		} else {
@@ -1829,36 +1856,42 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() error {
 		// Store newVal to slot.
 		if st.idxID != railIRNoVal {
 			e.emitGCV6RefStoreIndexed(st.baseID, st.idxID, st.valID)
-			e.clobberX16()
-			e.clobberScratchGP()
-			// Compute slotAddr = base + uint32(idx)*4 into X16.
-			rBase := e.loadGP(st.baseID, X16)
-			rIdx := e.loadGP(st.idxID, X17)
-			a.MovReg32(X17, rIdx)
-			a.AddShifted(X16, rBase, X17, 2, false)
+			if !isNonHeap {
+				e.clobberX16()
+				e.clobberScratchGP()
+				// Compute slotAddr = base + uint32(idx)*4 into X16.
+				rBase := e.loadGP(st.baseID, X16)
+				rIdx := e.loadGP(st.idxID, X17)
+				a.MovReg32(X17, rIdx)
+				a.AddShifted(X16, rBase, X17, 2, false)
+			}
 		} else {
 			e.emitGCV6RefStoreDisp(st.baseID, st.disp, st.valID)
-			e.clobberX16()
-			e.clobberScratchGP()
-			rBase := e.loadGP(st.baseID, X16)
-			if st.disp == 0 {
-				if rBase != X16 {
-					a.MovReg64(X16, rBase)
+			if !isNonHeap {
+				e.clobberX16()
+				e.clobberScratchGP()
+				rBase := e.loadGP(st.baseID, X16)
+				if st.disp == 0 {
+					if rBase != X16 {
+						a.MovReg64(X16, rBase)
+					}
+				} else if st.disp >= 0 && st.disp <= 4095 {
+					a.AddImm64(X16, rBase, uint32(st.disp))
+				} else {
+					a.MovImm64(X17, uint64(st.disp))
+					a.Add64(X16, rBase, X17)
 				}
-			} else if st.disp >= 0 && st.disp <= 4095 {
-				a.AddImm64(X16, rBase, uint32(st.disp))
-			} else {
-				a.MovImm64(X17, uint64(st.disp))
-				a.Add64(X16, rBase, X17)
 			}
 		}
-		// Dual-bit card mark: cardTable[(slotAddr - CAGE_BASE) >> 9] = 0x03.
-		a.Sub64(X16, X16, gcCageBaseReg)
-		a.LsrImm(X16, X16, 9, false)
-		e.f.ld64(X17, gcMutatorCtxReg, int32(v6gc.CtxOffCardTableBase))
-		a.Add64(X16, X17, X16)
-		a.MovImm32(X17, 3)
-		a.Strb(X17, X16, 0)
+		if !isNonHeap {
+			// Dual-bit card mark: cardTable[(slotAddr - CAGE_BASE) >> 9] = 0x03.
+			a.Sub64(X16, X16, gcCageBaseReg)
+			a.LsrImm(X16, X16, 9, false)
+			e.f.ld64(X17, gcMutatorCtxReg, int32(v6gc.CtxOffCardTableBase))
+			a.Add64(X16, X17, X16)
+			a.MovImm32(X17, 3)
+			a.Strb(X17, X16, 0)
+		}
 		e.clobberX16()
 		e.clobberScratchGP()
 

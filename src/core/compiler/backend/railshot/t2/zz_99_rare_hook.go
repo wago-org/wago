@@ -113,7 +113,14 @@ func dispatchUltraColdPass(f *Func, id ultraColdPassID) bool {
 	case ultraPromoteLoopStructFields:
 		zr.promoteLoopStructFields()
 	case ultraScalarReplaceGCV6Structs:
-		return zr.scalarReplaceNonEscapingStructs()
+		changed := false
+		for iter := 0; iter < 3; iter++ {
+			if !zr.scalarReplaceNonEscapingStructs() {
+				break
+			}
+			changed = true
+		}
+		return changed
 	case ultraForwardGCV6StructLoads:
 		return zr.forwardGCV6StructLoads()
 	case ultraHoistMem64LoopBounds:

@@ -6540,7 +6540,7 @@ func (f *Func) propagateBranchFacts() bool {
 	if len(f.Blocks) < 2 || len(f.Nodes) >= MaxNodes-4 {
 		return false
 	}
-	var const0, const1 uint16 = NoVal, NoVal
+	var const0, const1, const64Zero uint16 = NoVal, NoVal, NoVal
 	getConst := func(val uint64) uint16 {
 		if val == 0 && const0 != NoVal {
 			return const0
@@ -6564,6 +6564,22 @@ func (f *Func) propagateBranchFacts() bool {
 		} else {
 			const1 = id
 		}
+		return id
+	}
+	getConst64Zero := func() uint16 {
+		if const64Zero != NoVal {
+			return const64Zero
+		}
+		id := uint16(len(f.Nodes))
+		entry := f.RPO[0]
+		f.Nodes = SlabAppendOne(f.Slab,
+			f.Nodes, Node{
+				Op: OpConstI64, Typ: MtI64, Imm64: 0, Block: entry,
+				PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+			})
+		f.Blocks[entry].Nodes = SlabAppendOne(f.Slab,
+			f.Blocks[entry].Nodes, id)
+		const64Zero = id
 		return id
 	}
 
@@ -6664,10 +6680,47 @@ func (f *Func) propagateBranchFacts() bool {
 				}
 			}
 		}
-		if nSels == 0 && !cIsBool {
+		var eqVar, eqConst uint16 = NoVal, NoVal
+		eqOnTrue := false
+		switch cn.Op {
+		case OpI32Eq, OpI32Ne:
+			if cn.Arg0 != NoVal && cn.Arg1 != NoVal {
+				n0, n1 := &f.Nodes[cn.Arg0], &f.Nodes[cn.Arg1]
+				if n1.Op == OpConstI32 && !n0.Op.IsConst() && !n0.IsGCRef && n0.Typ == MtI32 {
+					eqVar, eqConst, eqOnTrue = cn.Arg0, cn.Arg1, cn.Op == OpI32Eq
+				} else if n0.Op == OpConstI32 && !n1.Op.IsConst() && !n1.IsGCRef && n1.Typ == MtI32 {
+					eqVar, eqConst, eqOnTrue = cn.Arg1, cn.Arg0, cn.Op == OpI32Eq
+				}
+			}
+		case OpI64Eq, OpI64Ne:
+			if cn.Arg0 != NoVal && cn.Arg1 != NoVal {
+				n0, n1 := &f.Nodes[cn.Arg0], &f.Nodes[cn.Arg1]
+				if n1.Op == OpConstI64 && !n0.Op.IsConst() && !n0.IsGCRef && n0.Typ == MtI64 {
+					eqVar, eqConst, eqOnTrue = cn.Arg0, cn.Arg1, cn.Op == OpI64Eq
+				} else if n0.Op == OpConstI64 && !n1.Op.IsConst() && !n1.IsGCRef && n1.Typ == MtI64 {
+					eqVar, eqConst, eqOnTrue = cn.Arg1, cn.Arg0, cn.Op == OpI64Eq
+				}
+			}
+		case OpI32Eqz:
+			if cn.Arg0 != NoVal && !f.Nodes[cn.Arg0].Op.IsConst() && !f.Nodes[cn.Arg0].IsGCRef && f.Nodes[cn.Arg0].Typ == MtI32 {
+				eqVar, eqConst, eqOnTrue = cn.Arg0, getConst(0), true
+			}
+		case OpI64Eqz:
+			if cn.Arg0 != NoVal && !f.Nodes[cn.Arg0].Op.IsConst() && !f.Nodes[cn.Arg0].IsGCRef && f.Nodes[cn.Arg0].Typ == MtI64 && len(f.Nodes) < MaxNodes-2 {
+				eqVar, eqConst, eqOnTrue = cn.Arg0, getConst64Zero(), true
+			}
+		default:
+			if !cIsBool && !cn.Op.IsConst() && !cn.IsGCRef && cn.Typ == MtI32 {
+				eqVar, eqConst, eqOnTrue = c, getConst(0), false
+			}
+		}
+		if nSels == 0 && !cIsBool && eqVar == NoVal {
 			continue
 		}
 		rewriteVal := func(v uint16, isTrue bool) (uint16, bool) {
+			if eqVar != NoVal && v == eqVar && isTrue == eqOnTrue {
+				return eqConst, true
+			}
 			if cIsBool {
 				if v == c {
 					if isTrue {

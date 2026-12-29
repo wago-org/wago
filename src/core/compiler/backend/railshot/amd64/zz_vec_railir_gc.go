@@ -236,9 +236,9 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			e.rdxVal = railIRNoVal
 			e.rdxGlobalsValid = false
 			e.xmm0Val = railIRNoVal
-			isNullStore := e.ir.Nodes[nd.Arg1].Op.IsConst() && e.ir.Nodes[nd.Arg1].Imm64 == 0
+			isNonHeap := isNonHeapGCRefStore(e.ir, nd.Arg1)
 			barrierOff := int32(v6gc.CtxOffBarrierFlags)
-			if isNullStore {
+			if isNonHeap {
 				barrierOff = int32(v6gc.CtxOffMarkActive)
 			}
 			a.CmpImm32Mem(gcMutatorCtxReg, barrierOff, 0)
@@ -1173,6 +1173,32 @@ func (e *zColdEmitter) emitV6ArrayAllocStubs() error {
 	return nil
 }
 
+func isNonHeapGCRefStore(ir *irFunc, valID uint16) bool {
+	if valID == railIRNoVal || int(valID) >= len(ir.Nodes) {
+		return false
+	}
+	vn := &ir.Nodes[valID]
+	if vn.Op.IsConst() {
+		return vn.Imm64 == 0 || vn.Imm64&1 != 0
+	}
+	if vn.Op == irI64ExtendI32U && vn.Arg0 != railIRNoVal && int(vn.Arg0) < len(ir.Nodes) {
+		inner := &ir.Nodes[vn.Arg0]
+		if inner.Op == irI32Or {
+			if (inner.Arg1 != railIRNoVal && ir.Nodes[inner.Arg1].Op == irConstI32 && ir.Nodes[inner.Arg1].Imm64&1 != 0) ||
+				(inner.Arg0 != railIRNoVal && ir.Nodes[inner.Arg0].Op == irConstI32 && ir.Nodes[inner.Arg0].Imm64&1 != 0) {
+				return true
+			}
+		}
+	}
+	if vn.Op == irI64Or {
+		if (vn.Arg1 != railIRNoVal && ir.Nodes[vn.Arg1].Op == irConstI64 && ir.Nodes[vn.Arg1].Imm64&1 != 0) ||
+			(vn.Arg0 != railIRNoVal && ir.Nodes[vn.Arg0].Op == irConstI64 && ir.Nodes[vn.Arg0].Imm64&1 != 0) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *zColdEmitter) emitV6RefBarrierStubs() {
 	if len(e.refBarrierStubs) == 0 {
 		return
@@ -1184,9 +1210,9 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() {
 		e.raxVal = railIRNoVal
 		e.rdxVal = railIRNoVal
 		e.rdxGlobalsValid = false
-		isNullVal := e.ir.Nodes[st.valID].Op.IsConst() && e.ir.Nodes[st.valID].Imm64 == 0
+		isNonHeap := isNonHeapGCRefStore(e.ir, st.valID)
 		skipSATB := -1
-		if !isNullVal {
+		if !isNonHeap {
 			a.CmpImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffMarkActive), 0)
 			skipSATB = a.JccPlaceholder(condE)
 		}
@@ -1226,7 +1252,7 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() {
 		} else {
 			a.Store64(base, st.disp, v)
 		}
-		if !isNullVal {
+		if !isNonHeap {
 			// Compute slotAddr = base + disp in RAX and mark card table.
 			if st.disp != 0 {
 				a.LeaDisp(RAX, base, st.disp)
