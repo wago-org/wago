@@ -945,6 +945,24 @@ func (a *Asm) VexMapMemDisp(opcodeMap, pp, op byte, dst, left, base Reg, disp in
 	}
 	a.vex3MemDisp(m, pp, op, dst, left, true, base, disp)
 }
+func (a *Asm) VexMapMemIdxScaled(opcodeMap, pp, op byte, dst, left, base, index Reg, scale byte, disp int32) {
+	m := byte(vexMap0F)
+	if opcodeMap == 0x38 {
+		m = vexMap0F38
+	} else if opcodeMap == 0x3a {
+		m = vexMap0F3A
+	}
+	a.vex3MemIdxScaledL(m, pp, op, dst, left, true, base, index, scale, disp, 0)
+}
+func (a *Asm) VexMapMemRipPlaceholder(opcodeMap, pp, op byte, dst, left Reg) int {
+	m := byte(vexMap0F)
+	if opcodeMap == 0x38 {
+		m = vexMap0F38
+	} else if opcodeMap == 0x3a {
+		m = vexMap0F3A
+	}
+	return a.vex3MemRipPlaceholder(m, pp, op, dst, left)
+}
 
 func (a *Asm) VPadddMemDisp(dst, s1, base Reg, disp int32) {
 	a.vex3MemDisp(vexMap0F, 0b01, 0xFE, dst, s1, true, base, disp)

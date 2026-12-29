@@ -1913,6 +1913,14 @@ func (e *irEmitter) computeUsesAndFusions() {
 							tryFuseLoad(b, bid, ni, nd.Arg0, wantSub, false)
 						}
 					}
+				case irV128Binary:
+					if e.f.cpuHas(shared.AMD64AVX) {
+						if _, _, _, comm, ok := amd64V128MemFoldSpec(e.f, nd.Imm32); ok {
+							if !tryFuseLoad(b, bid, ni, nd.Arg1, irMemV128, false) && comm {
+								tryFuseLoad(b, bid, ni, nd.Arg0, irMemV128, false)
+							}
+						}
+					}
 				case irI32Eqz, irI64Eqz,
 					irI32Eq, irI32Ne, irI32LtS, irI32LtU, irI32GtS, irI32GtU, irI32LeS, irI32LeU, irI32GeS, irI32GeU,
 					irI64Eq, irI64Ne, irI64LtS, irI64LtU, irI64GtS, irI64GtU, irI64LeS, irI64LeU, irI64GeS, irI64GeU:

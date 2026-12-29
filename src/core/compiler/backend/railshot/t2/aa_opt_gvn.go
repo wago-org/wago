@@ -1814,6 +1814,36 @@ func (f *Func) runLocalCSE() bool {
 			}
 			// Algebraic identity folding for post-inlining/LICM zero, one, all-ones, and self-operand patterns.
 			switch nd.Op {
+			case OpF32Neg, OpF64Neg:
+				if nd.Arg0 != NoVal {
+					a0 := resolve(nd.Arg0)
+					n0 := &f.Nodes[a0]
+					if !n0.Dead && n0.Op == nd.Op && n0.Arg0 != NoVal {
+						inner := resolve(n0.Arg0)
+						if inner != nid && !f.Nodes[inner].Dead {
+							setRemap(nid, inner)
+							nd.Dead = true
+							continue
+						}
+					}
+				}
+			case OpF32Abs, OpF64Abs:
+				if nd.Arg0 != NoVal {
+					a0 := resolve(nd.Arg0)
+					n0 := &f.Nodes[a0]
+					if !n0.Dead && n0.Op == nd.Op && a0 != nid {
+						setRemap(nid, a0)
+						nd.Dead = true
+						continue
+					}
+					negOp := OpF32Neg
+					if nd.Op == OpF64Abs {
+						negOp = OpF64Neg
+					}
+					if !n0.Dead && n0.Op == negOp && n0.Arg0 != NoVal {
+						nd.Arg0 = resolve(n0.Arg0)
+					}
+				}
 			case OpI32Add, OpI32Or, OpI32Xor:
 				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
 					a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)
@@ -2569,6 +2599,36 @@ func (f *Func) runDomGVN() bool {
 			}
 			// Algebraic identity folding for post-inlining/LICM zero, one, all-ones, and self-operand patterns.
 			switch nd.Op {
+			case OpF32Neg, OpF64Neg:
+				if nd.Arg0 != NoVal {
+					a0 := resolve(nd.Arg0)
+					n0 := &f.Nodes[a0]
+					if !n0.Dead && n0.Op == nd.Op && n0.Arg0 != NoVal {
+						inner := resolve(n0.Arg0)
+						if inner != nid && !f.Nodes[inner].Dead {
+							setRemap(nid, inner)
+							nd.Dead = true
+							continue
+						}
+					}
+				}
+			case OpF32Abs, OpF64Abs:
+				if nd.Arg0 != NoVal {
+					a0 := resolve(nd.Arg0)
+					n0 := &f.Nodes[a0]
+					if !n0.Dead && n0.Op == nd.Op && a0 != nid {
+						setRemap(nid, a0)
+						nd.Dead = true
+						continue
+					}
+					negOp := OpF32Neg
+					if nd.Op == OpF64Abs {
+						negOp = OpF64Neg
+					}
+					if !n0.Dead && n0.Op == negOp && n0.Arg0 != NoVal {
+						nd.Arg0 = resolve(n0.Arg0)
+					}
+				}
 			case OpI32Add, OpI32Or, OpI32Xor:
 				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
 					a0, a1 := resolve(nd.Arg0), resolve(nd.Arg1)

@@ -700,6 +700,119 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 	e.commitFP(nd, d)
 }
 
+func amd64V128MemFoldSpec(f *zT1Fn, sub uint32) (memMap, memPP, memOp byte, comm, ok bool) {
+	var needFeat shared.AMD64Features
+	ok = true
+	switch sub {
+	case 35:
+		memPP, memOp, comm = 1, 0x74, true
+	case 39:
+		memPP, memOp = 1, 0x64
+	case 45:
+		memPP, memOp, comm = 1, 0x75, true
+	case 49:
+		memPP, memOp = 1, 0x65
+	case 55:
+		memPP, memOp, comm = 1, 0x76, true
+	case 59:
+		memPP, memOp = 1, 0x66
+	case 214:
+		memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x29, true, shared.AMD64SSE41
+	case 217:
+		memMap, memPP, memOp, needFeat = 0x38, 1, 0x37, shared.AMD64SSE42
+	case 78:
+		memPP, memOp, comm = 1, 0xDB, true
+	case 80:
+		memPP, memOp, comm = 1, 0xEB, true
+	case 81:
+		memPP, memOp, comm = 1, 0xEF, true
+	case 110:
+		memPP, memOp, comm = 1, 0xFC, true
+	case 111:
+		memPP, memOp, comm = 1, 0xEC, true
+	case 112:
+		memPP, memOp, comm = 1, 0xDC, true
+	case 113:
+		memPP, memOp = 1, 0xF8
+	case 114:
+		memPP, memOp = 1, 0xE8
+	case 115:
+		memPP, memOp = 1, 0xD8
+	case 118:
+		memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x38, true, shared.AMD64SSE41
+	case 119:
+		memPP, memOp, comm = 1, 0xDA, true
+	case 120:
+		memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x3C, true, shared.AMD64SSE41
+	case 121:
+		memPP, memOp, comm = 1, 0xDE, true
+	case 142:
+		memPP, memOp, comm = 1, 0xFD, true
+	case 143:
+		memPP, memOp, comm = 1, 0xED, true
+	case 144:
+		memPP, memOp, comm = 1, 0xDD, true
+	case 145:
+		memPP, memOp = 1, 0xF9
+	case 146:
+		memPP, memOp = 1, 0xE9
+	case 147:
+		memPP, memOp = 1, 0xD9
+	case 149:
+		memPP, memOp, comm = 1, 0xD5, true
+	case 150:
+		memPP, memOp, comm = 1, 0xEA, true
+	case 151:
+		memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x3A, true, shared.AMD64SSE41
+	case 152:
+		memPP, memOp, comm = 1, 0xEE, true
+	case 153:
+		memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x3E, true, shared.AMD64SSE41
+	case 174:
+		memPP, memOp, comm = 1, 0xFE, true
+	case 177:
+		memPP, memOp = 1, 0xFA
+	case 181:
+		memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x40, true, shared.AMD64SSE41
+	case 182:
+		memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x39, true, shared.AMD64SSE41
+	case 183:
+		memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x3B, true, shared.AMD64SSE41
+	case 184:
+		memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x3D, true, shared.AMD64SSE41
+	case 185:
+		memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x3F, true, shared.AMD64SSE41
+	case 186:
+		memPP, memOp, comm = 1, 0xF5, true
+	case 206:
+		memPP, memOp, comm = 1, 0xD4, true
+	case 209:
+		memPP, memOp = 1, 0xFB
+	case 228:
+		memPP, memOp, comm = 0, 0x58, true
+	case 229:
+		memPP, memOp = 0, 0x5C
+	case 230:
+		memPP, memOp, comm = 0, 0x59, true
+	case 231:
+		memPP, memOp = 0, 0x5E
+	case 240:
+		memPP, memOp, comm = 1, 0x58, true
+	case 241:
+		memPP, memOp = 1, 0x5C
+	case 242:
+		memPP, memOp, comm = 1, 0x59, true
+	case 243:
+		memPP, memOp = 1, 0x5E
+	default:
+		ok = false
+	}
+	if ok && needFeat != 0 && !f.cpuHas(needFeat) {
+		ok = false
+	}
+	return
+}
+
 func (e *zColdEmitter) emitV128Binary(nd *irNode) {
 	a := e.f.a
 	f := e.f
@@ -783,60 +896,62 @@ func (e *zColdEmitter) emitV128Binary(nd *irNode) {
 		return
 	}
 
-	// VEX spilled-operand memory folding: fold [RSP+off] directly into single-op
-	// AVX instructions, saving a vmovdqu reload + scratch XMM dependency.
+	// VEX memory-operand folding: fold fused v128.load, RIP-relative v128.const,
+	// or spilled [RSP+off] directly into single-op AVX instructions.
 	if f.cpuHas(shared.AMD64AVX) {
-		var memMap, memPP, memOp byte
-		var comm bool
-		var needFeat shared.AMD64Features
-		canFold := true
-		switch sub {
-		case 78:
-			memPP, memOp, comm = 1, 0xDB, true
-		case 80:
-			memPP, memOp, comm = 1, 0xEB, true
-		case 81:
-			memPP, memOp, comm = 1, 0xEF, true
-		case 110:
-			memPP, memOp, comm = 1, 0xFC, true
-		case 113:
-			memPP, memOp = 1, 0xF8
-		case 142:
-			memPP, memOp, comm = 1, 0xFD, true
-		case 145:
-			memPP, memOp = 1, 0xF9
-		case 149:
-			memPP, memOp, comm = 1, 0xD5, true
-		case 174:
-			memPP, memOp, comm = 1, 0xFE, true
-		case 177:
-			memPP, memOp = 1, 0xFA
-		case 181:
-			memMap, memPP, memOp, comm, needFeat = 0x38, 1, 0x40, true, shared.AMD64SSE41
-		case 206:
-			memPP, memOp, comm = 1, 0xD4, true
-		case 209:
-			memPP, memOp = 1, 0xFB
-		case 228:
-			memPP, memOp, comm = 0, 0x58, true
-		case 229:
-			memPP, memOp = 0, 0x5C
-		case 230:
-			memPP, memOp, comm = 0, 0x59, true
-		case 231:
-			memPP, memOp = 0, 0x5E
-		case 240:
-			memPP, memOp, comm = 1, 0x58, true
-		case 241:
-			memPP, memOp = 1, 0x5C
-		case 242:
-			memPP, memOp, comm = 1, 0x59, true
-		case 243:
-			memPP, memOp = 1, 0x5E
-		default:
-			canFold = false
-		}
-		if canFold && (needFeat == 0 || f.cpuHas(needFeat)) {
+		if memMap, memPP, memOp, comm, canFold := amd64V128MemFoldSpec(f, sub); canFold {
+			if e.fused[nd.Arg1] || (comm && e.fused[nd.Arg0]) {
+				loadID, otherID := nd.Arg1, nd.Arg0
+				if comm && e.fused[nd.Arg0] {
+					loadID, otherID = nd.Arg0, nd.Arg1
+				}
+				ln := &e.ir.Nodes[loadID]
+				rOther := e.loadFP(otherID, 0)
+				rAddr := e.loadGP(ln.Arg0, RAX)
+				rBase := RBX
+				if ln.Sub&irMemConstBaseFlag != 0 {
+					rBase = Reg(e.ir.Nodes[ln.Arg2].PhysReg)
+				}
+				d := e.destFP(nd, 0)
+				if d == 0 {
+					e.xmm0Val = railIRNoVal
+				}
+				a.VexMapMemIdxScaled(memMap, memPP, memOp, d, rOther, rBase, rAddr, ln.MemScale(), int32(ln.Imm32))
+				e.commitFP(nd, d)
+				return
+			}
+			isNonZeroConst := func(v uint16) bool {
+				vn := &e.ir.Nodes[v]
+				if vn.Op != irConstV128 || vn.PhysReg != t2.RegNone || !vn.Remat {
+					return false
+				}
+				c := e.ir.V128Consts[vn.Imm32]
+				return c[0] != 0 || c[1] != 0
+			}
+			if isNonZeroConst(nd.Arg1) {
+				r0 := e.loadFP(nd.Arg0, 0)
+				d := e.destFP(nd, 0)
+				if d == 0 {
+					e.xmm0Val = railIRNoVal
+				}
+				c := e.ir.V128Consts[e.ir.Nodes[nd.Arg1].Imm32]
+				site := a.VexMapMemRipPlaceholder(memMap, memPP, memOp, d, r0)
+				f.recordV128Const(c[0], c[1], site)
+				e.commitFP(nd, d)
+				return
+			}
+			if comm && isNonZeroConst(nd.Arg0) {
+				r1 := e.loadFP(nd.Arg1, 0)
+				d := e.destFP(nd, 0)
+				if d == 0 {
+					e.xmm0Val = railIRNoVal
+				}
+				c := e.ir.V128Consts[e.ir.Nodes[nd.Arg0].Imm32]
+				site := a.VexMapMemRipPlaceholder(memMap, memPP, memOp, d, r1)
+				f.recordV128Const(c[0], c[1], site)
+				e.commitFP(nd, d)
+				return
+			}
 			isSpilled := func(v uint16) bool {
 				vn := &e.ir.Nodes[v]
 				return vn.PhysReg == t2.RegNone && !vn.Op.IsConst() && !(vn.Op == irConstV128 && vn.Remat) && vn.HomeSlot != t2.NoSlot && v != e.xmm0Val && v != e.xmm1Val
