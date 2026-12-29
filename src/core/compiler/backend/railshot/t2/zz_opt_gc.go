@@ -2547,9 +2547,10 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 			break
 		}
 	}
-	if !stillHasAlloc {
-		f.HasGCAlloc = false
-	}
+	// Keep f.HasGCAlloc true when !stillHasAlloc so v6AllocMode functions
+	// whose allocations were fully eliminated by SRA still emit exact
+	// gcFrameRoots metadata instead of hitting the !ir.HasGCAlloc T1 fallback.
+	_ = stillHasAlloc
 	return true
 }
 

@@ -408,6 +408,7 @@ func (f *Func) mergeSinglePredBlocks() bool {
 			}
 			b.Nodes = b.Nodes[:0]
 			a.Term = b.Term
+			a.TermTrapCode = b.TermTrapCode
 			a.TermCond = b.TermCond
 			for a.TermCond != NoVal && int(a.TermCond) < len(f.Nodes) && f.Nodes[a.TermCond].Op == OpCopy && f.Nodes[a.TermCond].Arg0 != NoVal {
 				a.TermCond = f.Nodes[a.TermCond].Arg0
@@ -5475,6 +5476,7 @@ func (f *Func) ifConvertDiamonds(allowCondStore bool) bool {
 			}
 			mBlk.Nodes = mBlk.Nodes[:0]
 			head.Term = mBlk.Term
+			head.TermTrapCode = mBlk.TermTrapCode
 			head.TermCond = mBlk.TermCond
 			head.Succ0 = mBlk.Succ0
 			head.Succ1 = mBlk.Succ1

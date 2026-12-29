@@ -2288,8 +2288,11 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					}
 				}
 				if (n0.Op == OpI32Sub || n0.Op == OpI32Xor) && n0.Arg0 != NoVal && n0.Arg1 != NoVal {
-					nd.Op, nd.Arg0, nd.Arg1 = OpI32Eq, resolve(n0.Arg0), resolve(n0.Arg1)
-					return false, true
+					ia0, ia1 := resolve(n0.Arg0), resolve(n0.Arg1)
+					if n0.Op == OpI32Xor || (f.Nodes[ia0].Op != OpPhi && f.Nodes[ia1].Op != OpPhi) {
+						nd.Op, nd.Arg0, nd.Arg1 = OpI32Eq, ia0, ia1
+						return false, true
+					}
 				}
 			}
 		}
@@ -2305,8 +2308,11 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					return foldConst32(0)
 				}
 				if (n0.Op == OpI64Sub || n0.Op == OpI64Xor) && n0.Arg0 != NoVal && n0.Arg1 != NoVal {
-					nd.Op, nd.Arg0, nd.Arg1 = OpI64Eq, resolve(n0.Arg0), resolve(n0.Arg1)
-					return false, true
+					ia0, ia1 := resolve(n0.Arg0), resolve(n0.Arg1)
+					if n0.Op == OpI64Xor || (f.Nodes[ia0].Op != OpPhi && f.Nodes[ia1].Op != OpPhi) {
+						nd.Op, nd.Arg0, nd.Arg1 = OpI64Eq, ia0, ia1
+						return false, true
+					}
 				}
 			}
 		}
@@ -3985,8 +3991,11 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				}
 				if hasC2 && expr.Arg0 != NoVal && expr.Arg1 != NoVal {
 					if c2 == 0 && (expr.Op == OpI32Sub || expr.Op == OpI32Xor) {
-						nd.Arg0, nd.Arg1 = resolve(expr.Arg0), resolve(expr.Arg1)
-						return false, true
+						ia0, ia1 := resolve(expr.Arg0), resolve(expr.Arg1)
+						if expr.Op == OpI32Xor || (f.Nodes[ia0].Op != OpPhi && f.Nodes[ia1].Op != OpPhi) {
+							nd.Arg0, nd.Arg1 = ia0, ia1
+							return false, true
+						}
 					}
 					if expr.Op == OpI32Add || expr.Op == OpI32Xor {
 						var innerX uint16 = NoVal
@@ -4037,8 +4046,11 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				}
 				if hasC2 && expr.Arg0 != NoVal && expr.Arg1 != NoVal {
 					if c2 == 0 && (expr.Op == OpI64Sub || expr.Op == OpI64Xor) {
-						nd.Arg0, nd.Arg1 = resolve(expr.Arg0), resolve(expr.Arg1)
-						return false, true
+						ia0, ia1 := resolve(expr.Arg0), resolve(expr.Arg1)
+						if expr.Op == OpI64Xor || (f.Nodes[ia0].Op != OpPhi && f.Nodes[ia1].Op != OpPhi) {
+							nd.Arg0, nd.Arg1 = ia0, ia1
+							return false, true
+						}
 					}
 					if expr.Op == OpI64Add || expr.Op == OpI64Xor {
 						var innerX uint16 = NoVal

@@ -9817,7 +9817,7 @@ func tryCompileRailIR(
 		calleeHints:               calleeHints,
 	}
 	if !ir.HasGCAlloc {
-		if gcFrameRoots != nil && gcFrameRoots.Candidate && (!v6NoGC || gcFrameRoots.AllocationMaskCount() > 0) {
+		if !(v6AllocMode && !ir.HasAnyCall && !ir.HasAllocCall) && gcFrameRoots != nil && gcFrameRoots.Candidate && (!v6NoGC || gcFrameRoots.AllocationMaskCount() > 0) {
 			if sc != nil {
 				sc.fnState.gcHelperUses = prevGCHelperUses
 				sc.fnState.usedARM64Features = prevUsedARM64Features
