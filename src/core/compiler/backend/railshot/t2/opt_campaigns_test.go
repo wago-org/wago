@@ -618,3 +618,89 @@ func TestFloatDivPow2AndNegCmpCampaign113(t *testing.T) {
 		t.Fatalf("expected (-a) < (-b) to fold to b < a, got %s", f.String())
 	}
 }
+
+func TestSimplifyCFGPreservesTermTrapCode(t *testing.T) {
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetARM64
+	f.ResultType = MtNone
+	f.Blocks = []Block{
+		{ID: 0, Term: TermJump, TermCond: NoVal, Succ0: 1, Succ1: NoBlock, LoopEndBlk: NoBlock},
+		{ID: 1, Preds: []uint16{0}, Term: TermTrap, TermTrapCode: TrapCastFailure, TermCond: NoVal, Succ0: NoBlock, Succ1: NoBlock, LoopEndBlk: NoBlock},
+	}
+	f.ComputeRPO()
+	f.mergeSinglePredBlocks()
+	if f.Blocks[0].Term != TermTrap {
+		t.Fatalf("expected b0 to merge into TermTrap, got %v", f.Blocks[0].Term)
+	}
+	if f.Blocks[0].TermTrapCode != TrapCastFailure {
+		t.Fatalf("expected TermTrapCode=TrapCastFailure (%d), got %d", TrapCastFailure, f.Blocks[0].TermTrapCode)
+	}
+}
+
+func TestCountedLoopPhiCmpPreserved(t *testing.T) {
+	// (phi + 1) != 100 must NOT be rewritten to phi != 99, preserving counted-loop exit form.
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.ResultType = MtI32
+	f.HasAnyLoop = true
+	f.Phis = []PhiDesc{{ValID: 2, Block: 1, InStart: 0, InCount: 2, InCap: 2}}
+	f.PhiInputs = []PhiInput{{Pred: 0, Val: 0}, {Pred: 1, Val: 3}}
+	f.Nodes = []Node{
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0, Remat: true, HomeSlot: NoSlot},   // 0: 0
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 1, Remat: true, HomeSlot: NoSlot},   // 1: 1
+		{Op: OpPhi, Typ: MtI32, Block: 1, Arg0: 0, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                                   // 2: i
+		{Op: OpI32Add, Typ: MtI32, Block: 1, Arg0: 2, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                    // 3: i + 1
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 100, Remat: true, HomeSlot: NoSlot}, // 4: 100
+		{Op: OpI32Ne, Typ: MtI32, Block: 1, Arg0: 3, Arg1: 4, Arg2: NoVal, HomeSlot: NoSlot},                                     // 5: (i + 1) != 100
+	}
+	f.Blocks = []Block{
+		{ID: 0, Nodes: []uint16{0, 1, 4}, Term: TermJump, TermCond: NoVal, Succ0: 1, Succ1: NoBlock, LoopEndBlk: NoBlock},
+		{ID: 1, Preds: []uint16{0, 1}, Phis: []uint16{2}, Nodes: []uint16{3, 5}, Term: TermBranch, TermCond: 5, Succ0: 1, Succ1: 2, IsLoopHdr: true, LoopDepth: 1, LoopEndBlk: NoBlock},
+		{ID: 2, Preds: []uint16{1}, Term: TermReturn, TermCond: 3, Succ0: NoBlock, Succ1: NoBlock, LoopEndBlk: NoBlock},
+	}
+	f.ComputeRPO()
+	f.runLocalCSE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	if f.Nodes[5].Op != OpI32Ne || f.Nodes[5].Arg0 != 3 || f.Nodes[5].Arg1 != 4 {
+		t.Fatalf("expected (phi+1) != 100 to stay intact, got %s", f.String())
+	}
+}
+
+func TestCrossCallV128ClobbersCalleeSavedFP(t *testing.T) {
+	// With HasCrossCallV128=true and a callee clobber summary that stripped calleeSavedFP,
+	// CallSites[0].ClobFP must still include calleeSavedFP so upper 64 bits are not clobbered.
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.ResultType = MtV128
+	f.HasV128 = true
+	f.HasAnyCall = true
+	f.V128Consts = [][2]uint64{{1, 2}}
+	f.Nodes = []Node{
+		{Op: OpConstV128, Typ: MtV128, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm32: 0, HomeSlot: NoSlot}, // 0: v128 live across call
+		{Op: OpCall, Typ: MtNone, Block: 0, Arg0: 0, Arg1: 0, Arg2: NoVal, Imm32: 0, HomeSlot: NoSlot},              // 1: call f0
+	}
+	f.Blocks = []Block{
+		{ID: 0, Nodes: []uint16{0, 1}, Term: TermReturn, TermCond: 0, Succ0: NoBlock, Succ1: NoBlock, LoopEndBlk: NoBlock},
+	}
+	f.ComputeRPO()
+	csGP := RegMask(0xF000)
+	csFP := RegMask(0xF000)
+	clobbers := []CalleeClobber{{GP: 0x0FE7, FP: 0x0FFF, Valid: true}}
+	if err := f.RunRegAlloc(csGP, csFP, 0, clobbers, true, nil, true, false); err != nil {
+		t.Fatalf("RunRegAlloc failed: %v", err)
+	}
+	if !f.HasCrossCallV128 {
+		t.Fatalf("expected HasCrossCallV128=true")
+	}
+	if len(f.CallSites) != 1 {
+		t.Fatalf("expected 1 callsite, got %d", len(f.CallSites))
+	}
+	if f.CallSites[0].ClobFP&csFP != csFP {
+		t.Fatalf("expected CallSites[0].ClobFP (%#x) to include calleeSavedFP (%#x)", uint32(f.CallSites[0].ClobFP), uint32(csFP))
+	}
+}
