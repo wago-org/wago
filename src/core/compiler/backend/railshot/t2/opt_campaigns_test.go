@@ -507,3 +507,51 @@ func TestIfConvertGCStructGetDiamondCampaign87(t *testing.T) {
 		t.Fatalf("expected single branchless block after if-conversion, got %d blocks\n%s", len(f.RPO), f.String())
 	}
 }
+
+func TestSLPReinterpretBitHackCampaign91(t *testing.T) {
+	// dst[i] = f32.reinterpret_i32(i32.reinterpret_f32(src[i]) ^ 0x80000000) for i=0..3
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 2
+	f.ResultType = MtNone
+	f.OpFlags = FlagMem | FlagStore | FlagBitwise
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                                  // 0: src
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                                  // 1: dst
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 0x80000000, Remat: true, HomeSlot: NoSlot}, // 2: mask
+	}
+	blkNodes := []uint16{0, 1, 2}
+	for lane := uint32(0); lane < 4; lane++ {
+		ld := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpLoad, Typ: MtF32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemF32, Imm32: lane * 4, HomeSlot: NoSlot})
+		ri := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpI32ReinterpretF32, Typ: MtI32, Block: 0, Arg0: ld, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot})
+		xr := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpI32Xor, Typ: MtI32, Block: 0, Arg0: ri, Arg1: 2, Arg2: NoVal, HomeSlot: NoSlot})
+		rf := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpF32ReinterpretI32, Typ: MtF32, Block: 0, Arg0: xr, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot})
+		st := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpStore, Typ: MtNone, Block: 0, Arg0: 0, Arg1: rf, Arg2: NoVal, Sub: MemF32, Imm32: lane * 4, HomeSlot: NoSlot})
+		blkNodes = append(blkNodes, ld, ri, xr, rf, st)
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: blkNodes, Term: TermReturn, TermCond: NoVal, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+	if !(&zRareFunc{f}).runSLPVectorize(true) {
+		t.Fatalf("expected SLP to vectorize f32<->i32 reinterpret bit-hack")
+	}
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	sawVecXor := false
+	for _, nid := range f.Blocks[0].Nodes {
+		nd := &f.Nodes[nid]
+		if !nd.Dead && nd.Op == OpV128Binary && nd.Imm32 == 81 {
+			sawVecXor = true
+		}
+	}
+	if !sawVecXor {
+		t.Fatalf("expected v128.xor (81) after SLP vectorization\n%s", f.String())
+	}
+}

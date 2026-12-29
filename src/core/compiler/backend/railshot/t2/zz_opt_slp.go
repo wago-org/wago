@@ -283,6 +283,7 @@ func slpBinarySubOp(arch Arch, allowFullSIMD bool, k slpLaneKind, op Op) (uint32
 }
 
 func slpConvertSubOp(dstKind slpLaneKind, op Op) (slpLaneKind, uint32, bool) {
+	// cSub == 0 with ok == true denotes a zero-cost bitcast (reinterpret) on the same v128 value.
 	switch dstKind {
 	case slpF32x4:
 		switch op {
@@ -290,6 +291,8 @@ func slpConvertSubOp(dstKind slpLaneKind, op Op) (slpLaneKind, uint32, bool) {
 			return slpI32x4, 250, true
 		case OpF32ConvertI32U:
 			return slpI32x4, 251, true
+		case OpF32ReinterpretI32:
+			return slpI32x4, 0, true
 		}
 	case slpF32x2:
 		switch op {
@@ -299,6 +302,8 @@ func slpConvertSubOp(dstKind slpLaneKind, op Op) (slpLaneKind, uint32, bool) {
 			return slpI32x2, 251, true
 		case OpF32DemoteF64:
 			return slpF64x2, 94, true
+		case OpF32ReinterpretI32:
+			return slpI32x2, 0, true
 		}
 	case slpF64x2:
 		switch op {
@@ -308,6 +313,8 @@ func slpConvertSubOp(dstKind slpLaneKind, op Op) (slpLaneKind, uint32, bool) {
 			return slpI32x2, 254, true
 		case OpF64ConvertI32U:
 			return slpI32x2, 255, true
+		case OpF64ReinterpretI64:
+			return slpI64x2, 0, true
 		}
 	case slpI32x4:
 		switch op {
@@ -315,6 +322,8 @@ func slpConvertSubOp(dstKind slpLaneKind, op Op) (slpLaneKind, uint32, bool) {
 			return slpF32x4, 248, true
 		case OpI32TruncSatF32U:
 			return slpF32x4, 249, true
+		case OpI32ReinterpretF32:
+			return slpF32x4, 0, true
 		}
 	case slpI64x2:
 		switch op {
@@ -322,6 +331,8 @@ func slpConvertSubOp(dstKind slpLaneKind, op Op) (slpLaneKind, uint32, bool) {
 			return slpI32x2, 199, true // i64x2.extend_low_i32x4_s
 		case OpI64ExtendI32U:
 			return slpI32x2, 201, true // i64x2.extend_low_i32x4_u
+		case OpI64ReinterpretF64:
+			return slpF64x2, 0, true
 		}
 	case slpI32x2:
 		switch op {
@@ -329,6 +340,12 @@ func slpConvertSubOp(dstKind slpLaneKind, op Op) (slpLaneKind, uint32, bool) {
 			return slpF32x2, 248, true
 		case OpI32TruncSatF32U:
 			return slpF32x2, 249, true
+		case OpI32TruncSatF64S:
+			return slpF64x2, 252, true // i32x4.trunc_sat_f64x2_s_zero
+		case OpI32TruncSatF64U:
+			return slpF64x2, 253, true // i32x4.trunc_sat_f64x2_u_zero
+		case OpI32ReinterpretF32:
+			return slpF32x2, 0, true
 		}
 	}
 	return slpNone, 0, false
@@ -1371,7 +1388,13 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 							a0[i] = f.Nodes[lanes[i]].Arg0
 						}
 						r0, ok0 := matchTree(a0, srcKind, depth+1)
-						if !ok0 || nSpecs >= len(specs) {
+						if !ok0 {
+							return -1, false
+						}
+						if cSub == 0 {
+							return r0, true
+						}
+						if nSpecs >= len(specs) {
 							return -1, false
 						}
 						idx := nSpecs
@@ -2162,12 +2185,17 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 							a0[i] = f.Nodes[ls[i]].Arg0
 						}
 						r0, ok0 := matchTree(srcKind, a0, depth+1)
-						if ok0 && nSpecs < len(specs) {
-							idx := nSpecs
-							specs[idx] = slpOpSpec{kind: 3, subOp: cSub, arg0: r0}
-							nSpecs++
-							hasArith = true
-							return idx, true
+						if ok0 {
+							if cSub == 0 {
+								return r0, true
+							}
+							if nSpecs < len(specs) {
+								idx := nSpecs
+								specs[idx] = slpOpSpec{kind: 3, subOp: cSub, arg0: r0}
+								nSpecs++
+								hasArith = true
+								return idx, true
+							}
 						}
 					}
 				}

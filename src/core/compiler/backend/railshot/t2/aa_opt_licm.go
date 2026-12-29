@@ -3844,6 +3844,9 @@ func (f *zColdFunc) promoteLoopMemScalars(
 		if arg0 == NoVal || int(arg0) >= len(f.Nodes) {
 			return NoVal, 0, false
 		}
+		if !f.MemAddr64 && f.Nodes[arg0].Op == OpConstI32 {
+			return NoVal, uint64(uint32(f.Nodes[arg0].Imm64)) + uint64(imm32), true
+		}
 		if !isInv(arg0) || f.Nodes[arg0].Op.IsConst() {
 			return NoVal, 0, false
 		}
@@ -4016,14 +4019,16 @@ func (f *zColdFunc) promoteLoopMemScalars(
 				}
 				if idx < c.firstIdx && vInit == NoVal && nd.Op == OpStore {
 					// Store before first access of c: safe only if c cannot trap when nd succeeded.
-					if nd.Arg0 != c.rawArg0 || cRawEnd > uint64(nd.Imm32)+uint64(MemSizeBytes(nd.Sub)) {
+					cNoTrap := c.key.base == NoVal && cEnd <= memMinBytes
+					if !cNoTrap && (nd.Arg0 != c.rawArg0 || cRawEnd > uint64(nd.Imm32)+uint64(MemSizeBytes(nd.Sub))) {
 						ok = false
 						break
 					}
 				}
 				if idx > c.firstSt {
 					// Access after first store of c: safe only if nd cannot trap (dominated by an earlier in-bounds check).
-					if nd.Arg0 != c.rawArg0 || uint64(nd.Imm32)+uint64(MemSizeBytes(nd.Sub)) > maxCheckedEnd {
+					ndNoTrap := oBase == NoVal && oEnd <= memMinBytes
+					if !ndNoTrap && (nd.Arg0 != c.rawArg0 || uint64(nd.Imm32)+uint64(MemSizeBytes(nd.Sub)) > maxCheckedEnd) {
 						ok = false
 						break
 					}
