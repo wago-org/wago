@@ -2055,7 +2055,7 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 			if !nd.Dead && (nd.Op == OpGCV6StructAlloc ||
 				(nd.Op == OpGCV6ArrayAlloc && nd.Imm64 > 0 && nd.Imm64 <= 8 &&
 					nd.Arg0 != NoVal && int(nd.Arg0) < nNodes &&
-					f.Nodes[nd.Arg0].Op == OpConstI32 && f.Nodes[nd.Arg0].Imm64 <= 16)) {
+					f.Nodes[nd.Arg0].Op == OpConstI32 && f.Nodes[nd.Arg0].Imm64 <= 32)) {
 				allocs = append(allocs, nid)
 			}
 		}

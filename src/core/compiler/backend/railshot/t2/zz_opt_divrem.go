@@ -316,6 +316,20 @@ func (f *Func) irKnownNonNeg64(v uint16, depth int) bool {
 			return true
 		}
 		return f.irKnownNonNeg64(nd.Arg0, depth+1) || f.irKnownNonNeg64(nd.Arg1, depth+1)
+	case OpI64Or, OpI64Xor:
+		return f.irKnownNonNeg64(nd.Arg0, depth+1) && f.irKnownNonNeg64(nd.Arg1, depth+1)
+	case OpI64DivU:
+		if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && f.Nodes[nd.Arg1].Imm64 >= 2 {
+			return true
+		}
+	case OpI64RemU:
+		if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && int64(f.Nodes[nd.Arg1].Imm64) > 0 {
+			return true
+		}
+	case OpI64DivS, OpI64RemS:
+		if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && int64(f.Nodes[nd.Arg1].Imm64) > 0 {
+			return f.irKnownNonNeg64(nd.Arg0, depth+1)
+		}
 	case OpI64ShrU:
 		if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && (f.Nodes[nd.Arg1].Imm64&63) >= 1 {
 			return true
