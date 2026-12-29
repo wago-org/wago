@@ -4545,6 +4545,50 @@ func (f *Func) ifConvertDiamonds(allowCondStore bool) bool {
 						}
 						continue
 					}
+					if nd.Op == OpGCV6StructGet && nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal {
+						// A WasmGC struct.get on the exact same decoded struct address
+						// that was already dereferenced by a dominating struct.get in
+						// head (with no intervening GC alloc/call) is guaranteed non-null
+						// and statically in-bounds -> 100% safe to speculate into head
+						// for branchless BST/tree traversal!
+						okGC := false
+						cur := headID
+						for hops := 0; hops < 4 && !okGC; hops++ {
+							cb := &f.Blocks[cur]
+							gcBarrier := false
+							for ri := len(cb.Nodes) - 1; ri >= 0; ri-- {
+								dn := &f.Nodes[cb.Nodes[ri]]
+								if dn.Dead {
+									continue
+								}
+								if dn.Op == OpGCV6StructGet && dn.Flags&FlagGCArrayAccess == 0 && dn.Arg0 == nd.Arg0 {
+									okGC = true
+									break
+								}
+								if dn.Op == OpGCV6StructAlloc || dn.Op == OpGCV6ArrayAlloc || dn.Op == OpCall || dn.Op == OpCallIndirect {
+									gcBarrier = true
+									break
+								}
+							}
+							if okGC || gcBarrier || len(cb.Preds) != 1 || cb.Preds[0] == cur {
+								break
+							}
+							cur = cb.Preds[0]
+						}
+						if !okGC {
+							return false, 0, NoVal, NoVal
+						}
+						selectChainOnly = false
+						cost += 2
+						maxC := 4
+						if head.LoopDepth > 0 && loadID == NoVal {
+							maxC = 8
+						}
+						if cost > maxC {
+							return false, 0, NoVal, NoVal
+						}
+						continue
+					}
 					if !isPureSpeculable(nd) {
 						return false, 0, NoVal, NoVal
 					}

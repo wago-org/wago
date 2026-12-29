@@ -467,3 +467,43 @@ func TestGCConstIndexArrayFoldCampaign83(t *testing.T) {
 			f.Nodes[8].Op, f.Nodes[8].Arg0, f.Nodes[8].Imm32, f.Nodes[8].Flags)
 	}
 }
+
+func TestIfConvertGCStructGetDiamondCampaign87(t *testing.T) {
+	// BST step: head loads cur.val, compares key < cur.val; then loads cur.left; else loads cur.right; merge phi.
+	// Should if-convert into branchless OpSelect(cur.left, cur.right, cmp)!
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 2
+	f.ResultType = MtI64
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI64, Block: 0, Imm32: 0, IsGCRef: true, HomeSlot: NoSlot},                                      // 0: cur ref
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},                                                     // 1: key
+		{Op: OpGCV6Decode, Typ: MtI64, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot},                       // 2: addr
+		{Op: OpGCV6StructGet, Typ: MtI32, Block: 0, Arg0: 2, Arg1: NoVal, Arg2: NoVal, Sub: MemI32, Imm32: 4, HomeSlot: NoSlot},  // 3: cur.val
+		{Op: OpI32LtS, Typ: MtI32, Block: 0, Arg0: 1, Arg1: 3, Arg2: NoVal, HomeSlot: NoSlot},                               // 4: key < cur.val
+		{Op: OpGCV6StructGet, Typ: MtI64, Block: 1, Arg0: 2, Arg1: NoVal, Arg2: NoVal, Sub: MemI64, Imm32: 8, IsGCRef: true, HomeSlot: NoSlot},  // 5: cur.left
+		{Op: OpGCV6StructGet, Typ: MtI64, Block: 2, Arg0: 2, Arg1: NoVal, Arg2: NoVal, Sub: MemI64, Imm32: 16, IsGCRef: true, HomeSlot: NoSlot}, // 6: cur.right
+		{Op: OpPhi, Typ: MtI64, Block: 3, Arg0: 0, Arg1: NoVal, Arg2: NoVal, IsGCRef: true, HomeSlot: NoSlot},               // 7: phi
+	}
+	f.Phis = []PhiDesc{{ValID: 7, Block: 3, Typ: MtI64, InStart: 0, InCount: 2}}
+	f.PhiInputs = []PhiInput{{Pred: 1, Val: 5}, {Pred: 2, Val: 6}}
+	f.Blocks = []Block{
+		{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4}, Term: TermBranch, TermCond: 4, Succ0: 1, Succ1: 2},
+		{ID: 1, Preds: []uint16{0}, Nodes: []uint16{5}, Term: TermJump, TermCond: NoVal, Succ0: 3, Succ1: NoBlock},
+		{ID: 2, Preds: []uint16{0}, Nodes: []uint16{6}, Term: TermJump, TermCond: NoVal, Succ0: 3, Succ1: NoBlock},
+		{ID: 3, Preds: []uint16{1, 2}, Phis: []uint16{7}, Term: TermReturn, TermCond: 7, Succ0: NoBlock, Succ1: NoBlock},
+	}
+	f.ComputeRPO()
+	if !f.ifConvertDiamonds(true) {
+		t.Fatalf("expected ifConvertDiamonds to convert GC struct.get BST diamond")
+	}
+	f.mergeSinglePredBlocks()
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	if len(f.RPO) != 1 {
+		t.Fatalf("expected single branchless block after if-conversion, got %d blocks\n%s", len(f.RPO), f.String())
+	}
+}
