@@ -1403,6 +1403,71 @@ func (zr *zColdFunc) peepholeKnownBits() bool {
 							z = (o0 & o1) | (z0 & z1)
 						}
 					}
+				case OpI32Rotl, OpI32Rotr:
+					if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 {
+						if vis[nd.Arg0] == 0 {
+							ready = false
+						} else {
+							k := int(uint32(f.Nodes[nd.Arg1].Imm64) & 31)
+							if nd.Op == OpI32Rotr {
+								k = -k
+							}
+							o = bits.RotateLeft32(ones[nd.Arg0], k)
+							z = bits.RotateLeft32(zeros[nd.Arg0], k)
+						}
+					}
+				case OpI32Extend8S:
+					if nd.Arg0 != NoVal {
+						if vis[nd.Arg0] == 0 {
+							ready = false
+						} else {
+							o0, z0 := ones[nd.Arg0], zeros[nd.Arg0]
+							o = o0 & 0xFF
+							z = z0 & 0xFF
+							if o0&0x80 != 0 {
+								o |= 0xFFFFFF00
+							}
+							if z0&0x80 != 0 {
+								z |= 0xFFFFFF00
+							}
+						}
+					}
+				case OpI32Extend16S:
+					if nd.Arg0 != NoVal {
+						if vis[nd.Arg0] == 0 {
+							ready = false
+						} else {
+							o0, z0 := ones[nd.Arg0], zeros[nd.Arg0]
+							o = o0 & 0xFFFF
+							z = z0 & 0xFFFF
+							if o0&0x8000 != 0 {
+								o |= 0xFFFF0000
+							}
+							if z0&0x8000 != 0 {
+								z |= 0xFFFF0000
+							}
+						}
+					}
+				case OpI32RemU:
+					if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 {
+						d := uint32(f.Nodes[nd.Arg1].Imm64)
+						if d > 0 {
+							w := bits.Len32(d - 1)
+							if w < 32 {
+								z = ^uint32(0) << uint(w)
+							}
+						}
+					}
+				case OpI32DivU:
+					if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 {
+						d := uint32(f.Nodes[nd.Arg1].Imm64)
+						if d > 1 {
+							w := bits.Len32(0xFFFFFFFF / d)
+							if w < 32 {
+								z = ^uint32(0) << uint(w)
+							}
+						}
+					}
 				case OpI32Shl:
 					if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 {
 						if vis[nd.Arg0] == 0 {
