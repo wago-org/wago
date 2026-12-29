@@ -555,3 +555,34 @@ func TestSLPReinterpretBitHackCampaign91(t *testing.T) {
 		t.Fatalf("expected v128.xor (81) after SLP vectorization\n%s", f.String())
 	}
 }
+
+func TestPeepholeTwoValEqOrCampaign108(t *testing.T) {
+	// (ch == 'E') | (ch == 'e') -> (ch | 0x20) == 'e'
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 1
+	f.ResultType = MtI32
+	f.OpFlags = FlagBitwise
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},                                                            // 0: ch
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 'E', Remat: true, HomeSlot: NoSlot},   // 1: 'E' (0x45)
+		{Op: OpI32Eq, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 1, Arg2: NoVal, HomeSlot: NoSlot},                                       // 2
+		{Op: OpConstI32, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: 'e', Remat: true, HomeSlot: NoSlot},   // 3: 'e' (0x65)
+		{Op: OpI32Eq, Typ: MtI32, Block: 0, Arg0: 0, Arg1: 3, Arg2: NoVal, HomeSlot: NoSlot},                                       // 4
+		{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: 2, Arg1: 4, Arg2: NoVal, HomeSlot: NoSlot},                                       // 5 -> (ch | 0x20) == 'e'
+	}
+	f.Blocks = []Block{{ID: 0, Nodes: []uint16{0, 1, 2, 3, 4, 5}, Term: TermReturn, TermCond: 5, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+	f.peepholeRangeChecks()
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	if f.Nodes[5].Op != OpI32Eq {
+		t.Fatalf("expected node 5 to fold to OpI32Eq((ch|0x20), 'e'), got %v\n%s", f.Nodes[5].Op, f.String())
+	}
+	if f.Nodes[f.Nodes[5].Arg0].Op != OpI32Or || f.Nodes[f.Nodes[5].Arg1].Imm64 != 'e' {
+		t.Fatalf("unexpected folded operands: %s", f.String())
+	}
+}

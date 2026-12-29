@@ -643,6 +643,135 @@ func (f *Func) peepholeRangeChecks() {
 			wantInside := nd.Op == OpI32And
 			b0, ok0 := parseBound(nd.Arg0, wantInside)
 			if !ok0 {
+				// Fold 2-value equality disjunction / inequality conjunction on same variable:
+				//   (x == c1) | (x == c2)  ->  x <=u 1 (if {0,1}), (x | bit) == (c1 | bit) (if c1^c2 is pow2),
+				//                              or (x - lo) <=u 1 (if adjacent).
+				//   (x != c1) & (x != c2)  ->  x >u 1, (x | bit) != (c1 | bit), or (x - lo) >u 1.
+				parseEqConst := func(cid uint16, wantEq bool) (uint16, uint64, bool, bool) {
+					if cid == NoVal || int(cid) >= len(f.Nodes) {
+						return 0, 0, false, false
+					}
+					cn := &f.Nodes[cid]
+					if cn.Dead {
+						return 0, 0, false, false
+					}
+					if wantEq && cn.Op == OpI32Eqz && cn.Arg0 != NoVal && !f.Nodes[cn.Arg0].Op.IsConst() {
+						return cn.Arg0, 0, false, true
+					}
+					if wantEq && cn.Op == OpI64Eqz && cn.Arg0 != NoVal && !f.Nodes[cn.Arg0].Op.IsConst() {
+						return cn.Arg0, 0, true, true
+					}
+					if cn.Arg0 == NoVal || cn.Arg1 == NoVal {
+						return 0, 0, false, false
+					}
+					a0, a1 := &f.Nodes[cn.Arg0], &f.Nodes[cn.Arg1]
+					if (wantEq && cn.Op == OpI32Eq) || (!wantEq && cn.Op == OpI32Ne) {
+						if a1.Op == OpConstI32 && !a0.Op.IsConst() {
+							return cn.Arg0, uint64(uint32(a1.Imm64)), false, true
+						}
+						if a0.Op == OpConstI32 && !a1.Op.IsConst() {
+							return cn.Arg1, uint64(uint32(a0.Imm64)), false, true
+						}
+					} else if (wantEq && cn.Op == OpI64Eq) || (!wantEq && cn.Op == OpI64Ne) {
+						if a1.Op == OpConstI64 && !a0.Op.IsConst() {
+							return cn.Arg0, a1.Imm64, true, true
+						}
+						if a0.Op == OpConstI64 && !a1.Op.IsConst() {
+							return cn.Arg1, a0.Imm64, true, true
+						}
+					}
+					return 0, 0, false, false
+				}
+				wantEq := nd.Op == OpI32Or
+				x0, c0, is64_0, eok0 := parseEqConst(nd.Arg0, wantEq)
+				x1, c1, is64_1, eok1 := parseEqConst(nd.Arg1, wantEq)
+				if eok0 && eok1 && x0 == x1 && is64_0 == is64_1 && c0 != c1 && len(f.Nodes) < MaxNodes-6 {
+					constOp, typ := OpConstI32, MtI32
+					orOp, subOp := OpI32Or, OpI32Sub
+					eqOp, neOp, leUOp, gtUOp := OpI32Eq, OpI32Ne, OpI32LeU, OpI32GtU
+					if is64_0 {
+						constOp, typ = OpConstI64, MtI64
+						orOp, subOp = OpI64Or, OpI64Sub
+						eqOp, neOp, leUOp, gtUOp = OpI64Eq, OpI64Ne, OpI64LeU, OpI64GtU
+					}
+					lo, hi := c0, c1
+					if lo > hi {
+						lo, hi = hi, lo
+					}
+					diff := c0 ^ c1
+					if lo == 0 && hi == 1 {
+						cOne := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: constOp, Typ: typ, Imm64: 1, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+						})
+						b.Nodes = SlabAppendOne(f.Slab, b.Nodes, 0)
+						copy(b.Nodes[idx+1:], b.Nodes[idx:])
+						b.Nodes[idx] = cOne
+						idx++
+						nd = &f.Nodes[nid]
+						if wantEq {
+							nd.Op = leUOp
+						} else {
+							nd.Op = gtUOp
+						}
+						nd.Arg0, nd.Arg1 = x0, cOne
+					} else if diff != 0 && (diff&(diff-1)) == 0 {
+						cBit := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: constOp, Typ: typ, Imm64: diff, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+						})
+						orID := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: orOp, Typ: typ, Arg0: x0, Arg1: cBit, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+						})
+						cTgt := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: constOp, Typ: typ, Imm64: c0 | diff, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+						})
+						b.Nodes = SlabAppend(f.Slab, b.Nodes, 0, 0, 0)
+						copy(b.Nodes[idx+3:], b.Nodes[idx:])
+						b.Nodes[idx], b.Nodes[idx+1], b.Nodes[idx+2] = cBit, orID, cTgt
+						idx += 3
+						nd = &f.Nodes[nid]
+						if wantEq {
+							nd.Op = eqOp
+						} else {
+							nd.Op = neOp
+						}
+						nd.Arg0, nd.Arg1 = orID, cTgt
+					} else if (!is64_0 && uint32(hi) == uint32(lo)+1) || (is64_0 && hi == lo+1) {
+						cLo := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: constOp, Typ: typ, Imm64: lo, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+						})
+						subID := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: subOp, Typ: typ, Arg0: x0, Arg1: cLo, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+						})
+						cOne := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: constOp, Typ: typ, Imm64: 1, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+						})
+						b.Nodes = SlabAppend(f.Slab, b.Nodes, 0, 0, 0)
+						copy(b.Nodes[idx+3:], b.Nodes[idx:])
+						b.Nodes[idx], b.Nodes[idx+1], b.Nodes[idx+2] = cLo, subID, cOne
+						idx += 3
+						nd = &f.Nodes[nid]
+						if wantEq {
+							nd.Op = leUOp
+						} else {
+							nd.Op = gtUOp
+						}
+						nd.Arg0, nd.Arg1 = subID, cOne
+					}
+				}
 				continue
 			}
 			b1, ok1 := parseBound(nd.Arg1, wantInside)
