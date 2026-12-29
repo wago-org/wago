@@ -992,7 +992,7 @@ func (b *instanceBuilder) instantiateDirectWasm1(mappingOwner *Compiled) (*Insta
 	var funcRefDescs []byte
 	var tableDesc []byte
 	var tableDescPtr uintptr
-	if c.HasTable {
+	if tablesForImage && c.HasTable {
 		// Allocate descriptor arena for local functions (slot 0 = null sentinel).
 		nFuncs := len(c.FuncTypeID)
 		funcRefDescs = ar.Alloc((nFuncs + 1) * runtime.FuncRefDescBytes)
