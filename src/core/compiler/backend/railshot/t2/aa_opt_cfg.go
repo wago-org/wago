@@ -6850,7 +6850,190 @@ func (f *Func) propagateBranchFacts() bool {
 				eqVar, eqConst, eqOnTrue = c, getConst(0), false
 			}
 		}
-		if nSels == 0 && !cIsBool && eqVar == NoVal {
+		extractConstCmp := func(n *Node) (v uint16, op Op, c uint64, is64 bool, ok bool) {
+			if n.Dead {
+				return 0, OpNop, 0, false, false
+			}
+			switch n.Op {
+			case OpI32Eqz:
+				if n.Arg0 != NoVal && !f.Nodes[n.Arg0].Op.IsConst() {
+					return n.Arg0, OpI32Eq, 0, false, true
+				}
+			case OpI64Eqz:
+				if n.Arg0 != NoVal && !f.Nodes[n.Arg0].Op.IsConst() {
+					return n.Arg0, OpI64Eq, 0, true, true
+				}
+			case OpI32Eq, OpI32Ne, OpI32LtS, OpI32LeS, OpI32GtS, OpI32GeS, OpI32LtU, OpI32LeU, OpI32GtU, OpI32GeU:
+				if n.Arg0 != NoVal && n.Arg1 != NoVal {
+					n0, n1 := &f.Nodes[n.Arg0], &f.Nodes[n.Arg1]
+					if n1.Op == OpConstI32 && !n0.Op.IsConst() {
+						return n.Arg0, n.Op, uint64(uint32(n1.Imm64)), false, true
+					}
+					if n0.Op == OpConstI32 && !n1.Op.IsConst() {
+						return n.Arg1, SwapIntCmpOp(n.Op), uint64(uint32(n0.Imm64)), false, true
+					}
+				}
+			case OpI64Eq, OpI64Ne, OpI64LtS, OpI64LeS, OpI64GtS, OpI64GeS, OpI64LtU, OpI64LeU, OpI64GtU, OpI64GeU:
+				if n.Arg0 != NoVal && n.Arg1 != NoVal {
+					n0, n1 := &f.Nodes[n.Arg0], &f.Nodes[n.Arg1]
+					if n1.Op == OpConstI64 && !n0.Op.IsConst() {
+						return n.Arg0, n.Op, n1.Imm64, true, true
+					}
+					if n0.Op == OpConstI64 && !n1.Op.IsConst() {
+						return n.Arg1, SwapIntCmpOp(n.Op), n0.Imm64, true, true
+					}
+				}
+			}
+			return 0, OpNop, 0, false, false
+		}
+		evalImpliedCmp := func(kOp Op, kC uint64, tOp Op, tC uint64, is64 bool) (uint64, bool) {
+			if kOp == tOp && kC == tC {
+				return 1, true
+			}
+			if invCmpOp(kOp) == tOp && kC == tC {
+				return 0, true
+			}
+			// Normalize 64-bit opcodes to 32-bit equivalents for uniform switch.
+			normOp := func(op Op) Op {
+				if !is64 {
+					return op
+				}
+				return op - (OpI64Eq - OpI32Eq)
+			}
+			ko, to := normOp(kOp), normOp(tOp)
+			ks, ts := int64(int32(kC)), int64(int32(tC))
+			if is64 {
+				ks, ts = int64(kC), int64(tC)
+			}
+			switch ko {
+			case OpI32LtU:
+				if tC >= kC {
+					switch to {
+					case OpI32LtU, OpI32Ne:
+						return 1, true
+					case OpI32GeU, OpI32Eq:
+						return 0, true
+					}
+				}
+				if kC > 0 && tC >= kC-1 {
+					switch to {
+					case OpI32LeU:
+						return 1, true
+					case OpI32GtU:
+						return 0, true
+					}
+				}
+			case OpI32LeU:
+				if tC >= kC {
+					switch to {
+					case OpI32LeU:
+						return 1, true
+					case OpI32GtU:
+						return 0, true
+					}
+				}
+				if tC > kC {
+					switch to {
+					case OpI32LtU, OpI32Ne:
+						return 1, true
+					case OpI32GeU, OpI32Eq:
+						return 0, true
+					}
+				}
+			case OpI32GeU:
+				if tC <= kC {
+					switch to {
+					case OpI32GeU:
+						return 1, true
+					case OpI32LtU:
+						return 0, true
+					}
+				}
+				if tC < kC {
+					switch to {
+					case OpI32GtU, OpI32Ne:
+						return 1, true
+					case OpI32LeU, OpI32Eq:
+						return 0, true
+					}
+				}
+			case OpI32GtU:
+				if tC <= kC {
+					switch to {
+					case OpI32GtU, OpI32GeU, OpI32Ne:
+						return 1, true
+					case OpI32LeU, OpI32LtU, OpI32Eq:
+						return 0, true
+					}
+				}
+			case OpI32LtS:
+				if ts >= ks {
+					switch to {
+					case OpI32LtS, OpI32Ne:
+						return 1, true
+					case OpI32GeS, OpI32Eq:
+						return 0, true
+					}
+				}
+				if ts >= ks-1 && ks > -1<<63 {
+					switch to {
+					case OpI32LeS:
+						return 1, true
+					case OpI32GtS:
+						return 0, true
+					}
+				}
+			case OpI32LeS:
+				if ts >= ks {
+					switch to {
+					case OpI32LeS:
+						return 1, true
+					case OpI32GtS:
+						return 0, true
+					}
+				}
+				if ts > ks {
+					switch to {
+					case OpI32LtS, OpI32Ne:
+						return 1, true
+					case OpI32GeS, OpI32Eq:
+						return 0, true
+					}
+				}
+			case OpI32GeS:
+				if ts <= ks {
+					switch to {
+					case OpI32GeS:
+						return 1, true
+					case OpI32LtS:
+						return 0, true
+					}
+				}
+				if ts < ks {
+					switch to {
+					case OpI32GtS, OpI32Ne:
+						return 1, true
+					case OpI32LeS, OpI32Eq:
+						return 0, true
+					}
+				}
+			case OpI32GtS:
+				if ts <= ks {
+					switch to {
+					case OpI32GtS, OpI32GeS, OpI32Ne:
+						return 1, true
+					case OpI32LeS, OpI32LtS, OpI32Eq:
+						return 0, true
+					}
+				}
+			}
+			return 0, false
+		}
+		cmpVar, cmpOp, cmpC, cmpIs64, hasCmpFact := extractConstCmp(cn)
+		if !hasCmpFact && !cIsBool && !cn.Op.IsConst() && cn.Typ == MtI32 {
+			cmpVar, cmpOp, cmpC, cmpIs64, hasCmpFact = c, OpI32Ne, 0, false, true
+		}
+		if nSels == 0 && !cIsBool && eqVar == NoVal && !hasCmpFact {
 			continue
 		}
 		rewriteVal := func(v uint16, isTrue bool) (uint16, bool) {
@@ -6916,10 +7099,26 @@ func (f *Func) propagateBranchFacts() bool {
 					changed = true
 				}
 			}
+			var edgeCmpOp Op = OpNop
+			if hasCmpFact {
+				edgeCmpOp = cmpOp
+				if !isTrue {
+					edgeCmpOp = invCmpOp(cmpOp)
+				}
+			}
 			for _, nid := range sb.Nodes {
 				nd := &f.Nodes[nid]
 				if nd.Dead || nd.Op.IsConst() {
 					continue
+				}
+				if edgeCmpOp != OpNop {
+					if tv, top, tc, t64, ok := extractConstCmp(nd); ok && tv == cmpVar && t64 == cmpIs64 {
+						if res, implied := evalImpliedCmp(edgeCmpOp, cmpC, top, tc, cmpIs64); implied {
+							nd.Op, nd.Typ, nd.Arg0, nd.Arg1, nd.Arg2, nd.Imm64, nd.Remat = OpConstI32, MtI32, NoVal, NoVal, NoVal, res, true
+							changed = true
+							continue
+						}
+					}
 				}
 				if nd.Op == OpSelect && nd.Arg2 == c {
 					rep := nd.Arg1

@@ -1620,6 +1620,14 @@ func (e *irEmitter) computeUsesAndFusions() {
 							e.fused[prevEmit] = true
 						}
 					}
+				case irF32Neg, irF64Neg:
+					wantMul := irF32Mul
+					if nd.Op == irF64Neg {
+						wantMul = irF64Mul
+					}
+					if prevEmit == nd.Arg0 && e.useCount[prevEmit] == 1 && e.ir.Nodes[prevEmit].Op == wantMul {
+						e.fused[prevEmit] = true
+					}
 				case irI32Add, irI32And, irI32Or, irI32Xor:
 					if nd.Op == irI32Add && nd.NeedOF() {
 						break
@@ -4628,6 +4636,14 @@ func (e *irEmitter) emitNode(nid uint16) {
 		e.commitFP(nd, d)
 	case irF32Neg, irF64Neg:
 		f64 := nd.Op == irF64Neg
+		if nd.Arg0 != railIRNoVal && e.fused[nd.Arg0] {
+			mn := &e.ir.Nodes[nd.Arg0]
+			r0, r1 := e.loadFPPair(mn.Arg0, mn.Arg1)
+			d := e.destFP(nd, 1)
+			a.Fnmul(d, r0, r1, f64)
+			e.commitFP(nd, d)
+			break
+		}
 		r0 := e.loadFP(nd.Arg0, 1)
 		d := e.destFP(nd, 1)
 		a.NeonFneg(d, r0, f64)

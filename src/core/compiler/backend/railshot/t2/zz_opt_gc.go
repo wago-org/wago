@@ -1017,23 +1017,24 @@ func (f *zRareFunc) elimGCV6BoundsChecks() {
 		blk    uint16
 		idx    uint16
 		arrLen uint16
+		slack  uint32 // proven: uint32(idx) + k < uint32(arrLen) for 0 <= k <= slack
 	}
 	var facts []boundFact
 
-	// Helper: extract (idx, arrLen) proven by branch edge pred -> dst (returns
-	// NoVal if none). When requireNonNegIdx is true, signed comparisons
+	// Helper: extract (idx, arrLen, isSigned) proven by branch edge pred -> dst
+	// (returns NoVal if none). When checkNonNeg is true, signed comparisons
 	// require nonNeg[idx].
-	edgeBound := func(pred, dst uint16, checkNonNeg bool) (uint16, uint16) {
+	edgeBound := func(pred, dst uint16, checkNonNeg bool) (uint16, uint16, bool) {
 		p := &f.Blocks[pred]
 		if p.Term != TermBranch || p.TermCond == NoVal {
-			return NoVal, NoVal
+			return NoVal, NoVal, false
 		}
 		isTrueEdge := p.Succ0 == dst
 		if !isTrueEdge && p.Succ1 != dst {
-			return NoVal, NoVal
+			return NoVal, NoVal, false
 		}
 		if p.Succ0 == p.Succ1 {
-			return NoVal, NoVal
+			return NoVal, NoVal, false
 		}
 		cn := &f.Nodes[p.TermCond]
 		op, a0, a1 := cn.Op, cn.Arg0, cn.Arg1
@@ -1045,35 +1046,35 @@ func (f *zRareFunc) elimGCV6BoundsChecks() {
 		if isTrueEdge {
 			switch op {
 			case OpI32LtU:
-				return a0, a1
+				return a0, a1, false
 			case OpI32GtU:
-				return a1, a0
+				return a1, a0, false
 			case OpI32LtS:
 				if a0 != NoVal && (!checkNonNeg || nonNeg[a0]) {
-					return a0, a1
+					return a0, a1, true
 				}
 			case OpI32GtS:
 				if a1 != NoVal && (!checkNonNeg || nonNeg[a1]) {
-					return a1, a0
+					return a1, a0, true
 				}
 			}
 		} else {
 			switch op {
 			case OpI32GeU:
-				return a0, a1
+				return a0, a1, false
 			case OpI32LeU:
-				return a1, a0
+				return a1, a0, false
 			case OpI32GeS:
 				if a0 != NoVal && (!checkNonNeg || nonNeg[a0]) {
-					return a0, a1
+					return a0, a1, true
 				}
 			case OpI32LeS:
 				if a1 != NoVal && (!checkNonNeg || nonNeg[a1]) {
-					return a1, a0
+					return a1, a0, true
 				}
 			}
 		}
-		return NoVal, NoVal
+		return NoVal, NoVal, false
 	}
 
 	// Step 2a: Single-predecessor branch-proven bounds.
@@ -1082,9 +1083,21 @@ func (f *zRareFunc) elimGCV6BoundsChecks() {
 		if len(b.Preds) != 1 {
 			continue
 		}
-		idx, arrLen := edgeBound(b.Preds[0], bid, true)
+		idx, arrLen, isSigned := edgeBound(b.Preds[0], bid, true)
 		if idx != NoVal && arrLen != NoVal {
 			facts = append(facts, boundFact{blk: bid, idx: idx, arrLen: arrLen})
+			// Signed i <s (realLen - C) with 0 <= i, 0 <= realLen, 0 < C <= 0x3fffffff
+			// proves realLen >= C and 0 <= i + k < realLen for all 0 <= k <= C!
+			if isSigned && nonNeg[idx] {
+				an := &f.Nodes[arrLen]
+				if an.Op == OpI32Sub && an.Arg0 != NoVal && an.Arg1 != NoVal &&
+					nonNeg[an.Arg0] && f.Nodes[an.Arg1].Op == OpConstI32 {
+					c := int32(f.Nodes[an.Arg1].Imm64)
+					if c > 0 && c <= 0x3fffffff {
+						facts = append(facts, boundFact{blk: bid, idx: idx, arrLen: an.Arg0, slack: uint32(c)})
+					}
+				}
+			}
 		}
 	}
 
@@ -1115,7 +1128,7 @@ func (f *zRareFunc) elimGCV6BoundsChecks() {
 		if preVal == NoVal || backVal == NoVal {
 			continue
 		}
-		bIdx, arrLen := edgeBound(backBlk, pd.Block, true)
+		bIdx, arrLen, _ := edgeBound(backBlk, pd.Block, true)
 		if bIdx != backVal || arrLen == NoVal {
 			continue
 		}
@@ -1128,7 +1141,7 @@ func (f *zRareFunc) elimGCV6BoundsChecks() {
 		}
 		// Case 1: direct edge preBlk -> hdr proves preVal < arrLen.
 		if !preOK {
-			if pIdx, pLen := edgeBound(preBlk, pd.Block, true); pLen == arrLen && pIdx == preVal {
+			if pIdx, pLen, _ := edgeBound(preBlk, pd.Block, true); pLen == arrLen && pIdx == preVal {
 				preOK = true
 			}
 		}
@@ -1329,11 +1342,45 @@ func (f *zRareFunc) elimGCV6BoundsChecks() {
 				}
 			}
 			elided := false
+			idxNode := &f.Nodes[nd.Arg0]
 			for _, fc := range facts {
-				if fc.idx != nd.Arg0 || !dominates(fc.blk, bid) {
+				if !dominates(fc.blk, bid) {
 					continue
 				}
-				if fc.arrLen == nd.Arg1 || (arg1IsConst && f.Nodes[fc.arrLen].Op == OpConstI32 && uint32(f.Nodes[fc.arrLen].Imm64) <= arg1Const) {
+				if !(fc.arrLen == nd.Arg1 || (arg1IsConst && f.Nodes[fc.arrLen].Op == OpConstI32 && uint32(f.Nodes[fc.arrLen].Imm64) <= arg1Const)) {
+					continue
+				}
+				matched := fc.idx == nd.Arg0
+				if !matched && fc.slack > 0 && idxNode.Op == OpI32Add && idxNode.Arg0 != NoVal && idxNode.Arg1 != NoVal {
+					if idxNode.Arg0 == fc.idx && f.Nodes[idxNode.Arg1].Op == OpConstI32 && uint32(f.Nodes[idxNode.Arg1].Imm64) <= fc.slack {
+						matched = true
+					} else if idxNode.Arg1 == fc.idx && f.Nodes[idxNode.Arg0].Op == OpConstI32 && uint32(f.Nodes[idxNode.Arg0].Imm64) <= fc.slack {
+						matched = true
+					}
+				}
+				if !matched && idxNode.Op == OpI32ShrU && idxNode.Arg0 == fc.idx {
+					matched = true
+				}
+				if !matched && idxNode.Op == OpI32And && (idxNode.Arg0 == fc.idx || idxNode.Arg1 == fc.idx) {
+					matched = true
+				}
+				if !matched && nonNeg[nd.Arg0] {
+					fn := &f.Nodes[fc.idx]
+					if fn.Op == OpI32Add && fn.Arg0 != NoVal && fn.Arg1 != NoVal {
+						if fn.Arg0 == nd.Arg0 && f.Nodes[fn.Arg1].Op == OpConstI32 {
+							k := uint32(f.Nodes[fn.Arg1].Imm64)
+							if k > 0 && k <= 0x7fffffff {
+								matched = true
+							}
+						} else if fn.Arg1 == nd.Arg0 && f.Nodes[fn.Arg0].Op == OpConstI32 {
+							k := uint32(f.Nodes[fn.Arg0].Imm64)
+							if k > 0 && k <= 0x7fffffff {
+								matched = true
+							}
+						}
+					}
+				}
+				if matched {
 					nd.Dead = true
 					elided = true
 					break
@@ -2481,9 +2528,10 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 
 	type fwdEntry struct {
 		addr  uint16
+		idx   uint16 // NoVal for StructGet/Set; element index for ArrayLoad / Store(ElemAddr)
 		off   uint32
 		val   uint16
-		sub   uint8 // 0 if from StructSet, else MemSub of StructGet
+		sub   uint8 // 0 if from StructSet/Store, else MemSub of StructGet/ArrayLoad
 		isArr bool
 	}
 	var tbl [16]fwdEntry
@@ -2522,13 +2570,27 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 					}
 				}
 				nEnt = dst
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && f.Nodes[nd.Arg0].Op == OpGCV6ElemAddr &&
+					nd.Arg1 != NoVal && nEnt < len(tbl) {
+					ea := &f.Nodes[nd.Arg0]
+					if ea.Arg0 != NoVal && ea.Arg1 != NoVal {
+						val := nd.Arg1
+						if remap != nil && int(val) < len(remap) {
+							for remap[val] != val {
+								val = remap[val]
+							}
+						}
+						tbl[nEnt] = fwdEntry{addr: ea.Arg0, idx: ea.Arg1, val: val, sub: 0, isArr: true}
+						nEnt++
+					}
+				}
 			case OpGCV6StructSet:
 				isArr := nd.Flags&FlagGCArrayAccess != 0
 				// Invalidate any entry of the same heap kind (struct vs array) at the
-				// same byte offset (conservative alias safety).
+				// same byte offset, plus dynamic-index array entries on constant-offset array.set.
 				dst := 0
 				for i := 0; i < nEnt; i++ {
-					if tbl[i].isArr != isArr || tbl[i].off != nd.Imm32 {
+					if tbl[i].isArr != isArr || (tbl[i].idx == NoVal && tbl[i].off != nd.Imm32) {
 						tbl[dst] = tbl[i]
 						dst++
 					}
@@ -2541,7 +2603,7 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 							val = remap[val]
 						}
 					}
-					tbl[nEnt] = fwdEntry{addr: canonGCAddr(nd.Arg0), off: nd.Imm32, val: val, sub: 0, isArr: isArr}
+					tbl[nEnt] = fwdEntry{addr: canonGCAddr(nd.Arg0), idx: NoVal, off: nd.Imm32, val: val, sub: 0, isArr: isArr}
 					nEnt++
 				}
 			case OpGCV6StructGet:
@@ -2553,7 +2615,7 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 				cAddr := canonGCAddr(nd.Arg0)
 				found := -1
 				for i := 0; i < nEnt; i++ {
-					if tbl[i].isArr == isArr && tbl[i].addr == cAddr && tbl[i].off == nd.Imm32 {
+					if tbl[i].isArr == isArr && tbl[i].idx == NoVal && tbl[i].addr == cAddr && tbl[i].off == nd.Imm32 {
 						found = i
 						break
 					}
@@ -2576,7 +2638,40 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 					}
 				}
 				if nEnt < len(tbl) {
-					tbl[nEnt] = fwdEntry{addr: cAddr, off: nd.Imm32, val: nid, sub: getSub, isArr: isArr}
+					tbl[nEnt] = fwdEntry{addr: cAddr, idx: NoVal, off: nd.Imm32, val: nid, sub: getSub, isArr: isArr}
+					nEnt++
+				}
+			case OpGCV6ArrayLoad:
+				if nd.Arg0 == NoVal || nd.Arg1 == NoVal {
+					continue
+				}
+				getSub := nd.Sub &^ MemFlagMask
+				found := -1
+				for i := 0; i < nEnt; i++ {
+					if tbl[i].isArr && tbl[i].idx == nd.Arg1 && tbl[i].addr == nd.Arg0 {
+						found = i
+						break
+					}
+				}
+				if found >= 0 {
+					fv := tbl[found].val
+					subOK := (tbl[found].sub != 0 && tbl[found].sub == getSub) ||
+						(tbl[found].sub == 0 && gcValFitsPacked(f.Func, fv, getSub))
+					if subOK && f.Nodes[fv].Typ == nd.Typ && f.Nodes[fv].IsGCRef == nd.IsGCRef && refKindSubsumes(f.Nodes[fv].RefKind, nd.RefKind) {
+						if remap == nil {
+							remap = SlabMakeNoZero[uint16](f.TmpSlab, nNodes)
+							for i := range remap {
+								remap[i] = uint16(i)
+							}
+						}
+						remap[nid] = fv
+						nd.Dead = true
+						changed = true
+						continue
+					}
+				}
+				if nEnt < len(tbl) {
+					tbl[nEnt] = fwdEntry{addr: nd.Arg0, idx: nd.Arg1, val: nid, sub: getSub, isArr: true}
 					nEnt++
 				}
 			}

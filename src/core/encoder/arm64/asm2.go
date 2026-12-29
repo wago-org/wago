@@ -493,6 +493,12 @@ func (a *Asm) Fmul(rd, rn, rm Reg, f64 bool) {
 		a.regallocKillFP(rd)
 	}
 }
+func (a *Asm) Fnmul(rd, rn, rm Reg, f64 bool) {
+	a.word(fbase(f64, 0x1E208800, 0x1E608800) | r(rm)<<16 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocKillFP(rd)
+	}
+}
 func (a *Asm) Fdiv(rd, rn, rm Reg, f64 bool) {
 	a.word(fbase(f64, 0x1E201800, 0x1E601800) | r(rm)<<16 | r(rn)<<5 | r(rd))
 	if regallocCheckEnabled {
@@ -2778,8 +2784,18 @@ func (a *Asm) NeonRev32H(dst, n Reg) {
 }
 
 func (a *Asm) NeonZip1B(dst, n, m Reg) { a.neon3(0x4E003800, 1, dst, n, m) }
+func (a *Asm) NeonUzp1B(dst, n, m Reg) { a.neon3(0x4E001800, 1, dst, n, m) }
+func (a *Asm) NeonUzp2B(dst, n, m Reg) { a.neon3(0x4E005800, 1, dst, n, m) }
+func (a *Asm) NeonUzp1H(dst, n, m Reg) { a.neon3(0x4E001800, 2, dst, n, m) }
+func (a *Asm) NeonUzp2H(dst, n, m Reg) { a.neon3(0x4E005800, 2, dst, n, m) }
 func (a *Asm) NeonUzp1S(dst, n, m Reg) { a.neon3(0x4E001800, 4, dst, n, m) }
 func (a *Asm) NeonUzp2S(dst, n, m Reg) { a.neon3(0x4E005800, 4, dst, n, m) }
+func (a *Asm) NeonTrn1B(dst, n, m Reg) { a.neon3(0x4E002800, 1, dst, n, m) }
+func (a *Asm) NeonTrn2B(dst, n, m Reg) { a.neon3(0x4E006800, 1, dst, n, m) }
+func (a *Asm) NeonTrn1H(dst, n, m Reg) { a.neon3(0x4E002800, 2, dst, n, m) }
+func (a *Asm) NeonTrn2H(dst, n, m Reg) { a.neon3(0x4E006800, 2, dst, n, m) }
+func (a *Asm) NeonTrn1S(dst, n, m Reg) { a.neon3(0x4E002800, 4, dst, n, m) }
+func (a *Asm) NeonTrn2S(dst, n, m Reg) { a.neon3(0x4E006800, 4, dst, n, m) }
 func (a *Asm) NeonZip1H(dst, n, m Reg) { a.neon3(0x4E003800, 2, dst, n, m) }
 func (a *Asm) NeonZip1S(dst, n, m Reg) { a.neon3(0x4E003800, 4, dst, n, m) }
 func (a *Asm) NeonZip1D(dst, n, m Reg) { a.neon3(0x4E003800, 8, dst, n, m) }
@@ -2829,8 +2845,20 @@ func (a *Asm) NeonUmovB(rd, vn Reg, lane byte) {
 		a.regallocGPWrites(regallocGPMask(rd, false))
 	}
 }
+func (a *Asm) NeonSmovB(rd, vn Reg, lane byte) {
+	a.word(0x0E002C00 | neonImm5(1, lane)<<16 | r(vn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
 func (a *Asm) NeonUmovH(rd, vn Reg, lane byte) {
 	a.word(0x0E003C00 | neonImm5(2, lane)<<16 | r(vn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+func (a *Asm) NeonSmovH(rd, vn Reg, lane byte) {
+	a.word(0x0E002C00 | neonImm5(2, lane)<<16 | r(vn)<<5 | r(rd))
 	if regallocCheckEnabled {
 		a.regallocGPWrites(regallocGPMask(rd, false))
 	}

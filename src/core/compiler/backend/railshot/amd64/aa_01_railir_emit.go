@@ -173,6 +173,13 @@ type irEmitter struct {
 	fused             []bool
 	flagsOnly         []bool
 	curEmitNode       uint16
+	curEmitBlk        *irBlock
+	curEmitIdx        int
+	checked64         [8]struct {
+		addr   uint16
+		maxEnd uint64
+	}
+	checked64Len      uint8
 	zfVal             uint16 // SSA node whose value currently defines ZF in EFLAGS (or railIRNoVal)
 	zfWidth           bool   // false=32-bit, true=64-bit
 	zfSignValid       bool   // true if OF=0 & SF=sign(zfVal) (from TEST/AND/OR/XOR)
@@ -1899,7 +1906,56 @@ func (e *irEmitter) computeUsesAndFusions() {
 						}
 					}
 					if !hasFusedArg && comm && !(isMul && nd.Arg1 != railIRNoVal && e.ir.Nodes[nd.Arg1].Op.IsConst()) {
-						tryFuseLoad(b, bid, ni, nd.Arg0, wantSub, false)
+						if tryFuseLoad(b, bid, ni, nd.Arg0, wantSub, false) {
+							hasFusedArg = true
+						}
+					}
+					// BMI1 ANDN/BLSR/BLSI/BLSMSK fusion.
+					if !hasFusedArg && (nd.Op == irI32And || nd.Op == irI64And || nd.Op == irI32Xor || nd.Op == irI64Xor) && prevEmit != railIRNoVal &&
+						(prevEmit == nd.Arg1 || prevEmit == nd.Arg0) && e.useCount[prevEmit] == 1 && !e.fused[prevEmit] {
+						otherV := nd.Arg0
+						if prevEmit == nd.Arg0 {
+							otherV = nd.Arg1
+						}
+						pn := &e.ir.Nodes[prevEmit]
+						wantXor, wantSub, wantAdd, wantConst := irI32Xor, irI32Sub, irI32Add, irConstI32
+						wantMask := uint64(0xFFFFFFFF)
+						if nd.Op == irI64And || nd.Op == irI64Xor {
+							wantXor, wantSub, wantAdd, wantConst = irI64Xor, irI64Sub, irI64Add, irConstI64
+							wantMask = ^uint64(0)
+						}
+						isConstEq := func(cn *irNode, val uint64) bool {
+							if cn.Op != wantConst {
+								return false
+							}
+							if wantConst == irConstI32 {
+								return uint32(cn.Imm64) == uint32(val)
+							}
+							return cn.Imm64 == val
+						}
+						if pn.Arg0 != railIRNoVal && pn.Arg1 != railIRNoVal &&
+							!e.fused[pn.Arg0] && !e.fused[pn.Arg1] &&
+							otherV != railIRNoVal && !e.ir.Nodes[otherV].Op.IsConst() {
+							p0, p1 := &e.ir.Nodes[pn.Arg0], &e.ir.Nodes[pn.Arg1]
+							matchedBMI1 := false
+							if (nd.Op == irI32And || nd.Op == irI64And) && pn.Op == wantXor {
+								matchedBMI1 = (isConstEq(p1, wantMask) && !p0.Op.IsConst()) ||
+									(isConstEq(p0, wantMask) && !p1.Op.IsConst())
+							} else if pn.Op == wantSub {
+								if pn.Arg0 == otherV && isConstEq(p1, 1) {
+									matchedBMI1 = true // x & (x-1) or x ^ (x-1)
+								} else if (nd.Op == irI32And || nd.Op == irI64And) && pn.Arg1 == otherV && isConstEq(p0, 0) {
+									matchedBMI1 = true // x & (0-x)
+								}
+							} else if pn.Op == wantAdd {
+								matchedBMI1 = (pn.Arg0 == otherV && isConstEq(p1, wantMask)) ||
+									(pn.Arg1 == otherV && isConstEq(p0, wantMask)) // x & (x+-1) or x ^ (x+-1)
+							}
+							if matchedBMI1 && e.f.cpuHas(shared.AMD64BMI1) {
+								e.fused[prevEmit] = true
+								hasFusedArg = true
+							}
+						}
 					}
 				case irF32Add, irF64Add, irF32Sub, irF64Sub,
 					irF32Mul, irF64Mul, irF32Div, irF64Div:
@@ -1911,6 +1967,12 @@ func (e *irEmitter) computeUsesAndFusions() {
 						comm := nd.Op == irF32Add || nd.Op == irF64Add || nd.Op == irF32Mul || nd.Op == irF64Mul
 						if !tryFuseLoad(b, bid, ni, nd.Arg1, wantSub, false) && comm {
 							tryFuseLoad(b, bid, ni, nd.Arg0, wantSub, false)
+						}
+					}
+				case irV128Unary:
+					if e.f.cpuHas(shared.AMD64AVX) {
+						if _, _, _, ok := amd64V128UnaryMemFoldSpec(e.f, nd.Imm32); ok {
+							tryFuseLoad(b, bid, ni, nd.Arg0, irMemV128, false)
 						}
 					}
 				case irV128Binary:
@@ -3254,6 +3316,35 @@ func (e *irEmitter) emitNode(nid uint16) {
 				fV, otherV = nd.Arg0, nd.Arg1
 			}
 			fNd := &e.ir.Nodes[fV]
+			if fNd.Op == irI32Xor || fNd.Op == irI64Xor {
+				notSrc := fNd.Arg0
+				if e.ir.Nodes[notSrc].Op.IsConst() {
+					notSrc = fNd.Arg1
+				}
+				rNotSrc := e.loadGP(notSrc, RAX)
+				rOther := e.loadGP(otherV, RDX)
+				e.zfVal, e.zfSignValid = railIRNoVal, false
+				e.cmpFlagVal = railIRNoVal
+				a.Andn(d, rNotSrc, rOther, w)
+				e.commitGP(nd, d)
+				return
+			}
+			if fNd.Op == irI32Sub || fNd.Op == irI64Sub || fNd.Op == irI32Add || fNd.Op == irI64Add {
+				rOther := e.loadGP(otherV, RAX)
+				e.cmpFlagVal = railIRNoVal
+				if nd.Op == irI32Xor || nd.Op == irI64Xor {
+					e.zfVal, e.zfSignValid = railIRNoVal, false
+					a.Blsmsk(d, rOther, w)
+				} else if (fNd.Op == irI32Sub || fNd.Op == irI64Sub) && fNd.Arg1 == otherV {
+					a.Blsi(d, rOther, w)
+					e.zfVal, e.zfWidth, e.zfSignValid = nid, w, false
+				} else {
+					a.Blsr(d, rOther, w)
+					e.zfVal, e.zfWidth, e.zfSignValid = nid, w, false
+				}
+				e.commitGP(nd, d)
+				return
+			}
 			otherNd := &e.ir.Nodes[otherV]
 			if (!w && otherNd.Op == irConstI32) || (w && otherNd.Op == irConstI64 && int64(otherNd.Imm64) >= -0x8000_0000 && int64(otherNd.Imm64) <= 0x7FFF_FFFF) {
 				rAddr := e.loadGP(fNd.Arg0, RDX)
@@ -5341,22 +5432,82 @@ func (e *irEmitter) emitMemAddr(addrVal uint16, offset uint32, size int) (base R
 			return RBX, RAX, 0, true
 		}
 		rA := e.loadGP(addrVal, RAX)
-		e.rdxVal = railIRNoVal
-		a.MovReg64(RDX, rA)
-		if endOff <= 0x7FFF_FFFF {
-			a.AluRI(0, RDX, int32(endOff), true)
-		} else {
-			a.MovImm64(RCX, endOff)
-			a.Add64(RDX, RCX)
+		alreadyChecked := false
+		for ci := uint8(0); ci < e.checked64Len; ci++ {
+			if e.checked64[ci].addr == addrVal && endOff <= e.checked64[ci].maxEnd {
+				alreadyChecked = true
+				break
+			}
 		}
-		e.f.trapIf(condB, trapMemOOB)
-		if e.f.memSizeReg != regNone {
-			a.Cmp64(RDX, e.f.memSizeReg)
-		} else {
-			a.Load64(RCX, RBX, -int32(bdCurBytes))
-			a.Cmp64(RDX, RCX)
+		if !alreadyChecked {
+			checkEnd := endOff
+			// Forward maxEnd pre-check for Memory64 loads: if subsequent
+			// side-effect-free loads in this same basic block read from the
+			// same addrVal at higher offsets, check the maximum end offset once
+			// upfront so all of them share a single bounds check.
+			if e.curEmitBlk != nil && e.curEmitIdx >= 0 && e.curEmitIdx < len(e.curEmitBlk.Nodes) &&
+				e.ir.Nodes[e.curEmitBlk.Nodes[e.curEmitIdx]].Op == irLoad {
+				nodes := e.curEmitBlk.Nodes
+				for j := e.curEmitIdx + 1; j < len(nodes); j++ {
+					mn := &e.ir.Nodes[nodes[j]]
+					if mn.Dead || mn.Op == irNop || mn.Op == irParam || mn.Op == irPhi || mn.Op.IsConst() || mn.Op == irCopy || mn.Op == irGlobalGet {
+						continue
+					}
+					if mn.Op == irLoad {
+						if mn.Arg0 == addrVal && mn.Sub&irMemFlagMask == 0 {
+							ne := uint64(mn.Imm32) + uint64(irMemSizeBytes(mn.Sub&^irMemFlagMask))
+							if ne > checkEnd {
+								checkEnd = ne
+							}
+						}
+						continue
+					}
+					if !mn.Op.IsPure() {
+						break
+					}
+				}
+			}
+			e.rdxVal = railIRNoVal
+			e.rdxGlobalsValid = false
+			e.zfVal, e.zfSignValid = railIRNoVal, false
+			e.cmpFlagVal = railIRNoVal
+			a.MovReg64(RDX, rA)
+			if checkEnd <= 0x7FFF_FFFF {
+				a.AluRI(0, RDX, int32(checkEnd), true)
+			} else {
+				a.MovImm64(RCX, checkEnd)
+				a.Add64(RDX, RCX)
+			}
+			e.f.trapIf(condB, trapMemOOB)
+			if e.f.memSizeReg != regNone {
+				a.Cmp64(RDX, e.f.memSizeReg)
+			} else {
+				a.Load64(RCX, RBX, -int32(bdCurBytes))
+				a.Cmp64(RDX, RCX)
+			}
+			e.f.trapIf(condA, trapMemOOB)
+			updated := false
+			for ci := uint8(0); ci < e.checked64Len; ci++ {
+				if e.checked64[ci].addr == addrVal {
+					if checkEnd > e.checked64[ci].maxEnd {
+						e.checked64[ci].maxEnd = checkEnd
+					}
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				idx := e.checked64Len
+				if int(idx) < len(e.checked64) {
+					e.checked64Len++
+				} else {
+					copy(e.checked64[:len(e.checked64)-1], e.checked64[1:])
+					idx = uint8(len(e.checked64) - 1)
+				}
+				e.checked64[idx].addr = addrVal
+				e.checked64[idx].maxEnd = checkEnd
+			}
 		}
-		e.f.trapIf(condA, trapMemOOB)
 		if offset <= 0x7FFF_FFFF {
 			return RBX, rA, int32(offset), true
 		}
@@ -7582,6 +7733,8 @@ func (e *irEmitter) emitBlockNodes(ri int, bid uint16, b *irBlock, lastEmittedBi
 	e.cmpFlagVal = railIRNoVal
 	e.rdxGlobalsValid = false
 	e.skippedSpillGP = railIRNoVal
+	e.checked64Len = 0
+	e.curEmitBlk = b
 	for ni := 0; ni < len(b.Nodes); ni++ {
 		nid := b.Nodes[ni]
 		nd := &ir.Nodes[nid]
@@ -7589,6 +7742,7 @@ func (e *irEmitter) emitBlockNodes(ri int, bid uint16, b *irBlock, lastEmittedBi
 			continue
 		}
 		e.curEmitNode = nid
+		e.curEmitIdx = ni
 		e.skipSpillStore = false
 		if nd.PhysReg == t2.RegNone && nd.HomeSlot >= 0 && !nd.Typ.IsFPBank() &&
 			int(nid) < len(e.useCount) && e.useCount[nid] == 1 &&
@@ -7730,6 +7884,8 @@ func (e *irEmitter) emitBlockNodes(ri int, bid uint16, b *irBlock, lastEmittedBi
 			e.xmm1Mask = 0
 		}
 	}
+	e.curEmitBlk = nil
+	e.curEmitIdx = -1
 	e.emitBlockTerminator(ri, bid)
 }
 

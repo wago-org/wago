@@ -117,6 +117,23 @@ func (e *zColdEmitter) emitV128Load(nd *irNode, sub uint8, base, idx Reg, scale 
 		} else {
 			a.FLoadDisp(d, base, disp, true)
 		}
+		if f.cpuHas(shared.AMD64AVX | shared.AMD64SSE41) {
+			switch sub {
+			case irMemV128Load8x8S:
+				opVPmovsxbw.emit(f, d, d)
+			case irMemV128Load8x8U:
+				opVPmovzxbw.emit(f, d, d)
+			case irMemV128Load16x4S:
+				opVPmovsxwd.emit(f, d, d)
+			case irMemV128Load16x4U:
+				opVPmovzxwd.emit(f, d, d)
+			case irMemV128Load32x2S:
+				opVPmovsxdq.emit(f, d, d)
+			case irMemV128Load32x2U:
+				opVPmovzxdq.emit(f, d, d)
+			}
+			break
+		}
 		e.invalidateSIMDScratch()
 		switch sub {
 		case irMemV128Load8x8S:
@@ -184,6 +201,11 @@ func (e *zColdEmitter) emitV128SplatGP(d, src Reg, size int) {
 	a := e.f.a
 	switch size {
 	case 1:
+		if e.f.cpuHas(shared.AMD64AVX | shared.AMD64AVX2) {
+			e.emitMovGprToXmm(d, src, false)
+			opVPbroadcastb.emit(e.f, d, d)
+			return
+		}
 		e.raxVal = railIRNoVal
 		e.rdxVal = railIRNoVal
 		e.rdxGlobalsValid = false
@@ -196,6 +218,11 @@ func (e *zColdEmitter) emitV128SplatGP(d, src Reg, size int) {
 		e.emitMovGprToXmm(d, RAX, true)
 		opVPunpcklqdq.emit(e.f, d, d, d)
 	case 2:
+		if e.f.cpuHas(shared.AMD64AVX | shared.AMD64AVX2) {
+			e.emitMovGprToXmm(d, src, false)
+			opVPbroadcastw.emit(e.f, d, d)
+			return
+		}
 		e.raxVal = railIRNoVal
 		e.rdxVal = railIRNoVal
 		e.rdxGlobalsValid = false
@@ -426,6 +453,29 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 		}
 		e.commitFP(nd, d)
 		return
+	}
+
+	// VEX memory-operand folding for 128-bit unary ops (fused v128.load or spilled [RSP+off]).
+	if f.cpuHas(shared.AMD64AVX) {
+		if memMap, memPP, memOp, canFold := amd64V128UnaryMemFoldSpec(f, sub); canFold {
+			if e.fused[nd.Arg0] {
+				ln := &e.ir.Nodes[nd.Arg0]
+				rAddr := e.loadGP(ln.Arg0, RAX)
+				rBase := RBX
+				if ln.Sub&irMemConstBaseFlag != 0 {
+					rBase = Reg(e.ir.Nodes[ln.Arg2].PhysReg)
+				}
+				a.VexMapMemIdxScaled(memMap, memPP, memOp, d, 0, rBase, rAddr, ln.MemScale(), int32(ln.Imm32))
+				e.commitFP(nd, d)
+				return
+			}
+			a0 := &e.ir.Nodes[nd.Arg0]
+			if a0.PhysReg == t2.RegNone && !a0.Op.IsConst() && !(a0.Op == irConstV128 && a0.Remat) && a0.HomeSlot != t2.NoSlot && nd.Arg0 != e.xmm0Val && nd.Arg0 != e.xmm1Val {
+				a.VexMapMemDisp(memMap, memPP, memOp, d, 0, RSP, e.spillOff(a0.HomeSlot))
+				e.commitFP(nd, d)
+				return
+			}
+		}
 	}
 
 	r0 := e.loadFP(nd.Arg0, 0)
@@ -763,6 +813,35 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 		})
 	}
 	e.commitFP(nd, d)
+}
+
+// amd64V128UnaryMemFoldSpec returns VEX encoding parameters for 128-bit unary
+// ops whose memory form reads the full 128 bits (preserving exact Wasm bounds
+// trapping semantics when folding a fused v128.load).
+func amd64V128UnaryMemFoldSpec(f *zT1Fn, sub uint32) (memMap, memPP, memOp byte, ok bool) {
+	switch sub {
+	case 94: // f32x4.demote_f64x2_zero (vcvtpd2ps)
+		return 0, 1, 0x5A, true
+	case 96: // i8x16.abs (vpabsb)
+		if f.cpuHas(shared.AMD64SSSE3) {
+			return 0x38, 1, 0x1C, true
+		}
+	case 128: // i16x8.abs (vpabsw)
+		if f.cpuHas(shared.AMD64SSSE3) {
+			return 0x38, 1, 0x1D, true
+		}
+	case 160: // i32x4.abs (vpabsd)
+		if f.cpuHas(shared.AMD64SSSE3) {
+			return 0x38, 1, 0x1E, true
+		}
+	case 227: // f32x4.sqrt (vsqrtps)
+		return 0, 0, 0x51, true
+	case 239: // f64x2.sqrt (vsqrtpd)
+		return 0, 1, 0x51, true
+	case 250: // f32x4.convert_i32x4_s (vcvtdq2ps)
+		return 0, 0, 0x5B, true
+	}
+	return 0, 0, 0, false
 }
 
 func amd64V128MemFoldSpec(f *zT1Fn, sub uint32) (memMap, memPP, memOp byte, comm, ok bool) {
@@ -1125,25 +1204,109 @@ func (e *zColdEmitter) emitV128Binary(nd *irNode) {
 		var lanes [16]byte
 		binary.LittleEndian.PutUint64(lanes[0:8], laneWords[0])
 		binary.LittleEndian.PutUint64(lanes[8:16], laneWords[1])
-		var aMask, bMask [16]byte
-		for i := range 16 {
-			if lanes[i] < 16 {
-				aMask[i] = lanes[i]
-				bMask[i] = 0x80
-			} else {
-				aMask[i] = 0x80
-				bMask[i] = lanes[i] - 16
+		// Fast single-instruction 2-vector unpack patterns.
+		switch lanes {
+		case [16]byte{0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23}:
+			opVPunpcklbw.emit(f, d, r0, r1)
+			break
+		case [16]byte{8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31}:
+			opVPunpckhbw.emit(f, d, r0, r1)
+			break
+		case [16]byte{0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23}:
+			opVPunpcklwd.emit(f, d, r0, r1)
+			break
+		case [16]byte{8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31}:
+			opVPunpckhwd.emit(f, d, r0, r1)
+			break
+		case [16]byte{0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23}:
+			opVPunpckldq.emit(f, d, r0, r1)
+			break
+		case [16]byte{8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31}:
+			opVPunpckhdq.emit(f, d, r0, r1)
+			break
+		case [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23}:
+			opVPunpcklqdq.emit(f, d, r0, r1)
+			break
+		case [16]byte{8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31}:
+			opVPunpckhqdq.emit(f, d, r0, r1)
+			break
+		default:
+			allA, allB := true, true
+			for i := range 16 {
+				if lanes[i] >= 16 {
+					allA = false
+				} else {
+					allB = false
+				}
 			}
+			if allA || allB {
+				src := r0
+				var base byte
+				if allB {
+					src = r1
+					base = 16
+				}
+				// Check for 32-bit lane shuffle -> single vpshufd!
+				isDword := true
+				var shufImm byte
+				for g := range 4 {
+					b0 := lanes[g*4] - base
+					if b0&3 != 0 || lanes[g*4+1]-base != b0+1 || lanes[g*4+2]-base != b0+2 || lanes[g*4+3]-base != b0+3 {
+						isDword = false
+						break
+					}
+					shufImm |= (b0 >> 2) << (g * 2)
+				}
+				if isDword {
+					e.emitPshufd(d, src, shufImm)
+					break
+				}
+				var m [16]byte
+				for i := range 16 {
+					m[i] = lanes[i] - base
+				}
+				mLo, mHi := v128MaskBits(m)
+				if f.cpuHas(shared.AMD64AVX | shared.AMD64SSSE3) {
+					site := a.VexMapMemRipPlaceholder(0x38, 1, 0x00, d, src)
+					f.recordV128Const(mLo, mHi, site)
+					break
+				}
+				e.withSimdTemps(maskOf(d, src), 1, func(t [3]Reg) {
+					e.emitV128ConstBits(t[0], mLo, mHi)
+					opVPshufb.emit(f, d, src, t[0])
+				})
+				break
+			}
+			var aMask, bMask [16]byte
+			for i := range 16 {
+				if lanes[i] < 16 {
+					aMask[i] = lanes[i]
+					bMask[i] = 0x80
+				} else {
+					aMask[i] = 0x80
+					bMask[i] = lanes[i] - 16
+				}
+			}
+			aLo, aHi := v128MaskBits(aMask)
+			bLo, bHi := v128MaskBits(bMask)
+			if f.cpuHas(shared.AMD64AVX | shared.AMD64SSSE3) {
+				e.withSimdTemps(maskOf(d, r0, r1), 1, func(t [3]Reg) {
+					sA := a.VexMapMemRipPlaceholder(0x38, 1, 0x00, t[0], r0)
+					f.recordV128Const(aLo, aHi, sA)
+					sB := a.VexMapMemRipPlaceholder(0x38, 1, 0x00, d, r1)
+					f.recordV128Const(bLo, bHi, sB)
+					opVPor.emit(f, d, t[0], d)
+				})
+				break
+			}
+			e.withSimdTemps(maskOf(d, r0, r1), 2, func(t [3]Reg) {
+				e.emitV128ConstBits(t[0], aLo, aHi)
+				opVPshufb.emit(f, t[0], r0, t[0])
+				e.emitV128ConstBits(t[1], bLo, bHi)
+				opVPshufb.emit(f, t[1], r1, t[1])
+				opVPor.emit(f, d, t[0], t[1])
+			})
 		}
-		aLo, aHi := v128MaskBits(aMask)
-		bLo, bHi := v128MaskBits(bMask)
-		e.withSimdTemps(maskOf(d, r0, r1), 2, func(t [3]Reg) {
-			e.emitV128ConstBits(t[0], aLo, aHi)
-			opVPshufb.emit(f, t[0], r0, t[0])
-			e.emitV128ConstBits(t[1], bLo, bHi)
-			opVPshufb.emit(f, t[1], r1, t[1])
-			opVPor.emit(f, d, t[0], t[1])
-		})
 	case 14: // i8x16.swizzle
 		e.withSimdTemps(maskOf(d, r0, r1), 1, func(t [3]Reg) {
 			e.emitV128ConstBits(t[0], 0x7070707070707070, 0x7070707070707070)

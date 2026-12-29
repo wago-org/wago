@@ -3844,6 +3844,7 @@ const (
 	opVPunpckldq  simdBinaryOp = 0x62
 	opVPunpcklwd  simdBinaryOp = 0x61
 	opVPunpcklqdq simdBinaryOp = 0x6C
+	opVPunpckhqdq simdBinaryOp = 0x6D
 	opVPxor      simdBinaryOp = 0xEF
 )
 
@@ -3854,6 +3855,8 @@ const (
 	opVPabsd     simdUnaryOp = 0x1e | 1<<8 | simdUnaryOp(shared.AMD64SSSE3)<<12
 	opVPabsw     simdUnaryOp = 0x1d | 1<<8 | simdUnaryOp(shared.AMD64SSSE3)<<12
 	opVPmovmskb  simdUnaryOp = 0xd7 | 1<<8
+	opVPbroadcastb simdUnaryOp = 0x78 | 1<<8 | simdUnaryOp(shared.AMD64AVX2)<<12
+	opVPbroadcastw simdUnaryOp = 0x79 | 1<<8 | simdUnaryOp(shared.AMD64AVX2)<<12
 	opVPmovsxbw  simdUnaryOp = 0x20 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
 	opVPmovzxbw  simdUnaryOp = 0x30 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
 	opVPmovsxwd  simdUnaryOp = 0x23 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12

@@ -570,6 +570,76 @@ func slpI32SelectAbs(f *Func, selID uint16) (uint16, bool) {
 	return NoVal, false
 }
 
+// slpI32BranchlessAbs matches Clang/LLVM branchless i32 abs idioms:
+//
+//	(x ^ (x >>s 31)) - (x >>s 31)
+//	(x + (x >>s 31)) ^ (x >>s 31)
+//
+// Returns (x, extraUsesOfX, ok) where extraUsesOfX is the number of internal
+// uses of x inside the matched tree that can be discounted when the internal
+// shift/xor/add nodes have no external uses.
+func slpI32BranchlessAbs(f *Func, id uint16, uses []uint16) (uint16, uint16, bool) {
+	nd := &f.Nodes[id]
+	if nd.Arg0 == NoVal || nd.Arg1 == NoVal {
+		return NoVal, 0, false
+	}
+	isShr31 := func(mid uint16) (uint16, bool) {
+		if mid == NoVal || int(mid) >= len(f.Nodes) {
+			return NoVal, false
+		}
+		mn := &f.Nodes[mid]
+		if mn.Dead || mn.Op != OpI32ShrS || mn.Arg0 == NoVal || mn.Arg1 == NoVal {
+			return NoVal, false
+		}
+		cn := &f.Nodes[mn.Arg1]
+		if cn.Op != OpConstI32 || (uint32(cn.Imm64)&31) != 31 {
+			return NoVal, false
+		}
+		return mn.Arg0, true
+	}
+	checkPair := func(innerID, m2 uint16, wantInner Op) (uint16, uint16, bool) {
+		x, ok := isShr31(m2)
+		if !ok || innerID == NoVal || int(innerID) >= len(f.Nodes) {
+			return NoVal, 0, false
+		}
+		in := &f.Nodes[innerID]
+		if in.Dead || in.Op != wantInner || in.Arg0 == NoVal || in.Arg1 == NoVal {
+			return NoVal, 0, false
+		}
+		var m1 uint16
+		if in.Arg0 == x {
+			m1 = in.Arg1
+		} else if in.Arg1 == x {
+			m1 = in.Arg0
+		} else {
+			return NoVal, 0, false
+		}
+		x1, ok1 := isShr31(m1)
+		if !ok1 || x1 != x {
+			return NoVal, 0, false
+		}
+		var dec uint16
+		if int(innerID) < len(uses) && uses[innerID] == 1 && int(x) < len(uses) {
+			if m1 == m2 && int(m1) < len(uses) && uses[m1] == 2 && uses[x] >= 2 {
+				dec = 1
+			} else if m1 != m2 && int(m1) < len(uses) && int(m2) < len(uses) && uses[m1] == 1 && uses[m2] == 1 && uses[x] >= 3 {
+				dec = 2
+			}
+		}
+		return x, dec, true
+	}
+	switch nd.Op {
+	case OpI32Sub:
+		return checkPair(nd.Arg0, nd.Arg1, OpI32Xor)
+	case OpI32Xor:
+		if x, dec, ok := checkPair(nd.Arg0, nd.Arg1, OpI32Add); ok {
+			return x, dec, true
+		}
+		return checkPair(nd.Arg1, nd.Arg0, OpI32Add)
+	}
+	return NoVal, 0, false
+}
+
 func slpOpMayBarrier(op Op) bool {
 	switch op {
 	case OpStore, OpCall, OpCallIndirect, OpMemCopy, OpMemFill, OpMemGrow, OpGlobalSet, OpUnreachable:
@@ -1206,6 +1276,39 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 						nSpecs++
 						hasArith = true
 						return idx, true
+					}
+				}
+
+				// 4b. Branchless i32x4.abs: (x^(x>>31))-(x>>31) or (x+(x>>31))^(x>>31).
+				if allowFullSIMD && (curKind == slpI32x4 || curKind == slpI32x2) && (op0 == OpI32Sub || op0 == OpI32Xor) {
+					if x0, dec0, okAbs := slpI32BranchlessAbs(f.Func, lanes[0], uses); okAbs {
+						allAbs := true
+						var a0, dec [4]uint16
+						a0[0], dec[0] = x0, dec0
+						for i := 1; i < w; i++ {
+							xi, deci, oki := slpI32BranchlessAbs(f.Func, lanes[i], uses)
+							if !oki {
+								allAbs = false
+								break
+							}
+							a0[i], dec[i] = xi, deci
+						}
+						if allAbs {
+							for i := 0; i < w; i++ {
+								uses[a0[i]] -= dec[i]
+							}
+							r0, ok0 := matchTree(a0, curKind, depth+1)
+							for i := 0; i < w; i++ {
+								uses[a0[i]] += dec[i]
+							}
+							if ok0 && nSpecs < len(specs) {
+								idx := nSpecs
+								specs[idx] = slpOpSpec{kind: 3, subOp: 160, arg0: r0}
+								nSpecs++
+								hasArith = true
+								return idx, true
+							}
+						}
 					}
 				}
 
@@ -1863,6 +1966,37 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 					nSpecs++
 					hasArith = true
 					return idx, true
+				}
+				if allowFullSIMD && (curKind == slpI32x4 || curKind == slpI32x2) && (op0 == OpI32Sub || op0 == OpI32Xor) {
+					if x0, dec0, okAbs := slpI32BranchlessAbs(f.Func, ls[0], uses); okAbs {
+						allAbs := true
+						var a0, dec [4]uint16
+						a0[0], dec[0] = x0, dec0
+						for i := 1; i < curW; i++ {
+							xi, deci, oki := slpI32BranchlessAbs(f.Func, ls[i], uses)
+							if !oki {
+								allAbs = false
+								break
+							}
+							a0[i], dec[i] = xi, deci
+						}
+						if allAbs {
+							for i := 0; i < curW; i++ {
+								uses[a0[i]] -= dec[i]
+							}
+							r0, ok0 := matchTree(curKind, a0, depth+1)
+							for i := 0; i < curW; i++ {
+								uses[a0[i]] += dec[i]
+							}
+							if ok0 && nSpecs < len(specs) {
+								idx := nSpecs
+								specs[idx] = slpOpSpec{kind: 3, subOp: 160, arg0: r0}
+								nSpecs++
+								hasArith = true
+								return idx, true
+							}
+						}
+					}
 				}
 				if bSub, ok := slpBinarySubOp(f.target().Arch, allowFullSIMD, curKind, op0); ok {
 					var a0, a1 [4]uint16

@@ -221,6 +221,42 @@ func (a *Asm) Shrx(dst, src, cnt Reg, w bool) {
 	a.vexRR(vexFormat(vexMap0F38, 0b11, 0, w), 0xF7, dst, cnt, src)
 }
 
+// Andn emits BMI1 ANDN dst, src1, src2 (dst = ~src1 & src2, non-destructive 3-op).
+func (a *Asm) Andn(dst, src1, src2 Reg, w bool) {
+	a.vexRR(vexFormat(vexMap0F38, 0, 0, w), 0xF2, dst, src1, src2)
+}
+
+func (a *Asm) vexBMI1VM(sub byte, dst, src Reg, w bool) {
+	if regallocCheckEnabled {
+		a.regallocGPWrite(regallocGPRegMask(dst))
+	}
+	bBit := byte(1)
+	if src >= 8 {
+		bBit = 0
+	}
+	wBit := byte(0)
+	if w {
+		wBit = 1
+	}
+	vvvv := (^byte(dst)) & 0x0f
+	a.emit(0xc4, 0xc0|bBit<<5|vexMap0F38, wBit<<7|vvvv<<3, 0xF3, 0xc0|sub<<3|byte(src&7))
+}
+
+// Blsr emits BMI1 BLSR dst, src (dst = src & (src - 1), clears lowest set bit, sets ZF).
+func (a *Asm) Blsr(dst, src Reg, w bool) {
+	a.vexBMI1VM(1, dst, src, w)
+}
+
+// Blsmsk emits BMI1 BLSMSK dst, src (dst = src ^ (src - 1)).
+func (a *Asm) Blsmsk(dst, src Reg, w bool) {
+	a.vexBMI1VM(2, dst, src, w)
+}
+
+// Blsi emits BMI1 BLSI dst, src (dst = src & -src, isolates lowest set bit, sets ZF).
+func (a *Asm) Blsi(dst, src Reg, w bool) {
+	a.vexBMI1VM(3, dst, src, w)
+}
+
 func (a *Asm) vex3MemPrefixL(opcodeMap, pp byte, reg Reg, src1 Reg, hasSrc1 bool, base Reg, index Reg, indexed bool, l byte) {
 	rBit, xBit, bBit := byte(1), byte(1), byte(1) // inverted REX.R / REX.X / REX.B
 	if reg >= 8 {
