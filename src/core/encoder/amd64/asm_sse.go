@@ -883,7 +883,19 @@ func (a *Asm) YPsllqImm(dst, src Reg, imm byte) { a.vexShiftQwordImmL(6, dst, sr
 func (a *Asm) YPsrlwImm(dst, src Reg, imm byte) { a.vexShiftWordImmL(2, dst, src, imm, 1) }
 func (a *Asm) VPsadbw(d, x, y Reg)              { a.vex3RRRMapL(vexMap0F, 1, 0xF6, d, x, y, 0) }
 func (a *Asm) YPsadbw(d, x, y Reg)              { a.vex3RRRMapL(vexMap0F, 1, 0xF6, d, x, y, 1) }
-func (a *Asm) VMovdToGpr(gpr, xmm Reg)          { a.vex3RRReservedL(vexMap0F, 1, 0x7E, xmm, gpr, 0) }
+func (a *Asm) VMovdToGpr(gpr, xmm Reg) { a.vex3RRReservedL(vexMap0F, 1, 0x7E, xmm, gpr, 0) }
+func (a *Asm) VMovXmmToGpr(gpr, xmm Reg, is64 bool) {
+	a.vex3RRReservedWL(vexMap0F, 1, 0x7E, xmm, gpr, is64, 0)
+}
+func (a *Asm) VInsertps(dst, s1, s2 Reg, imm byte) {
+	a.vex3RRIMapL(vexMap0F3A, 0b01, 0x21, dst, s1, s2, imm, 0)
+}
+func (a *Asm) VMovlhps(dst, s1, s2 Reg) {
+	a.vex3RRRMapL(vexMap0F, 0b00, 0x16, dst, s1, s2, 0)
+}
+func (a *Asm) VMovsdReg(dst, s1, s2 Reg) {
+	a.vex3RRRMapL(vexMap0F, 0b11, 0x10, dst, s1, s2, 0)
+}
 
 func (a *Asm) VPadddMemDisp(dst, s1, base Reg, disp int32) {
 	a.vex3MemDisp(vexMap0F, 0b01, 0xFE, dst, s1, true, base, disp)

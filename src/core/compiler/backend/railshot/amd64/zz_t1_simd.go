@@ -3840,9 +3840,10 @@ const (
 	opVPunpckhbw simdBinaryOp = 0x68
 	opVPunpckhdq simdBinaryOp = 0x6A
 	opVPunpckhwd simdBinaryOp = 0x69
-	opVPunpcklbw simdBinaryOp = 0x60
-	opVPunpckldq simdBinaryOp = 0x62
-	opVPunpcklwd simdBinaryOp = 0x61
+	opVPunpcklbw  simdBinaryOp = 0x60
+	opVPunpckldq  simdBinaryOp = 0x62
+	opVPunpcklwd  simdBinaryOp = 0x61
+	opVPunpcklqdq simdBinaryOp = 0x6C
 	opVPxor      simdBinaryOp = 0xEF
 )
 

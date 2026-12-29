@@ -188,8 +188,8 @@ func (e *zColdEmitter) emitV128SplatGP(d, src Reg, size int) {
 		a.AluRI(4, RAX, 0xff, false)
 		a.MovImm64(RDX, 0x0101010101010101)
 		a.IMul(RAX, RDX, true)
-		a.MovGprToXmm(d, RAX, true)
-		a.Punpcklqdq(d, d)
+		e.emitMovGprToXmm(d, RAX, true)
+		opVPunpcklqdq.emit(e.f, d, d, d)
 	case 2:
 		e.raxVal = railIRNoVal
 		e.rdxVal = railIRNoVal
@@ -200,15 +200,39 @@ func (e *zColdEmitter) emitV128SplatGP(d, src Reg, size int) {
 		a.AluRI(4, RAX, 0xffff, false)
 		a.MovImm64(RDX, 0x0001000100010001)
 		a.IMul(RAX, RDX, true)
-		a.MovGprToXmm(d, RAX, true)
-		a.Punpcklqdq(d, d)
+		e.emitMovGprToXmm(d, RAX, true)
+		opVPunpcklqdq.emit(e.f, d, d, d)
 	case 4:
-		a.MovGprToXmm(d, src, false)
-		a.Pshufd(d, d, 0x00)
+		e.emitMovGprToXmm(d, src, false)
+		e.emitPshufd(d, d, 0x00)
 	case 8:
-		a.MovGprToXmm(d, src, true)
-		a.Punpcklqdq(d, d)
+		e.emitMovGprToXmm(d, src, true)
+		opVPunpcklqdq.emit(e.f, d, d, d)
 	}
+}
+
+func (e *zColdEmitter) emitPshufd(dst, src Reg, imm byte) {
+	if e.f.cpuHas(shared.AMD64AVX) {
+		e.f.a.VPshufd(dst, src, imm)
+		return
+	}
+	e.f.a.Pshufd(dst, src, imm)
+}
+
+func (e *zColdEmitter) emitMovGprToXmm(dst, src Reg, is64 bool) {
+	if e.f.cpuHas(shared.AMD64AVX) {
+		e.f.a.VMovGprToXmm(dst, src, is64)
+		return
+	}
+	e.f.a.MovGprToXmm(dst, src, is64)
+}
+
+func (e *zColdEmitter) emitMovXmmToGpr(dst, src Reg, is64 bool) {
+	if e.f.cpuHas(shared.AMD64AVX) {
+		e.f.a.VMovXmmToGpr(dst, src, is64)
+		return
+	}
+	e.f.a.MovXmmToGpr(dst, src, is64)
 }
 
 func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
@@ -324,32 +348,29 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 		return
 	case 19: // f32x4.splat
 		r0 := e.loadFP(nd.Arg0, 0)
-		a.Pshufd(d, r0, 0x00)
+		e.emitPshufd(d, r0, 0x00)
 		e.commitFP(nd, d)
 		return
 	case 20: // f64x2.splat
 		r0 := e.loadFP(nd.Arg0, 0)
-		if d != r0 {
-			a.SseRR(0x66, 0x6F, d, r0, false)
-		}
-		a.Punpcklqdq(d, d)
+		opVPunpcklqdq.emit(f, d, r0, r0)
 		e.commitFP(nd, d)
 		return
 	case 31: // f32x4.extract_lane
 		r0 := e.loadFP(nd.Arg0, 0)
 		if nd.Sub != 0 {
-			a.Pshufd(d, r0, nd.Sub)
+			e.emitPshufd(d, r0, nd.Sub)
 		} else if d != r0 {
-			a.SseRR(0x66, 0x6F, d, r0, false)
+			f.mov128(d, r0)
 		}
 		e.commitFP(nd, d)
 		return
 	case 33: // f64x2.extract_lane
 		r0 := e.loadFP(nd.Arg0, 0)
 		if nd.Sub != 0 {
-			a.Pshufd(d, r0, 0xee)
+			e.emitPshufd(d, r0, 0xee)
 		} else if d != r0 {
-			a.SseRR(0x66, 0x6F, d, r0, false)
+			f.mov128(d, r0)
 		}
 		e.commitFP(nd, d)
 		return
@@ -710,6 +731,17 @@ func (e *zColdEmitter) emitV128Binary(nd *irNode) {
 		d := e.destFP(nd, 0)
 		if d == 0 {
 			e.xmm0Val = railIRNoVal
+		}
+		if f.cpuHas(shared.AMD64AVX) {
+			if sub == 32 {
+				a.VInsertps(d, rV, rS, nd.Sub<<4)
+			} else if nd.Sub == 0 {
+				a.VMovsdReg(d, rV, rS)
+			} else {
+				a.VMovlhps(d, rV, rS)
+			}
+			e.commitFP(nd, d)
+			return
 		}
 		e.raxVal = railIRNoVal
 		a.MovXmmToGpr(RAX, rS, sub == 34)
@@ -1121,8 +1153,8 @@ func (e *zColdEmitter) emitV128Binary(nd *irNode) {
 			shuf = 0x32
 		}
 		e.withSimdTemps(maskOf(d, r0, r1), 2, func(t [3]Reg) {
-			a.Pshufd(t[0], r0, shuf)
-			a.Pshufd(t[1], r1, shuf)
+			e.emitPshufd(t[0], r0, shuf)
+			e.emitPshufd(t[1], r1, shuf)
 			if signed {
 				opVPmuldq.emit(f, d, t[0], t[1])
 			} else {
@@ -1286,11 +1318,11 @@ func (e *zColdEmitter) emitV128Shift(nd *irNode) {
 			e.rdxGlobalsValid = false
 			e.zfVal, e.zfSignValid = railIRNoVal, false
 			e.cmpFlagVal = railIRNoVal
-			a.MovXmmToGpr(RAX, rV, true)
+			e.emitMovXmmToGpr(RAX, rV, true)
 			f.emitPextrLane(RDX, rV, 1, 8)
 			a.ShiftImm(7, RAX, n, true)
 			a.ShiftImm(7, RDX, n, true)
-			a.MovGprToXmm(d, RAX, true)
+			e.emitMovGprToXmm(d, RAX, true)
 			f.emitPinsrLane(d, RDX, 1, 8)
 			e.commitFP(nd, d)
 			return
@@ -1321,7 +1353,7 @@ func (e *zColdEmitter) emitV128Shift(nd *irNode) {
 		}
 		e.withSimdTemps(maskOf(d, rV), 3, func(t [3]Reg) {
 			cntX, hi, z := t[0], t[1], t[2]
-			a.MovGprToXmm(cntX, RAX, false)
+			e.emitMovGprToXmm(cntX, RAX, false)
 			if signed {
 				opVPunpckhbw.emit(f, hi, rV, rV)
 				opVPunpcklbw.emit(f, d, rV, rV)
@@ -1350,12 +1382,12 @@ func (e *zColdEmitter) emitV128Shift(nd *irNode) {
 		e.rdxGlobalsValid = false
 		a.StoreRsp64(e.simdTmpOff, RCX)
 		a.MovRegReg32(RCX, RAX)
-		a.MovXmmToGpr(RAX, rV, true)
+		e.emitMovXmmToGpr(RAX, rV, true)
 		f.emitPextrLane(RDX, rV, 1, 8)
 		a.ShiftCL(7, RAX, true)
 		a.ShiftCL(7, RDX, true)
 		a.LoadRsp64(RCX, e.simdTmpOff)
-		a.MovGprToXmm(d, RAX, true)
+		e.emitMovGprToXmm(d, RAX, true)
 		f.emitPinsrLane(d, RDX, 1, 8)
 	default:
 		var mask int32
@@ -1380,7 +1412,7 @@ func (e *zColdEmitter) emitV128Shift(nd *irNode) {
 		}
 		a.AluRI(4, RAX, mask, false)
 		e.withSimdTemps(maskOf(d, rV), 1, func(t [3]Reg) {
-			a.MovGprToXmm(t[0], RAX, false)
+			e.emitMovGprToXmm(t[0], RAX, false)
 			vop.emit(f, d, rV, t[0])
 		})
 	}
@@ -1421,7 +1453,7 @@ func (e *zColdEmitter) emitV128Ternary(nd *irNode) {
 					c := e.ir.V128Consts[cNd.Imm32]
 					e.emitV128ConstBits(dst, c[0], c[1])
 				} else {
-					f.a.MovdquLoadDisp(dst, RSP, e.spillOff(cNd.HomeSlot))
+					e.emitV128LoadDisp(dst, RSP, e.spillOff(cNd.HomeSlot))
 				}
 			}
 			if needTmp == 0 {
@@ -1476,7 +1508,7 @@ func (e *zColdEmitter) emitV128Ternary(nd *irNode) {
 				c := e.ir.V128Consts[cNd.Imm32]
 				e.emitV128ConstBits(rC, c[0], c[1])
 			} else {
-				f.a.MovdquLoadDisp(rC, RSP, e.spillOff(cNd.HomeSlot))
+				e.emitV128LoadDisp(rC, RSP, e.spillOff(cNd.HomeSlot))
 			}
 			if neg {
 				f.emitVFPackedSub(d, rC, prod, f64)
@@ -1514,7 +1546,7 @@ func (e *zColdEmitter) emitV128Ternary(nd *irNode) {
 				e.emitV128ConstBits(scratch, c[0], c[1])
 				return scratch
 			}
-			f.a.MovdquLoadDisp(scratch, RSP, e.spillOff(cNd.HomeSlot))
+			e.emitV128LoadDisp(scratch, RSP, e.spillOff(cNd.HomeSlot))
 			return scratch
 		}
 		if bKnownI7 {
@@ -1573,7 +1605,7 @@ func (e *zColdEmitter) emitV128Ternary(nd *irNode) {
 				c := e.ir.V128Consts[mNd.Imm32]
 				e.emitV128ConstBits(rM, c[0], c[1])
 			} else {
-				e.f.a.MovdquLoadDisp(rM, RSP, e.spillOff(mNd.HomeSlot))
+				e.emitV128LoadDisp(rM, RSP, e.spillOff(mNd.HomeSlot))
 			}
 			opVPand.emit(f, tmp, rA, rM)
 			opVPandn.emit(f, d, rM, rB)

@@ -346,6 +346,121 @@ func slpShiftSubOp(k slpLaneKind, op Op) (uint32, bool) {
 	return 0, false
 }
 
+func slpCmpSubOp(k slpLaneKind, op Op) (uint32, bool) {
+	switch k {
+	case slpI32x4, slpI32x2:
+		switch op {
+		case OpI32Eq:
+			return 55, true
+		case OpI32Ne:
+			return 56, true
+		case OpI32LtS:
+			return 57, true
+		case OpI32LtU:
+			return 58, true
+		case OpI32GtS:
+			return 59, true
+		case OpI32GtU:
+			return 60, true
+		case OpI32LeS:
+			return 61, true
+		case OpI32LeU:
+			return 62, true
+		case OpI32GeS:
+			return 63, true
+		case OpI32GeU:
+			return 64, true
+		}
+	case slpI64x2:
+		switch op {
+		case OpI64Eq:
+			return 214, true
+		case OpI64Ne:
+			return 215, true
+		case OpI64LtS:
+			return 216, true
+		case OpI64GtS:
+			return 217, true
+		case OpI64LeS:
+			return 218, true
+		case OpI64GeS:
+			return 219, true
+		}
+	case slpF32x4, slpF32x2:
+		switch op {
+		case OpF32Eq:
+			return 65, true
+		case OpF32Ne:
+			return 66, true
+		case OpF32Lt:
+			return 67, true
+		case OpF32Gt:
+			return 68, true
+		case OpF32Le:
+			return 69, true
+		case OpF32Ge:
+			return 70, true
+		}
+	case slpF64x2:
+		switch op {
+		case OpF64Eq:
+			return 71, true
+		case OpF64Ne:
+			return 72, true
+		case OpF64Lt:
+			return 73, true
+		case OpF64Gt:
+			return 74, true
+		case OpF64Le:
+			return 75, true
+		case OpF64Ge:
+			return 76, true
+		}
+	}
+	return 0, false
+}
+
+// slpI32SelectMinMax checks if OpSelect(tVal, fVal, cond) computes i32 min/max
+// and returns the Wasm SIMD subop (182=min_s, 183=min_u, 184=max_s, 185=max_u).
+func slpI32SelectMinMax(f *Func, selID uint16) (uint32, bool) {
+	sn := &f.Nodes[selID]
+	if sn.Op != OpSelect || sn.Arg2 == NoVal || int(sn.Arg2) >= len(f.Nodes) {
+		return 0, false
+	}
+	cn := &f.Nodes[sn.Arg2]
+	if cn.Dead {
+		return 0, false
+	}
+	same := cn.Arg0 == sn.Arg0 && cn.Arg1 == sn.Arg1
+	swap := cn.Arg0 == sn.Arg1 && cn.Arg1 == sn.Arg0
+	if !same && !swap {
+		return 0, false
+	}
+	switch cn.Op {
+	case OpI32LtS, OpI32LeS:
+		if same {
+			return 182, true
+		}
+		return 184, true
+	case OpI32GtS, OpI32GeS:
+		if same {
+			return 184, true
+		}
+		return 182, true
+	case OpI32LtU, OpI32LeU:
+		if same {
+			return 183, true
+		}
+		return 185, true
+	case OpI32GtU, OpI32GeU:
+		if same {
+			return 185, true
+		}
+		return 183, true
+	}
+	return 0, false
+}
+
 func slpOpMayBarrier(op Op) bool {
 	switch op {
 	case OpStore, OpCall, OpCallIndirect, OpMemCopy, OpMemFill, OpMemGrow, OpGlobalSet, OpUnreachable:
@@ -477,7 +592,7 @@ func (a slpAddr) sameBase(b slpAddr) bool {
 }
 
 type slpOpSpec struct {
-	kind     uint8 // 0=load, 1=const, 2=splat, 3=unary, 4=binary
+	kind     uint8 // 0=load, 1=const, 2=splat, 3=unary, 4=binary, 5=shift, 6=ternary
 	memSub   uint8 // MemV128 (default if 0) or MemV128Load64Zero
 	memFlags uint8
 	base     uint16
@@ -487,6 +602,7 @@ type slpOpSpec struct {
 	cLo, cHi uint64
 	arg0     int
 	arg1     int
+	arg2Spec int
 	scalar   uint16
 }
 
@@ -546,6 +662,12 @@ func (f *zRareFunc) slpEmitSpecs(bid uint16, specs []slpOpSpec) ([]uint16, [16]u
 			nd = Node{
 				Op: OpV128Binary, Typ: MtV128, Block: bid,
 				Arg0: specID[sp.arg0], Arg1: shVal, Arg2: NoVal,
+				Imm32: sp.subOp, HomeSlot: NoSlot,
+			}
+		case 6: // OpV128Ternary (e.g. v128.bitselect)
+			nd = Node{
+				Op: OpV128Ternary, Typ: MtV128, Block: bid,
+				Arg0: specID[sp.arg0], Arg1: specID[sp.arg1], Arg2: specID[sp.arg2Spec],
 				Imm32: sp.subOp, HomeSlot: NoSlot,
 			}
 		}
@@ -1047,6 +1169,83 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 									hasArith = true
 									return idx, true
 								}
+							}
+						}
+					}
+				}
+
+				// 7. Vectorizable OpSelect: i32x4 min/max fast-path or general cmp + v128.bitselect.
+				if allowFullSIMD && op0 == OpSelect {
+					if kind == slpI32x4 || kind == slpI32x2 {
+						if mmSub, okMM := slpI32SelectMinMax(f.Func, lanes[0]); okMM {
+							allMM := true
+							var a0, a1 [4]uint16
+							a0[0] = f.Nodes[lanes[0]].Arg0
+							a1[0] = f.Nodes[lanes[0]].Arg1
+							for i := 1; i < w; i++ {
+								s2, ok2 := slpI32SelectMinMax(f.Func, lanes[i])
+								if !ok2 || s2 != mmSub {
+									allMM = false
+									break
+								}
+								a0[i] = f.Nodes[lanes[i]].Arg0
+								a1[i] = f.Nodes[lanes[i]].Arg1
+							}
+							if allMM {
+								r0, ok0 := matchTree(a0, depth+1)
+								if ok0 {
+									r1, ok1 := matchTree(a1, depth+1)
+									if ok1 && nSpecs < len(specs) {
+										idx := nSpecs
+										specs[idx] = slpOpSpec{kind: 4, subOp: mmSub, arg0: r0, arg1: r1}
+										nSpecs++
+										hasArith = true
+										return idx, true
+									}
+								}
+							}
+						}
+					}
+					c0 := f.Nodes[lanes[0]].Arg2
+					if c0 != NoVal && int(c0) < len(f.Nodes) {
+						cmpOp := f.Nodes[c0].Op
+						if cmpSub, okCmp := slpCmpSubOp(kind, cmpOp); okCmp {
+							allCmp := true
+							var ca0, ca1, tVals, fVals [4]uint16
+							for i := 0; i < w; i++ {
+								ci := f.Nodes[lanes[i]].Arg2
+								if ci == NoVal || int(ci) >= len(f.Nodes) || f.Nodes[ci].Dead || f.Nodes[ci].Op != cmpOp {
+									allCmp = false
+									break
+								}
+								ca0[i] = f.Nodes[ci].Arg0
+								ca1[i] = f.Nodes[ci].Arg1
+								tVals[i] = f.Nodes[lanes[i]].Arg0
+								fVals[i] = f.Nodes[lanes[i]].Arg1
+							}
+							if allCmp && nSpecs+2 <= len(specs) {
+								savedSpecs := nSpecs
+								rC0, okC0 := matchTree(ca0, depth+1)
+								if okC0 {
+									rC1, okC1 := matchTree(ca1, depth+1)
+									if okC1 && nSpecs+2 <= len(specs) {
+										maskIdx := nSpecs
+										specs[maskIdx] = slpOpSpec{kind: 4, subOp: cmpSub, arg0: rC0, arg1: rC1}
+										nSpecs++
+										rT, okT := matchTree(tVals, depth+1)
+										if okT {
+											rF, okF := matchTree(fVals, depth+1)
+											if okF && nSpecs < len(specs) {
+												idx := nSpecs
+												specs[idx] = slpOpSpec{kind: 6, subOp: 82, arg0: rT, arg1: rF, arg2Spec: maskIdx}
+												nSpecs++
+												hasArith = true
+												return idx, true
+											}
+										}
+									}
+								}
+								nSpecs = savedSpecs
 							}
 						}
 					}
