@@ -245,6 +245,7 @@ func (*zT1Fn) compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeL
 	f.gcV6ABI = sc.v6GCABI
 	f.calleeSavedGPMask = sc.calleeSavedGP
 	f.calleeSavedFPMask = sc.calleeSavedFP
+	f.calleeSaveFP16 = sc.calleeSaveFP16
 	f.calleeSavedABI = sc.calleeSavedGP != 0
 	f.moduleEH, f.threadedMemory0 = moduleEH, mt0.Shared
 	f.hasLoop, f.moduleHasSIMD = hints.flags.has(hintHasLoop), moduleHasSIMD

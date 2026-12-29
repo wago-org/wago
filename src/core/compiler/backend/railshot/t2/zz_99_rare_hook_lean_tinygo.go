@@ -22,6 +22,7 @@ const (
 	ultraV6LoopFreeCSE
 	ultraElimGCV6BoundsChecks
 	ultraPromoteLoopStructFields
+	ultraScalarReplaceGCV6Structs
 	ultraHoistMem64LoopBounds
 )
 

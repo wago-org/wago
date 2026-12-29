@@ -358,6 +358,11 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			return false, err
 		}
 	} else {
+		if cfg.V6GCMode && f.HasGCAlloc && f.OpFlags&FlagGC != 0 {
+			if ultraColdHook(f, ultraScalarReplaceGCV6Structs) {
+				f.runDCE()
+			}
+		}
 		if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
 			ultraColdHook(f, ultraV6LoopFreeCSE)
 		}
@@ -575,6 +580,11 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if dceDirty {
 		f.runDCE()
 		dceDirty = false
+	}
+	if cfg.V6GCMode && f.HasGCAlloc && f.OpFlags&FlagGC != 0 {
+		if ultraColdHook(f, ultraScalarReplaceGCV6Structs) {
+			f.runDCE()
+		}
 	}
 	f.markConstRemat()
 	promotedDiamond, _ := zc.runLICM(cfg.GuardMode, memBelow4GiB, memMinBytes, cfg.CalleeClobbers, idomValid, cfg.V6ReadOnly, false)
@@ -796,6 +806,8 @@ func (zc *zColdFunc) optimizeLoopT3(
 	f.scheduleTermCondEarly()
 	if f.HasAnyCall {
 		rarePassHook(f, rareSplitCallFreeLoopExits, false)
+	}
+	if f.HasAnyLoop && len(f.RPO) >= 4 && len(f.RPO) <= 512 && len(f.Nodes) <= 8192 {
 		rarePassHook(f, rareSplitOuterLoopGaps, false)
 	}
 	if unrolled && f.OpFlags&FlagStore != 0 && f.VecLoopMatcher == nil {

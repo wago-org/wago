@@ -1706,6 +1706,493 @@ func (f *Func) DominatesBlock(dom, blk uint16) bool {
 	return false
 }
 
+// scalarReplaceNonEscapingStructs performs sound escape analysis and scalar
+// replacement for non-escaping OpGCV6StructAlloc nodes. A struct allocation
+// that never escapes into memory, calls, returns, phis, selects, or identity
+// comparisons — and whose mutations all occur in its defining block — is
+// eliminated completely, forwarding every OpGCV6StructGet to the tracked SSA
+// field value and folding null/exact-type checks to constants. When all GC
+// allocations in f are removed, f.HasGCAlloc is cleared so cross-block GC CSE
+// and LICM unlock across the function.
+//
+//go:noinline
+func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
+	if !f.HasGCAlloc || len(f.Nodes) == 0 || len(f.RPO) == 0 {
+		return false
+	}
+	nNodes := len(f.Nodes)
+	var allocs []uint16
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if !nd.Dead && nd.Op == OpGCV6StructAlloc {
+				allocs = append(allocs, nid)
+			}
+		}
+	}
+	if len(allocs) == 0 {
+		return false
+	}
+
+	// Map each alloc node and its direct non-escaping ref aliases / decodes back
+	// to the originating OpGCV6StructAlloc node ID.
+	allocOf := make([]uint16, nNodes)
+	decodeOf := make([]uint16, nNodes)
+	for i := range allocOf {
+		allocOf[i] = NoVal
+		decodeOf[i] = NoVal
+	}
+	escaped := make([]bool, nNodes)
+	for _, sid := range allocs {
+		allocOf[sid] = sid
+	}
+
+	// Propagate ref aliases (AsNonNull, Copy, exact-type RefCast) and Decodes in RPO.
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			switch nd.Op {
+			case OpGCV6AsNonNull, OpCopy:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && allocOf[nd.Arg0] != NoVal {
+					allocOf[nid] = allocOf[nd.Arg0]
+				}
+			case OpGCV6RefCast:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && allocOf[nd.Arg0] != NoVal {
+					sid := allocOf[nd.Arg0]
+					if nd.Imm32 == f.Nodes[sid].Imm32 {
+						allocOf[nid] = sid
+					} else {
+						escaped[sid] = true
+					}
+				}
+			case OpGCV6Decode:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && allocOf[nd.Arg0] != NoVal {
+					decodeOf[nid] = allocOf[nd.Arg0]
+				}
+			}
+		}
+	}
+
+	isZeroConst64 := func(v uint16) bool {
+		if v == NoVal || int(v) >= nNodes {
+			return false
+		}
+		n := &f.Nodes[v]
+		return n.Op == OpConstI64 && n.Imm64 == 0
+	}
+
+	markEscapeIfTracked := func(v uint16) {
+		if v == NoVal || int(v) >= nNodes {
+			return
+		}
+		if s := allocOf[v]; s != NoVal {
+			escaped[s] = true
+		}
+		if s := decodeOf[v]; s != NoVal {
+			escaped[s] = true
+		}
+	}
+
+	// Scan every use across all blocks, phis, and terminators.
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		markEscapeIfTracked(b.TermCond)
+		for _, pnid := range b.Phis {
+			pnd := &f.Nodes[pnid]
+			if pnd.Dead || pnd.Op != OpPhi {
+				continue
+			}
+			p := &f.Phis[pnd.Arg0]
+			for k := uint16(0); k < p.InCount; k++ {
+				markEscapeIfTracked(f.PhiInputs[p.InStart+uint32(k)].Val)
+			}
+		}
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			switch nd.Op {
+			case OpGCV6AsNonNull, OpCopy, OpGCV6Decode, OpI64Eqz:
+				// Arg0 allowed to be a tracked alloc ref; never a decode addr.
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] != NoVal {
+					escaped[decodeOf[nd.Arg0]] = true
+				}
+				continue
+			case OpGCV6RefCast, OpGCV6RefTest:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
+					if s := decodeOf[nd.Arg0]; s != NoVal {
+						escaped[s] = true
+					}
+					if s := allocOf[nd.Arg0]; s != NoVal && nd.Imm32 != f.Nodes[s].Imm32 {
+						escaped[s] = true
+					}
+				}
+				markEscapeIfTracked(nd.Arg1)
+				continue
+			case OpI64Eq, OpI64Ne:
+				a0, a1 := nd.Arg0, nd.Arg1
+				if a0 != NoVal && int(a0) < nNodes && allocOf[a0] != NoVal && isZeroConst64(a1) {
+					continue
+				}
+				if a1 != NoVal && int(a1) < nNodes && allocOf[a1] != NoVal && isZeroConst64(a0) {
+					continue
+				}
+			case OpGCV6StructGet:
+				if nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] != NoVal {
+					// Allowed read of tracked struct; verify non-packed or wait for validation below.
+					continue
+				}
+			case OpGCV6StructSet:
+				if nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] != NoVal {
+					sid := decodeOf[nd.Arg0]
+					// Mutations must stay in the struct's defining block so all
+					// dominated cross-block reads see the final value at end of s.Block.
+					if nd.Block != f.Nodes[sid].Block {
+						escaped[sid] = true
+					}
+					// Stored value must not be the struct itself (or its decode) or escape another tracked struct.
+					markEscapeIfTracked(nd.Arg1)
+					continue
+				}
+			}
+			// Default: any other use escapes all referenced tracked allocs/decodes.
+			f.forEachNodeUse(nd, markEscapeIfTracked)
+		}
+	}
+
+	// Collect candidate non-escaping allocs.
+	var candidates []uint16
+	for _, sid := range allocs {
+		if !escaped[sid] {
+			candidates = append(candidates, sid)
+		}
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+
+	// For each candidate, simulate field values in s.Block and validate every
+	// StructGet in s.Block and in all other blocks.
+	type fieldSlot struct {
+		off uint32
+		val uint16
+	}
+	type replEntry struct {
+		getID uint16
+		valID uint16 // NoVal means synthesize zero constant of getNd.Typ
+	}
+	var allRepls []replEntry
+	eliminated := make([]bool, nNodes)
+	nElim := 0
+
+	for _, sid := range candidates {
+		sNd := &f.Nodes[sid]
+		sBlk := sNd.Block
+		zeroDefault := sNd.Sub&1 != 0
+		var fields [16]fieldSlot
+		nFields := 0
+		ok := true
+		var localRepls []replEntry
+
+		lookupField := func(off uint32) (uint16, bool) {
+			for i := 0; i < nFields; i++ {
+				if fields[i].off == off {
+					return fields[i].val, true
+				}
+			}
+			return NoVal, false
+		}
+		setField := func(off uint32, val uint16) bool {
+			for i := 0; i < nFields; i++ {
+				if fields[i].off == off {
+					fields[i].val = val
+					return true
+				}
+			}
+			if nFields >= len(fields) {
+				return false
+			}
+			fields[nFields] = fieldSlot{off: off, val: val}
+			nFields++
+			return true
+		}
+
+		// Walk s.Block in exact order.
+		seenAlloc := false
+		for _, nid := range f.Blocks[sBlk].Nodes {
+			if nid == sid {
+				seenAlloc = true
+				continue
+			}
+			if !seenAlloc {
+				continue
+			}
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			if nd.Op == OpGCV6StructSet && nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] == sid {
+				sub := nd.Sub &^ MemFlagMask
+				if sub == MemI8S || sub == MemI8U || sub == MemI16S || sub == MemI16U {
+					ok = false
+					break
+				}
+				if !setField(nd.Imm32, nd.Arg1) {
+					ok = false
+					break
+				}
+			} else if nd.Op == OpGCV6StructGet && nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && decodeOf[nd.Arg0] == sid {
+				sub := nd.Sub &^ MemFlagMask
+				if sub == MemI8S || sub == MemI8U || sub == MemI16S || sub == MemI16U {
+					ok = false
+					break
+				}
+				v, found := lookupField(nd.Imm32)
+				if !found {
+					if !zeroDefault {
+						ok = false
+						break
+					}
+					localRepls = append(localRepls, replEntry{getID: nid, valID: NoVal})
+				} else {
+					if f.Nodes[v].Typ != nd.Typ {
+						ok = false
+						break
+					}
+					localRepls = append(localRepls, replEntry{getID: nid, valID: v})
+				}
+			}
+		}
+		if !ok {
+			escaped[sid] = true
+			continue
+		}
+
+		// Validate all cross-block StructGets (they all see the final field state of s.Block).
+		for _, bid := range f.RPO {
+			if bid == sBlk {
+				continue
+			}
+			for _, nid := range f.Blocks[bid].Nodes {
+				nd := &f.Nodes[nid]
+				if nd.Dead || nd.Op != OpGCV6StructGet || nd.Flags&FlagGCArrayAccess != 0 {
+					continue
+				}
+				if nd.Arg0 == NoVal || int(nd.Arg0) >= nNodes || decodeOf[nd.Arg0] != sid {
+					continue
+				}
+				sub := nd.Sub &^ MemFlagMask
+				if sub == MemI8S || sub == MemI8U || sub == MemI16S || sub == MemI16U {
+					ok = false
+					break
+				}
+				v, found := lookupField(nd.Imm32)
+				if !found {
+					if !zeroDefault {
+						ok = false
+						break
+					}
+					localRepls = append(localRepls, replEntry{getID: nid, valID: NoVal})
+				} else {
+					if f.Nodes[v].Typ != nd.Typ {
+						ok = false
+						break
+					}
+					localRepls = append(localRepls, replEntry{getID: nid, valID: v})
+				}
+			}
+			if !ok {
+				break
+			}
+		}
+		if !ok {
+			escaped[sid] = true
+			continue
+		}
+
+		eliminated[sid] = true
+		nElim++
+		allRepls = append(allRepls, localRepls...)
+	}
+
+	if nElim == 0 {
+		return false
+	}
+
+	// Build replacement map and synthesize zero/boolean constants in entry block as needed.
+	remap := make([]uint16, nNodes)
+	for i := range remap {
+		remap[i] = uint16(i)
+	}
+	entryBlk := f.RPO[0]
+	var zeroI32, zeroI64, zeroF32, zeroF64, oneI32 uint16 = NoVal, NoVal, NoVal, NoVal, NoVal
+	getConst := func(op Op, typ MachineType, imm uint64, cache *uint16) uint16 {
+		if *cache != NoVal {
+			return *cache
+		}
+		if len(f.Nodes) >= MaxNodes-4 {
+			return NoVal
+		}
+		cid := uint16(len(f.Nodes))
+		f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+			Op:       op,
+			Typ:      typ,
+			Block:    entryBlk,
+			Arg0:     NoVal,
+			Arg1:     NoVal,
+			Arg2:     NoVal,
+			Imm64:    imm,
+			HomeSlot: NoSlot,
+		})
+		f.Blocks[entryBlk].Nodes = SlabPrependOneU16(f.Slab, cid, f.Blocks[entryBlk].Nodes)
+		*cache = cid
+		return cid
+	}
+	getZero := func(typ MachineType) uint16 {
+		switch typ {
+		case MtI32:
+			return getConst(OpConstI32, MtI32, 0, &zeroI32)
+		case MtI64:
+			return getConst(OpConstI64, MtI64, 0, &zeroI64)
+		case MtF32:
+			return getConst(OpConstF32, MtF32, 0, &zeroF32)
+		case MtF64:
+			return getConst(OpConstF64, MtF64, 0, &zeroF64)
+		default:
+			return NoVal
+		}
+	}
+
+	for _, r := range allRepls {
+		val := r.valID
+		if val == NoVal {
+			val = getZero(f.Nodes[r.getID].Typ)
+			if val == NoVal {
+				return false
+			}
+		}
+		remap[r.getID] = val
+		f.Nodes[r.getID].Dead = true
+	}
+
+	// Fold null checks / exact RefTest on eliminated allocs and kill dead alloc/decode/set/alias nodes.
+	for _, bid := range f.RPO {
+		for _, nid := range f.Blocks[bid].Nodes {
+			if int(nid) >= nNodes {
+				continue
+			}
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			switch nd.Op {
+			case OpGCV6StructAlloc:
+				if eliminated[nid] {
+					nd.Dead = true
+				}
+			case OpGCV6AsNonNull, OpCopy, OpGCV6RefCast:
+				if allocOf[nid] != NoVal && eliminated[allocOf[nid]] {
+					nd.Dead = true
+				}
+			case OpGCV6Decode:
+				if decodeOf[nid] != NoVal && eliminated[decodeOf[nid]] {
+					nd.Dead = true
+				}
+			case OpGCV6StructSet:
+				if nd.Flags&FlagGCArrayAccess == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes &&
+					decodeOf[nd.Arg0] != NoVal && eliminated[decodeOf[nd.Arg0]] {
+					nd.Dead = true
+				}
+			case OpI64Eqz:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && allocOf[nd.Arg0] != NoVal && eliminated[allocOf[nd.Arg0]] {
+					if c := getConst(OpConstI32, MtI32, 0, &zeroI32); c != NoVal {
+						remap[nid] = c
+						nd.Dead = true
+					}
+				}
+			case OpI64Eq:
+				if (nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && allocOf[nd.Arg0] != NoVal && eliminated[allocOf[nd.Arg0]] && isZeroConst64(nd.Arg1)) ||
+					(nd.Arg1 != NoVal && int(nd.Arg1) < nNodes && allocOf[nd.Arg1] != NoVal && eliminated[allocOf[nd.Arg1]] && isZeroConst64(nd.Arg0)) {
+					if c := getConst(OpConstI32, MtI32, 0, &zeroI32); c != NoVal {
+						remap[nid] = c
+						nd.Dead = true
+					}
+				}
+			case OpI64Ne:
+				if (nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && allocOf[nd.Arg0] != NoVal && eliminated[allocOf[nd.Arg0]] && isZeroConst64(nd.Arg1)) ||
+					(nd.Arg1 != NoVal && int(nd.Arg1) < nNodes && allocOf[nd.Arg1] != NoVal && eliminated[allocOf[nd.Arg1]] && isZeroConst64(nd.Arg0)) {
+					if c := getConst(OpConstI32, MtI32, 1, &oneI32); c != NoVal {
+						remap[nid] = c
+						nd.Dead = true
+					}
+				}
+			case OpGCV6RefTest:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && allocOf[nd.Arg0] != NoVal && eliminated[allocOf[nd.Arg0]] {
+					if c := getConst(OpConstI32, MtI32, 1, &oneI32); c != NoVal {
+						remap[nid] = c
+						nd.Dead = true
+					}
+				}
+			}
+		}
+	}
+
+	resolve := func(v uint16) uint16 {
+		if v == NoVal || int(v) >= len(remap) {
+			return v
+		}
+		for int(v) < len(remap) && remap[v] != v {
+			v = remap[v]
+		}
+		return v
+	}
+
+	for i := range f.Nodes {
+		nd := &f.Nodes[i]
+		if nd.Dead || nd.Op == OpPhi {
+			continue
+		}
+		f.RemapNodeArgs(nd, resolve)
+	}
+	for pi := range f.Phis {
+		p := &f.Phis[pi]
+		if f.Nodes[p.ValID].Dead || f.Nodes[p.ValID].Op != OpPhi {
+			continue
+		}
+		for k := uint16(0); k < p.InCount; k++ {
+			inp := &f.PhiInputs[p.InStart+uint32(k)]
+			inp.Val = resolve(inp.Val)
+		}
+	}
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if b.TermCond != NoVal {
+			b.TermCond = resolve(b.TermCond)
+		}
+	}
+
+	// Recompute f.HasGCAlloc: if zero alloc nodes remain, clearing HasGCAlloc
+	// unlocks cross-block GC CSE and LICM across the entire function.
+	stillHasAlloc := false
+	for i := range f.Nodes {
+		nd := &f.Nodes[i]
+		if !nd.Dead && (nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc) {
+			stillHasAlloc = true
+			break
+		}
+	}
+	if !stillHasAlloc {
+		f.HasGCAlloc = false
+	}
+	return true
+}
+
 // CollectGCRootsAtPos returns the sorted frame stack offsets (in bytes from SP)
 // of all live traced WasmGC references at (blk, pos), mapping register-resident
 // refs through regToOff and spilled refs through spillOff.

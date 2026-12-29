@@ -294,6 +294,7 @@ type zT1Fn struct {
 	calleeSavedABI           bool
 	calleeSavedGPMask        regMask
 	calleeSavedFPMask        regMask
+	calleeSaveFP16           bool
 	calleeSavedLocalMask     uint64 // locals 0..63 pinned in callee-saved regs (excluding GC frame roots)
 	localConstMask           uint64 // locals 0..63 holding known straight-line constant in sc.localConstVal
 	calleeSaveGP             regMask

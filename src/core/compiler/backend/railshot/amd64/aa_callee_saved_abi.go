@@ -14,6 +14,7 @@ import (
 	"math/bits"
 	"os"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -33,16 +34,16 @@ const (
 
 var calleeSavedABIEnabled = os.Getenv("WAGO_AMD64_CALLEE_SAVED_ABI") != "0"
 
-func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode bool) (regMask, regMask) {
+func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenPolicy, allHints []funcHints, modGlobals []moduleGlobalPin, guardMode bool) (regMask, regMask, bool) {
 	if !calleeSavedABIEnabled || profileEnabled || len(opts.CustomInstructions) != 0 || opts.Interruptible || policy.CompactNative {
-		return 0, 0
+		return 0, 0, false
 	}
 	hasAnyCall := false
 	hasModuleEH := false
 	hasModuleSIMD := false
 	for i := range allHints {
 		if allHints[i].hasUnsupportedDynamicCall() {
-			return 0, 0
+			return 0, 0, false
 		}
 		if allHints[i].flags.has(hintModuleEH) {
 			hasModuleEH = true
@@ -55,7 +56,7 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 		}
 	}
 	if !hasAnyCall {
-		return 0, 0
+		return 0, 0, false
 	}
 	gp := calleeSavedGPBaseMask
 	threadedMem0 := false
@@ -70,16 +71,12 @@ func moduleCalleeSavedMasks(m *wasm.Module, opts CompileOptions, policy CodegenP
 		gp = gp.remove(RBP)
 	}
 	if opts.GCFrameRoots != nil || opts.GCStructHelpers || opts.GCArrayHelpers || opts.GCV6ABI {
-		return 0, 0
+		return 0, 0, false
 	}
 	for _, mg := range modGlobals {
 		gp = gp.remove(mg.reg)
 	}
-	var fp regMask
-	if !hasModuleSIMD {
-		fp = calleeSavedFPBaseMask
-	}
-	return gp, fp
+	return gp, calleeSavedFPBaseMask, hasModuleSIMD
 }
 
 // buildAMD64CalleeClobbers builds deterministic read-only clobber summaries for
@@ -315,12 +312,19 @@ func (f *zT1Fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codeg
 		saveGP = f.calleeSavedGPMask
 		saveFP = f.calleeSavedFPMask
 	}
+	if f.calleeSaveFP16 && hints.flags.has(hintHasSIMD) {
+		saveFP = f.calleeSavedFPMask
+	}
 	f.calleeSaveGP = saveGP
 	f.calleeSaveFP = saveFP
 	f.reserved = f.reserved.union(f.calleeSavedGPMask &^ saveGP)
 	f.freserved = f.freserved.union(f.calleeSavedFPMask &^ saveFP)
-	if n := saveGP.count() + saveFP.count(); n > 0 {
-		f.calleeSaveBytes = align16(8 * n)
+	fpStride := 8
+	if f.calleeSaveFP16 {
+		fpStride = 16
+	}
+	if total := 8*saveGP.count() + fpStride*saveFP.count(); total > 0 {
+		f.calleeSaveBytes = align16(total)
 	}
 	f.refreshCalleeSavedLocalMask()
 }
@@ -344,8 +348,17 @@ func (f *zT1Fn) emitCalleeSavePrologue() {
 	}
 	for m := f.calleeSaveFP; m != 0; m &= m - 1 {
 		r := Reg(bits.TrailingZeros32(uint32(m)))
-		f.a.FStoreDisp(RSP, off, r, true)
-		off += 8
+		if f.calleeSaveFP16 {
+			if f.cpuHas(shared.AMD64AVX) {
+				f.a.VMovdquStoreDisp(RSP, off, r)
+			} else {
+				f.a.MovdquStoreDisp(RSP, off, r)
+			}
+			off += 16
+		} else {
+			f.a.FStoreDisp(RSP, off, r, true)
+			off += 8
+		}
 	}
 }
 
@@ -361,8 +374,17 @@ func (f *zT1Fn) emitCalleeRestoreEpilogue() {
 	}
 	for m := f.calleeSaveFP; m != 0; m &= m - 1 {
 		r := Reg(bits.TrailingZeros32(uint32(m)))
-		f.a.FLoadDisp(r, RSP, off, true)
-		off += 8
+		if f.calleeSaveFP16 {
+			if f.cpuHas(shared.AMD64AVX) {
+				f.a.VMovdquLoadDisp(r, RSP, off)
+			} else {
+				f.a.MovdquLoadDisp(r, RSP, off)
+			}
+			off += 16
+		} else {
+			f.a.FLoadDisp(r, RSP, off, true)
+			off += 8
+		}
 	}
 }
 
@@ -370,7 +392,11 @@ func (f *zT1Fn) tailTrampolineCalleeSaveBytes() int {
 	if !f.calleeSavedABI {
 		return 0
 	}
-	return (f.calleeSavedGPMask.count() + f.calleeSavedFPMask.count()) * 8
+	fpStride := 8
+	if f.calleeSaveFP16 {
+		fpStride = 16
+	}
+	return f.calleeSavedGPMask.count()*8 + f.calleeSavedFPMask.count()*fpStride
 }
 
 func (f *zT1Fn) emitTailTrampolineCalleeSave(off int32) {
@@ -384,8 +410,17 @@ func (f *zT1Fn) emitTailTrampolineCalleeSave(off int32) {
 	}
 	for m := f.calleeSavedFPMask; m != 0; m &= m - 1 {
 		r := Reg(bits.TrailingZeros32(uint32(m)))
-		f.a.FStoreDisp(RSP, off, r, true)
-		off += 8
+		if f.calleeSaveFP16 {
+			if f.cpuHas(shared.AMD64AVX) {
+				f.a.VMovdquStoreDisp(RSP, off, r)
+			} else {
+				f.a.MovdquStoreDisp(RSP, off, r)
+			}
+			off += 16
+		} else {
+			f.a.FStoreDisp(RSP, off, r, true)
+			off += 8
+		}
 	}
 }
 
@@ -400,7 +435,16 @@ func (f *zT1Fn) emitTailTrampolineCalleeRestore(off int32) {
 	}
 	for m := f.calleeSavedFPMask; m != 0; m &= m - 1 {
 		r := Reg(bits.TrailingZeros32(uint32(m)))
-		f.a.FLoadDisp(r, RSP, off, true)
-		off += 8
+		if f.calleeSaveFP16 {
+			if f.cpuHas(shared.AMD64AVX) {
+				f.a.VMovdquLoadDisp(r, RSP, off)
+			} else {
+				f.a.MovdquLoadDisp(r, RSP, off)
+			}
+			off += 16
+		} else {
+			f.a.FLoadDisp(r, RSP, off, true)
+			off += 8
+		}
 	}
 }

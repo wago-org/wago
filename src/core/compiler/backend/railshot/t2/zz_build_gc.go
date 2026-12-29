@@ -124,6 +124,30 @@ func (b *zColdBuilder) lowerReturnCallRef(r *wasm.Reader) error {
 			return ErrFallback
 		}
 	}
+	// Direct devirtualization: if the callee ref is a known OpGCV6RefFunc,
+	// lower straight to a direct return_call (enabling tail-inlining/self-loop).
+	if topRef := b.valStack[len(b.valStack)-1]; topRef != NoVal && b.fn.Nodes[topRef].Op == OpGCV6RefFunc {
+		fidx := int(b.fn.Nodes[topRef].Imm32)
+		if _, err := b.popVal(); err != nil {
+			return err
+		}
+		return b.lowerReturnCall(fidx)
+	}
+	// Closed-world monomorphic devirtualization for return_call_ref.
+	if b.allowInline && b.inlineDepth == 0 {
+		if targets, okClosed := b.closedWorldCallRefTargets(typeIdx); okClosed && len(targets) == 1 {
+			refVal, err := b.popVal()
+			if err != nil {
+				return err
+			}
+			if b.fn.Nodes[refVal].RefKind != 2 && b.fn.Nodes[refVal].RefKind != 3 {
+				if _, err := b.addNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: refVal, Arg1: NoVal, RefKind: 2}); err != nil {
+					return err
+				}
+			}
+			return b.lowerReturnCall(b.importedFuncs + targets[0])
+		}
+	}
 	var sub uint8
 	if b.callerRegABI {
 		if !b.regABIEnabled || len(ft.Results) > 1 {
@@ -190,7 +214,7 @@ func (b *zColdBuilder) lowerCallRef(r *wasm.Reader) error {
 	// Closed-world devirtualization for call_ref when there are no imported
 	// functions/tables and only 1 (monomorphic) or 2 tiny leaf (bimorphic)
 	// local functions in the module match the call_ref signature.
-	if b.allowInline && b.inlineDepth == 0 && b.m.ImportedFuncCount() == 0 && len(b.m.Imports) == 0 && len(b.m.Tables) == 0 {
+	if b.allowInline && b.inlineDepth == 0 {
 		if targets, okClosed := b.closedWorldCallRefTargets(typeIdx); okClosed && (len(targets) == 1 || len(targets) == 2) {
 			if len(targets) == 1 {
 				refVal, err := b.popVal()
@@ -1401,7 +1425,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 }
 
 func (b *zColdBuilder) closedWorldCallRefTargets(typeIdx uint32) ([]int, bool) {
-	if b.m == nil || b.m.ImportedFuncCount() != 0 || len(b.m.Imports) != 0 || len(b.m.Tables) != 0 {
+	if !b.moduleOnlyInternalFuncRefs() {
 		return nil, false
 	}
 	reqRef := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIdx}), false)

@@ -984,12 +984,31 @@ func (zc *zRareFunc) splitOuterLoopGaps() {
 			}
 		}
 		var toSplit []uint16
-		// Only split when simultaneously live values across L exceed comfortable register pressure.
-		if len(gpCands) > 0 && loopGPPhis+usedOuterGP+len(gpCands) > 16 {
-			toSplit = append(toSplit, gpCands...)
+		// Only split when simultaneously live values across L exceed the target's
+		// comfortable register budget, and split only the excess candidates so outer
+		// values that still fit in registers stay live without spill/reload traffic.
+		tgt := f.target()
+		gpBudget := len(tgt.Regs.GPCallerOrder) + len(tgt.Regs.GPCalleeOrder) - 2
+		if gpBudget < 8 {
+			gpBudget = 8
 		}
-		if len(fpCands) > 0 && loopFPPhis+usedOuterFP+len(fpCands) > 20 {
-			toSplit = append(toSplit, fpCands...)
+		fpBudget := len(tgt.Regs.FPCallerOrder) + len(tgt.Regs.FPCalleeOrder) - 2
+		if fpBudget < 10 {
+			fpBudget = 10
+		}
+		if len(gpCands) > 0 && loopGPPhis+usedOuterGP+len(gpCands) > gpBudget {
+			excess := loopGPPhis + usedOuterGP + len(gpCands) - gpBudget
+			if excess > len(gpCands) {
+				excess = len(gpCands)
+			}
+			toSplit = append(toSplit, gpCands[:excess]...)
+		}
+		if len(fpCands) > 0 && loopFPPhis+usedOuterFP+len(fpCands) > fpBudget {
+			excess := loopFPPhis + usedOuterFP + len(fpCands) - fpBudget
+			if excess > len(fpCands) {
+				excess = len(fpCands)
+			}
+			toSplit = append(toSplit, fpCands[:excess]...)
 		}
 		if len(toSplit) == 0 {
 			continue

@@ -6622,8 +6622,12 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	f.compactFrameHeader = true
 	f.calleeSaveGP = regMask(ir.UsedCSGP)
 	f.calleeSaveFP = regMask(ir.UsedCSFP)
-	if totalCS := ir.UsedCSGP.Count() + ir.UsedCSFP.Count(); totalCS > 0 {
-		f.calleeSaveBytes = align16(8 * totalCS)
+	fpCSStride := 8
+	if f.calleeSaveFP16 {
+		fpCSStride = 16
+	}
+	if totalCS := 8*ir.UsedCSGP.Count() + fpCSStride*ir.UsedCSFP.Count(); totalCS > 0 {
+		f.calleeSaveBytes = align16(totalCS)
 	}
 	e.spillBase = int32(f.calleeSaveBytes)
 	fpSpillStride := 8
@@ -7106,8 +7110,8 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 			f.calleeSaveGP = realCSGP
 			f.calleeSaveFP = realCSFP
 			f.calleeSaveBytes = 0
-			if totalCS := realCSGP.count() + realCSFP.count(); totalCS > 0 {
-				f.calleeSaveBytes = align16(8 * totalCS)
+			if totalCS := 8*realCSGP.count() + fpCSStride*realCSFP.count(); totalCS > 0 {
+				f.calleeSaveBytes = align16(totalCS)
 			}
 			e.spillBase = int32(f.calleeSaveBytes)
 			e.callSaveBase = int32(align16(f.calleeSaveBytes + 8*ir.NumSpillGP + fpSpillStride*(ir.NumSpillFP+ir.NumGapSlots)))
@@ -7923,6 +7927,7 @@ func tryCompileRailIR(
 		calleeSavedABI:            csABI,
 		calleeSavedGPMask:         csGP,
 		calleeSavedFPMask:         csFP,
+		calleeSaveFP16:            sc != nil && sc.calleeSaveFP16,
 		immutableTables:           immutableTables,
 		traceFuncIdx:              uint32(m.ImportedFuncCount() + funcIdx),
 	}

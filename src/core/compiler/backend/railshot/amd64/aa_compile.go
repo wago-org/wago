@@ -601,6 +601,7 @@ type scratch struct {
 	tierPlan              *moduleTierPlan
 	calleeSavedGP         regMask
 	calleeSavedFP         regMask
+	calleeSaveFP16        bool
 	calleeClobbers        []irCalleeClobber
 	calleeReturnFacts     []analysis.ReturnFact
 	lastReturnFact        analysis.ReturnFact
@@ -1804,7 +1805,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			sc.v6FuncNoGC = nil
 			sc.v6FuncReadOnly = nil
 		}
-		sc.calleeSavedGP, sc.calleeSavedFP = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
+		sc.calleeSavedGP, sc.calleeSavedFP, sc.calleeSaveFP16 = moduleCalleeSavedMasks(m, opts, policy, allHints, modGlobals, guardMode)
 		sc.calleeClobbers = buildAMD64CalleeClobbers(m, allHints, sc.calleeSavedGP)
 		sc.privateGlobalOwner = hintSidecar.privateGlobalOwner
 		sc.globalInitOnlyWriter = hintSidecar.globalInitOnlyWriter
