@@ -324,14 +324,26 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 				a.Movsx8(d, d, false)
 			}
 		case 24, 25:
-			a.Pextrw(d, r0, lane)
+			if f.cpuHas(shared.AMD64AVX) {
+				a.VPextrw(d, r0, lane)
+			} else {
+				a.Pextrw(d, r0, lane)
+			}
 			if sub == 24 {
 				a.Movsx16(d, d, false)
 			}
 		case 27:
-			f.emitPextrLane(d, r0, lane, 4)
+			if lane == 0 {
+				e.emitMovXmmToGpr(d, r0, false)
+			} else {
+				f.emitPextrLane(d, r0, lane, 4)
+			}
 		case 29:
-			f.emitPextrLane(d, r0, lane, 8)
+			if lane == 0 {
+				e.emitMovXmmToGpr(d, r0, true)
+			} else {
+				f.emitPextrLane(d, r0, lane, 8)
+			}
 		}
 		e.commitGP(nd, d)
 		return
@@ -346,17 +358,52 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 	// Splats
 	switch sub {
 	case 15, 16, 17, 18:
+		if a0 := &e.ir.Nodes[nd.Arg0]; a0.Op.IsConst() {
+			var lo, hi uint64
+			switch sub {
+			case 15:
+				b := uint64(uint8(a0.Imm64))
+				lo = b * 0x0101010101010101
+				hi = lo
+			case 16:
+				h := uint64(uint16(a0.Imm64))
+				lo = h | (h << 16) | (h << 32) | (h << 48)
+				hi = lo
+			case 17:
+				w := uint64(uint32(a0.Imm64))
+				lo = w | (w << 32)
+				hi = lo
+			case 18:
+				lo = a0.Imm64
+				hi = a0.Imm64
+			}
+			e.emitV128ConstBits(d, lo, hi)
+			e.commitFP(nd, d)
+			return
+		}
 		r0 := e.loadGP(nd.Arg0, RAX)
 		sz := 1 << (sub - 15)
 		e.emitV128SplatGP(d, r0, sz)
 		e.commitFP(nd, d)
 		return
 	case 19: // f32x4.splat
+		if a0 := &e.ir.Nodes[nd.Arg0]; a0.Op.IsConst() {
+			w := uint64(uint32(a0.Imm64))
+			lo := w | (w << 32)
+			e.emitV128ConstBits(d, lo, lo)
+			e.commitFP(nd, d)
+			return
+		}
 		r0 := e.loadFP(nd.Arg0, 0)
 		e.emitPshufd(d, r0, 0x00)
 		e.commitFP(nd, d)
 		return
 	case 20: // f64x2.splat
+		if a0 := &e.ir.Nodes[nd.Arg0]; a0.Op.IsConst() {
+			e.emitV128ConstBits(d, a0.Imm64, a0.Imm64)
+			e.commitFP(nd, d)
+			return
+		}
 		r0 := e.loadFP(nd.Arg0, 0)
 		opVPunpcklqdq.emit(f, d, r0, r0)
 		e.commitFP(nd, d)

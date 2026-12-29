@@ -55,6 +55,33 @@ func (e *zColdEmitter) emitV128ConstBits(dst Reg, lo, hi uint64) {
 		a.NeonDupGprH(dst, X17)
 		return
 	case 4:
+		w := uint32(v)
+		switch {
+		case w&0xFFFF_FF00 == 0:
+			a.NeonMoviS(dst, uint8(w), 0)
+			return
+		case w&0xFFFF_00FF == 0:
+			a.NeonMoviS(dst, uint8(w>>8), 1)
+			return
+		case w&0xFF00_FFFF == 0:
+			a.NeonMoviS(dst, uint8(w>>16), 2)
+			return
+		case w&0x00FF_FFFF == 0:
+			a.NeonMoviS(dst, uint8(w>>24), 3)
+			return
+		case (^w)&0xFFFF_FF00 == 0:
+			a.NeonMvniS(dst, uint8(^w), 0)
+			return
+		case (^w)&0xFFFF_00FF == 0:
+			a.NeonMvniS(dst, uint8((^w)>>8), 1)
+			return
+		case (^w)&0xFF00_FFFF == 0:
+			a.NeonMvniS(dst, uint8((^w)>>16), 2)
+			return
+		case (^w)&0x00FF_FFFF == 0:
+			a.NeonMvniS(dst, uint8((^w)>>24), 3)
+			return
+		}
 		if e.canUseV128LiteralPool() {
 			e.f.recordV128Literal(lo, hi, a.LdrLiteralQ(dst))
 			return
@@ -206,13 +233,29 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 		e.commitFP(nd, d)
 
 	case 15, 16, 17, 18: // integer splat
-		if sub == 15 {
-			if a0 := &e.ir.Nodes[nd.Arg0]; a0.Op == irConstI32 {
-				d := e.destFP(nd, 1)
-				a.NeonMoviB(d, uint8(a0.Imm64))
-				e.commitFP(nd, d)
-				return
+		if a0 := &e.ir.Nodes[nd.Arg0]; a0.Op.IsConst() {
+			d := e.destFP(nd, 1)
+			var lo, hi uint64
+			switch sub {
+			case 15:
+				b := uint64(uint8(a0.Imm64))
+				lo = b * 0x0101010101010101
+				hi = lo
+			case 16:
+				h := uint64(uint16(a0.Imm64))
+				lo = h | (h << 16) | (h << 32) | (h << 48)
+				hi = lo
+			case 17:
+				w := uint64(uint32(a0.Imm64))
+				lo = w | (w << 32)
+				hi = lo
+			case 18:
+				lo = a0.Imm64
+				hi = a0.Imm64
 			}
+			e.emitV128ConstBits(d, lo, hi)
+			e.commitFP(nd, d)
+			return
 		}
 		r0 := e.loadGP(nd.Arg0, X1)
 		d := e.destFP(nd, 1)
@@ -229,6 +272,21 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 		e.commitFP(nd, d)
 
 	case 19, 20: // float splat
+		if a0 := &e.ir.Nodes[nd.Arg0]; a0.Op.IsConst() {
+			d := e.destFP(nd, 1)
+			var lo, hi uint64
+			if sub == 19 {
+				w := uint64(uint32(a0.Imm64))
+				lo = w | (w << 32)
+				hi = lo
+			} else {
+				lo = a0.Imm64
+				hi = a0.Imm64
+			}
+			e.emitV128ConstBits(d, lo, hi)
+			e.commitFP(nd, d)
+			return
+		}
 		r0 := e.loadFP(nd.Arg0, 1)
 		d := e.destFP(nd, 1)
 		if sub == 19 {

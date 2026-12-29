@@ -2929,6 +2929,22 @@ func (a *Asm) NeonMvniH(dst Reg, imm uint8, lsl8 bool) {
 	}
 }
 
+// NeonMoviS broadcasts an 8-bit immediate shifted left by shiftBytes*8 (0,8,16,24) to all four 32-bit lanes.
+func (a *Asm) NeonMoviS(dst Reg, imm uint8, shiftBytes uint8) {
+	a.word(0x4F000400 | uint32(shiftBytes&3)<<13 | uint32(imm&0xe0)<<11 | uint32(imm&0x1f)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+
+// NeonMvniS broadcasts the bitwise NOT of an 8-bit immediate shifted left by shiftBytes*8 to all four 32-bit lanes.
+func (a *Asm) NeonMvniS(dst Reg, imm uint8, shiftBytes uint8) {
+	a.word(0x6F000400 | uint32(shiftBytes&3)<<13 | uint32(imm&0xe0)<<11 | uint32(imm&0x1f)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+
 func (a *Asm) NeonDupLaneS(dst, src Reg, lane byte) {
 	a.word(0x4E000400 | neonImm5(4, lane)<<16 | r(src)<<5 | r(dst))
 	if regallocCheckEnabled {
