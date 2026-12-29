@@ -9,7 +9,6 @@ package shared
 
 import (
 	"math/bits"
-	"slices"
 )
 
 // GlobalHintCapacity gives serial and parallel sidecars the same capacity
@@ -136,8 +135,8 @@ func (a *GlobalHintAccumulator) AppendTo(dst []GlobalHint) []GlobalHint {
 		dst = grown
 	}
 	inline := a.touchedInline[:a.touchedN]
-	slices.Sort(inline)
-	slices.Sort(a.touchedExtra)
+	sortU32Shared(inline)
+	sortU32Shared(a.touchedExtra)
 	i, j := 0, 0
 	for i < len(inline) && j < len(a.touchedExtra) {
 		if inline[i] < a.touchedExtra[j] {
@@ -155,6 +154,18 @@ func (a *GlobalHintAccumulator) AppendTo(dst []GlobalHint) []GlobalHint {
 		dst = append(dst, a.hintAt(a.touchedExtra[j]))
 	}
 	return dst
+}
+
+func sortU32Shared(s []uint32) {
+	for i := 1; i < len(s); i++ {
+		x := s[i]
+		j := i - 1
+		for j >= 0 && s[j] > x {
+			s[j+1] = s[j]
+			j--
+		}
+		s[j+1] = x
+	}
 }
 
 func (a *GlobalHintAccumulator) hintAt(index uint32) GlobalHint {

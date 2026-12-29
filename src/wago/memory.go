@@ -112,6 +112,9 @@ func (t *memoryImporterTable) Delete(s *memoryState) {
 }
 
 func (s *memoryState) importerCount() uint32 {
+	if !memoryImportsForImage {
+		return 0
+	}
 	if !s.has(memoryStateAddr64) {
 		return uint32(s.meta >> memory32ImporterShift)
 	}
@@ -126,6 +129,9 @@ func (s *memoryState) importerCount() uint32 {
 }
 
 func (s *memoryState) setImporterCount(count uint32) {
+	if !memoryImportsForImage {
+		return
+	}
 	if !s.has(memoryStateAddr64) {
 		s.meta = s.meta&^memory32ImporterMask | uint64(count)<<memory32ImporterShift
 		return

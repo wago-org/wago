@@ -2420,6 +2420,7 @@ func (a *Asm) NeonUxtl2DfromS(dst, n Reg) {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}
 }
+
 // NeonMaddwd is a deprecated legacy stub that encodes MUL Vd.8H, Vn.8H, Vm.8H
 // (not widening PMADDWD). For i32x4.dot_i16x8_s, use NeonSmullSfromH/
 // NeonSmull2SfromH followed by NeonAddpS.

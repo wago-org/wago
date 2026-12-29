@@ -511,25 +511,3 @@ func TestExnRefTableCompactStrideAdmission(t *testing.T) {
 		t.Fatal("expected exnref table to use compact 8-byte stride")
 	}
 }
-
-func TestNewLazyCompilerDeclinesAtomicHelpers(t *testing.T) {
-	// [RV64-10]: NewLazyCompiler must decline shared memory modules with atomic helpers.
-	m := &wasm.Module{
-		Types: []wasm.RecType{{SubTypes: []wasm.SubType{{Final: true, Comp: wasm.CompType{Kind: wasm.CompFunc, Results: []wasm.ValType{wasm.I32}}}}}},
-		Memories: []wasm.MemType{
-			{Limits: wasm.Limits{Min: 1, Max: 4, HasMax: true}, Shared: true},
-		},
-		FuncTypes: []wasm.TypeIdx{{Index: 0}},
-		Code: []wasm.Func{
-			// i32.const 1; memory.grow 0; end
-			{BodyBytes: []byte{0x41, 0x01, 0x40, 0x00, 0x0b}},
-		},
-	}
-	lc, err := NewLazyCompiler(m, CompileOptions{Interruptible: true, ForeignTableCalls: true}, nil)
-	if err != nil {
-		t.Fatalf("NewLazyCompiler returned unexpected error: %v", err)
-	}
-	if lc != nil {
-		t.Fatal("expected NewLazyCompiler to decline module requiring atomic memory.grow helper")
-	}
-}

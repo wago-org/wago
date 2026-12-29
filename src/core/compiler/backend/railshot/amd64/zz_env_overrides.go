@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build amd64
+//go:build amd64 && !(tinygo && wago_lean)
 
 package amd64
 
@@ -19,11 +19,8 @@ func init() {
 
 //go:noinline
 func applyAMD64EnvOverrides() {
-	absReduceLoopEnabled = os.Getenv("WAGO_AMD64_NO_ABS_REDUCE") != "1"
-	regionAdjacentMultiEnabled = os.Getenv("WAGO_AMD64_ADJACENT_MULTI_PAIR") != "0"
 	boundedUnsignedDivEnabled = os.Getenv("WAGO_AMD64_BOUNDED_UNSIGNED_DIV") != "0"
 	byteSwapCoverEnabled = os.Getenv("WAGO_AMD64_NO_BSWAP_COVER") != "1"
-	byteXorMaskEnabled = os.Getenv("WAGO_AMD64_NO_BYTE_XOR_MASK") != "1"
 	regABIEnabled = os.Getenv("WAGO_Amd64_NOREGABI") != "1"
 	noStackFence = os.Getenv("WAGO_Amd64_NOFENCE") == "1"
 	noStackReg = os.Getenv("WAGO_Amd64_NOSTACKREG") == "1"
@@ -65,9 +62,7 @@ func applyAMD64EnvOverrides() {
 	valueFactsEnabled = os.Getenv("WAGO_AMD64_NOPROVENANCE") != "1"
 	capturedBoundsEnabled = os.Getenv("WAGO_AMD64_CAPTURED_BOUNDS") != "0"
 	smallFrameElideEnabled = os.Getenv("WAGO_AMD64_NO_FRAME_ELIDE") != "1"
-	constFillLoopEnabled = os.Getenv("WAGO_AMD64_NO_CONST_FILL") != "1"
 	constantFloatDivisionEnabled = os.Getenv("WAGO_AMD64_NO_CONST_FLOAT_DIV") != "1"
-	divRemConstPairEnabled = os.Getenv("WAGO_AMD64_DIVREM_CONST_PAIR") != "0"
 	teeSlotPredicateEnabled = os.Getenv("WAGO_AMD64_TEE_SLOT_PREDICATE") != "0"
 	selectLocalSinkEnabled = os.Getenv("WAGO_AMD64_NO_SELECT_LOCAL_SINK") != "1"
 	selectConditionBorrowEnabled = os.Getenv("WAGO_AMD64_NO_SELECT_CONDITION_BORROW") != "1"
@@ -78,40 +73,17 @@ func applyAMD64EnvOverrides() {
 	jumpTableCompactionEnabled = os.Getenv("WAGO_AMD64_NO_JUMP_TABLE_COMPACTION") != "1"
 	partialHoleCompactionEnabled = os.Getenv("WAGO_AMD64_NO_PARTIAL_HOLE_COMPACTION") != "1"
 	floatConstRankingEnabled = os.Getenv("WAGO_AMD64_FLOAT_CONST_RANKING") != "0"
-	floatDotLoopEnabled = os.Getenv("WAGO_AMD64_NO_FLOAT_DOT") != "1"
-	guardVectorCacheEnabled = os.Getenv("WAGO_AMD64_NO_GUARD_VECTOR_CACHE") != "1"
 	ifPrefixRematEnabled = os.Getenv("WAGO_AMD64_IF_PREFIX_REMAT") != "0"
-	inlineDeadBodyEnabled = os.Getenv("WAGO_INLINE_DEAD_BODY") != "0"
-	inlineEnabled = envDefaultOn(os.Getenv("WAGO_INLINE"))
-	recursiveInlineEnabled = envDefaultOn(os.Getenv("WAGO_RECURSIVE_INLINE"))
-	integerMapLoopEnabled = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_LOOP") != "1"
-	integerMapInvariantReuse = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_INVARIANT_REUSE") != "1"
-	integerMapWideInterleave = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_WIDE_INTERLEAVE") != "1"
-	integerMapIncrementCache = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_INCREMENT_CACHE") != "1"
-	integerMapAddressCache = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_ADDRESS_CACHE") != "1"
-	integerMapAffineExit = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_AFFINE_EXIT") != "1"
-	integerMapSLPEnabled = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_SLP") != "1"
-	integerMapSLPWide = os.Getenv("WAGO_AMD64_NO_INTEGER_MAP_SLP_WIDE") != "1"
-	integerMapWideUnroll = os.Getenv("WAGO_AMD64_NO_WIDE_UNROLL") != "1"
-	integerMapWideInvariantCache = os.Getenv("WAGO_AMD64_NO_WIDE_INVARIANT_CACHE") != "1"
-	intervalRSILeaseEnabled = os.Getenv("WAGO_AMD64_INTERVAL_RSI_LEASE") != "0"
 	linearSumSignalsEnabled = os.Getenv("WAGO_AMD64_LINEAR_SUM_SIGNALS") != "0"
 	lonePredicateEnabled = os.Getenv("WAGO_AMD64_LONE_PREDICATE") != "0"
 	borrowedPredicateEnabled = os.Getenv("WAGO_AMD64_BORROWED_PREDICATE") != "0"
-	loopFreePinEnabled = os.Getenv("WAGO_AMD64_NO_LOOP_FREE_PIN") != "1"
 	storeValueLoadFoldEnabled = os.Getenv("WAGO_AMD64_NO_STORE_VALUE_LOAD_FOLD") != "1"
 	fallthroughBoundsEnabled = os.Getenv("WAGO_AMD64_NO_FALLTHROUGH_BOUNDS") != "1"
 	teeMinimumRangeEnabled = os.Getenv("WAGO_AMD64_NO_TEE_MIN_RANGE") != "1"
-	minPlusBranchLoopEnabled = os.Getenv("WAGO_AMD64_NO_MINPLUS_BRANCH") != "1"
 	modularLoadGroupEnabled = os.Getenv("WAGO_AMD64_MODULAR_LOAD_GROUP") != "0"
-	newtonSqrtFoldEnabled = os.Getenv("WAGO_AMD64_NO_NEWTON_SQRT") != "1"
 	branchFoldEnabled = os.Getenv("WAGO_AMD64_NOBRFOLD") != "1"
 	predicateShiftEnabled = os.Getenv("WAGO_AMD64_PREDICATE_SHIFT") != "0"
-	pureLaneLoopEnabled = os.Getenv("WAGO_AMD64_NO_PURE_LANE") != "1"
 	pureSelectEnabled = os.Getenv("WAGO_AMD64_PURE_SELECT") != "0"
-	scalarMemoryRecurrenceEnabled = os.Getenv("WAGO_AMD64_SCALAR_MEMORY_RECURRENCE") != "0"
-	scalarLoopMemoryFormsEnabled = os.Getenv("WAGO_AMD64_SCALAR_LOOP_MEMORY_FORM") != "0"
-	scalarLoopDestinationEnabled = os.Getenv("WAGO_AMD64_SCALAR_LOOP_DESTINATION") != "0"
 	moduleLiteralIslandEnabled = os.Getenv("WAGO_AMD64_NOMODULELITERALS") != "1"
 	repeatedLocalEarly = os.Getenv("WAGO_AMD64_NO_REPEATED_LOCAL_EARLY") != "1"
 	debugModGlobals = diagnosticsEnabled && os.Getenv("WAGO_DEBUG_MODGLOBALS") == "1"
@@ -140,17 +112,6 @@ func applyAMD64EnvOverrides() {
 	commuteMemLeftEnabled = os.Getenv("WAGO_NO_COMMUTE_MEM") != "1"
 	lateFrameCommuteEnabled = os.Getenv("WAGO_AMD64_LATE_FRAME_COMMUTE") != "0"
 	commuteFMemEnabled = os.Getenv("WAGO_NO_COMMUTE_FMEM") != "1"
-	regionConstantHoistEnabled = os.Getenv("WAGO_AMD64_LOOP_CONSTANT_HOIST") != "0"
-	regionInvariantPrefixEnabled = os.Getenv("WAGO_AMD64_REGION_INVARIANT_PREFIX") != "0"
-	regionAdjacentEnabled = os.Getenv("WAGO_AMD64_ADJACENT_LOOP_PAIR") != "0"
-	regionLoopMemForms = os.Getenv("WAGO_AMD64_VECTOR_MAP_MEMFORMS") != "0"
-	regionZeroCounterEnabled = os.Getenv("WAGO_AMD64_ZERO_COUNTER_LOOP") != "0"
-	regionLoopEnabled = os.Getenv("WAGO_AMD64_VECTOR_MAP_LOOP") != "0"
-	regionLoopTestFast = os.Getenv("WAGO_AMD64_VECTOR_MAP_ASSERT_FAST") == "1"
 	vectorRegionsEnabled = os.Getenv("WAGO_AMD64_VECTOR_REGIONS") != "0"
 	vectorRegionsBroaderEnabled = os.Getenv("WAGO_AMD64_NO_BROADER_VECTOR_REGIONS") != "1"
-	regionWideIndependentEnabled = os.Getenv("WAGO_AMD64_WIDE_INDEPENDENT_LOOP") != "0"
-	regionWideAdjacentEnabled = os.Getenv("WAGO_AMD64_WIDE_ADJACENT_LOOP") != "0"
-	regionWideCheckedTailEnabled = os.Getenv("WAGO_AMD64_WIDE_CHECKED_TAIL") != "0"
-	regionWideBroadcastEnabled = os.Getenv("WAGO_AMD64_WIDE_LOOP_BROADCAST") != "0"
 }

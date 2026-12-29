@@ -98,7 +98,7 @@ func productionPolicyProblems(path string, fset *token.FileSet, file *ast.File) 
 				}
 			}
 		case *ast.SelectorExpr:
-			if path != filepath.Join("amd64", "stats.go") && path != filepath.Join("arm64", "stats.go") && !productionMetadataBudgetRead(path, file, node) &&
+			if path != filepath.Join("amd64", "zz_t1_stats.go") && path != filepath.Join("arm64", "zz_t1_stats.go") && !productionMetadataBudgetRead(path, file, node) &&
 				(node.Sel.Name == "NameSec" || node.Sel.Name == "RawNameSecPayload" || node.Sel.Name == "ModuleName" || node.Sel.Name == "FunctionNames") {
 				report("%s:%d reads %s outside diagnostic naming or bounded metadata accounting", path, fset.Position(node.Pos()).Line, node.Sel.Name)
 			}

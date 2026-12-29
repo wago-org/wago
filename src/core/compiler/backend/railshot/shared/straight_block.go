@@ -15,7 +15,7 @@ import "github.com/wago-org/wago/src/core/compiler/wasm"
 // and instructions making fallthrough unreachable are excluded.
 // Keeping the control frame is still necessary for its stack-height contract;
 // only entry/exit reconciliation can be omitted. The original reader is unchanged.
-func IsStraightLineBlock(source *wasm.Reader, classifier wasm.ModuleInstructionClassifier) bool {
+func IsStraightLineBlock(source *wasm.Reader, classifier *wasm.ModuleInstructionClassifier) bool {
 	return IsStraightLineBlockWithSplicedCalls(source, classifier, nil)
 }
 
@@ -24,7 +24,7 @@ func IsStraightLineBlock(source *wasm.Reader, classifier wasm.ModuleInstructionC
 // The predicate must reject every actual call/helper and prove any spliced
 // control remains inside a private callee boundary, never reaching this block.
 // All structural bounds and reader-preservation rules remain unchanged.
-func IsStraightLineBlockWithSplicedCalls(source *wasm.Reader, classifier wasm.ModuleInstructionClassifier, spliced func(uint32) bool) bool {
+func IsStraightLineBlockWithSplicedCalls(source *wasm.Reader, classifier *wasm.ModuleInstructionClassifier, spliced func(uint32) bool) bool {
 	return IsFallthroughBlock(source, classifier, spliced, false)
 }
 
@@ -32,7 +32,7 @@ func IsStraightLineBlockWithSplicedCalls(source *wasm.Reader, classifier wasm.Mo
 // Branches, loops, calls and nonlocal control transfers retain the same exclusions.
 // With no incoming edge to the outer block, its own canonicalization is redundant;
 // each nested if continues to reconcile its private split and merge normally.
-func IsFallthroughBlock(source *wasm.Reader, classifier wasm.ModuleInstructionClassifier, spliced func(uint32) bool, allowIf bool) bool {
+func IsFallthroughBlock(source *wasm.Reader, classifier *wasm.ModuleInstructionClassifier, spliced func(uint32) bool, allowIf bool) bool {
 	r := *source
 	start := r.Offset()
 	depth := 0
@@ -52,6 +52,51 @@ func IsFallthroughBlock(source *wasm.Reader, classifier wasm.ModuleInstructionCl
 				return true
 			}
 			depth--
+			continue
+		}
+		// Fast-path common straight-line opcodes with tiny immediates so we
+		// avoid classifier.SkipImmediate overhead on the hottest T1 opcodes.
+		switch {
+		case op >= 0x20 && op <= 0x24: // local/global get/set/tee: 1x U32
+			if _, err := r.U32(); err != nil {
+				return false
+			}
+			continue
+		case op >= 0x28 && op <= 0x3e: // memory load/store: memarg (align + offset)
+			align, err := r.U32()
+			if err != nil {
+				return false
+			}
+			if align&0x40 != 0 {
+				if _, err := r.U32(); err != nil { // multi-memory index
+					return false
+				}
+			}
+			if _, err := r.U64(); err != nil { // memory64-safe offset
+				return false
+			}
+			continue
+		case op == 0x41: // i32.const
+			if _, err := r.I32(); err != nil {
+				return false
+			}
+			continue
+		case op == 0x42: // i64.const
+			if _, err := r.I64(); err != nil {
+				return false
+			}
+			continue
+		case op == 0x43: // f32.const
+			if err := r.Step(4); err != nil {
+				return false
+			}
+			continue
+		case op == 0x44: // f64.const
+			if err := r.Step(8); err != nil {
+				return false
+			}
+			continue
+		case op == 0x01 || op == 0x1a || op == 0x1b || (op >= 0xc0 && op <= 0xc4): // nop, drop, select, sign-ext
 			continue
 		}
 		if op == 0x05 {
@@ -75,7 +120,7 @@ func IsFallthroughBlock(source *wasm.Reader, classifier wasm.ModuleInstructionCl
 			}
 			continue
 		}
-		if !(op == 0x02 || allowIf && op == 0x04 || op == 0x01 || op >= 0x1a && op <= 0x1c || op >= 0x20 && op <= 0x24 || op >= 0x28 && op <= 0x3f || op >= 0x41 && op <= 0xc4 || op == 0xfd || op == 0xfc || op == 0xfe) {
+		if !(op == 0x02 || allowIf && op == 0x04 || op == 0x1c || op == 0x3f || op == 0xfd || op == 0xfc || op == 0xfe) {
 			return false
 		}
 		if op != 0xfc && op != 0xfe {

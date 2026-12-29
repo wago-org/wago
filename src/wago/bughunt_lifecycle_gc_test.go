@@ -824,7 +824,7 @@ func TestBugHuntLifecycleGC(t *testing.T) {
 	t.Run("WAGO2_7_CompoundConstExprNullExternConvert", func(t *testing.T) {
 		bhlRequireFeatures(t, CoreFeatureGC|CoreFeatureReferenceTypes|CoreFeatureTypedFunctionReferences)
 		typeSec := wasmtest.Section(1, wasmtest.Vec(
-			[]byte{0x5f, 0x01, 0x6f, 0x00},             // 0: struct (field externref)
+			[]byte{0x5f, 0x01, 0x6f, 0x00}, // 0: struct (field externref)
 			wasmtest.FuncType(nil, []wasm.ValType{wasm.I32}),
 		))
 		funcSec := wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(1)))

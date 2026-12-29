@@ -10,7 +10,6 @@ package wago
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -551,7 +550,15 @@ func (m *Module) FunctionExports() []FunctionMetadata {
 	for index := range exports {
 		indices = append(indices, index)
 	}
-	slices.Sort(indices)
+	for i := 1; i < len(indices); i++ {
+		x := indices[i]
+		j := i - 1
+		for j >= 0 && indices[j] > x {
+			indices[j+1] = indices[j]
+			j--
+		}
+		indices[j+1] = x
+	}
 	functions := make([]FunctionMetadata, 0, len(indices))
 	for _, index := range indices {
 		functions = append(functions, c.functionMetadata(index, exports[index], ends))

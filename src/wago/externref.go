@@ -7,7 +7,11 @@
 
 package wago
 
-import "fmt"
+import (
+	"fmt"
+
+	gc "github.com/wago-org/wago/src/core/runtime/gc/native"
+)
 
 // NewExternRef registers value in this runtime's reference store and returns an
 // opaque, non-null WebAssembly externref token. Runtime-created instances share
@@ -144,28 +148,51 @@ func (in *Instance) validExternrefToken(token uint64) bool {
 // an externref result, so global reads must use the result conversion. handled
 // is false when ordinary host-issued tokens apply.
 func (in *Instance) publicExternFromGlobal(bits uint64) (public uint64, handled bool, err error) {
-	if !in.usesStagedExternConversion() {
-		return bits, false, nil
+	if in.usesStagedExternConversion() {
+		conversion := in.existingGCExternConversionState()
+		if conversion == nil {
+			return 0, true, fmt.Errorf("extern conversion state is unavailable")
+		}
+		public, err = conversion.publicExternFromInternal(bits)
+		return public, true, err
 	}
-	conversion := in.existingGCExternConversionState()
-	if conversion == nil {
-		return 0, true, fmt.Errorf("extern conversion state is unavailable")
+	if bits != 0 && in != nil && in.gc != nil && in.gc.V6Store() != nil && bits>>32 == 0 {
+		if in.gc.V6IsExternValRef(gc.Ref(uint32(bits))) {
+			tok, ok := in.gc.V6TokenFromExternVal(uint32(bits))
+			if !ok {
+				return 0, true, fmt.Errorf("invalid externval global word %#x", bits)
+			}
+			return tok, true, nil
+		}
+		if conversion := in.existingGCExternConversionState(); conversion != nil {
+			public, err = conversion.publicExternFromInternal(bits)
+			return public, true, err
+		}
 	}
-	public, err = conversion.publicExternFromInternal(bits)
-	return public, true, err
+	return bits, false, nil
 }
 
 // internalExternForGlobal is the inverse of publicExternFromGlobal for writes.
 func (in *Instance) internalExternForGlobal(bits uint64) (internal uint64, handled bool, err error) {
-	if !in.usesStagedExternConversion() {
-		return bits, false, nil
+	if in.usesStagedExternConversion() {
+		conversion := in.existingGCExternConversionState()
+		if conversion == nil {
+			return 0, true, fmt.Errorf("extern conversion state is unavailable")
+		}
+		internal, err = conversion.internalExternFromPublic(bits)
+		return internal, true, err
 	}
-	conversion := in.existingGCExternConversionState()
-	if conversion == nil {
-		return 0, true, fmt.Errorf("extern conversion state is unavailable")
+	if bits != 0 && in != nil && in.gc != nil && in.gc.V6Store() != nil {
+		if !in.validExternrefToken(bits) {
+			return 0, true, fmt.Errorf("invalid externref token")
+		}
+		wr, ok := in.gc.V6ExternValFromToken(bits, 0)
+		if !ok {
+			return 0, true, fmt.Errorf("failed to map externref global value")
+		}
+		return uint64(wr), true, nil
 	}
-	internal, err = conversion.internalExternFromPublic(bits)
-	return internal, true, err
+	return bits, false, nil
 }
 
 func (in *Instance) usesStagedExternConversion() bool {

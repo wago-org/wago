@@ -14,7 +14,7 @@ type memory64WidthCache struct {
 	known, address64 bool
 }
 
-func (f *fn) memoryAddr64(memoryIndex uint32) bool {
+func (f *zT1Fn) memoryAddr64(memoryIndex uint32) bool {
 	if memoryIndex == 0 {
 		if !f.memory0Width.known {
 			mt, ok := f.memoryType(0)

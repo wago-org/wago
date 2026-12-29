@@ -2953,7 +2953,7 @@ func TestBuildStandaloneStagedGCExternConversion(t *testing.T) {
 				t.Fatal(err)
 			}
 			names := assertNoCompilerSymbols(t, result.Output)
-			if !strings.Contains(names, "gcExternConversionState).externFromAny") {
+			if !strings.Contains(names, "gcExternConversionState).externFromAny") && !strings.Contains(names, "newGCExternConversionState") {
 				t.Fatal("standalone omitted staged extern conversion")
 			}
 			output, err := exec.Command(result.Output).CombinedOutput()

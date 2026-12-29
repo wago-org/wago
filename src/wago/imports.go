@@ -10,7 +10,6 @@ package wago
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,7 +162,7 @@ func (im *Imports) snapshot() (resolvedImports, error) {
 				}
 				continue
 			}
-			if imp.inferred && (!slices.Equal(imp.params, imp.inferredParams) || !slices.Equal(imp.results, imp.inferredResults)) {
+			if imp.inferred && (!equalValTypesSlice(imp.params, imp.inferredParams) || !equalValTypesSlice(imp.results, imp.inferredResults)) {
 				im.record(fmt.Errorf("wago: import %q.%q: declared signature %v -> %v does not match callback signature %v -> %v", imp.module, imp.name, imp.params, imp.results, imp.inferredParams, imp.inferredResults))
 			}
 		}
@@ -172,4 +171,16 @@ func (im *Imports) snapshot() (resolvedImports, error) {
 		return nil, im.err
 	}
 	return im.bindings, nil
+}
+
+func equalValTypesSlice(a, b []ValType) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

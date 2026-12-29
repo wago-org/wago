@@ -8,12 +8,10 @@
 package wago
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	goruntime "runtime"
-	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -365,7 +363,7 @@ func (rt *Runtime) directInstancesSnapshot() []*Instance {
 		}
 		ordered = append(ordered, orderedInstance{value: in, sequence: sequence})
 	}
-	slices.SortFunc(ordered, func(a, b orderedInstance) int { return cmp.Compare(a.sequence, b.sequence) })
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].sequence < ordered[j].sequence })
 	out := make([]*Instance, len(ordered))
 	for i := range ordered {
 		out[i] = ordered[i].value

@@ -373,12 +373,12 @@ func TestBugHuntFeaturesSnapshotFuncRefGlobalAndPassiveElem(t *testing.T) {
 	// elem 0: passive (0x01), elemkind 0x00 (funcref), vec(func 0, func 1)
 	elemSec := wasmtest.Section(9, wasmtest.Vec([]byte{0x01, 0x00, 0x02, 0x00, 0x01}))
 	codeSec := wasmtest.Section(10, wasmtest.Vec(
-		wasmtest.Code([]byte{0x41, 10, 0x0b}),                                                   // f10
-		wasmtest.Code([]byte{0x41, 20, 0x0b}),                                                   // f20
-		wasmtest.Code([]byte{0xd2, 0x01, 0x24, 0x00, 0x0b}),                                     // set_g_f20
+		wasmtest.Code([]byte{0x41, 10, 0x0b}),                                                         // f10
+		wasmtest.Code([]byte{0x41, 20, 0x0b}),                                                         // f20
+		wasmtest.Code([]byte{0xd2, 0x01, 0x24, 0x00, 0x0b}),                                           // set_g_f20
 		wasmtest.Code([]byte{0x41, 0x00, 0x23, 0x00, 0x26, 0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b}), // call_g
-		wasmtest.Code([]byte{0x41, 0x00, 0x41, 0x00, 0x41, 0x02, 0xfc, 12, 0x00, 0x00, 0x0b}),   // init_from_elem
-		wasmtest.Code([]byte{0xfc, 13, 0x00, 0x0b}),                                             // drop_elem
+		wasmtest.Code([]byte{0x41, 0x00, 0x41, 0x00, 0x41, 0x02, 0xfc, 12, 0x00, 0x00, 0x0b}),         // init_from_elem
+		wasmtest.Code([]byte{0xfc, 13, 0x00, 0x0b}),                                                   // drop_elem
 	))
 	wasmBytes := wasmtest.Module(typeSec, funcSec, tableSec, globalSec, exportSec, elemSec, codeSec)
 
@@ -658,8 +658,8 @@ func TestBugHuntFeaturesPreinitCustomPageSizeAndPassiveData(t *testing.T) {
 			wasmtest.Code([]byte{0x41, 0xe4, 0x00, 0x28, 0x02, 0x00, 0x0b}),                               // i32.load(100)
 		)),
 		wasmtest.Section(11, wasmtest.Vec(
-			[]byte{0x00, 0x41, 0x08, 0x0b, 0x04, 1, 2, 3, 4},       // seg 0: active
-			[]byte{0x01, 0x04, 0x78, 0x56, 0x34, 0x12},             // seg 1: passive = 0x12345678
+			[]byte{0x00, 0x41, 0x08, 0x0b, 0x04, 1, 2, 3, 4}, // seg 0: active
+			[]byte{0x01, 0x04, 0x78, 0x56, 0x34, 0x12},       // seg 1: passive = 0x12345678
 		)),
 	)
 	preDC, err := Preinit(dataCountMod, "init")
@@ -770,7 +770,7 @@ func TestBugHuntFeaturesStackSwitchingFixes(t *testing.T) {
 	//   5: test_bad_indirect (type 6)
 	funcSec := wasmtest.Section(3, []byte{6, 0, 6, 6, 4, 6, 6})
 	tableSec := wasmtest.Section(4, []byte{1, 0x70, 0x00, 1}) // funcref table of size 1
-	tagSec := wasmtest.Section(13, []byte{1, 0x00, 9})         // tag 0 = type 9
+	tagSec := wasmtest.Section(13, []byte{1, 0x00, 9})        // tag 0 = type 9
 	expSec := wasmtest.Section(7, wasmtest.Vec(
 		wasmtest.ExportEntry("test_br_arity", 0, 1),
 		wasmtest.ExportEntry("test_bind_order", 0, 2),
@@ -853,8 +853,8 @@ func TestBugHuntFeaturesStackSwitchingFixes(t *testing.T) {
 		0xd2, 3,
 		0xe0, 5,
 		0xe3, 5, 1, 0x00, 0, 0, // resume 5 (on tag=0 label=0)
-		0x0f, // return
-		0x0b, // end block
+		0x0f,    // return
+		0x0b,    // end block
 		0x21, 0, // local.set 0 = k_susp
 		0x1a,    // drop yielded 7
 		0x41, 9, // y = 9

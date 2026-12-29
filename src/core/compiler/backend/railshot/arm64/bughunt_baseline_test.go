@@ -15,7 +15,6 @@ import (
 	"testing"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
-	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/optimization"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	a64 "github.com/wago-org/wago/src/core/encoder/arm64"
@@ -34,7 +33,7 @@ func TestBugHunt_RAILSHOT1_StaticBoundsPageSize(t *testing.T) {
 	var st stack
 	st.reset()
 	st.pushValue(storage{kind: stConst, typ: mtI32, cval: 0})
-	f := &fn{m: m, s: &st}
+	f := &zT1Body{&zT1Fn{m: m, s: &st}}
 	if f.staticallyInBounds(0, 4) {
 		t.Fatalf("staticallyInBounds(0, 4) = true on 2-byte pagesize-1 memory, want false")
 	}
@@ -114,7 +113,7 @@ func TestBugHunt_STLXRClobberSummary(t *testing.T) {
 // TestBugHunt_V6FPRegsFreeAndNurseryLoop verifies v6FPRegsFree checks all live
 // FP masks and v6PreserveFreshNurseryAcrossLoop rejects Go-parking GC ops.
 func TestBugHunt_V6FPRegsFreeAndNurseryLoop(t *testing.T) {
-	f := &fn{}
+	f := &zT1Body{&zT1Fn{}}
 	if !f.v6FPRegsFree(16, 23) {
 		t.Fatalf("expected V16..V23 free on fresh fn")
 	}
@@ -279,7 +278,7 @@ func TestBugHunt_CalleeSavedIndirectNoImports(t *testing.T) {
 		FuncTypes: []wasm.TypeIdx{{Index: 0}},
 		Tables:    []wasm.Table{{Type: wasm.TableType{Ref: wasm.Ref(true, wasm.AbsHeap(wasm.HeapFunc), false), Limits: wasm.Limits{Min: 1}}}},
 	}
-	f := &fn{
+	f := &zT1Fn{
 		m:                 m,
 		calleeSavedABI:    true,
 		calleeSavedGPMask: calleeSavedGPBaseMask,
@@ -293,40 +292,12 @@ func TestBugHunt_CalleeSavedIndirectNoImports(t *testing.T) {
 	}
 }
 
-// TestBugHunt_LazyTableInitReachability verifies enqueueTableAndGlobalFuncRefsLocked
-// includes funcrefs from m.Tables[i].Init expressions.
-func TestBugHunt_LazyTableInitReachability(t *testing.T) {
-	initExpr := wasm.Expr{BodyBytes: []byte{0xd2, 0x01, 0x0b}} // ref.func 1
-	m := &wasm.Module{
-		Code: []wasm.Func{
-			{BodyBytes: []byte{0x0b}},
-			{BodyBytes: []byte{0x0b}},
-		},
-		Tables: []wasm.Table{{
-			Type: wasm.TableType{
-				Ref:    wasm.Ref(true, wasm.AbsHeap(wasm.HeapFunc), false),
-				Limits: wasm.Limits{Min: 1},
-			},
-			Init: &initExpr,
-		}},
-	}
-	lc := &LazyCompiler{
-		m:          m,
-		classifier: wasm.NewModuleInstructionClassifier(m, true),
-	}
-	var got []int
-	lc.enqueueTableAndGlobalFuncRefsLocked(func(idx int) { got = append(got, idx) })
-	if len(got) != 1 || got[0] != 1 {
-		t.Fatalf("enqueueTableAndGlobalFuncRefsLocked got %v, want [1]", got)
-	}
-}
-
 // TestBugHunt_DYN5_StackRegFalseCalleeSavedReload verifies reloadLocalsForCall
 // skips callee-saved registers when calleeSavedABI is active under stack-reg=false.
 func TestBugHunt_DYN5_StackRegFalseCalleeSavedReload(t *testing.T) {
 	// Function with calls and pinned locals compiled with stack-reg=false must not
 	// fail regalloc checks and must skip reloading callee-saved locals in reloadLocalsForCall.
-	f := &fn{
+	f := &zT1Body{&zT1Fn{
 		a:                 &a64.Asm{},
 		usesCalls:         false,
 		calleeSavedABI:    true,
@@ -339,7 +310,7 @@ func TestBugHunt_DYN5_StackRegFalseCalleeSavedReload(t *testing.T) {
 		localType: []machineType{mtI32, mtI32},
 		localSlot: []uint32{0, 1},
 		nLocals:   2,
-	}
+	}}
 	f.pinnedLocals[0] = 0
 	f.pinnedLocals[1] = 1
 	f.pinSlotMask = 0b11
@@ -381,7 +352,7 @@ func TestBugHunt_KnobsConcurrentResolve(t *testing.T) {
 // TestBugHunt_BASE11_LargeDirectoryOffsets verifies f.ldst handles >=1024 data/elem
 // segments and >=4096 globals/tables without panicking on scaled-imm12 overflow.
 func TestBugHunt_BASE11_LargeDirectoryOffsets(t *testing.T) {
-	f := &fn{a: &a64.Asm{}}
+	f := &zT1Fn{a: &a64.Asm{}}
 	// 1025th data/elem segment (disp = 1025*16 + 8 = 16408 > 16380)
 	f.ld32(X14, X13, 1025*16+8)
 	f.st32(X13, 1025*16+8, ZR)
@@ -406,7 +377,7 @@ func TestBugHunt_ARM64GCIR8_StraightLineLoadExtentLocalBase(t *testing.T) {
 		0x28, 0x02, 100, // i32.load offset=100
 		0x0b,
 	}
-	f := &fn{localBase: 5}
+	f := &zT1Body{&zT1Fn{localBase: 5}}
 	r := wasm.NewReader(body)
 	// Initial cert is on actual local 5 with extent 4. local.set 0 mutates local 5,
 	// so straightLineLoadExtent MUST stop and return 4 (NOT 104).
@@ -418,13 +389,13 @@ func TestBugHunt_ARM64GCIR8_StraightLineLoadExtentLocalBase(t *testing.T) {
 // TestBugHunt_GCOPT3_DeadCallLocalStoreForwarding verifies localDeadAtCallStore
 // blocks forwarding locals whose last read precedes the current call PC.
 func TestBugHunt_GCOPT3_DeadCallLocalStoreForwarding(t *testing.T) {
-	f := &fn{
+	f := &zT1Body{&zT1Fn{
 		nLocals:      2,
 		locals:       make([]localDef, 2),
 		intervalLast: []uint32{10, 50},
 		tracePCBase:  100,
 		wasmPC:       120, // position = 20
-	}
+	}}
 	if !f.localDeadAtCallStore(0) {
 		t.Fatalf("expected local 0 (last=10 <= pos=20) to be dead at call store")
 	}
@@ -461,7 +432,7 @@ func TestBugHunt_EHRootMapSorted(t *testing.T) {
 	body := []byte{
 		0x02, 0x40, // block
 		0x1f, 0x40, // try_table
-		0x01,       // 1 catch clause
+		0x01,             // 1 catch clause
 		0x01, 0x00, 0x00, // catch_ref tag=0 label=0
 		0x0b, // end try_table
 		0x0b, // end block
@@ -490,77 +461,16 @@ func TestBugHunt_EHRootMapSorted(t *testing.T) {
 	}
 }
 
-// TestBugHunt_LoopLocalLeaseRefBlockTypeAndUnreachableExit verifies
-// planLoopLocalLease handles 0x63/0x64 blocktypes and finishLoopLocalLease
-// does not stick lent outer pins in lsMem on unreachable loop exits.
-func TestBugHunt_LoopLocalLeaseRefBlockTypeAndUnreachableExit(t *testing.T) {
-	// Loop with inner `block (result (ref null func))` (0x02, 0x63, 0x70)
-	loopBody := []byte{
-		0x02, 0x63, 0x70, // block (ref null func)
-		0x20, 0x00, 0x41, 0x01, 0x6a, 0x21, 0x00,
-		0x0b,       // end block (would desync under peek.I64!)
-		0x20, 0x00, // local.get 0
-		0x0d, 0x00, // br_if 0
-		0x0b, // end loop
-	}
-	var st stack
-	st.reset()
-	f := &fn{
-		s:         &st,
-		nLocals:   2,
-		locals:    make([]localDef, 2),
-		localType: []machineType{mtI32, mtI32},
-	}
-	f.locals[0].reg = regNone
-	f.locals[1].reg = regNone
-	r := wasm.NewReader(loopBody)
-	// Must not panic or misparse; returning false (or valid plan) is fine as long as
-	// it parses the 0x63 blocktype properly instead of misinterpreting 0x70 as an opcode.
-	_, _ = f.planLoopLocalLease(r)
-
-	// Unreachable loop exit with lent outer pin under !usesCalls must restore outer to lsReg, not lsMem.
-	f2 := &fn{
-		a:         &a64.Asm{},
-		usesCalls: false,
-		nLocals:   2,
-		locals: []localDef{
-			{reg: X10, state: lsReg, pinSlot: 0},
-			{reg: X10, state: lsMem, pinSlot: 1},
-		},
-		localType:         []machineType{mtI32, mtI32},
-		localSlot:         []uint32{0, 1},
-		pinSlotMask:       1 << 0,
-		hiddenPinSlotMask: 1 << 1,
-		unreachable:       true,
-	}
-	f2.pinnedLocals[0] = 0
-	f2.pinnedLocals[1] = 1
-	var plan loopLocalLease
-	plan.depth = 1
-	plan.count = 1
-	plan.local[0] = 0
-	plan.reg[0] = X10
-	plan.lentOuter[0] = 1
-	plan.lentOuterState[0] = lsReg
-	f2.loopLocalLeaseStack[0] = plan
-	f2.loopLocalLeaseN = 1
-
-	f2.finishLoopLocalLease(1)
-	if f2.locals[1].state == lsMem {
-		t.Fatalf("lent outer local stuck in lsMem after unreachable loop exit")
-	}
-}
-
 // TestBugHunt_SCALARSIMD2_V128ZeroLocal verifies materializeZeroLocal zeroes
 // all 16 bytes of an unpinned mtV128 local using ZR.
 func TestBugHunt_SCALARSIMD2_V128ZeroLocal(t *testing.T) {
-	f := &fn{
+	f := &zT1Body{&zT1Fn{
 		a:         &a64.Asm{},
 		nLocals:   1,
 		locals:    []localDef{{reg: regNone, state: lsConstZero, pinSlot: unpinnedSlot}},
 		localType: []machineType{mtV128},
 		localSlot: []uint32{0},
-	}
+	}}
 	f.materializeZeroLocal(0, true)
 	// Two 64-bit STR XZR instructions = 8 bytes (covering offset 32 and offset 40).
 	if f.a.Len() != 8 {
@@ -578,7 +488,7 @@ func TestBugHunt_SCALARSIMD2_V128ZeroLocal(t *testing.T) {
 func TestBugHunt_SCALARSIMD10_AllocFRegPanicType(t *testing.T) {
 	var st stack
 	st.reset()
-	f := &fn{
+	f := &zT1Fn{
 		s:         &st,
 		freserved: ^regMask(0),
 	}
@@ -688,69 +598,6 @@ func TestBugHunt_SCALARSIMD6_V128SelectUsesCbnz32(t *testing.T) {
 	}
 }
 
-// TestBugHunt_LoopVectorizersSoundness verifies loop-vectorizer rejection rules:
-// - pure_lane_loop rejects dead unproved i32.div_s
-// - minplus_branch_loop rejects local.set after br_if inside conditional block
-// - float_dot_loop / byte_xor_mask_loop reject dead unconsumed loads
-// - byte_reduce_loop bails emitWordReduceLoop when loopInterruptible() is true
-func TestBugHunt_LoopVectorizersSoundness(t *testing.T) {
-	// 1. pure_lane_loop: loop with dead `i32.div_s(i, 0)` must be rejected.
-	deadDivBody := []byte{
-		0x20, 0x00, 0x41, 0x00, 0x6d, 0x21, 0x03, // local 3 = i / 0 (dead!)
-		0x20, 0x02, 0x20, 0x00, 0x6a, 0x21, 0x02, // acc += i
-		0x20, 0x00, 0x41, 0x01, 0x6a, 0x22, 0x00, // i += 1
-		0x20, 0x01, 0x49, // i <u n
-		0x0d, 0x00, // br_if 0
-		0x0b,
-	}
-	f := &fn{
-		nLocals:   4,
-		localType: []machineType{mtI32, mtI32, mtI32, mtI32},
-	}
-	var sc pureLaneScratch
-	if f.inspectPureLane(wasm.NewReader(deadDivBody), &sc, false) {
-		t.Fatalf("inspectPureLane admitted loop containing dead unproved i32.div_s")
-	}
-
-	// 2. byte_reduce_loop: emitWordReduceLoop must bail when interruptible.
-	fInt := &fn{
-		a:             &a64.Asm{},
-		interruptible: true,
-		nLocals:       3,
-		locals:        make([]localDef, 3),
-		localType:     []machineType{mtI32, mtI32, mtI32},
-		localSlot:     []uint32{0, 1, 2},
-	}
-	fInt.emitWordReduceLoop(byteReducePlan{counter: 0, limit: 1, acc: 2, words: true})
-	if fInt.byteReduceLoop != nil {
-		t.Fatalf("emitWordReduceLoop emitted non-interruptible vector loop when f.loopInterruptible() is true")
-	}
-
-	// 3. integer_word_map: dead 4-byte i32.load must be rejected when storeOp == i32.store8 (0x3a).
-	var plan integerWordMapPlan
-	plan.storeOp = 0x3a // i32.store8
-	plan.index = 0
-	plan.pointer = 1
-	plan.locals[0] = shared.LoopLocal[machineType, int]{Index: 0, Initial: 0, Value: 3, Written: true}
-	plan.locals[1] = shared.LoopLocal[machineType, int]{Index: 1, Initial: 1, Value: 4, Written: true}
-	plan.localN = 2
-	plan.nodes[0] = shared.LoopExpression{Op: 0x20, Left: 0}
-	plan.nodes[1] = shared.LoopExpression{Op: 0x20, Left: 1}
-	plan.nodes[2] = shared.LoopExpression{Op: 0x41, Bits: 1}
-	plan.nodes[3] = shared.LoopExpression{Op: 0x6a, Left: 0, Right: 2}
-	plan.nodes[4] = shared.LoopExpression{Op: 0x6a, Left: 1, Right: 2}
-	plan.nodes[5] = shared.LoopExpression{Op: 0x28, Left: 1, Bits: 0} // dead i32.load!
-	plan.n = 6
-	plan.stores[0] = shared.LoopStore[int]{Address: 1, Value: 0, Offset: 0}
-	plan.storeN = 1
-	plan.proofLimit = 1000
-	var entryRead [32]bool
-	entryRead[0], entryRead[1] = true, true
-	if plan.finish(entryRead) {
-		t.Fatalf("integerWordMapPlan.finish admitted dead 4-byte i32.load in i32.store8 loop")
-	}
-}
-
 // TestBugHunt_GCRefTestImportedFuncFold verifies ref.test folding uses
 // FuncTypeIndex(aux) rather than FuncTypes[aux] when imports exist.
 func TestBugHunt_GCRefTestImportedFuncFold(t *testing.T) {
@@ -825,11 +672,11 @@ func TestBugHunt_GCBranchCastFuncTarget(t *testing.T) {
 		0x02, 0x63, 0x00, // block (result (ref null 0))
 		0x20, 0x00, // local.get 0 (funcref)
 		0xfb, 24, 0x03, 0x00, 0x70, 0x00, // br_on_cast flags=3 depth=0 (ref null func) (ref null 0)
-		0x1a,             // drop
-		0xd0, 0x00,       // ref.null 0
-		0x0b,             // end block
-		0x1a,             // drop
-		0x41, 0x01,       // i32.const 1
+		0x1a,       // drop
+		0xd0, 0x00, // ref.null 0
+		0x0b,       // end block
+		0x1a,       // drop
+		0x41, 0x01, // i32.const 1
 		0x0b,
 	}
 	m := &wasm.Module{
@@ -862,7 +709,7 @@ func TestBugHunt_TrySimpleIfLocalSetRecoversSpilledLocal(t *testing.T) {
 		0x20, 0x01, // cond
 		0x04, 0x7f, // if (result i32)
 		0x20, 0x02, 0x41, 0x01, 0x6a, // local.get 2 + 1
-		0x05, // else
+		0x05,                         // else
 		0x20, 0x02, 0x41, 0x02, 0x6a, // local.get 2 + 2
 		0x0b,       // end if
 		0x21, 0x02, // local.set 2

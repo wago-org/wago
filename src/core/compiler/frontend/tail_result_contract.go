@@ -9,7 +9,6 @@ package frontend
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
@@ -109,7 +108,7 @@ func ValidateTailResultRewriteWithFeatures(before, after *wasm.Module, features 
 	if err != nil {
 		return err
 	}
-	if !slices.Equal(beforeSites, afterSites) {
+	if !equalTailResultSites(beforeSites, afterSites) {
 		return fmt.Errorf("tail-result rewrite changed proper-tail site identity or target")
 	}
 
@@ -161,7 +160,7 @@ func ValidateTailResultRewriteWithFeatures(before, after *wasm.Module, features 
 			}
 			afterProof := getTableProof(afterTableProofs, after, &afterClassifier, site.Table)
 			afterTargets := afterProof.targets
-			if !afterProof.ok || !slices.Equal(beforeTargets, afterTargets) {
+			if !afterProof.ok || !equalU32Slice(beforeTargets, afterTargets) {
 				return fmt.Errorf("return_call_indirect at caller %d site %d changed or lost its proven target set", site.Caller, site.Ordinal)
 			}
 			if len(beforeTargets) == 0 {
@@ -600,8 +599,40 @@ func immutableLocalTableTargets(m *wasm.Module, table uint32, classifier *wasm.M
 	for target := range seen {
 		targets = append(targets, target)
 	}
-	slices.Sort(targets)
+	for i := 1; i < len(targets); i++ {
+		x := targets[i]
+		j := i - 1
+		for j >= 0 && targets[j] > x {
+			targets[j+1] = targets[j]
+			j--
+		}
+		targets[j+1] = x
+	}
 	return targets, true
+}
+
+func equalTailResultSites(a, b []TailResultSite) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalU32Slice(a, b []uint32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func collectConstRefFuncs(expr wasm.Expr, add func(uint32)) bool {

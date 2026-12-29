@@ -34,7 +34,7 @@ func railshotSetOptKnob(name string, on bool) bool { return railshot.SetOptKnob(
 
 func railshotEnableStaging(opts *railshotCompileOptions) {
 	opts.MapDeferredCode = compilerCodeStaging
-	opts.MapOperandScratch = compilerCodeStaging
+	opts.MapOperandScratch = true
 }
 
 func railshotConfigureCPUFeatures(cfg *RuntimeConfig, opts *railshotCompileOptions) error {
@@ -45,7 +45,7 @@ func railshotConfigureCPUFeatures(cfg *RuntimeConfig, opts *railshotCompileOptio
 
 func railshotCompileModuleWith(m *wasm.Module, opts railshotCompileOptions) (*railshotCompiledModule, error) {
 	opts.MapDeferredCode = compilerCodeStaging
-	opts.MapOperandScratch = compilerCodeStaging
+	opts.MapOperandScratch = true
 	if !opts.ARM64FeaturesSet {
 		opts.ARM64FeaturesSet = true
 		opts.ARM64Features = selectedARM64CompileFeatures(shared.ARM64HostFeatures())

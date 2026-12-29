@@ -1074,6 +1074,10 @@ func (a *Asm) FStoreIdxScaled(base, index, xmm Reg, scale byte, disp int32, f64 
 // scalar float ALU memory folds (addss/addsd/etc.) and packed logical/min/max
 // forms where the caller chooses the exact legacy prefix.
 func (a *Asm) SseIdx(prefix, op byte, xmm, base, index Reg, disp int32) {
+	a.SseIdxScaled(prefix, op, xmm, base, index, 0, disp)
+}
+
+func (a *Asm) SseIdxScaled(prefix, op byte, xmm, base, index Reg, scale byte, disp int32) {
 	if regallocCheckEnabled {
 		a.regallocGPSSE(prefix, 0, op, xmm, 0, true)
 		a.regallocFPSSE(prefix, 0, op, xmm, 0, true)
@@ -1091,7 +1095,7 @@ func (a *Asm) SseIdx(prefix, op byte, xmm, base, index Reg, disp int32) {
 		a.emit(a.rex(false, xmm >= 8, index >= 8, base >= 8))
 	}
 	a.emit(0x0F, op)
-	a.sibAddr(xmm, base, index, disp)
+	a.sibAddrScaled(xmm, base, index, scale, disp)
 }
 
 // Legacy SSE2 unaligned vector moves. Unlike the V-prefixed forms these do
@@ -1105,8 +1109,14 @@ func (a *Asm) MovdquStoreDisp(base Reg, disp int32, src Reg) {
 func (a *Asm) MovdquLoadIdx(dst, base, index Reg, disp int32) {
 	a.SseIdx(0xf3, 0x6f, dst, base, index, disp)
 }
+func (a *Asm) MovdquLoadIdxScaled(dst, base, index Reg, scale byte, disp int32) {
+	a.SseIdxScaled(0xf3, 0x6f, dst, base, index, scale, disp)
+}
 func (a *Asm) MovdquStoreIdx(base, index, src Reg, disp int32) {
 	a.SseIdx(0xf3, 0x7f, src, base, index, disp)
+}
+func (a *Asm) MovdquStoreIdxScaled(base, index, src Reg, scale byte, disp int32) {
+	a.SseIdxScaled(0xf3, 0x7f, src, base, index, scale, disp)
 }
 
 // VexMapRRR encodes a VEX.128 three-register instruction. opcodeMap is zero

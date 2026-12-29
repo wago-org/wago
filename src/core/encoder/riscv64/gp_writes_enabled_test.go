@@ -106,6 +106,8 @@ func TestGPWritesEveryTypedEmitter(t *testing.T) {
 		{"Ld", func(a *Asm, d Reg) { a.Ld(d, SP, 8) }},
 		{"Lw", func(a *Asm, d Reg) { a.Lw(d, SP, 8) }},
 		{"Lwu", func(a *Asm, d Reg) { a.Lwu(d, SP, 8) }},
+		{"Lb", func(a *Asm, d Reg) { a.Lb(d, SP, 8) }},
+		{"Lh", func(a *Asm, d Reg) { a.Lh(d, SP, 8) }},
 		{"Lbu", func(a *Asm, d Reg) { a.Lbu(d, SP, 8) }},
 		{"Lhu", func(a *Asm, d Reg) { a.Lhu(d, SP, 8) }},
 		{"Jalr", func(a *Asm, d Reg) { a.Jalr(d, SP, 8) }},

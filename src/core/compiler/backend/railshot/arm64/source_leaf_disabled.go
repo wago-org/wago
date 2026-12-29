@@ -9,6 +9,6 @@
 
 package arm64
 
-func checkSourceBegin(*fn, bool)    {}
-func checkSourceFinishEmission(*fn) {}
-func checkSourceVerify(*fn)         {}
+func checkSourceBegin(*zT1Fn, bool)    {}
+func checkSourceFinishEmission(*zT1Fn) {}
+func checkSourceVerify(*zT1Fn)         {}

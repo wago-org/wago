@@ -14,7 +14,7 @@ import (
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
 
-func checkSourceBegin(f *fn, hostAdapter bool) {
+func checkSourceBegin(f *zT1Fn, hostAdapter bool) {
 	f.checkObserveGPWrites()
 	admit := !hostAdapter && !f.scalarSummary.Eligible && f.singleRegResult && f.skipFence && !f.interruptible &&
 		!f.moduleEH && f.gcFrameRoots == nil && len(f.customInstructions) == 0 && len(f.gcTypeLayouts) == 0 &&
@@ -40,7 +40,7 @@ func checkSourceBegin(f *fn, hostAdapter bool) {
 	}
 }
 
-func checkSourceFinishEmission(f *fn) {
+func checkSourceFinishEmission(f *zT1Fn) {
 	if f.sourceLeaf != nil {
 		f.sourceLeaf.EndEmission(f.a.Len())
 	}
@@ -49,7 +49,7 @@ func checkSourceFinishEmission(f *fn) {
 	}
 }
 
-func checkSourceVerify(f *fn) {
+func checkSourceVerify(f *zT1Fn) {
 	if f.sourceLeaf == nil {
 		if f.sourceBranch != nil {
 			result := f.sourceBranch.Verify(f.a.B, true)
@@ -65,7 +65,7 @@ func checkSourceVerify(f *fn) {
 	}
 }
 
-func checkSourceClose(f *fn) {
+func checkSourceClose(f *zT1Fn) {
 	if f.sourceRestore != nil {
 		f.sourceRestore()
 		f.sourceRestore = nil

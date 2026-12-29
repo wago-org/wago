@@ -338,7 +338,7 @@ func NewRuntimeConfig() *RuntimeConfig {
 		functionWorkers:      1,
 		nativeStackBytes:     DefaultNativeStackBytes,
 		independentInstances: true,
-		lazyCompilation:      lazyCompilationSupported && os.Getenv("WAGO_LAZY_COMPILE") != "0",
+		lazyCompilation:      false,
 	}
 	if p, ok := envGCProfileOverride(); ok {
 		config.gcProfile = p
@@ -347,6 +347,13 @@ func NewRuntimeConfig() *RuntimeConfig {
 		config.initializeOptimizationDefaults()
 	}
 	return config
+}
+
+func (c *RuntimeConfig) optEnabled(name string) bool {
+	if c == nil || c.optimizations == nil {
+		return true
+	}
+	return c.optimizations[name]
 }
 
 // WithCoreFeatures sets the accepted WebAssembly feature set. Validated on use.
@@ -603,10 +610,9 @@ func (c *RuntimeConfig) WithIndependentInstanceExecution(enabled bool) *RuntimeC
 	return &n
 }
 
-// WithLazyCompilation enables Railshot v2's per-function lazy compilation on
-// supported targets (Darwin ARM64). When enabled, Compile validates the module
-// and builds a compact control-flow sidetable without emitting eager machine
-// code; functions are compiled on demand into incremental MAP_JIT memory.
+// WithLazyCompilation is retained for API compatibility. Wago compiles modules
+// eagerly via the deterministic T1/T2/T3 router for predictable execution
+// latency with zero first-call compilation stalls.
 func (c *RuntimeConfig) WithLazyCompilation(enabled bool) *RuntimeConfig {
 	n := *c
 	n.lazyCompilation = enabled

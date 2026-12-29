@@ -348,8 +348,15 @@ func compileDecodedModule(m *wasm.Module, regs []uint8, opts CompileOptions) (*C
 				return nil, err
 			}
 		}
+		var t2OK bool
 		if integerLowering[i] {
-			code, info, calls, err = emitIntegerFunction(&m.Code[i], ft, &state, integerPlans[0], mode, &emissionScratch)
+			code, info, t2OK, err = tryCompileT2RV64(m, i, &m.Code[i], ft, mode, false, t2RVVEnabled)
+			if err != nil {
+				return nil, fmt.Errorf("rv64: function %d: %w", i, err)
+			}
+			if !t2OK {
+				code, info, calls, err = emitIntegerFunction(&m.Code[i], ft, &state, integerPlans[0], mode, &emissionScratch)
+			}
 			integerPlans = integerPlans[1:]
 		} else {
 			code, info, err = compileFunctionMode(&worker, &m.Code[i], ft, scalarPlans[0], regs, mode, emissionScratch.code)

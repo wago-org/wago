@@ -26,7 +26,7 @@ func TestArm64SyncThunkTransferEncodingsAreChecked(t *testing.T) {
 			"emitSyncTransfers",
 		},
 		{
-			filepath.Join(repo, "src/core/compiler/backend/railshot/arm64/call.go"),
+			filepath.Join(repo, "src/core/compiler/backend/railshot/arm64/zz_t1_call.go"),
 			"hostIndirectSyncThunk",
 			"emitHostThunkTransfers",
 		},

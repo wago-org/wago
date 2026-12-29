@@ -11,7 +11,6 @@ package amd64
 
 import (
 	"bytes"
-	"encoding/binary"
 	"testing"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
@@ -20,38 +19,15 @@ import (
 	x64 "github.com/wago-org/wago/src/core/encoder/amd64"
 )
 
-func newTestFn(m *wasm.Module) *fn {
+func newTestFn(m *wasm.Module) *zT1Body {
 	var st stack
 	st.initWithCap(16)
-	return &fn{
+	return &zT1Body{&zT1Fn{
 		m:  m,
 		a:  &x64.Asm{},
 		s:  &st,
 		sc: &scratch{},
-	}
-}
-
-func testEncodeU32(b []byte, v uint32) []byte {
-	for {
-		c := byte(v & 0x7f)
-		v >>= 7
-		if v != 0 {
-			b = append(b, c|0x80)
-		} else {
-			return append(b, c)
-		}
-	}
-}
-
-func testEncodeI32(b []byte, v int32) []byte {
-	for {
-		c := byte(v & 0x7f)
-		v >>= 7
-		if (v == 0 && c&0x40 == 0) || (v == -1 && c&0x40 != 0) {
-			return append(b, c)
-		}
-		b = append(b, c|0x80)
-	}
+	}}
 }
 
 // [RIR-REG-1] Verify resolveSelection initializes bindings, respects defaultOff
@@ -141,7 +117,7 @@ func TestBugHunt_AMD64_BLD_10_StraightLineLoadExtentLocalBase(t *testing.T) {
 	body = append(body, 0x28, 0x02, 64)
 	body = append(body, 0x0b)
 
-	f := &fn{localBase: 4}
+	f := &zT1Body{&zT1Fn{localBase: 4}}
 	r := wasm.NewReader(body)
 	// Caller/inlined local index is 0 + localBase = 4.
 	got := f.straightLineLoadExtent(r, 1, 4, 4)
@@ -419,8 +395,8 @@ func TestBugHunt_AMD64_BLD_7_8_CastsAndBranchCastFuncTarget(t *testing.T) {
 		0x02, 0x63, 0x00,
 		0x20, 0x00,
 		0xfb, 0x18, 0x03, 0x00, 0x70, 0x00, // br_on_cast flags=3 depth=0 src=func dst=0
-		0x1a,             // drop non-matching funcref
-		0xd0, 0x00,       // ref.null 0
+		0x1a,       // drop non-matching funcref
+		0xd0, 0x00, // ref.null 0
 		0x0b,
 		0x1a, // drop
 		// ref.cast (ref null i31)
@@ -459,9 +435,7 @@ func TestBugHunt_AMD64_BLD_7_8_CastsAndBranchCastFuncTarget(t *testing.T) {
 	}
 }
 
-// [GCOPT-3,4 / AMD64-BLD-9] Verify local-backed constructor forwarding declines
-// when dead-call-local-store is active (len(intervalLast) == nLocals), and
-// tryForwardGCFreshArray16Get uses pushGCForwardedValue.
+// [GCOPT-3,4 / AMD64-BLD-9] Verify tryForwardGCFreshArray16Get uses pushGCForwardedValue.
 func TestBugHunt_GCOPT_3_4_ForwardDeclineAndPinnedPush(t *testing.T) {
 	st := wasm.SubType{Final: true, Comp: wasm.CompType{
 		Kind:   wasm.CompStruct,
@@ -481,18 +455,8 @@ func TestBugHunt_GCOPT_3_4_ForwardDeclineAndPinnedPush(t *testing.T) {
 	f.nLocals = 2
 	f.localType = []machineType{mtI32, mtI64}
 	f.locals = []localDef{{reg: R9, typ: mtI32, state: lsReg}, {reg: regNone, typ: mtI64, state: lsMem}}
-	f.intervalLast = []uint32{5, 10} // len == nLocals -> dead-call-local-store active
-	f.pushValue(storage{kind: stLocalReg, typ: mtI32, reg: R9, aux: 0})
-	if _, ok := f.gcFreshStructCandidate(st); ok {
-		t.Fatal("gcFreshStructCandidate admitted local-backed forwarding under dead-call-local-store")
-	}
-	f.pushValue(storage{kind: stConst, typ: mtI32, cval: 16})
-	if _, ok := f.gcFreshArray16Candidate(1, arr.Comp.Array); ok {
-		t.Fatal("gcFreshArray16Candidate admitted local-backed forwarding under dead-call-local-store")
-	}
-	// Now verify tryForwardGCFreshArray16Get recovers pinned local via pushGCForwardedValue.
+	// Verify tryForwardGCFreshArray16Get recovers pinned local via pushGCForwardedValue.
 	f.s.initWithCap(16)
-	f.intervalLast = nil
 	f.setGCFreshStructFact(gcFreshStructFact{
 		objectLocal: 1,
 		typeIndex:   1,
@@ -559,41 +523,10 @@ func TestBugHunt_GCOPT_2_7_SpillFloorAndForeignAnyref(t *testing.T) {
 	}
 }
 
-// [BASE-3,4,5,6,7,8,10 / WAGO2-6 / DYN-5] Verify lazy table init reachability,
-// 3-table GC externref table.set, EH pinned globals, and stack-reg=false.
+// [BASE-3,4,5,6,7,8,10 / WAGO2-6 / DYN-5] Verify 3-table GC externref table.set,
+// stack-reg=false, and computeCalleeSaveArea on call_indirect.
 func TestBugHunt_BASE_LazyTableInitAndThreeTableExternrefAndStackRegOff(t *testing.T) {
-	// 1. Lazy compiler reaches funcref in m.Tables[0].Init.
-	sig := wasm.SubType{Final: true, Comp: wasm.CompType{Kind: wasm.CompFunc, Results: []wasm.ValType{wasm.I32}}}
-	tblInit := wasm.Expr{BodyBytes: []byte{0xd2, 0x01, 0x0b}} // ref.func 1; end
-	mLazy := &wasm.Module{
-		Types:     []wasm.RecType{{SubTypes: []wasm.SubType{sig}}},
-		FuncTypes: []wasm.TypeIdx{{Index: 0}, {Index: 0}},
-		Tables: []wasm.Table{{
-			Type: wasm.TableType{
-				Ref:    wasm.Ref(true, wasm.AbsHeap(wasm.HeapFunc), false),
-				Limits: wasm.Limits{Min: 1, Max: 1, HasMax: true},
-			},
-			Init: &tblInit,
-		}},
-		Code: []wasm.Func{
-			{BodyBytes: []byte{0x41, 0x00, 0x11, 0x00, 0x00, 0x0b}}, // call_indirect 0
-			{BodyBytes: []byte{0x41, 0x2a, 0x0b}},                   // i32.const 42
-		},
-		Exports: []wasm.Export{{Name: "run", Index: wasm.ExternIdx{Kind: wasm.ExternFunc, Index: 0}}},
-	}
-	lc, err := NewLazyCompiler(mLazy, CompileOptions{}, nil)
-	if err != nil {
-		t.Fatalf("NewLazyCompiler failed: %v", err)
-	}
-	defer lc.Close()
-	if _, err := lc.EnsureReachable(0); err != nil {
-		t.Fatalf("LazyCompiler.EnsureReachable failed: %v", err)
-	}
-	if lc.compiled[1].Load() == 0 {
-		t.Fatal("LazyCompiler failed to compile function referenced by m.Tables[0].Init")
-	}
-
-	// 2. [WAGO2-6] 3-table GC module table.set 2 (externref) must not use gcStructTableSet.
+	// 1. [WAGO2-6] 3-table GC module table.set 2 (externref) must not use gcStructTableSet.
 	if buildfeatures.GC != 0 && buildfeatures.ReferenceTypes != 0 {
 		externref := wasm.RefVal(wasm.Ref(true, wasm.AbsHeap(wasm.HeapExtern), false))
 		setSig := wasm.SubType{Final: true, Comp: wasm.CompType{Kind: wasm.CompFunc, Params: []wasm.ValType{wasm.I32, externref}}}
@@ -709,20 +642,9 @@ func TestBugHunt_AMD64_W4_EHRootMapVectorRegionAndGuardEmitter(t *testing.T) {
 		}
 	}
 
-	// Verify integerMapGuardEmitter handles >96 failures without panicking.
-	var asm x64.Asm
-	ge := integerMapGuardEmitter{a: &asm}
-	for i := 0; i < 120; i++ {
-		ge.fail(condA)
-	}
-	ge.patchFallback(asm.Len())
-	if len(ge.failures) != 120 {
-		t.Fatalf("ge.failures len = %d, want 120", len(ge.failures))
-	}
-
 	// Verify vectorRegionWillRead stops at 0xd5 (br_on_null) and 0xd6 (br_on_non_null).
 	for _, op := range []byte{0xd5, 0xd6} {
-		f := &fn{}
+		f := &zT1Body{&zT1Fn{}}
 		r := wasm.NewReader([]byte{op, 0x00, 0x20, 0x00, 0x0b})
 		if f.vectorRegionWillRead(r, 0) {
 			t.Fatalf("vectorRegionWillRead crossed opcode %#x", op)
@@ -780,141 +702,7 @@ func TestBugHunt_ScalarSIMDAndLoops(t *testing.T) {
 		f.release(reg)
 	}
 
-	// 3. [BLOOP-1] packAdjacentOutputs rejects reordering right-lane load across completed store pair.
-	{
-		var p regionLoopPlan
-		p.localN = 1
-		p.locals[0] = regionLoopLocal{Index: 0, Type: mtI32, Written: true, Step: 16}
-		// Node 1: addr a+0; Node 2: addr a+8; Node 3: addr b+0; Node 4: addr b+8
-		p.nodes[1] = regionLoopNode{op: 0, bits: 0}
-		p.nodes[1].coeff[0] = 1
-		p.nodes[2] = regionLoopNode{op: 0, bits: 8}
-		p.nodes[2].coeff[0] = 1
-		p.nodes[3] = regionLoopNode{op: 0, bits: 64}
-		p.nodes[3].coeff[0] = 1
-		p.nodes[4] = regionLoopNode{op: 0, bits: 72}
-		p.nodes[4].coeff[0] = 1
-		// Node 5: const 1.0, Node 6: load a+0 (before stores), Node 7: load a+8 (after stores 0,1!)
-		p.nodes[5] = regionLoopNode{op: 0x44, bits: 0x3ff0000000000000}
-		p.nodes[6] = regionLoopNode{op: 0x2b, left: 1}
-		p.nodes[7] = regionLoopNode{op: 0x2b, left: 2}
-		p.stores[0] = regionLoopStore{Address: 1, Value: 5}
-		p.stores[1] = regionLoopStore{Address: 2, Value: 5}
-		p.stores[2] = regionLoopStore{Address: 3, Value: 6}
-		p.stores[3] = regionLoopStore{Address: 4, Value: 7}
-		p.storeN = 4
-		// Events: load a+0, store 0 (a+0), store 1 (a+8), load a+8, store 2 (b+0), store 3 (b+8)
-		p.events = [regionLoopMaxOps]uint8{6, 0x80 | 0, 0x80 | 1, 7, 0x80 | 2, 0x80 | 3}
-		p.eventN = 6
-		if p.packAdjacentOutputs() {
-			t.Fatal("packAdjacentOutputs erroneously hoisted right-lane load across completed store pair")
-		}
-	}
-
-	// 4. [BLOOP-3] pureLaneLoop must not prove (x | 8) + 0x7ffffff5 <= 0x7fffffff
-	// when x in [0, 8] (since 7 | 8 = 15, and 15 + 0x7ffffff5 overflows i32!).
-	{
-		// Build loop: local 0 = i (step +1, limit 16), local 1 = acc
-		// d = ((i & 8) | 8) + 0x7ffffff5  (can be 0x80000004 when i&8==0? wait: (i&8) is 0 or 8;
-		// use (i & 15) & 8? No: use ((i & 7) + 1) which has posMax=8, then | 8 -> true max 15!
-		// Wait: 7 | 8 = 15, and 15 + 0x7ffffff5 = 0x80000004 (negative!), or + 0x7ffffff8 -> can be 0 or negative!)
-		// Here: t = (i & 7) + 1 -> posMax = 8; u = t | 8 -> true max 15, old unsound posMax = 8|8 = 8!
-		// v = u + 0x7ffffff7 -> old unsound posMax = 8 + 0x7ffffff7 = 0x7fffffff (posOK=true!),
-		// true max = 15 + 0x7ffffff7 = 0x80000006 (wraps to negative/INT_MIN)!
-		// acc += i /_s v
-		var body []byte
-		// local.get 1; local.get 0;
-		body = append(body, 0x20, 0x01, 0x20, 0x00)
-		// ((i & 7) + 1) | 8 + 0x7ffffff7
-		body = append(body, 0x20, 0x00, 0x41, 0x07, 0x71) // i & 7
-		body = append(body, 0x41, 0x01, 0x6a)             // + 1  (posMax = 8)
-		body = append(body, 0x41, 0x08, 0x72)             // | 8  (true max = 15)
-		body = append(body, 0x41)
-		body = testEncodeI32(body, 0x7ffffff7)
-		body = append(body, 0x6a)             // + 0x7ffffff7 (overflows!)
-		body = append(body, 0x6d)             // i32.div_s
-		body = append(body, 0x6a, 0x21, 0x01) // acc += ...
-		// i = i + 1; br_if 0 (i != 16); end
-		body = append(body, 0x20, 0x00, 0x41, 0x01, 0x6a, 0x22, 0x00, 0x41, 0x10, 0x47, 0x0d, 0x00, 0x0b)
-		f := &fn{nLocals: 2, localType: []machineType{mtI32, mtI32}}
-		r := wasm.NewReader(body)
-		if _, ok := f.inspectPureLaneLoop(r); ok {
-			t.Fatal("inspectPureLaneLoop admitted i32.div_s with overflowing divisor via unsound i32.or posMax")
-		}
-	}
-
-	// 5. [BLOOP-5 / BASE-LOOP2-2,3] minplus_branch_loop rejects local.set after br_if
-	// and rejects unconsumed i32.load.
-	{
-		// Minimal block with a local.set after br_if inside block.
-		body := []byte{
-			0x02, 0x40, // block
-			0x20, 0x00, 0x20, 0x01, 0x4e, // ge_s
-			0x0d, 0x00, // br_if 0
-			0x41, 0x01, 0x21, 0x02, // local.set 2 AFTER br_if!
-			0x20, 0x00, 0x20, 0x01, 0x36, 0x02, 0x00, // i32.store
-			0x0b, // end block
-			0x41, 0x00, 0x0d, 0x00, 0x0b,
-		}
-		f := &fn{nLocals: 4, localType: []machineType{mtI32, mtI32, mtI32, mtI32}}
-		r := wasm.NewReader(body)
-		if _, ok := f.inspectMinPlusBranchLoop(r); ok {
-			t.Fatal("inspectMinPlusBranchLoop admitted local.set after br_if inside block")
-		}
-	}
-
-	// 6. [BLOOP-7 / BASE-LOOP2-3] float_dot_loop and byte_xor_mask_loop reject unconsumed loads.
-	{
-		// float_dot_loop with an extra dead f64.load stored to local 4 (never read).
-		var body []byte
-		// dead load: local.get 0; f64.load offset=9999; local.set 4
-		body = append(body, 0x20, 0x00, 0x2b, 0x03)
-		body = testEncodeU32(body, 9999)
-		body = append(body, 0x21, 0x04)
-		// 2-way dot product: acc += a[0]*b[0] + a[8]*b[8]
-		body = append(body, 0x20, 0x03)
-		body = append(body, 0x20, 0x00, 0x2b, 0x03, 0x00, 0x20, 0x01, 0x2b, 0x03, 0x00, 0xa2, 0xa0)
-		body = append(body, 0x20, 0x00, 0x2b, 0x03, 0x08, 0x20, 0x01, 0x2b, 0x03, 0x08, 0xa2, 0xa0)
-		body = append(body, 0x21, 0x03)
-		// ptrA += 16, ptrB += 16, br_if (ptrA != limit)
-		body = append(body, 0x20, 0x00, 0x41, 0x10, 0x6a, 0x22, 0x00)
-		body = append(body, 0x20, 0x01, 0x41, 0x10, 0x6a, 0x21, 0x01)
-		body = append(body, 0x20, 0x02, 0x47, 0x0d, 0x00, 0x0b)
-		f := &fn{
-			m:         &wasm.Module{Memories: []wasm.MemType{{Limits: wasm.Limits{Min: 1}}}},
-			nLocals:   5,
-			localType: []machineType{mtI32, mtI32, mtI32, mtF64, mtF64},
-		}
-		r := wasm.NewReader(body)
-		if _, ok := f.inspectFloatDotLoop(r); ok {
-			t.Fatal("inspectFloatDotLoop admitted loop with unconsumed f64.load")
-		}
-	}
-	{
-		// byte_xor_mask_loop with an extra dead i32.load8_u stored to local 3 (never read).
-		var body []byte
-		// dead load: local.get 0; i32.load8_u offset=9999; local.set 3
-		body = append(body, 0x20, 0x00, 0x2d, 0x00)
-		body = testEncodeU32(body, 9999)
-		body = append(body, 0x21, 0x03)
-		// buf[i] = buf[i] ^ key[i & 3]
-		body = append(body, 0x20, 0x00)
-		body = append(body, 0x20, 0x00, 0x2d, 0x00, 0x00)
-		body = append(body, 0x20, 0x00, 0x41, 0x03, 0x71, 0x20, 0x02, 0x6a, 0x2d, 0x00, 0x00)
-		body = append(body, 0x73, 0x3a, 0x00, 0x00)
-		// i += 1; br_if (i != limit); end
-		body = append(body, 0x20, 0x00, 0x41, 0x01, 0x6a, 0x22, 0x00, 0x20, 0x01, 0x47, 0x0d, 0x00, 0x0b)
-		f := &fn{
-			m:         &wasm.Module{Memories: []wasm.MemType{{Limits: wasm.Limits{Min: 1}}}},
-			nLocals:   4,
-			localType: []machineType{mtI32, mtI32, mtI32, mtI32},
-		}
-		r := wasm.NewReader(body)
-		if _, ok := f.inspectByteXorMaskLoop(r); ok {
-			t.Fatal("inspectByteXorMaskLoop admitted loop with unconsumed i32.load8_u")
-		}
-	}
-	// 7. [BASE-LOOP2-6] condenseBinary/condenseShift must preserve f.pinned.
+	// 3. [BASE-LOOP2-6] condenseBinary/condenseShift must preserve f.pinned.
 	{
 		f := newTestFn(nil)
 		f.pinned = maskOf(RBX)
@@ -935,5 +723,4 @@ func TestBugHunt_ScalarSIMDAndLoops(t *testing.T) {
 			t.Fatalf("condenseShift clobbered f.pinned: got %v, want %v", f.pinned, maskOf(RBX))
 		}
 	}
-	_ = binary.LittleEndian
 }

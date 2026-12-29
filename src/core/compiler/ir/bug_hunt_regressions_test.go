@@ -24,7 +24,7 @@ func TestLowerBrTableUnreachablePolymorphicHeterogeneousLabels(t *testing.T) {
 	body := []byte{
 		0x02, 0x7f, // block (result i32)
 		0x02, 0x7d, // block (result f32)
-		0x00,             // unreachable
+		0x00,                   // unreachable
 		0x0e, 0x01, 0x00, 0x01, // br_table [0] default=1
 		0x0b,       // end inner
 		0x1a,       // drop f32

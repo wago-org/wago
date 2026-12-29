@@ -9,7 +9,10 @@
 
 package runtime
 
-import "fmt"
+import (
+	"fmt"
+	"unsafe"
+)
 
 // ScratchArena is the portable fallback for Arena A on platforms without
 // direct Unix mmap+madvise reclaim.
@@ -72,6 +75,28 @@ func (a *ScratchArena) AllocAlignedZeroed(n, align int) []byte {
 	return buf
 }
 
+func (a *ScratchArena) TryExtend(endPtr uintptr, extra int) bool {
+	if a == nil || extra <= 0 || len(a.mem) == 0 || a.off <= 0 || a.off > len(a.mem) {
+		return false
+	}
+	tip := uintptr(unsafe.Pointer(&a.mem[0])) + uintptr(a.off)
+	if endPtr != tip {
+		return false
+	}
+	end := a.off + extra
+	if end < a.off || end > len(a.mem) {
+		return false
+	}
+	a.off = end
+	if end > a.highWater {
+		a.highWater = end
+	}
+	if end > a.dirtyWater {
+		a.dirtyWater = end
+	}
+	return true
+}
+
 func (a *ScratchArena) Used() int {
 	if a == nil {
 		return 0
@@ -118,6 +143,9 @@ func (a *ScratchArena) Reclaim() {
 		a.highWater = 0
 	}
 }
+
+func (a *ScratchArena) RawBytes() []byte             { return nil }
+func (a *ScratchArena) ReclaimRange(off, length int) {}
 
 func (a *ScratchArena) Close() error {
 	if a != nil {

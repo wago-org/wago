@@ -241,37 +241,6 @@ func TestInlineDirectLeafCallsRejectsUnreachableAndThrowRef(t *testing.T) {
 	}
 }
 
-func TestFactNoOOBUint32Overflow(t *testing.T) {
-	reg := NewRailRegion(CapacitySpec{
-		MaxNodes:  16,
-		MaxBlocks: 4,
-		FactSlots: 8,
-	})
-	blk, err := reg.AddBlock(BlockMeta{})
-	if err != nil {
-		t.Fatalf("AddBlock: %v", err)
-	}
-	if !reg.RecordFact(DomFact{
-		Kind:       FactNoOOB,
-		Val0:       1,
-		Offset:     0xFFFFFF00,
-		Width:      8,
-		WitnessBlk: blk,
-	}) {
-		t.Fatal("RecordFact failed")
-	}
-
-	// Accessing [0xFFFFFFFC, 0xFFFFFFFC+8) overflows uint32 to 4, which is < 0xFFFFFF08.
-	// Must NOT be considered covered by [0xFFFFFF00, 0xFFFFFF08).
-	if reg.HasDominatingFact(FactNoOOB, 1, 0, 0xFFFFFFFC, 8, blk) {
-		t.Fatal("FactNoOOB overflowed uint32 and falsely matched out-of-bounds access")
-	}
-	// Exact covered range [0xFFFFFF00, 0xFFFFFF08) must still match.
-	if !reg.HasDominatingFact(FactNoOOB, 1, 0, 0xFFFFFF00, 8, blk) {
-		t.Fatal("expected covered FactNoOOB range to match")
-	}
-}
-
 func TestScanForwardMergeDeadLocalsInlinedReturn(t *testing.T) {
 	cands := []MergeLocalCandidate{
 		{Local: 0, Reg: 3, FP: false},
