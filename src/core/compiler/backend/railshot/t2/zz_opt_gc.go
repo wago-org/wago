@@ -1720,6 +1720,8 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 	if !f.HasGCAlloc || len(f.Nodes) == 0 || len(f.RPO) == 0 {
 		return false
 	}
+	mark := f.TmpSlab.Mark()
+	defer f.TmpSlab.Rewind(mark)
 	nNodes := len(f.Nodes)
 	var allocs []uint16
 	for _, bid := range f.RPO {
@@ -1737,13 +1739,13 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 
 	// Map each alloc node and its direct non-escaping ref aliases / decodes back
 	// to the originating OpGCV6StructAlloc node ID.
-	allocOf := make([]uint16, nNodes)
-	decodeOf := make([]uint16, nNodes)
+	allocOf := SlabMakeNoZero[uint16](f.TmpSlab, nNodes)
+	decodeOf := SlabMakeNoZero[uint16](f.TmpSlab, nNodes)
 	for i := range allocOf {
 		allocOf[i] = NoVal
 		decodeOf[i] = NoVal
 	}
-	escaped := make([]bool, nNodes)
+	escaped := SlabMake[bool](f.TmpSlab, nNodes)
 	for _, sid := range allocs {
 		allocOf[sid] = sid
 	}
@@ -2189,6 +2191,140 @@ func (f *zRareFunc) scalarReplaceNonEscapingStructs() bool {
 	}
 	if !stillHasAlloc {
 		f.HasGCAlloc = false
+	}
+	return true
+}
+
+// forwardGCV6StructLoads performs intra-block store-to-load forwarding and
+// redundant load elimination for WasmGC v6 OpGCV6StructSet / OpGCV6StructGet
+// (even for escaping structs) after inlining, unrolling, and LICM. Clears
+// entries on any GC safepoint / call / allocation, and invalidates same-offset
+// entries on any OpGCV6StructSet to remain 100% sound under aliasing.
+//
+//go:noinline
+func (f *zRareFunc) forwardGCV6StructLoads() bool {
+	if len(f.Nodes) == 0 || len(f.RPO) == 0 {
+		return false
+	}
+	nNodes := len(f.Nodes)
+	mark := f.TmpSlab.Mark()
+	defer f.TmpSlab.Rewind(mark)
+	var remap []uint16
+	changed := false
+
+	type fwdEntry struct {
+		addr uint16
+		off  uint32
+		val  uint16
+	}
+	var tbl [16]fwdEntry
+
+	isPacked := func(sub uint8) bool {
+		s := sub &^ MemFlagMask
+		return s == MemI8S || s == MemI8U || s == MemI16S || s == MemI16U
+	}
+
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		nEnt := 0
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			switch nd.Op {
+			case OpCall, OpCallIndirect, OpTailCall, OpGCV6StructAlloc, OpGCV6ArrayAlloc, OpMemGrow, OpMemCopy, OpMemFill:
+				nEnt = 0
+			case OpGCV6StructSet:
+				if nd.Flags&FlagGCArrayAccess != 0 {
+					continue
+				}
+				// Invalidate any entry at the same byte offset (conservative alias safety).
+				dst := 0
+				for i := 0; i < nEnt; i++ {
+					if tbl[i].off != nd.Imm32 {
+						tbl[dst] = tbl[i]
+						dst++
+					}
+				}
+				nEnt = dst
+				if !isPacked(nd.Sub) && nd.Arg0 != NoVal && nd.Arg1 != NoVal && nEnt < len(tbl) {
+					val := nd.Arg1
+					if remap != nil && int(val) < len(remap) {
+						for remap[val] != val {
+							val = remap[val]
+						}
+					}
+					tbl[nEnt] = fwdEntry{addr: nd.Arg0, off: nd.Imm32, val: val}
+					nEnt++
+				}
+			case OpGCV6StructGet:
+				if nd.Flags&FlagGCArrayAccess != 0 || isPacked(nd.Sub) || nd.Arg0 == NoVal {
+					continue
+				}
+				found := -1
+				for i := 0; i < nEnt; i++ {
+					if tbl[i].addr == nd.Arg0 && tbl[i].off == nd.Imm32 {
+						found = i
+						break
+					}
+				}
+				if found >= 0 {
+					fv := tbl[found].val
+					if f.Nodes[fv].Typ == nd.Typ {
+						if remap == nil {
+							remap = SlabMakeNoZero[uint16](f.TmpSlab, nNodes)
+							for i := range remap {
+								remap[i] = uint16(i)
+							}
+						}
+						remap[nid] = fv
+						nd.Dead = true
+						changed = true
+						continue
+					}
+				}
+				if nEnt < len(tbl) {
+					tbl[nEnt] = fwdEntry{addr: nd.Arg0, off: nd.Imm32, val: nid}
+					nEnt++
+				}
+			}
+		}
+	}
+	if !changed {
+		return false
+	}
+	resolve := func(v uint16) uint16 {
+		if v == NoVal || int(v) >= len(remap) {
+			return v
+		}
+		for remap[v] != v {
+			v = remap[v]
+		}
+		return v
+	}
+	for i := range f.Nodes {
+		nd := &f.Nodes[i]
+		if nd.Dead || nd.Op == OpPhi {
+			continue
+		}
+		f.RemapNodeArgs(nd, resolve)
+	}
+	for pi := range f.Phis {
+		p := &f.Phis[pi]
+		if f.Nodes[p.ValID].Dead || f.Nodes[p.ValID].Op != OpPhi {
+			continue
+		}
+		for k := uint16(0); k < p.InCount; k++ {
+			inp := &f.PhiInputs[p.InStart+uint32(k)]
+			inp.Val = resolve(inp.Val)
+		}
+	}
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if b.TermCond != NoVal {
+			b.TermCond = resolve(b.TermCond)
+		}
 	}
 	return true
 }

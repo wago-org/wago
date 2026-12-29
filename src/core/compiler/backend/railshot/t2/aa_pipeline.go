@@ -372,6 +372,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			}
 		}
 		if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
+			if ultraColdHook(f, ultraForwardGCV6StructLoads) {
+				f.runDCE()
+			}
 			ultraColdHook(f, ultraV6LoopFreeCSE)
 		}
 		if !fastTier && f.OpFlags&FlagDivRem != 0 {
@@ -807,6 +810,11 @@ func (zc *zColdFunc) optimizeLoopT3(
 	}
 	if (cfg.GuardMode || f.MemAddr64) && (tgt.Caps.SupportsV128 || tgt.Arch == ArchAMD64) && f.OpFlags&FlagMem != 0 && (&zRareFunc{f}).runSLPVectorize(cfg.AllowFullSIMD) {
 		postDirty = true
+	}
+	if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
+		if ultraColdHook(f, ultraForwardGCV6StructLoads) {
+			postDirty = true
+		}
 	}
 	if postDirty {
 		f.runDCE()

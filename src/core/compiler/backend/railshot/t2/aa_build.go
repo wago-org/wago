@@ -3319,8 +3319,13 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 				return false, 0, 0
 			}
 			switch sub {
-			case 2, 3, 4, 5, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 28, 29, 30:
-			case 0, 1, 6, 7, 8:
+			case 2, 3, 4, 5, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30:
+			case 0, 1:
+				if !b.v6AllocMode || len(body) > 192 {
+					return false, 0, 0
+				}
+				hasGCAlloc = true
+			case 6, 7, 8:
 				if !b.v6AllocMode || len(body) > 96 {
 					return false, 0, 0
 				}
@@ -3615,10 +3620,10 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 					}
 				}
 			}
-			// Never inline a GC-allocating helper into a caller that has not allocated:
-			// flipping HasGCAlloc on a pure-loop caller disables cross-block GC CSE
-			// and loop register lending.
-			if calleeGCAlloc && !b.fn.HasGCAlloc {
+			// Only inline a GC-allocating helper into a non-allocating caller when
+			// it is a compact loop-body constructor (<= 128B) that escape analysis /
+			// scalar replacement can eliminate without keeping HasGCAlloc set.
+			if calleeGCAlloc && !b.fn.HasGCAlloc && !(b.LoopDepth > 0 && len(c.BodyBytes) <= 128) {
 				okInline = false
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||
