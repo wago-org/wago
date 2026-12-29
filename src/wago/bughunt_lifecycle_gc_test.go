@@ -708,7 +708,7 @@ func TestBugHuntLifecycleGC(t *testing.T) {
 			t.Fatalf("NewExternRef: %v", err)
 		}
 		for _, name := range []string{"cast_struct", "cast_array"} {
-			_, err := in.Invoke(name, ValueExternRef(ext).Bits())
+			_, err := in.InvokeValues(context.Background(), name, ValueExternRef(ext))
 			var trap *TrapError
 			if !errors.As(err, &trap) || trap.Code != TrapCastFailure {
 				t.Fatalf("%s on foreign ExternVal: err = %v, want TrapCastFailure", name, err)

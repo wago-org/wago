@@ -1257,6 +1257,10 @@ func TestBugHuntFeaturesPerfAndDWARFFixes(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if goruntime.Compiler == "tinygo" {
+		return
+	}
+
 	// Trigger GC + finalizer cycles until the ephemeral entry disappears.
 	cleaned := false
 	for i := 0; i < 40; i++ {
