@@ -1315,6 +1315,19 @@ func (f *zRareFunc) elimGCV6BoundsChecks() {
 				nd.Dead = true
 				continue
 			}
+			// i32.rem_u(x, arrLen) already traps if arrLen == 0 and always yields < uint32(arrLen).
+			if nd.Arg0 != NoVal && f.Nodes[nd.Arg0].Op == OpI32RemU && f.Nodes[nd.Arg0].Arg1 == nd.Arg1 {
+				nd.Dead = true
+				continue
+			}
+			// Proven leading-zero upper bound against constant array length (e.g. x & 255 < 256,
+			// u8/u16 load < 256/65536, x >>u 24 < 256).
+			if arg1IsConst && nd.Arg0 != NoVal {
+				if lz := f.irKnownLZ32(nd.Arg0); lz > 0 && (uint32(0xFFFFFFFF)>>uint(lz)) < arg1Const {
+					nd.Dead = true
+					continue
+				}
+			}
 			elided := false
 			for _, fc := range facts {
 				if fc.idx != nd.Arg0 || !dominates(fc.blk, bid) {
@@ -1427,6 +1440,10 @@ func (f *zRareFunc) promoteLoopStructFields() {
 					ftyp = MtI32
 				case MemI64:
 					ftyp = MtI64
+				case MemF32:
+					ftyp = MtF32
+				case MemF64:
+					ftyp = MtF64
 				default:
 					ok = false
 				}
@@ -1459,6 +1476,8 @@ func (f *zRareFunc) promoteLoopStructFields() {
 				}
 			case OpGCV6StructGet:
 				// Checked in second pass once baseAddr and fields are known.
+			case OpGCV6ArrayLoad:
+				// Arrays never alias structs; trap-free since OpGCV6BoundsCheck is rejected.
 			case OpPhi, OpCopy, OpGlobalGet, OpGlobalSet:
 			default:
 				if !nd.Op.IsPure() {
@@ -1501,6 +1520,10 @@ func (f *zRareFunc) promoteLoopStructFields() {
 					compat = gk == MemI32
 				case MemI64:
 					compat = gk == MemI64
+				case MemF32:
+					compat = gk == MemF32
+				case MemF64:
+					compat = gk == MemF64
 				}
 				if !compat {
 					ok = false
