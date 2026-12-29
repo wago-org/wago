@@ -6114,7 +6114,9 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 func (e *irEmitter) tryEmitLoadStorePair(nid1, nid2 uint16) bool {
 	n1 := &e.ir.Nodes[nid1]
 	n2 := &e.ir.Nodes[nid2]
-	if !e.f.guardMode {
+	isGCGet := n1.Op == irGCV6StructGet
+	isGCSet := n1.Op == irGCV6StructSet
+	if !e.f.guardMode && !isGCGet && !isGCSet {
 		if (n1.Op != irLoad && n1.Op != irStore) || (n1.Sub&irMemFlagMask) != irMemHostBaseFlag {
 			return false
 		}
@@ -6122,8 +6124,6 @@ func (e *irEmitter) tryEmitLoadStorePair(nid1, nid2 uint16) bool {
 	if n1.Dead || n2.Dead || e.fused[nid1] || e.fused[nid2] || n1.Op != n2.Op {
 		return false
 	}
-	isGCGet := n1.Op == irGCV6StructGet
-	isGCSet := n1.Op == irGCV6StructSet
 	if n1.Op != irLoad && n1.Op != irStore && !isGCGet && !isGCSet {
 		return false
 	}

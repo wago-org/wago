@@ -3992,7 +3992,7 @@ func (zr *zRareFunc) combineAdjacentByteStores() bool {
 
 func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 	f := zr.Func
-	if f.MemAddr64 || len(f.Nodes) >= MaxNodes-64 {
+	if len(f.Nodes) >= MaxNodes-64 {
 		return false
 	}
 	tgt := f.target()
@@ -4041,7 +4041,7 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 				if v1.Dead || !v1.Op.IsConst() {
 					continue
 				}
-				if w == 8 && v1.Imm64 != 0 {
+				if w == 8 && v1.Imm64 != 0 && !f.HasV128 && b.LoopDepth == 0 {
 					continue
 				}
 				type span struct{ off, end uint32 }
@@ -4074,8 +4074,9 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 							break
 						}
 						if cn.Sub == n1.Sub && (cOff == end1 || cEnd == off1) &&
+							(!f.MemAddr64 || nInter == 0) &&
 							cn.Arg1 != NoVal && !f.Nodes[cn.Arg1].Dead &&
-							f.Nodes[cn.Arg1].Op.IsConst() && (w != 8 || f.Nodes[cn.Arg1].Imm64 == 0) {
+							f.Nodes[cn.Arg1].Op.IsConst() && (w != 8 || f.HasV128 || b.LoopDepth > 0 || f.Nodes[cn.Arg1].Imm64 == 0) {
 							// Check cn does not overlap any intervening same-base store.
 							blocked := false
 							for j := 0; j < nInter; j++ {
@@ -4161,14 +4162,21 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 							}
 							var valID uint16
 							if w == 8 {
-								if zeroV128Idx == ^uint32(0) {
-									zeroV128Idx = uint32(len(f.V128Consts))
-									f.V128Consts = append(f.V128Consts, [2]uint64{0, 0})
+								var cIdx uint32
+								if cLo == 0 && cHi == 0 {
+									if zeroV128Idx == ^uint32(0) {
+										zeroV128Idx = uint32(len(f.V128Consts))
+										f.V128Consts = append(f.V128Consts, [2]uint64{0, 0})
+									}
+									cIdx = zeroV128Idx
+								} else {
+									cIdx = uint32(len(f.V128Consts))
+									f.V128Consts = append(f.V128Consts, [2]uint64{cLo, cHi})
 								}
 								f.HasV128 = true
 								valID = uint16(len(f.Nodes))
 								f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
-									Op: OpConstV128, Typ: MtV128, Imm32: zeroV128Idx, Block: bid,
+									Op: OpConstV128, Typ: MtV128, Imm32: cIdx, Block: bid,
 									PhysReg: RegNone, HomeSlot: NoSlot,
 								})
 								b.Nodes = SlabAppendOne(f.Slab, b.Nodes, 0)
