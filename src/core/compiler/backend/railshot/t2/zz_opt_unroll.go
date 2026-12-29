@@ -4351,7 +4351,8 @@ func (f *zColdFunc) unrollDynamicCountedLoops(factor int, guardMode bool) bool {
 		if factor == 4 {
 			isAssocIntRedOp := func(op Op) bool {
 				switch op {
-				case OpI32Add, OpI64Add, OpI32Xor, OpI64Xor, OpI32Or, OpI64Or, OpI32And, OpI64And, OpI32Mul, OpI64Mul:
+				case OpI32Add, OpI64Add, OpI32Xor, OpI64Xor, OpI32Or, OpI64Or, OpI32And, OpI64And, OpI32Mul, OpI64Mul,
+			OpF32Min, OpF32Max, OpF64Min, OpF64Max:
 					return true
 				}
 				return false
@@ -4953,7 +4954,8 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 	}
 	isAssocIntOp := func(op Op) bool {
 		switch op {
-		case OpI32Add, OpI64Add, OpI32Xor, OpI64Xor, OpI32Or, OpI64Or, OpI32And, OpI64And, OpI32Mul, OpI64Mul:
+		case OpI32Add, OpI64Add, OpI32Xor, OpI64Xor, OpI32Or, OpI64Or, OpI32And, OpI64And, OpI32Mul, OpI64Mul,
+			OpF32Min, OpF32Max, OpF64Min, OpF64Max:
 			return true
 		default:
 			return false
@@ -5027,7 +5029,7 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 		body := &f.Blocks[bodyID]
 		for _, phiID := range hdr.Phis {
 			pn := &f.Nodes[phiID]
-			if pn.Dead || pn.Op != OpPhi || (pn.Typ != MtI32 && pn.Typ != MtI64) {
+			if pn.Dead || pn.Op != OpPhi || (pn.Typ != MtI32 && pn.Typ != MtI64 && pn.Typ != MtF32 && pn.Typ != MtF64) {
 				continue
 			}
 			pd := &f.Phis[pn.Arg0]

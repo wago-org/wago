@@ -1622,6 +1622,32 @@ func evalI32CmpConst(op Op, a, b uint32) bool {
 	}
 	return false
 }
+func evalI64CmpConst(op Op, a, b uint64) bool {
+	switch op {
+	case OpI64Eq:
+		return a == b
+	case OpI64Ne:
+		return a != b
+	case OpI64LtS:
+		return int64(a) < int64(b)
+	case OpI64LtU:
+		return a < b
+	case OpI64GtS:
+		return int64(a) > int64(b)
+	case OpI64GtU:
+		return a > b
+	case OpI64LeS:
+		return int64(a) <= int64(b)
+	case OpI64LeU:
+		return a <= b
+	case OpI64GeS:
+		return int64(a) >= int64(b)
+	case OpI64GeU:
+		return a >= b
+	}
+	return false
+}
+
 func (f *Func) foldConstCmpSelectAndBranches() bool {
 	resolve := func(v uint16) uint16 {
 		for steps := 0; steps < 8 && v != NoVal && int(v) < len(f.Nodes); steps++ {
@@ -1631,6 +1657,12 @@ func (f *Func) foldConstCmpSelectAndBranches() bool {
 			v = f.Nodes[v].Arg0
 		}
 		return v
+	}
+	isBoolOp := func(op Op) bool {
+		return op == OpI32Eqz || (op >= OpI32Eq && op <= OpI32GeU) ||
+			op == OpI64Eqz || (op >= OpI64Eq && op <= OpI64GeU) ||
+			(op >= OpF32Eq && op <= OpF32Ge) || (op >= OpF64Eq && op <= OpF64Ge) ||
+			op == OpGCV6RefTest
 	}
 	cfgChanged := false
 	for _, bid := range f.RPO {
@@ -1652,6 +1684,47 @@ func (f *Func) foldConstCmpSelectAndBranches() bool {
 					nd.Imm64 = v
 					nd.Arg0, nd.Arg1, nd.Arg2 = NoVal, NoVal, NoVal
 					nd.Remat = true
+				} else if a0 != NoVal && !f.Nodes[a0].Dead && f.Nodes[a0].Op == OpI32Eqz && f.Nodes[a0].Arg0 != NoVal {
+					inner := resolve(f.Nodes[a0].Arg0)
+					if inner != NoVal && !f.Nodes[inner].Dead && isBoolOp(f.Nodes[inner].Op) {
+						nd.Op = OpCopy
+						nd.Arg0 = inner
+						nd.Arg1, nd.Arg2 = NoVal, NoVal
+					}
+				} else if a0 != NoVal && !f.Nodes[a0].Dead && f.Nodes[a0].Op == OpSelect && f.Nodes[a0].Arg2 != NoVal {
+					sn := &f.Nodes[a0]
+					s0, s1, sc := resolve(sn.Arg0), resolve(sn.Arg1), resolve(sn.Arg2)
+					if s0 != NoVal && s1 != NoVal && sc != NoVal && f.Nodes[s0].Op == OpConstI32 && f.Nodes[s1].Op == OpConstI32 {
+						r0 := uint32(f.Nodes[s0].Imm64) == 0
+						r1 := uint32(f.Nodes[s1].Imm64) == 0
+						if r0 == r1 {
+							v := uint64(0)
+							if r0 {
+								v = 1
+							}
+							nd.Op, nd.Typ, nd.Imm64, nd.Remat = OpConstI32, MtI32, v, true
+							nd.Arg0, nd.Arg1, nd.Arg2 = NoVal, NoVal, NoVal
+						} else if !r0 && r1 {
+							nd.Arg0 = sc
+						} else if r0 && !r1 && !f.Nodes[sc].Dead && isBoolOp(f.Nodes[sc].Op) {
+							nd.Op = OpCopy
+							nd.Arg0 = sc
+							nd.Arg1, nd.Arg2 = NoVal, NoVal
+						}
+					}
+				}
+			} else if nd.Op == OpI64Eqz && nd.Arg0 != NoVal {
+				a0 := resolve(nd.Arg0)
+				if a0 != NoVal && f.Nodes[a0].Op == OpConstI64 {
+					v := uint64(0)
+					if f.Nodes[a0].Imm64 == 0 {
+						v = 1
+					}
+					nd.Op = OpConstI32
+					nd.Typ = MtI32
+					nd.Imm64 = v
+					nd.Arg0, nd.Arg1, nd.Arg2 = NoVal, NoVal, NoVal
+					nd.Remat = true
 				}
 			} else if nd.Op >= OpI32Eq && nd.Op <= OpI32GeU {
 				a0 := resolve(nd.Arg0)
@@ -1659,6 +1732,61 @@ func (f *Func) foldConstCmpSelectAndBranches() bool {
 				if a0 != NoVal && a1 != NoVal && f.Nodes[a0].Op == OpConstI32 && f.Nodes[a1].Op == OpConstI32 {
 					v := uint64(0)
 					if evalI32CmpConst(nd.Op, uint32(f.Nodes[a0].Imm64), uint32(f.Nodes[a1].Imm64)) {
+						v = 1
+					}
+					nd.Op = OpConstI32
+					nd.Typ = MtI32
+					nd.Imm64 = v
+					nd.Arg0, nd.Arg1, nd.Arg2 = NoVal, NoVal, NoVal
+					nd.Remat = true
+				} else if a0 != NoVal && a1 != NoVal {
+					// Fold cmp(select(C1, C2, cond), C3) and cmp(C3, select(C1, C2, cond)).
+					var selID uint16 = NoVal
+					var c3 uint32
+					selOnLeft := false
+					if !f.Nodes[a0].Dead && f.Nodes[a0].Op == OpSelect && f.Nodes[a1].Op == OpConstI32 {
+						selID, c3, selOnLeft = a0, uint32(f.Nodes[a1].Imm64), true
+					} else if !f.Nodes[a1].Dead && f.Nodes[a1].Op == OpSelect && f.Nodes[a0].Op == OpConstI32 {
+						selID, c3, selOnLeft = a1, uint32(f.Nodes[a0].Imm64), false
+					}
+					if selID != NoVal && f.Nodes[selID].Arg2 != NoVal {
+						sn := &f.Nodes[selID]
+						s0, s1, sc := resolve(sn.Arg0), resolve(sn.Arg1), resolve(sn.Arg2)
+						if s0 != NoVal && s1 != NoVal && sc != NoVal && f.Nodes[s0].Op == OpConstI32 && f.Nodes[s1].Op == OpConstI32 {
+							v0, v1 := uint32(f.Nodes[s0].Imm64), uint32(f.Nodes[s1].Imm64)
+							var r0, r1 bool
+							if selOnLeft {
+								r0 = evalI32CmpConst(nd.Op, v0, c3)
+								r1 = evalI32CmpConst(nd.Op, v1, c3)
+							} else {
+								r0 = evalI32CmpConst(nd.Op, c3, v0)
+								r1 = evalI32CmpConst(nd.Op, c3, v1)
+							}
+							if r0 == r1 {
+								v := uint64(0)
+								if r0 {
+									v = 1
+								}
+								nd.Op, nd.Typ, nd.Imm64, nd.Remat = OpConstI32, MtI32, v, true
+								nd.Arg0, nd.Arg1, nd.Arg2 = NoVal, NoVal, NoVal
+							} else if !r0 && r1 {
+								nd.Op = OpI32Eqz
+								nd.Arg0 = sc
+								nd.Arg1, nd.Arg2 = NoVal, NoVal
+							} else if r0 && !r1 && !f.Nodes[sc].Dead && isBoolOp(f.Nodes[sc].Op) {
+								nd.Op = OpCopy
+								nd.Arg0 = sc
+								nd.Arg1, nd.Arg2 = NoVal, NoVal
+							}
+						}
+					}
+				}
+			} else if nd.Op >= OpI64Eq && nd.Op <= OpI64GeU {
+				a0 := resolve(nd.Arg0)
+				a1 := resolve(nd.Arg1)
+				if a0 != NoVal && a1 != NoVal && f.Nodes[a0].Op == OpConstI64 && f.Nodes[a1].Op == OpConstI64 {
+					v := uint64(0)
+					if evalI64CmpConst(nd.Op, f.Nodes[a0].Imm64, f.Nodes[a1].Imm64) {
 						v = 1
 					}
 					nd.Op = OpConstI32
@@ -1738,6 +1866,14 @@ func (f *Func) foldConstCmpSelectAndBranches() bool {
 		}
 		if b.Term == TermBranch && b.TermCond != NoVal {
 			c := resolve(b.TermCond)
+			if !b.TermOvf && c != NoVal && !f.Nodes[c].Dead && f.Nodes[c].Op == OpI32Eqz && f.Nodes[c].Arg0 != NoVal {
+				inner := resolve(f.Nodes[c].Arg0)
+				if inner != NoVal && !f.Nodes[inner].Dead && f.Nodes[inner].Typ == MtI32 {
+					b.TermCond = inner
+					b.Succ0, b.Succ1 = b.Succ1, b.Succ0
+					c = inner
+				}
+			}
 			if c != NoVal && f.Nodes[c].Op == OpConstI32 {
 				tgt := b.Succ1
 				if uint32(f.Nodes[c].Imm64) != 0 {
