@@ -1887,9 +1887,12 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 		}
 
 		// Peel w chained nodes of identical op: t_{w-1} -> ... -> t_0 -> acc.
+		// For w == 4, also recognize balanced 4-way trees: (e0 op e1) op (e2 op e3).
 		var chain [4]uint16
 		var chainPos [4]int32
 		var elem [4]uint16
+		chainW := w
+		isTree := false
 		chain[w-1] = rootID
 		chainPos[w-1] = int32(idx)
 		cur := rootID
@@ -1922,33 +1925,62 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 			chainPos[step-1] = posInBlk[prevLink]
 			cur = prevLink
 		}
+		if !okChain && w == 4 && root.Arg0 != NoVal && root.Arg1 != NoVal && root.Arg0 != root.Arg1 {
+			lID, rID := root.Arg0, root.Arg1
+			if int(lID) < len(f.Nodes) && int(rID) < len(f.Nodes) && int(lID) < len(uses) && int(rID) < len(uses) {
+				ln, rn := &f.Nodes[lID], &f.Nodes[rID]
+				if !ln.Dead && !rn.Dead && ln.Block == bid && rn.Block == bid &&
+					ln.Op == root.Op && rn.Op == root.Op && uses[lID] == 1 && uses[rID] == 1 {
+					pl, pr := posInBlk[lID], posInBlk[rID]
+					if pl >= 0 && pr >= 0 && pl < int32(idx) && pr < int32(idx) && !usedRed[pl] && !usedRed[pr] {
+						isTree = true
+						okChain = true
+						chainW = 3
+						chain[0], chain[1], chain[2] = lID, rID, rootID
+						chainPos[0], chainPos[1], chainPos[2] = pl, pr, int32(idx)
+						elem[0], elem[1], elem[2], elem[3] = ln.Arg0, ln.Arg1, rn.Arg0, rn.Arg1
+					}
+				}
+			}
+		}
 		if !okChain {
 			continue
 		}
-		// At step 0, one operand of chain[0] is acc and the other is elem[0].
-		// Try both orientations (preferring the one that matches the SLP tree).
+		// At step 0, one operand of chain[0] is acc and the other is elem[0]
+		// (unless isTree, where all 4 leaves are in elem[0..3] with no acc).
 		c0 := &f.Nodes[chain[0]]
 		var accID uint16 = NoVal
 		var specs [16]slpOpSpec
 		nSpecs := 0
 		earliestPos := chainPos[0]
+		if isTree && chainPos[1] < earliestPos {
+			earliestPos = chainPos[1]
+		}
+		rootPos := chainPos[chainW-1]
 		hasArith := false
 		hasLoad := false
 
 		tryMatchReduction := func(candAcc, candE0 uint16) (int, bool) {
-			if candAcc == NoVal || candE0 == NoVal {
-				return -1, false
-			}
-			if f.Nodes[candAcc].Block == bid && (int(candAcc) >= len(posInBlk) || posInBlk[candAcc] < 0 || posInBlk[candAcc] > chainPos[w-1]) {
-				return -1, false
-			}
 			var lanes [4]uint16
-			lanes[0] = candE0
-			for i := 1; i < w; i++ {
-				lanes[i] = elem[i]
+			if isTree {
+				lanes = elem
+			} else {
+				if candAcc == NoVal || candE0 == NoVal {
+					return -1, false
+				}
+				if f.Nodes[candAcc].Block == bid && (int(candAcc) >= len(posInBlk) || posInBlk[candAcc] < 0 || posInBlk[candAcc] > rootPos) {
+					return -1, false
+				}
+				lanes[0] = candE0
+				for i := 1; i < w; i++ {
+					lanes[i] = elem[i]
+				}
 			}
 			nSpecs = 0
 			earliestPos = chainPos[0]
+			if isTree && chainPos[1] < earliestPos {
+				earliestPos = chainPos[1]
+			}
 			hasArith = false
 			hasLoad = false
 
@@ -2006,7 +2038,7 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 						nSpecs++
 						return idx, true
 					}
-					if n0.Block == bid && (int(ls[0]) >= len(posInBlk) || posInBlk[ls[0]] < 0 || posInBlk[ls[0]] > chainPos[w-1]) {
+					if n0.Block == bid && (int(ls[0]) >= len(posInBlk) || posInBlk[ls[0]] < 0 || posInBlk[ls[0]] > rootPos) {
 						return -1, false
 					}
 					idx := nSpecs
@@ -2060,12 +2092,12 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 						return -1, false
 					}
 					if ld0Addr.emitArg0 != NoVal && f.Nodes[ld0Addr.emitArg0].Block == bid {
-						if int(ld0Addr.emitArg0) >= len(posInBlk) || posInBlk[ld0Addr.emitArg0] < 0 || posInBlk[ld0Addr.emitArg0] > chainPos[w-1] {
+						if int(ld0Addr.emitArg0) >= len(posInBlk) || posInBlk[ld0Addr.emitArg0] < 0 || posInBlk[ld0Addr.emitArg0] > rootPos {
 							return -1, false
 						}
 					}
 					if ld0Addr.emitArg2 != NoVal && f.Nodes[ld0Addr.emitArg2].Block == bid {
-						if int(ld0Addr.emitArg2) >= len(posInBlk) || posInBlk[ld0Addr.emitArg2] < 0 || posInBlk[ld0Addr.emitArg2] > chainPos[w-1] {
+						if int(ld0Addr.emitArg2) >= len(posInBlk) || posInBlk[ld0Addr.emitArg2] < 0 || posInBlk[ld0Addr.emitArg2] > rootPos {
 							return -1, false
 						}
 					}
@@ -2080,7 +2112,7 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 							return -1, false
 						}
 						p := posInBlk[ls[i]]
-						if p < 0 || p > chainPos[w-1] {
+						if p < 0 || p > rootPos {
 							return -1, false
 						}
 						if p < minLdPos {
@@ -2511,7 +2543,7 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 				return -1, false
 			}
 			// Verify no barrier (store/call/trap) between earliestPos and root.
-			for p := earliestPos; p < chainPos[w-1]; p++ {
+			for p := earliestPos; p < rootPos; p++ {
 				nd := &f.Nodes[b.Nodes[p]]
 				if !nd.Dead && slpOpMayBarrier(nd.Op) {
 					return -1, false
@@ -2520,13 +2552,19 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 			return rSpec, true
 		}
 
-		rootSpec, okMatch := tryMatchReduction(c0.Arg0, c0.Arg1)
-		if okMatch {
-			accID = c0.Arg0
+		var rootSpec int
+		var okMatch bool
+		if isTree {
+			rootSpec, okMatch = tryMatchReduction(NoVal, NoVal)
 		} else {
-			rootSpec, okMatch = tryMatchReduction(c0.Arg1, c0.Arg0)
+			rootSpec, okMatch = tryMatchReduction(c0.Arg0, c0.Arg1)
 			if okMatch {
-				accID = c0.Arg1
+				accID = c0.Arg0
+			} else {
+				rootSpec, okMatch = tryMatchReduction(c0.Arg1, c0.Arg0)
+				if okMatch {
+					accID = c0.Arg1
+				}
 			}
 		}
 		if !okMatch {
@@ -2551,7 +2589,34 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 		}
 
 		var resID uint16
-		if isFP {
+		if isFP && isTree {
+			// Exact IEEE-754 balanced tree order: (v[0] + v[1]) + (v[2] + v[3]).
+			swapPairs := [16]byte{4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11}
+			cIdx := uint32(len(f.V128Consts))
+			f.V128Consts = append(f.V128Consts, [2]uint64{
+				binary.LittleEndian.Uint64(swapPairs[0:8]),
+				binary.LittleEndian.Uint64(swapPairs[8:16]),
+			})
+			vSwap := addNode(Node{
+				Op: OpV128Binary, Typ: MtV128, Imm32: 13, Imm64: uint64(cIdx),
+				Arg0: vecID, Arg1: vecID, Arg2: NoVal,
+			})
+			vPair := addNode(Node{
+				Op: OpV128Binary, Typ: MtV128, Imm32: 228, // f32x4.add
+				Arg0: vecID, Arg1: vSwap, Arg2: NoVal,
+			})
+			l0 := addNode(Node{
+				Op: OpV128Unary, Typ: root.Typ, Sub: 0, Imm32: extractSub,
+				Arg0: vPair, Arg1: NoVal, Arg2: NoVal,
+			})
+			l2 := addNode(Node{
+				Op: OpV128Unary, Typ: root.Typ, Sub: 2, Imm32: extractSub,
+				Arg0: vPair, Arg1: NoVal, Arg2: NoVal,
+			})
+			resID = addNode(Node{
+				Op: root.Op, Typ: root.Typ, Arg0: l0, Arg1: l2, Arg2: NoVal,
+			})
+		} else if isFP {
 			// Exact left-to-right IEEE-754 order: (((acc + v[0]) + v[1]) + v[2]) + v[3]
 			curAcc := accID
 			for lane := uint8(0); lane < uint8(w); lane++ {
@@ -2565,7 +2630,7 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 			}
 			resID = curAcc
 		} else if w == 4 {
-			// Associative i32x4 reduction: swap 64-bit halves, vector op, extract lanes 0 & 1.
+			// Associative 4-lane reduction: swap 64-bit halves, vector op, extract lanes 0 & 1.
 			swapLanes := [16]byte{8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7}
 			cIdx := uint32(len(f.V128Consts))
 			f.V128Consts = append(f.V128Consts, [2]uint64{
@@ -2581,46 +2646,50 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 				Arg0: vecID, Arg1: vSwap, Arg2: NoVal,
 			})
 			l0 := addNode(Node{
-				Op: OpV128Unary, Typ: MtI32, Sub: 0, Imm32: extractSub,
+				Op: OpV128Unary, Typ: root.Typ, Sub: 0, Imm32: extractSub,
 				Arg0: vPair, Arg1: NoVal, Arg2: NoVal,
 			})
 			l1 := addNode(Node{
-				Op: OpV128Unary, Typ: MtI32, Sub: 1, Imm32: extractSub,
+				Op: OpV128Unary, Typ: root.Typ, Sub: 1, Imm32: extractSub,
 				Arg0: vPair, Arg1: NoVal, Arg2: NoVal,
 			})
 			sum4 := addNode(Node{
-				Op: root.Op, Typ: MtI32, Arg0: l0, Arg1: l1, Arg2: NoVal,
+				Op: root.Op, Typ: root.Typ, Arg0: l0, Arg1: l1, Arg2: NoVal,
 			})
-			resID = addNode(Node{
-				Op: root.Op, Typ: MtI32, Arg0: accID, Arg1: sum4, Arg2: NoVal,
-			})
+			if isTree {
+				resID = sum4
+			} else {
+				resID = addNode(Node{
+					Op: root.Op, Typ: root.Typ, Arg0: accID, Arg1: sum4, Arg2: NoVal,
+				})
+			}
 		} else {
-			// Associative i64x2 reduction: extract lanes 0 & 1, scalar op, combine with acc.
+			// Associative 2-lane reduction: extract lanes 0 & 1, scalar op, combine with acc.
 			l0 := addNode(Node{
-				Op: OpV128Unary, Typ: MtI64, Sub: 0, Imm32: extractSub,
+				Op: OpV128Unary, Typ: root.Typ, Sub: 0, Imm32: extractSub,
 				Arg0: vecID, Arg1: NoVal, Arg2: NoVal,
 			})
 			l1 := addNode(Node{
-				Op: OpV128Unary, Typ: MtI64, Sub: 1, Imm32: extractSub,
+				Op: OpV128Unary, Typ: root.Typ, Sub: 1, Imm32: extractSub,
 				Arg0: vecID, Arg1: NoVal, Arg2: NoVal,
 			})
 			sum2 := addNode(Node{
-				Op: root.Op, Typ: MtI64, Arg0: l0, Arg1: l1, Arg2: NoVal,
+				Op: root.Op, Typ: root.Typ, Arg0: l0, Arg1: l1, Arg2: NoVal,
 			})
 			resID = addNode(Node{
-				Op: root.Op, Typ: MtI64, Arg0: accID, Arg1: sum2, Arg2: NoVal,
+				Op: root.Op, Typ: root.Typ, Arg0: accID, Arg1: sum2, Arg2: NoVal,
 			})
 		}
 
-		for i := 0; i < w; i++ {
+		for i := 0; i < chainW; i++ {
 			usedRed[chainPos[i]] = true
 		}
 		plans = append(plans, redPlan{
-			insertAfter: chainPos[w-1],
+			insertAfter: rootPos,
 			oldRoot:     rootID,
 			newRoot:     resID,
 			deadChain:   chain,
-			w:           w,
+			w:           chainW,
 			newNodes:    emitted,
 		})
 	}

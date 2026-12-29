@@ -248,3 +248,61 @@ func TestCombineAdjacentByteStoresBE4B(t *testing.T) {
 		t.Fatalf("expected MemI32 store + OpI32Bswap, sawStore32=%v sawBswap32=%v\n%s", sawStore32, sawBswap32, f.String())
 	}
 }
+
+func TestSLPBalancedTreeF32Dot4(t *testing.T) {
+	// (a[0]*b[0] + a[1]*b[1]) + (a[2]*b[2] + a[3]*b[3]) -> v128.load*2 + f32x4.mul + shuffle+f32x4.add + extract + f32.add
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetAMD64
+	f.NParams = 2
+	f.ResultType = MtF32
+	f.OpFlags = FlagMem
+	f.Nodes = []Node{
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 0, HomeSlot: NoSlot},
+		{Op: OpParam, Typ: MtI32, Block: 0, Imm32: 1, HomeSlot: NoSlot},
+	}
+	blkNodes := []uint16{0, 1}
+	var prod [4]uint16
+	for lane := uint32(0); lane < 4; lane++ {
+		la := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpLoad, Typ: MtF32, Block: 0, Arg0: 0, Arg1: NoVal, Arg2: NoVal, Sub: MemF32, Imm32: lane * 4, HomeSlot: NoSlot})
+		lb := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpLoad, Typ: MtF32, Block: 0, Arg0: 1, Arg1: NoVal, Arg2: NoVal, Sub: MemF32, Imm32: lane * 4, HomeSlot: NoSlot})
+		mu := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{Op: OpF32Mul, Typ: MtF32, Block: 0, Arg0: la, Arg1: lb, Arg2: NoVal, HomeSlot: NoSlot})
+		prod[lane] = mu
+		blkNodes = append(blkNodes, la, lb, mu)
+	}
+	add01 := uint16(len(f.Nodes))
+	f.Nodes = append(f.Nodes, Node{Op: OpF32Add, Typ: MtF32, Block: 0, Arg0: prod[0], Arg1: prod[1], Arg2: NoVal, HomeSlot: NoSlot})
+	add23 := uint16(len(f.Nodes))
+	f.Nodes = append(f.Nodes, Node{Op: OpF32Add, Typ: MtF32, Block: 0, Arg0: prod[2], Arg1: prod[3], Arg2: NoVal, HomeSlot: NoSlot})
+	root := uint16(len(f.Nodes))
+	f.Nodes = append(f.Nodes, Node{Op: OpF32Add, Typ: MtF32, Block: 0, Arg0: add01, Arg1: add23, Arg2: NoVal, HomeSlot: NoSlot})
+	blkNodes = append(blkNodes, add01, add23, root)
+	f.Blocks = []Block{{ID: 0, Nodes: blkNodes, Term: TermReturn, TermCond: root, Succ0: NoBlock, Succ1: NoBlock}}
+	f.ComputeRPO()
+
+	if !(&zRareFunc{f}).runSLPVectorize(true) {
+		t.Fatalf("expected SLP to vectorize balanced f32 dot4 tree")
+	}
+	f.runDCE()
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v\n%s", err, f.String())
+	}
+	sawVecMul, sawVecAdd := false, false
+	for _, nid := range f.Blocks[0].Nodes {
+		nd := &f.Nodes[nid]
+		if nd.Dead {
+			continue
+		}
+		if nd.Op == OpV128Binary && nd.Imm32 == 230 {
+			sawVecMul = true
+		} else if nd.Op == OpV128Binary && nd.Imm32 == 228 {
+			sawVecAdd = true
+		}
+	}
+	if !sawVecMul || !sawVecAdd {
+		t.Fatalf("expected f32x4.mul + f32x4.add, sawVecMul=%v sawVecAdd=%v\n%s", sawVecMul, sawVecAdd, f.String())
+	}
+}

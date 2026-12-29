@@ -1702,6 +1702,34 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 		nd.Op, nd.Typ, nd.Arg0, nd.Arg1, nd.Arg2, nd.Imm64, nd.Remat = OpConstF64, MtF64, NoVal, NoVal, NoVal, b, true
 		return true, true
 	}
+	mkConst32 := func(c uint64) uint16 {
+		if len(f.Nodes) >= MaxNodes-16 || len(f.RPO) == 0 {
+			return NoVal
+		}
+		entry := f.RPO[0]
+		cid := uint16(len(f.Nodes))
+		f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+			Op: OpConstI32, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+			Imm64: c & 0xFFFFFFFF, Block: entry, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+		})
+		f.Blocks[entry].Nodes = SlabAppendOne(f.Slab, f.Blocks[entry].Nodes, cid)
+		nd = &f.Nodes[nid]
+		return cid
+	}
+	mkConst64 := func(c uint64) uint16 {
+		if len(f.Nodes) >= MaxNodes-16 || len(f.RPO) == 0 {
+			return NoVal
+		}
+		entry := f.RPO[0]
+		cid := uint16(len(f.Nodes))
+		f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+			Op: OpConstI64, Typ: MtI64, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+			Imm64: c, Block: entry, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+		})
+		f.Blocks[entry].Nodes = SlabAppendOne(f.Slab, f.Blocks[entry].Nodes, cid)
+		nd = &f.Nodes[nid]
+		return cid
+	}
 	switch nd.Op {
 	case OpF32Neg, OpF64Neg, OpI32Bswap, OpI64Bswap:
 		if nd.Arg0 != NoVal {
@@ -1967,6 +1995,47 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 			if n0.Op == OpConstI32 && uint32(n0.Imm64) == 0 {
 				return remapTo(a1)
 			}
+			// Reassociate chained constants: (x op c1) op c2 -> x op (c1 op c2).
+			if !nd.NeedOF() {
+				var xID uint16 = NoVal
+				var c2 uint32
+				if n1.Op == OpConstI32 {
+					xID, c2 = a0, uint32(n1.Imm64)
+				} else if n0.Op == OpConstI32 {
+					xID, c2 = a1, uint32(n0.Imm64)
+				}
+				if xID != NoVal && !f.Nodes[xID].Dead && f.Nodes[xID].Op == nd.Op && f.Nodes[xID].Arg0 != NoVal && f.Nodes[xID].Arg1 != NoVal {
+					xn := &f.Nodes[xID]
+					var innerX uint16 = NoVal
+					var c1 uint32
+					if f.Nodes[resolve(xn.Arg1)].Op == OpConstI32 {
+						innerX, c1 = resolve(xn.Arg0), uint32(f.Nodes[resolve(xn.Arg1)].Imm64)
+					} else if f.Nodes[resolve(xn.Arg0)].Op == OpConstI32 {
+						innerX, c1 = resolve(xn.Arg1), uint32(f.Nodes[resolve(xn.Arg0)].Imm64)
+					}
+					if innerX != NoVal {
+						var combined uint32
+						switch nd.Op {
+						case OpI32Add:
+							combined = c1 + c2
+						case OpI32Or:
+							combined = c1 | c2
+						case OpI32Xor:
+							combined = c1 ^ c2
+						}
+						if combined == 0 {
+							return remapTo(innerX)
+						}
+						if nd.Op == OpI32Or && combined == 0xFFFFFFFF {
+							return foldConst32(0xFFFFFFFF)
+						}
+						if cid := mkConst32(uint64(combined)); cid != NoVal {
+							nd.Arg0, nd.Arg1 = innerX, cid
+							return false, true
+						}
+					}
+				}
+			}
 			switch nd.Op {
 			case OpI32Add:
 				if !nd.NeedOF() {
@@ -2015,6 +2084,27 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					(resolve(n0.Arg0) == a1 || resolve(n0.Arg1) == a1) {
 					return remapTo(a1)
 				}
+				// (x & c1) | (x & ~c1) -> x
+				if !n0.Dead && !n1.Dead && n0.Op == OpI32And && n1.Op == OpI32And &&
+					n0.Arg0 != NoVal && n0.Arg1 != NoVal && n1.Arg0 != NoVal && n1.Arg1 != NoVal {
+					x0, c0, ok0 := uint16(NoVal), uint32(0), false
+					if f.Nodes[resolve(n0.Arg1)].Op == OpConstI32 {
+						x0, c0, ok0 = resolve(n0.Arg0), uint32(f.Nodes[resolve(n0.Arg1)].Imm64), true
+					} else if f.Nodes[resolve(n0.Arg0)].Op == OpConstI32 {
+						x0, c0, ok0 = resolve(n0.Arg1), uint32(f.Nodes[resolve(n0.Arg0)].Imm64), true
+					}
+					if ok0 {
+						x1, c1, ok1 := uint16(NoVal), uint32(0), false
+						if f.Nodes[resolve(n1.Arg1)].Op == OpConstI32 {
+							x1, c1, ok1 = resolve(n1.Arg0), uint32(f.Nodes[resolve(n1.Arg1)].Imm64), true
+						} else if f.Nodes[resolve(n1.Arg0)].Op == OpConstI32 {
+							x1, c1, ok1 = resolve(n1.Arg1), uint32(f.Nodes[resolve(n1.Arg0)].Imm64), true
+						}
+						if ok1 && x0 == x1 && (c0|c1) == 0xFFFFFFFF {
+							return remapTo(x0)
+						}
+					}
+				}
 			}
 		}
 	case OpI64Add, OpI64Or, OpI64Xor:
@@ -2048,6 +2138,47 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 			}
 			if n0.Op == OpConstI64 && n0.Imm64 == 0 {
 				return remapTo(a1)
+			}
+			// Reassociate chained constants: (x op c1) op c2 -> x op (c1 op c2).
+			if !nd.NeedOF() {
+				var xID uint16 = NoVal
+				var c2 uint64
+				if n1.Op == OpConstI64 {
+					xID, c2 = a0, n1.Imm64
+				} else if n0.Op == OpConstI64 {
+					xID, c2 = a1, n0.Imm64
+				}
+				if xID != NoVal && !f.Nodes[xID].Dead && f.Nodes[xID].Op == nd.Op && f.Nodes[xID].Arg0 != NoVal && f.Nodes[xID].Arg1 != NoVal {
+					xn := &f.Nodes[xID]
+					var innerX uint16 = NoVal
+					var c1 uint64
+					if f.Nodes[resolve(xn.Arg1)].Op == OpConstI64 {
+						innerX, c1 = resolve(xn.Arg0), f.Nodes[resolve(xn.Arg1)].Imm64
+					} else if f.Nodes[resolve(xn.Arg0)].Op == OpConstI64 {
+						innerX, c1 = resolve(xn.Arg1), f.Nodes[resolve(xn.Arg0)].Imm64
+					}
+					if innerX != NoVal {
+						var combined uint64
+						switch nd.Op {
+						case OpI64Add:
+							combined = c1 + c2
+						case OpI64Or:
+							combined = c1 | c2
+						case OpI64Xor:
+							combined = c1 ^ c2
+						}
+						if combined == 0 {
+							return remapTo(innerX)
+						}
+						if nd.Op == OpI64Or && combined == ^uint64(0) {
+							return foldConst64(^uint64(0))
+						}
+						if cid := mkConst64(combined); cid != NoVal {
+							nd.Arg0, nd.Arg1 = innerX, cid
+							return false, true
+						}
+					}
+				}
 			}
 			switch nd.Op {
 			case OpI64Add:
@@ -2152,11 +2283,25 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 						}
 					case OpI32And:
 						if xn.Arg0 != NoVal && xn.Arg1 != NoVal {
-							if c1 := &f.Nodes[resolve(xn.Arg1)]; c1.Op == OpConstI32 && (mask&uint32(c1.Imm64)) == uint32(c1.Imm64) {
-								return remapTo(xID)
+							var innerX uint16 = NoVal
+							var c1 uint32
+							if c1n := &f.Nodes[resolve(xn.Arg1)]; c1n.Op == OpConstI32 {
+								innerX, c1 = resolve(xn.Arg0), uint32(c1n.Imm64)
+							} else if c1n := &f.Nodes[resolve(xn.Arg0)]; c1n.Op == OpConstI32 {
+								innerX, c1 = resolve(xn.Arg1), uint32(c1n.Imm64)
 							}
-							if c1 := &f.Nodes[resolve(xn.Arg0)]; c1.Op == OpConstI32 && (mask&uint32(c1.Imm64)) == uint32(c1.Imm64) {
-								return remapTo(xID)
+							if innerX != NoVal {
+								combined := mask & c1
+								if combined == c1 {
+									return remapTo(xID)
+								}
+								if combined == 0 {
+									return foldConst32(0)
+								}
+								if cid := mkConst32(uint64(combined)); cid != NoVal {
+									nd.Arg0, nd.Arg1 = innerX, cid
+									return false, true
+								}
 							}
 						}
 					default:
@@ -2228,11 +2373,25 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 						}
 					case OpI64And:
 						if xn.Arg0 != NoVal && xn.Arg1 != NoVal {
-							if c1 := &f.Nodes[resolve(xn.Arg1)]; c1.Op == OpConstI64 && (mask&c1.Imm64) == c1.Imm64 {
-								return remapTo(xID)
+							var innerX uint16 = NoVal
+							var c1 uint64
+							if c1n := &f.Nodes[resolve(xn.Arg1)]; c1n.Op == OpConstI64 {
+								innerX, c1 = resolve(xn.Arg0), c1n.Imm64
+							} else if c1n := &f.Nodes[resolve(xn.Arg0)]; c1n.Op == OpConstI64 {
+								innerX, c1 = resolve(xn.Arg1), c1n.Imm64
 							}
-							if c1 := &f.Nodes[resolve(xn.Arg0)]; c1.Op == OpConstI64 && (mask&c1.Imm64) == c1.Imm64 {
-								return remapTo(xID)
+							if innerX != NoVal {
+								combined := mask & c1
+								if combined == c1 {
+									return remapTo(xID)
+								}
+								if combined == 0 {
+									return foldConst64(0)
+								}
+								if cid := mkConst64(combined); cid != NoVal {
+									nd.Arg0, nd.Arg1 = innerX, cid
+									return false, true
+								}
 							}
 						}
 					}
@@ -2263,10 +2422,15 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				}
 				if !n1.Dead && n1.Op == OpI32Sub && n1.Arg0 != NoVal && n1.Arg1 != NoVal {
 					ia0, ia1 := resolve(n1.Arg0), resolve(n1.Arg1)
-					if f.Nodes[ia0].Op == OpConstI32 && uint32(f.Nodes[ia0].Imm64) == 0 {
-						if n0.Op == OpConstI32 && uint32(n0.Imm64) == 0 {
+					if n0.Op == OpConstI32 && uint32(n0.Imm64) == 0 {
+						if f.Nodes[ia0].Op == OpConstI32 && uint32(f.Nodes[ia0].Imm64) == 0 {
 							return remapTo(ia1)
 						}
+						// 0 - (a - b) -> b - a
+						nd.Arg0, nd.Arg1 = ia1, ia0
+						return false, true
+					}
+					if f.Nodes[ia0].Op == OpConstI32 && uint32(f.Nodes[ia0].Imm64) == 0 {
 						nd.Op, nd.Arg0, nd.Arg1 = OpI32Add, a0, ia1
 						return false, true
 					}
@@ -2297,10 +2461,15 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				}
 				if !n1.Dead && n1.Op == OpI64Sub && n1.Arg0 != NoVal && n1.Arg1 != NoVal {
 					ia0, ia1 := resolve(n1.Arg0), resolve(n1.Arg1)
-					if f.Nodes[ia0].Op == OpConstI64 && f.Nodes[ia0].Imm64 == 0 {
-						if n0.Op == OpConstI64 && n0.Imm64 == 0 {
+					if n0.Op == OpConstI64 && n0.Imm64 == 0 {
+						if f.Nodes[ia0].Op == OpConstI64 && f.Nodes[ia0].Imm64 == 0 {
 							return remapTo(ia1)
 						}
+						// 0 - (a - b) -> b - a
+						nd.Arg0, nd.Arg1 = ia1, ia0
+						return false, true
+					}
+					if f.Nodes[ia0].Op == OpConstI64 && f.Nodes[ia0].Imm64 == 0 {
 						nd.Op, nd.Arg0, nd.Arg1 = OpI64Add, a0, ia1
 						return false, true
 					}
@@ -2395,25 +2564,58 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 			if n0.Op == OpConstI32 && uint32(n0.Imm64) == 0 {
 				return foldConst32(0)
 			}
-			if !n0.Dead && n1.Op == OpConstI32 && n0.Arg0 != NoVal && n0.Arg1 != NoVal {
+			if !n0.Dead && n1.Op == OpConstI32 {
 				sh2 := uint32(n1.Imm64) & 31
-				if n0.Op == nd.Op && (nd.Op == OpI32Shl || nd.Op == OpI32ShrU) {
-					if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI32 && (uint32(c1.Imm64)&31)+sh2 >= 32 {
-						return foldConst32(0)
-					}
-				} else if nd.Op == OpI32ShrS && n0.Op == OpI32Shl && (sh2 == 24 || sh2 == 16) {
-					if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI32 && (uint32(c1.Imm64)&31) == sh2 {
-						if sh2 == 24 {
-							nd.Op = OpI32Extend8S
-						} else {
-							nd.Op = OpI32Extend16S
+				if nd.Op == OpI32Shl && sh2 > 0 {
+					// (x & mask) << k -> x << k when mask preserves all low (32-k) bits.
+					if n0.Op == OpI32And && n0.Arg0 != NoVal && n0.Arg1 != NoVal {
+						need := uint32(0xFFFFFFFF) >> sh2
+						if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI32 && (uint32(c1.Imm64)&need) == need {
+							nd.Arg0 = resolve(n0.Arg0)
+							return false, true
 						}
-						nd.Arg0, nd.Arg1 = resolve(n0.Arg0), NoVal
+						if c1 := &f.Nodes[resolve(n0.Arg0)]; c1.Op == OpConstI32 && (uint32(c1.Imm64)&need) == need {
+							nd.Arg0 = resolve(n0.Arg1)
+							return false, true
+						}
+					} else if ((n0.Op == OpI32Extend8S && sh2 >= 24) || (n0.Op == OpI32Extend16S && sh2 >= 16)) && n0.Arg0 != NoVal {
+						nd.Arg0 = resolve(n0.Arg0)
 						return false, true
 					}
-				} else if (nd.Op == OpI32Rotl && n0.Op == OpI32Rotr) || (nd.Op == OpI32Rotr && n0.Op == OpI32Rotl) {
-					if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI32 && (uint32(c1.Imm64)&31) == sh2 {
-						return remapTo(resolve(n0.Arg0))
+				}
+				if n0.Arg0 != NoVal && n0.Arg1 != NoVal {
+					if n0.Op == nd.Op && (nd.Op == OpI32Shl || nd.Op == OpI32ShrU || nd.Op == OpI32ShrS) {
+						if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI32 {
+							tot := (uint32(c1.Imm64) & 31) + sh2
+							if nd.Op == OpI32ShrS {
+								if tot > 31 {
+									tot = 31
+								}
+								if cid := mkConst32(uint64(tot)); cid != NoVal {
+									nd.Arg0, nd.Arg1 = resolve(n0.Arg0), cid
+									return false, true
+								}
+							} else if tot >= 32 {
+								return foldConst32(0)
+							} else if cid := mkConst32(uint64(tot)); cid != NoVal {
+								nd.Arg0, nd.Arg1 = resolve(n0.Arg0), cid
+								return false, true
+							}
+						}
+					} else if nd.Op == OpI32ShrS && n0.Op == OpI32Shl && (sh2 == 24 || sh2 == 16) {
+						if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI32 && (uint32(c1.Imm64)&31) == sh2 {
+							if sh2 == 24 {
+								nd.Op = OpI32Extend8S
+							} else {
+								nd.Op = OpI32Extend16S
+							}
+							nd.Arg0, nd.Arg1 = resolve(n0.Arg0), NoVal
+							return false, true
+						}
+					} else if (nd.Op == OpI32Rotl && n0.Op == OpI32Rotr) || (nd.Op == OpI32Rotr && n0.Op == OpI32Rotl) {
+						if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI32 && (uint32(c1.Imm64)&31) == sh2 {
+							return remapTo(resolve(n0.Arg0))
+						}
 					}
 				}
 			}
@@ -2444,28 +2646,61 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 			if n0.Op == OpConstI64 && n0.Imm64 == 0 {
 				return foldConst64(0)
 			}
-			if !n0.Dead && n1.Op == OpConstI64 && n0.Arg0 != NoVal && n0.Arg1 != NoVal {
+			if !n0.Dead && n1.Op == OpConstI64 {
 				sh2 := n1.Imm64 & 63
-				if n0.Op == nd.Op && (nd.Op == OpI64Shl || nd.Op == OpI64ShrU) {
-					if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI64 && (c1.Imm64&63)+sh2 >= 64 {
-						return foldConst64(0)
-					}
-				} else if nd.Op == OpI64ShrS && n0.Op == OpI64Shl && (sh2 == 56 || sh2 == 48 || sh2 == 32) {
-					if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI64 && (c1.Imm64&63) == sh2 {
-						switch sh2 {
-						case 56:
-							nd.Op = OpI64Extend8S
-						case 48:
-							nd.Op = OpI64Extend16S
-						default:
-							nd.Op = OpI64Extend32S
+				if nd.Op == OpI64Shl && sh2 > 0 {
+					// (x & mask) << k -> x << k when mask preserves all low (64-k) bits.
+					if n0.Op == OpI64And && n0.Arg0 != NoVal && n0.Arg1 != NoVal {
+						need := ^uint64(0) >> sh2
+						if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI64 && (c1.Imm64&need) == need {
+							nd.Arg0 = resolve(n0.Arg0)
+							return false, true
 						}
-						nd.Arg0, nd.Arg1 = resolve(n0.Arg0), NoVal
+						if c1 := &f.Nodes[resolve(n0.Arg0)]; c1.Op == OpConstI64 && (c1.Imm64&need) == need {
+							nd.Arg0 = resolve(n0.Arg1)
+							return false, true
+						}
+					} else if ((n0.Op == OpI64Extend8S && sh2 >= 56) || (n0.Op == OpI64Extend16S && sh2 >= 48) || (n0.Op == OpI64Extend32S && sh2 >= 32)) && n0.Arg0 != NoVal {
+						nd.Arg0 = resolve(n0.Arg0)
 						return false, true
 					}
-				} else if (nd.Op == OpI64Rotl && n0.Op == OpI64Rotr) || (nd.Op == OpI64Rotr && n0.Op == OpI64Rotl) {
-					if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI64 && (c1.Imm64&63) == sh2 {
-						return remapTo(resolve(n0.Arg0))
+				}
+				if n0.Arg0 != NoVal && n0.Arg1 != NoVal {
+					if n0.Op == nd.Op && (nd.Op == OpI64Shl || nd.Op == OpI64ShrU || nd.Op == OpI64ShrS) {
+						if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI64 {
+							tot := (c1.Imm64 & 63) + sh2
+							if nd.Op == OpI64ShrS {
+								if tot > 63 {
+									tot = 63
+								}
+								if cid := mkConst64(tot); cid != NoVal {
+									nd.Arg0, nd.Arg1 = resolve(n0.Arg0), cid
+									return false, true
+								}
+							} else if tot >= 64 {
+								return foldConst64(0)
+							} else if cid := mkConst64(tot); cid != NoVal {
+								nd.Arg0, nd.Arg1 = resolve(n0.Arg0), cid
+								return false, true
+							}
+						}
+					} else if nd.Op == OpI64ShrS && n0.Op == OpI64Shl && (sh2 == 56 || sh2 == 48 || sh2 == 32) {
+						if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI64 && (c1.Imm64&63) == sh2 {
+							switch sh2 {
+							case 56:
+								nd.Op = OpI64Extend8S
+							case 48:
+								nd.Op = OpI64Extend16S
+							default:
+								nd.Op = OpI64Extend32S
+							}
+							nd.Arg0, nd.Arg1 = resolve(n0.Arg0), NoVal
+							return false, true
+						}
+					} else if (nd.Op == OpI64Rotl && n0.Op == OpI64Rotr) || (nd.Op == OpI64Rotr && n0.Op == OpI64Rotl) {
+						if c1 := &f.Nodes[resolve(n0.Arg1)]; c1.Op == OpConstI64 && (c1.Imm64&63) == sh2 {
+							return remapTo(resolve(n0.Arg0))
+						}
 					}
 				}
 			}
@@ -2788,6 +3023,7 @@ func (f *Func) runLocalCSE() bool {
 				}
 			}
 			if skip, chg := f.foldAlgebraicIdentity(nid, resolve, setRemap); chg {
+				nd = &f.Nodes[nid]
 				hasRemap = true
 				if skip {
 					continue
@@ -3328,6 +3564,7 @@ func (f *Func) runDomGVN() bool {
 				}
 			}
 			if skip, chg := f.foldAlgebraicIdentity(nid, resolve, setRemap); chg {
+				nd = &f.Nodes[nid]
 				hasRemap = true
 				if skip {
 					continue
@@ -4270,13 +4507,18 @@ func (f *Func) elimDeadStores() bool {
 					if nd.Dead {
 						continue
 					}
-					if nd.Op == OpStore && nd.Sub == st1.Sub && nd.Flags == st1.Flags && nd.Arg0 == st1.Arg0 && nd.Imm32 == st1.Imm32 &&
+					if nd.Op == OpStore && (nd.Sub&MemFlagMask) == (st1.Sub&MemFlagMask) && nd.Flags == st1.Flags && nd.Arg0 == st1.Arg0 &&
 						(nd.Sub&MemConstBaseFlag == 0 || nd.Arg2 == st1.Arg2) {
-						st1.Dead = true
-						changed = true
-						break
+						sz2 := uint64(MemSizeBytes(nd.Sub &^ MemFlagMask))
+						ndStart := uint64(nd.Imm32)
+						ndEnd := ndStart + sz2
+						if sz2 > 0 && ndStart <= st1Start && ndEnd >= st1End {
+							st1.Dead = true
+							changed = true
+							break
+						}
 					}
-					if nd.Op.IsPure() || nd.Op == OpGlobalGet || nd.Op == OpGlobalSet || nd.Op == OpMemSize {
+					if nd.Op.IsPure() || nd.Op == OpGlobalGet || nd.Op == OpGlobalSet || nd.Op == OpMemSize || nd.Op == OpGCV6ArrayLoad {
 						continue
 					}
 					// Same-base disjoint load/store at an equal-or-lower end offset
@@ -4305,7 +4547,7 @@ func (f *Func) elimDeadStores() bool {
 						changed = true
 						break
 					}
-					if nd.Op.IsPure() || nd.Op == OpGlobalGet || nd.Op == OpGlobalSet || nd.Op == OpMemSize {
+					if nd.Op.IsPure() || nd.Op == OpGlobalGet || nd.Op == OpGlobalSet || nd.Op == OpMemSize || nd.Op == OpGCV6ArrayLoad {
 						continue
 					}
 					// Same decoded struct addr at a different field offset cannot trap
