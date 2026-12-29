@@ -403,6 +403,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	if f.OpFlags&FlagDivRem != 0 {
 		(&zRareFunc{f}).markNonTrappingDivs()
 	}
+	if !fastTier && !f.HasAnyLoop && len(f.RPO) >= 3 && f.inlineTrivialReturnBlocks() {
+		f.runDCE()
+	}
 
 	// Unwrap negated/boolean-vs-zero branch conditions on 0/1 compare results.
 	{

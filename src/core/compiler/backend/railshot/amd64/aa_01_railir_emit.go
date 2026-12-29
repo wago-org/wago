@@ -148,6 +148,8 @@ type irEmitter struct {
 	frameSize         int32
 	wrapperABI        bool
 	shrinkWrapCalls   bool
+	inPrefixFast      bool
+	prefixBlockMask   []bool
 	extraClobberGP    regMask
 	extraClobberFP    regMask
 	wrapperResPtrOff  int32
@@ -6320,6 +6322,9 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 	nextBid := railIRNoBlock
 	if ri+1 < len(e.ir.RPO) {
 		nextBid = e.ir.RPO[ri+1]
+		if e.inPrefixFast && int(nextBid) < len(e.prefixBlockMask) && !e.prefixBlockMask[nextBid] {
+			nextBid = railIRNoBlock
+		}
 	}
 
 	emitJmpTo := func(target uint16) {
@@ -6372,6 +6377,10 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 					}
 				}
 			}
+		}
+		if e.inPrefixFast {
+			a.Ret()
+			return
 		}
 		if ri+1 < len(e.ir.RPO) {
 			at := a.JmpPlaceholder()
@@ -6746,6 +6755,52 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		f.gcFrameRoots.AdapterReturnOffset = uint32(f.adapterReturnOff)
 	}
 
+	emitRegParamMoves := func() {
+		// 3. Move incoming register-ABI parameters into their allocated locations
+		// BEFORE emitStackFenceCheck clobbers RAX (which carries intArgRegs[0]!).
+		var pGPBuf, pFPBuf [8]irParMove
+		pGP, pFP := pGPBuf[:0], pFPBuf[:0]
+		gpIdx, fpIdx := 0, 0
+		for i := 0; i < np; i++ {
+			mt := mtOf(f.ft.Params[i])
+			nid := uint16(i)
+			if int(nid) < len(ir.Nodes) && ir.Nodes[nid].Op == irParam && int(ir.Nodes[nid].Imm32) == i && !ir.Nodes[nid].Dead {
+				dst := e.valLoc(nid)
+				if mt.isFloat() {
+					src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
+					pFP = append(pFP, irParMove{dst: dst, src: src})
+				} else {
+					src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
+					pGP = append(pGP, irParMove{dst: dst, src: src})
+				}
+			}
+			if mt.isFloat() {
+				fpIdx++
+			} else {
+				gpIdx++
+			}
+		}
+		e.emitParallelMoves(pFP, true, 0)
+		e.emitParallelMoves(pGP, false, RAX)
+		for i := 0; i < ir.NParams; i++ {
+			nd := &ir.Nodes[i]
+			if !nd.Dead && nd.Op == irParam && nd.Typ == t2.MtI32 && nd.PhysReg != t2.RegNone {
+				a.MovRegReg32(Reg(nd.PhysReg), Reg(nd.PhysReg))
+			}
+		}
+	}
+
+	emitSlowPrologue := func() {
+		if e.frameSize > 0 {
+			a.SubRsp(e.frameSize)
+		}
+		f.emitCalleeSavePrologue()
+		if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
+			f.skipFence = true
+		}
+		f.emitStackFenceCheck(RBX, RAX)
+	}
+
 	emitStandardEntry := func() {
 		if e.frameSize > 0 {
 			a.SubRsp(e.frameSize)
@@ -6811,38 +6866,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 				}
 			}
 		} else {
-			// 3. Move incoming register-ABI parameters into their allocated locations
-			// BEFORE emitStackFenceCheck clobbers RAX (which carries intArgRegs[0]!).
-			var pGPBuf, pFPBuf [8]irParMove
-			pGP, pFP := pGPBuf[:0], pFPBuf[:0]
-			gpIdx, fpIdx := 0, 0
-			for i := 0; i < np; i++ {
-				mt := mtOf(f.ft.Params[i])
-				nid := uint16(i)
-				if int(nid) < len(ir.Nodes) && ir.Nodes[nid].Op == irParam && int(ir.Nodes[nid].Imm32) == i && !ir.Nodes[nid].Dead {
-					dst := e.valLoc(nid)
-					if mt.isFloat() {
-						src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
-						pFP = append(pFP, irParMove{dst: dst, src: src})
-					} else {
-						src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
-						pGP = append(pGP, irParMove{dst: dst, src: src})
-					}
-				}
-				if mt.isFloat() {
-					fpIdx++
-				} else {
-					gpIdx++
-				}
-			}
-			e.emitParallelMoves(pFP, true, 0)
-			e.emitParallelMoves(pGP, false, RAX)
-			for i := 0; i < ir.NParams; i++ {
-				nd := &ir.Nodes[i]
-				if !nd.Dead && nd.Op == irParam && nd.Typ == t2.MtI32 && nd.PhysReg != t2.RegNone {
-					a.MovRegReg32(Reg(nd.PhysReg), Reg(nd.PhysReg))
-				}
-			}
+			emitRegParamMoves()
 
 			if (!f.makesCalls || e.shrinkWrapCalls) && e.frameSize <= 4096 {
 				f.skipFence = true
@@ -7165,9 +7189,196 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 	for i := range ir.Blocks {
 		ir.Blocks[i].LoopScalarOff = -1
 	}
-	emitStandardEntry()
+	// Prefix shrink-wrapping: emit clean caller-saved, spill-free, call-free
+	// entry prefix before the standard prologue and sink the prologue into <= 4
+	// slow-entry stubs.
+	usePrefixSW := false
+	nPrefix := 0
+	var slowEntries [4]uint16
+	nSlowEntries := 0
+	if (e.frameSize > 0 || f.makesCalls) && !e.shrinkWrapCalls && !e.wrapperABI && !ir.HasAnyLoop && !ir.HasGCAlloc && !ir.HasTailCall && !ir.HasV128 && f.gcFrameRoots == nil && !f.moduleEH && len(ir.RPO) >= 3 {
+		csGP := f.calleeSaveGP
+		csFP := f.calleeSaveFP
+		nodeCleanForPrefix := func(nid uint16) bool {
+			nd := &ir.Nodes[nid]
+			if nd.Dead {
+				return true
+			}
+			switch nd.Op {
+			case irCall, irCallIndirect, irTailCall, irMemGrow, irMemCopy, irMemFill,
+				irGCV6StructAlloc, irGCV6ArrayAlloc, irSpillGap, irReloadGap, irReturn, irThrow:
+				return false
+			}
+			if nd.Op.HasResult() && !nd.Remat && (int(nid) >= len(e.fused) || !e.fused[nid]) {
+				if nd.PhysReg == t2.RegNone || e.nodeAltHome(nd).Kind != irAltNone {
+					return false
+				}
+				if nd.Typ.IsFloat() || nd.Typ == t2.MtV128 {
+					if csFP.has(Reg(nd.PhysReg)) {
+						return false
+					}
+				} else if csGP.has(Reg(nd.PhysReg)) {
+					return false
+				}
+			}
+			return true
+		}
+		paramsOK := true
+		for i := 0; i < np && i < len(ir.Nodes); i++ {
+			if ir.Nodes[i].Op == irParam && !ir.Nodes[i].Dead && !nodeCleanForPrefix(uint16(i)) {
+				paramsOK = false
+				break
+			}
+		}
+		if paramsOK {
+			inPrefix := make([]bool, len(ir.Blocks))
+			hasFastRet := false
+			hasSlow := false
+			for ri, bid := range ir.RPO {
+				b := &ir.Blocks[bid]
+				if b.IsLoopHdr || b.Term == irTermTrap || b.Term == irTermTailCall || b.Term == irTermBrTable {
+					hasSlow = true
+					continue
+				}
+				if ri > 0 {
+					if len(b.Preds) == 0 {
+						hasSlow = true
+						continue
+					}
+					allP := true
+					for _, p := range b.Preds {
+						if !inPrefix[p] {
+							allP = false
+							break
+						}
+					}
+					if !allP {
+						hasSlow = true
+						continue
+					}
+				} else if len(b.Phis) > 0 {
+					break
+				}
+				clean := true
+				for _, pnid := range b.Phis {
+					if !nodeCleanForPrefix(pnid) {
+						clean = false
+						break
+					}
+				}
+				if clean {
+					for _, nid := range b.Nodes {
+						if !nodeCleanForPrefix(nid) {
+							clean = false
+							break
+						}
+					}
+				}
+				if !clean {
+					hasSlow = true
+					continue
+				}
+				inPrefix[bid] = true
+				nPrefix++
+				if b.Term == irTermReturn {
+					hasFastRet = true
+				}
+			}
+			if inPrefix[ir.RPO[0]] && hasFastRet && hasSlow {
+				slowOK := true
+				addSlow := func(dst uint16) {
+					if dst == railIRNoBlock || inPrefix[dst] {
+						return
+					}
+					if len(ir.Blocks[dst].Phis) > 0 {
+						slowOK = false
+						return
+					}
+					for k := 0; k < nSlowEntries; k++ {
+						if slowEntries[k] == dst {
+							return
+						}
+					}
+					if nSlowEntries >= len(slowEntries) {
+						slowOK = false
+						return
+					}
+					slowEntries[nSlowEntries] = dst
+					nSlowEntries++
+				}
+				for _, bid := range ir.RPO {
+					if !inPrefix[bid] {
+						continue
+					}
+					b := &ir.Blocks[bid]
+					switch b.Term {
+					case irTermJump:
+						addSlow(b.Succ0)
+					case irTermBranch:
+						addSlow(b.Succ0)
+						addSlow(b.Succ1)
+					}
+				}
+				if slowOK && nSlowEntries > 0 {
+					reordered := make([]uint16, 0, len(ir.RPO))
+					for _, bid := range ir.RPO {
+						if inPrefix[bid] {
+							reordered = append(reordered, bid)
+						}
+					}
+					for _, bid := range ir.RPO {
+						if !inPrefix[bid] {
+							reordered = append(reordered, bid)
+						}
+					}
+					copy(ir.RPO, reordered)
+					e.prefixBlockMask = inPrefix
+					usePrefixSW = true
+				}
+			}
+		}
+	}
+	if usePrefixSW {
+		emitRegParamMoves()
+		f.entryTrapEnd = a.Len()
+		e.inPrefixFast = true
+	} else {
+		emitStandardEntry()
+	}
 	lastEmittedBid := railIRNoBlock
 	for ri, bid := range ir.RPO {
+		if usePrefixSW && ri == nPrefix {
+			e.inPrefixFast = false
+			prefixPatchEnd := len(e.branchPatches)
+			var slowStubOff [4]int
+			for si := 0; si < nSlowEntries; si++ {
+				slowStubOff[si] = a.Len()
+				emitSlowPrologue()
+				if slowEntries[si] != bid || si+1 < nSlowEntries {
+					at := a.JmpPlaceholder()
+					e.branchPatches = append(e.branchPatches, irBranchPatch{at: at, target: slowEntries[si], stubIdx: -1})
+				}
+			}
+			kept := e.branchPatches[:0]
+			for pi, bp := range e.branchPatches {
+				if pi < prefixPatchEnd && bp.stubIdx < 0 && !bp.toEpil {
+					matched := -1
+					for si := 0; si < nSlowEntries; si++ {
+						if bp.target == slowEntries[si] {
+							matched = si
+							break
+						}
+					}
+					if matched >= 0 {
+						a.PatchRel32(bp.at, slowStubOff[matched])
+						continue
+					}
+				}
+				kept = append(kept, bp)
+			}
+			e.branchPatches = kept
+			lastEmittedBid = railIRNoBlock
+		}
 		b := &ir.Blocks[bid]
 		if b.IsLoopHdr {
 			a.Align16()

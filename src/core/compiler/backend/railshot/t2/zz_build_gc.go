@@ -1344,7 +1344,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		b.pushVal(ref)
 		return nil
 
-	case 28: // ref.i31: zero-extended 32-bit ((uint32(v) << 1) | 1)
+	case 28: // ref.i31: zero-extended 32-bit ((uint32(v) << 1) | 1), always non-null (bit 0 == 1)
 		v, err := b.popVal()
 		if err != nil {
 			return err
@@ -1354,6 +1354,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			if err != nil {
 				return err
 			}
+			b.fn.Nodes[res].RefKind = 2
 			b.pushVal(res)
 			return nil
 		}
@@ -1369,7 +1370,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		if err != nil {
 			return err
 		}
-		res, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: tagged, Arg1: NoVal}, false)
+		res, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: tagged, Arg1: NoVal, RefKind: 2}, false)
 		if err != nil {
 			return err
 		}
@@ -1392,6 +1393,49 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		v, err := b.popVal()
 		if err != nil {
 			return err
+		}
+		if vn := &b.fn.Nodes[v]; vn.Op == OpConstI64 && vn.Imm64 != 0 {
+			var c uint32
+			if sub == 29 {
+				c = uint32(int32(uint32(vn.Imm64)) >> 1)
+			} else {
+				c = uint32(vn.Imm64) >> 1
+			}
+			res, err := b.addConst(OpConstI32, MtI32, uint64(c))
+			if err != nil {
+				return err
+			}
+			b.pushVal(res)
+			return nil
+		} else if vn.Op == OpI64ExtendI32U && vn.Arg0 != NoVal {
+			if orN := &b.fn.Nodes[vn.Arg0]; orN.Op == OpI32Or && orN.Arg0 != NoVal && orN.Arg1 != NoVal &&
+				b.fn.Nodes[orN.Arg1].Op == OpConstI32 && b.fn.Nodes[orN.Arg1].Imm64 == 1 {
+				if shlN := &b.fn.Nodes[orN.Arg0]; shlN.Op == OpI32Shl && shlN.Arg0 != NoVal && shlN.Arg1 != NoVal &&
+					b.fn.Nodes[shlN.Arg1].Op == OpConstI32 && b.fn.Nodes[shlN.Arg1].Imm64 == 1 {
+					if sub == 30 {
+						mask, err := b.addConst(OpConstI32, MtI32, 0x7fffffff)
+						if err != nil {
+							return err
+						}
+						res, err := b.addGVNNode(Node{Op: OpI32And, Typ: MtI32, Arg0: shlN.Arg0, Arg1: mask}, false)
+						if err != nil {
+							return err
+						}
+						b.pushVal(res)
+						return nil
+					}
+					one, err := b.addConst(OpConstI32, MtI32, 1)
+					if err != nil {
+						return err
+					}
+					res, err := b.addGVNNode(Node{Op: OpI32ShrS, Typ: MtI32, Arg0: orN.Arg0, Arg1: one}, false)
+					if err != nil {
+						return err
+					}
+					b.pushVal(res)
+					return nil
+				}
+			}
 		}
 		nv := v
 		if b.fn.Nodes[v].RefKind != 2 && b.fn.Nodes[v].RefKind != 3 {

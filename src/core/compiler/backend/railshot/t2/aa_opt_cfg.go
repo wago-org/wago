@@ -2219,6 +2219,90 @@ func (zr *zRareFunc) lowerTwoTargetBrTables() bool {
 	return changed
 }
 
+// inlineTrivialReturnBlocks folds jumps into empty return-merge blocks (blocks
+// containing zero non-dead body nodes, only optional OpPhi feeding TermReturn,
+// or chaining through <= 2 empty TermJump blocks to TermReturn) directly into
+// TermReturn on the predecessor block. Eliminates redundant jumps/phi-copies on
+// early exits and exposes direct fast-path returns for prologue shrink-wrapping.
+func (f *Func) inlineTrivialReturnBlocks() bool {
+	if f.NumResults > 1 || len(f.RPO) < 3 {
+		return false
+	}
+	isEmptyBlk := func(bid uint16) bool {
+		for _, nid := range f.Blocks[bid].Nodes {
+			if !f.Nodes[nid].Dead {
+				return false
+			}
+		}
+		return true
+	}
+	resolveReturn := func(fromBlk, targetBlk uint16) (uint16, bool) {
+		prev := fromBlk
+		cur := targetBlk
+		var trace [4]struct{ pred, blk uint16 }
+		depth := 0
+		for depth < 3 {
+			if cur == NoBlock || int(cur) >= len(f.Blocks) || f.Blocks[cur].IsLoopHdr || !isEmptyBlk(cur) {
+				return NoVal, false
+			}
+			trace[depth] = struct{ pred, blk uint16 }{prev, cur}
+			depth++
+			cb := &f.Blocks[cur]
+			if cb.Term == TermReturn {
+				val := cb.TermCond
+				for d := depth - 1; d >= 0 && val != NoVal; d-- {
+					nd := &f.Nodes[val]
+					if nd.Op == OpPhi && nd.Block == trace[d].blk {
+						p := &f.Phis[nd.Arg0]
+						found := false
+						for k := uint16(0); k < p.InCount; k++ {
+							inp := f.PhiInputs[p.InStart+uint32(k)]
+							if inp.Pred == trace[d].pred {
+								val = inp.Val
+								found = true
+								break
+							}
+						}
+						if !found {
+							return NoVal, false
+						}
+					}
+				}
+				return val, true
+			}
+			if cb.Term == TermJump && cb.Succ0 != cur {
+				prev = cur
+				cur = cb.Succ0
+				continue
+			}
+			return NoVal, false
+		}
+		return NoVal, false
+	}
+
+	changed := false
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if b.Term != TermJump || b.Succ0 == NoBlock || b.Succ0 == bid {
+			continue
+		}
+		retVal, ok := resolveReturn(bid, b.Succ0)
+		if !ok {
+			continue
+		}
+		b.Term = TermReturn
+		b.TermCond = retVal
+		b.Succ0 = NoBlock
+		b.Succ1 = NoBlock
+		changed = true
+	}
+	if changed {
+		f.ComputeRPO()
+		f.rebuildPredsAndPrunePhis()
+	}
+	return changed
+}
+
 // markNonTrappingDivs sets nd.sub = 1 on variable integer div/rem nodes when
 // a dominating branch proves the divisor cannot trap.
 

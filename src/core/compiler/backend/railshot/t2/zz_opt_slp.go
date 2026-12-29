@@ -269,6 +269,8 @@ func slpBinarySubOp(arch Arch, allowFullSIMD bool, k slpLaneKind, op Op) (uint32
 			return 206, true
 		case OpI64Sub:
 			return 209, true
+		case OpI64Mul:
+			return 213, true
 		case OpI64And:
 			return 78, true
 		case OpI64Or:
@@ -999,16 +1001,30 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 		var extractSub uint32
 		var vecBinSub uint32
 		switch root.Op {
-		case OpI32Add, OpI32Xor, OpI32Or, OpI32And:
+		case OpI32Add, OpI32Xor, OpI32Or, OpI32And, OpI32Mul:
 			kind, w, elemSz, memSub, extractSub = slpI32x4, 4, 4, MemI32, 27
-			vecBinSub, _ = slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, root.Op)
-		case OpI64Add, OpI64Xor, OpI64Or, OpI64And:
+			var okOp bool
+			vecBinSub, okOp = slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, root.Op)
+			if !okOp {
+				continue
+			}
+		case OpI64Add, OpI64Xor, OpI64Or, OpI64And, OpI64Mul:
 			kind, w, elemSz, memSub, extractSub = slpI64x2, 2, 8, MemI64, 29
-			vecBinSub, _ = slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, root.Op)
+			var okOp bool
+			vecBinSub, okOp = slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, root.Op)
+			if !okOp {
+				continue
+			}
 		case OpF32Add:
 			kind, w, elemSz, memSub, extractSub, isFP = slpF32x4, 4, 4, MemF32, 31, true
+		case OpF32Min, OpF32Max:
+			kind, w, elemSz, memSub, extractSub = slpF32x4, 4, 4, MemF32, 31
+			vecBinSub, _ = slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, root.Op)
 		case OpF64Add:
 			kind, w, elemSz, memSub, extractSub, isFP = slpF64x2, 2, 8, MemF64, 33, true
+		case OpF64Min, OpF64Max:
+			kind, w, elemSz, memSub, extractSub = slpF64x2, 2, 8, MemF64, 33
+			vecBinSub, _ = slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, root.Op)
 		default:
 			continue
 		}

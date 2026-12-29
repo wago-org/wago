@@ -168,6 +168,8 @@ type irEmitter struct {
 	ir               *irFunc
 	wrapperABI       bool
 	shrinkWrapCalls  bool
+	inPrefixFast     bool
+	prefixBlockMask  []bool
 	wrapperResPtrOff int32
 	wrapperArgBase   int32
 	wrapperResOff    int32
@@ -7462,6 +7464,9 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 	nextBlk := railIRNoBlock
 	if ri+1 < len(e.ir.RPO) {
 		nextBlk = e.ir.RPO[ri+1]
+		if e.inPrefixFast && int(nextBlk) < len(e.prefixBlockMask) && !e.prefixBlockMask[nextBlk] {
+			nextBlk = railIRNoBlock
+		}
 	}
 
 	switch b.Term {
@@ -7873,6 +7878,10 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 				}
 			}
 		}
+		if e.inPrefixFast {
+			a.Ret()
+			return
+		}
 		if nextBlk != railIRNoBlock {
 			e.branchPatches = append(e.branchPatches, irBranchPatch{
 				at: a.Branch(), toEpil: true, stubIdx: -1,
@@ -8073,6 +8082,33 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 		}
 		f.emitStackFenceCheck(linMemReg, X16)
 	}
+	emitRegParamMoves := func() {
+		// 3. Move incoming register-ABI parameters into their allocated locations.
+		var pGPBuf, pFPBuf [16]irParMove
+		pGP, pFP := pGPBuf[:0], pFPBuf[:0]
+		gpIdx, fpIdx := 0, 0
+		for i := 0; i < np; i++ {
+			mt := mtOf(f.ft.Params[i])
+			nid := uint16(i)
+			if int(nid) < len(ir.Nodes) && ir.Nodes[nid].Op == irParam && int(ir.Nodes[nid].Imm32) == i && !ir.Nodes[nid].Dead {
+				dst := e.valLoc(nid)
+				if mt.isFloat() {
+					src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
+					pFP = append(pFP, irParMove{dst: dst, src: src})
+				} else {
+					src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
+					pGP = append(pGP, irParMove{dst: dst, src: src})
+				}
+			}
+			if mt.isFloat() {
+				fpIdx++
+			} else {
+				gpIdx++
+			}
+		}
+		e.emitEdgeMovePair(pGP, pFP)
+	}
+
 	emitStandardEntry := func() {
 		emitStandardPrologue()
 		f.entryTrapEnd = a.Len()
@@ -8119,30 +8155,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 			}
 			e.clobberScratchGP()
 		} else {
-			// 3. Move incoming register-ABI parameters into their allocated locations.
-			var pGPBuf, pFPBuf [16]irParMove
-			pGP, pFP := pGPBuf[:0], pFPBuf[:0]
-			gpIdx, fpIdx := 0, 0
-			for i := 0; i < np; i++ {
-				mt := mtOf(f.ft.Params[i])
-				nid := uint16(i)
-				if int(nid) < len(ir.Nodes) && ir.Nodes[nid].Op == irParam && int(ir.Nodes[nid].Imm32) == i && !ir.Nodes[nid].Dead {
-					dst := e.valLoc(nid)
-					if mt.isFloat() {
-						src := irMoveLoc{kind: irLocReg, reg: fpArgRegs[fpIdx], typ: mt}
-						pFP = append(pFP, irParMove{dst: dst, src: src})
-					} else {
-						src := irMoveLoc{kind: irLocReg, reg: intArgRegs[gpIdx], typ: mt}
-						pGP = append(pGP, irParMove{dst: dst, src: src})
-					}
-				}
-				if mt.isFloat() {
-					fpIdx++
-				} else {
-					gpIdx++
-				}
-			}
-			e.emitEdgeMovePair(pGP, pFP)
+			emitRegParamMoves()
 		}
 	}
 
@@ -8444,18 +8457,226 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 			}
 		}
 	}
-	emitStandardEntry()
+	// Prefix shrink-wrapping: when a framed/calling function has a clean
+	// caller-saved, spill-free, call-free entry prefix that reaches at least one
+	// direct fast-path TermReturn, emit the prefix before the standard prologue
+	// and sink the prologue into <= 4 slow-entry stubs.
+	usePrefixSW := false
+	nPrefix := 0
+	var slowEntries [4]uint16
+	nSlowEntries := 0
+	if (e.frameSize > 0 || f.makesCalls) && !e.shrinkWrapCalls && !e.wrapperABI && !ir.HasAnyLoop && !ir.HasGCAlloc && !ir.HasTailCall && !ir.HasV128 && f.gcFrameRoots == nil && !f.moduleEH && len(ir.RPO) >= 3 {
+		csGP := f.calleeSaveGP
+		csFP := f.calleeSaveFP
+		nodeCleanForPrefix := func(nid uint16) bool {
+			nd := &ir.Nodes[nid]
+			if nd.Dead {
+				return true
+			}
+			switch nd.Op {
+			case irCall, irCallIndirect, irTailCall, irMemGrow, irMemCopy, irMemFill,
+				irGCV6StructAlloc, irGCV6ArrayAlloc, irSpillGap, irReloadGap, irReturn, irThrow:
+				return false
+			}
+			if nd.Op.HasResult() && !nd.Remat && (int(nid) >= len(e.fused) || !e.fused[nid]) {
+				if nd.PhysReg == t2.RegNone || (int(nid) < len(ir.AltHomes) && ir.AltHomes[nid].Kind != irAltNone) {
+					return false
+				}
+				if nd.Typ.IsFloat() || nd.Typ == t2.MtV128 {
+					if csFP.has(Reg(nd.PhysReg)) {
+						return false
+					}
+				} else if csGP.has(Reg(nd.PhysReg)) {
+					return false
+				}
+			}
+			return true
+		}
+		paramsOK := true
+		for i := 0; i < np && i < len(ir.Nodes); i++ {
+			if ir.Nodes[i].Op == irParam && !ir.Nodes[i].Dead && !nodeCleanForPrefix(uint16(i)) {
+				paramsOK = false
+				break
+			}
+		}
+		if paramsOK {
+			inPrefix := make([]bool, len(ir.Blocks))
+			hasFastRet := false
+			hasSlow := false
+			for ri, bid := range ir.RPO {
+				b := &ir.Blocks[bid]
+				if b.IsLoopHdr || b.Term == irTermTrap || b.Term == irTermTailCall || b.Term == irTermBrTable {
+					hasSlow = true
+					continue
+				}
+				if ri > 0 {
+					if len(b.Preds) == 0 {
+						hasSlow = true
+						continue
+					}
+					allP := true
+					for _, p := range b.Preds {
+						if !inPrefix[p] {
+							allP = false
+							break
+						}
+					}
+					if !allP {
+						hasSlow = true
+						continue
+					}
+				} else if len(b.Phis) > 0 {
+					break
+				}
+				clean := true
+				for _, pnid := range b.Phis {
+					if !nodeCleanForPrefix(pnid) {
+						clean = false
+						break
+					}
+				}
+				if clean {
+					for _, nid := range b.Nodes {
+						if !nodeCleanForPrefix(nid) {
+							clean = false
+							break
+						}
+					}
+				}
+				if !clean {
+					hasSlow = true
+					continue
+				}
+				inPrefix[bid] = true
+				nPrefix++
+				if b.Term == irTermReturn {
+					hasFastRet = true
+				}
+			}
+			if inPrefix[ir.RPO[0]] && hasFastRet && hasSlow {
+				slowOK := true
+				addSlow := func(dst uint16) {
+					if dst == railIRNoBlock || inPrefix[dst] {
+						return
+					}
+					if len(ir.Blocks[dst].Phis) > 0 {
+						slowOK = false
+						return
+					}
+					for k := 0; k < nSlowEntries; k++ {
+						if slowEntries[k] == dst {
+							return
+						}
+					}
+					if nSlowEntries >= len(slowEntries) {
+						slowOK = false
+						return
+					}
+					slowEntries[nSlowEntries] = dst
+					nSlowEntries++
+				}
+				for _, bid := range ir.RPO {
+					if !inPrefix[bid] {
+						continue
+					}
+					b := &ir.Blocks[bid]
+					switch b.Term {
+					case irTermJump:
+						addSlow(b.Succ0)
+					case irTermBranch:
+						addSlow(b.Succ0)
+						addSlow(b.Succ1)
+					}
+				}
+				if slowOK && nSlowEntries > 0 {
+					reordered := make([]uint16, 0, len(ir.RPO))
+					for _, bid := range ir.RPO {
+						if inPrefix[bid] {
+							reordered = append(reordered, bid)
+						}
+					}
+					for _, bid := range ir.RPO {
+						if !inPrefix[bid] {
+							reordered = append(reordered, bid)
+						}
+					}
+					copy(ir.RPO, reordered)
+					e.prefixBlockMask = inPrefix
+					usePrefixSW = true
+				}
+			}
+		}
+	}
+	if usePrefixSW {
+		f.entryTrapEnd = a.Len()
+		emitRegParamMoves()
+		e.inPrefixFast = true
+	} else {
+		emitStandardEntry()
+	}
 	e.scalarLoopHdr = railIRNoBlock
 	e.scalarLoopBody = railIRNoBlock
 	e.scalarLoopOff = -1
 	for ri, bid := range ir.RPO {
+		if usePrefixSW && ri == nPrefix {
+			e.inPrefixFast = false
+			prefixPatchEnd := len(e.branchPatches)
+			var slowStubOff [4]int
+			for si := 0; si < nSlowEntries; si++ {
+				slowStubOff[si] = a.Len()
+				emitStandardPrologue()
+				if slowEntries[si] != bid || si+1 < nSlowEntries {
+					e.branchPatches = append(e.branchPatches, irBranchPatch{
+						at: a.Branch(), target: slowEntries[si], isB19: false, stubIdx: -1,
+					})
+				}
+			}
+			kept := e.branchPatches[:0]
+			for pi, bp := range e.branchPatches {
+				if pi < prefixPatchEnd && bp.stubIdx < 0 && !bp.toEpil {
+					matched := -1
+					for si := 0; si < nSlowEntries; si++ {
+						if bp.target == slowEntries[si] {
+							matched = si
+							break
+						}
+					}
+					if matched >= 0 {
+						tgtOff := slowStubOff[matched]
+						ok := false
+						if bp.isB14 {
+							delta := (tgtOff - bp.at) >> 2
+							if delta >= -8192 && delta <= 8191 {
+								a.PatchBranch14(bp.at, tgtOff)
+								ok = true
+							}
+						} else if bp.isB19 {
+							ok = a.PatchBranch19(bp.at, tgtOff)
+						} else {
+							ok = a.PatchBranch26(bp.at, tgtOff)
+						}
+						if !ok {
+							return 0, errRailIRFallback
+						}
+						continue
+					}
+				}
+				kept = append(kept, bp)
+			}
+			e.branchPatches = kept
+			e.clobberX16()
+			e.clobberScratchGP()
+			e.clobberScratchFP()
+			e.clobberFlags()
+			e.checked64Len = 0
+		}
 		b := &ir.Blocks[bid]
 		if b.IsLoopHdr {
 			f.alignCode(4)
 		}
 		b.CodeOff = a.Len()
 		fallthroughOnly := false
-		if ri > 0 && len(b.Preds) == 1 && b.Preds[0] == ir.RPO[ri-1] {
+		if ri > 0 && !(usePrefixSW && ri == nPrefix) && len(b.Preds) == 1 && b.Preds[0] == ir.RPO[ri-1] {
 			pb := &ir.Blocks[ir.RPO[ri-1]]
 			if (pb.Term == irTermJump && pb.Succ0 == bid) ||
 				(pb.Term == irTermBranch && pb.Succ0 != pb.Succ1 && (pb.Succ0 == bid || pb.Succ1 == bid)) {
