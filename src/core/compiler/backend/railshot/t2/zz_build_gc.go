@@ -136,19 +136,97 @@ func (b *zColdBuilder) lowerReturnCallRef(r *wasm.Reader) error {
 		}
 		return b.lowerReturnCall(fidx)
 	}
-	// Closed-world monomorphic devirtualization for return_call_ref.
+	// Closed-world monomorphic & bimorphic devirtualization for return_call_ref.
 	if b.allowInline && b.inlineDepth == 0 {
-		if targets, okClosed := b.closedWorldCallRefTargets(typeIdx); okClosed && len(targets) == 1 {
-			refVal, err := b.popVal()
-			if err != nil {
-				return err
-			}
-			if b.fn.Nodes[refVal].RefKind != 2 && b.fn.Nodes[refVal].RefKind != 3 {
-				if _, err := b.addNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: refVal, Arg1: NoVal, RefKind: 2}); err != nil {
+		if targets, okClosed := b.closedWorldCallRefTargets(typeIdx); okClosed && (len(targets) == 1 || len(targets) == 2) {
+			if len(targets) == 1 {
+				refVal, err := b.popVal()
+				if err != nil {
 					return err
 				}
+				if b.fn.Nodes[refVal].RefKind != 2 && b.fn.Nodes[refVal].RefKind != 3 {
+					if _, err := b.addNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: refVal, Arg1: NoVal, RefKind: 2}); err != nil {
+						return err
+					}
+				}
+				return b.lowerReturnCall(b.importedFuncs + targets[0])
 			}
-			return b.lowerReturnCall(b.importedFuncs + targets[0])
+			t0, t1 := targets[0], targets[1]
+			c0, c1 := &b.m.Code[t0], &b.m.Code[t1]
+			if p <= 8 && len(c0.BodyBytes) <= 128 && len(c1.BodyBytes) <= 128 &&
+				b.inlineNodes < 4096 && len(b.fn.Nodes) < MaxNodes-512 && len(b.fn.Blocks) < MaxBlocks-16 &&
+				b.canInlineTailCallee(c0.BodyBytes) && b.canInlineTailCallee(c1.BodyBytes) {
+				refVal, err := b.popVal()
+				if err != nil {
+					return err
+				}
+				if b.fn.Nodes[refVal].RefKind != 2 && b.fn.Nodes[refVal].RefKind != 3 {
+					if _, err := b.addNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: refVal, Arg1: NoVal, RefKind: 2}); err != nil {
+						return err
+					}
+				}
+				var argsBuf [8]uint16
+				args := argsBuf[:p]
+				for i := p - 1; i >= 0; i-- {
+					v, err := b.popVal()
+					if err != nil {
+						return err
+					}
+					args[i] = v
+				}
+				fn0Ref, err := b.addGVNNode(Node{Op: OpGCV6RefFunc, Typ: MtI64, Imm32: uint32(t0)}, false)
+				if err != nil {
+					return err
+				}
+				isT0, err := b.addGVNNode(Node{Op: OpI64Eq, Typ: MtI32, Arg0: refVal, Arg1: fn0Ref}, false)
+				if err != nil {
+					return err
+				}
+				blk0, err := b.newBlock(b.LoopDepth)
+				if err != nil {
+					return err
+				}
+				blk1, err := b.newBlock(b.LoopDepth)
+				if err != nil {
+					return err
+				}
+				entryBlk := b.curBlk
+				b.fn.Blocks[entryBlk].Term = TermBranch
+				b.fn.Blocks[entryBlk].TermCond = isT0
+				b.fn.Blocks[entryBlk].Succ0 = blk0
+				b.fn.Blocks[entryBlk].Succ1 = blk1
+				b.addEdge(entryBlk, blk0)
+				b.addEdge(entryBlk, blk1)
+				savedDefs := append([]uint16(nil), b.curDefs...)
+				gvnMark := len(b.gvnUndo)
+
+				// Branch 0: tail-call t0
+				b.curBlk = blk0
+				b.unreachable = false
+				b.carryCaches(entryBlk, blk0)
+				for _, a := range args {
+					b.pushVal(a)
+				}
+				if err := b.lowerReturnCall(b.importedFuncs + t0); err != nil {
+					return err
+				}
+
+				// Branch 1: tail-call t1
+				b.gvnUnwind(gvnMark)
+				copy(b.curDefs, savedDefs)
+				b.curBlk = blk1
+				b.unreachable = false
+				b.carryCaches(entryBlk, blk1)
+				for _, a := range args {
+					b.pushVal(a)
+				}
+				if err := b.lowerReturnCall(b.importedFuncs + t1); err != nil {
+					return err
+				}
+				b.gvnUnwind(gvnMark)
+				b.unreachable = true
+				return nil
+			}
 		}
 	}
 	var sub uint8
@@ -234,7 +312,7 @@ func (b *zColdBuilder) lowerCallRef(r *wasm.Reader) error {
 			// Bimorphic: both targets must be small call-free, loop-free leaves.
 			t0, t1 := targets[0], targets[1]
 			c0, c1 := &b.m.Code[t0], &b.m.Code[t1]
-			if len(c0.BodyBytes) <= 64 && len(c1.BodyBytes) <= 64 &&
+			if p <= 8 && len(c0.BodyBytes) <= 128 && len(c1.BodyBytes) <= 128 &&
 				b.inlineNodes < 4096 && len(b.fn.Nodes) < MaxNodes-512 && len(b.fn.Blocks) < MaxBlocks-16 {
 				ok0, calls0, loops0 := b.canInlineCallee(c0.BodyBytes)
 				ok1, calls1, loops1 := b.canInlineCallee(c1.BodyBytes)

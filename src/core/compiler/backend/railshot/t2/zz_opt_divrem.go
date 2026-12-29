@@ -2063,8 +2063,31 @@ func (f *zRareFunc) markNonTrappingDivs() {
 				}
 				return false
 			}
-			if walkDomProves(nd.Arg1, signed, is64) {
+			ovfImpossible := false
+			if signed {
+				if !is64 {
+					ovfImpossible = f.irKnownLZ32(nd.Arg0) >= 1 || f.irKnownLZ32(nd.Arg1) >= 1
+				} else {
+					ovfImpossible = f.irKnownNonNeg64(nd.Arg0, 0) || f.irKnownNonNeg64(nd.Arg1, 0)
+				}
+			}
+			divNonZero := false
+			if dn := &f.Nodes[nd.Arg1]; !dn.Dead {
+				if !is64 && dn.Op == OpI32Or && dn.Arg0 != NoVal && dn.Arg1 != NoVal {
+					divNonZero = (f.Nodes[dn.Arg1].Op == OpConstI32 && uint32(f.Nodes[dn.Arg1].Imm64) != 0) ||
+						(f.Nodes[dn.Arg0].Op == OpConstI32 && uint32(f.Nodes[dn.Arg0].Imm64) != 0)
+				} else if is64 && dn.Op == OpI64Or && dn.Arg0 != NoVal && dn.Arg1 != NoVal {
+					divNonZero = (f.Nodes[dn.Arg1].Op == OpConstI64 && f.Nodes[dn.Arg1].Imm64 != 0) ||
+						(f.Nodes[dn.Arg0].Op == OpConstI64 && f.Nodes[dn.Arg0].Imm64 != 0)
+				}
+			}
+			reqSigned := signed && !ovfImpossible
+			if divNonZero && !reqSigned {
 				nd.Sub = 1
+			} else if walkDomProves(nd.Arg1, reqSigned, is64) {
+				nd.Sub = 1
+			} else if ovfImpossible {
+				nd.Sub = 2
 			}
 			if nd.Sub == 0 {
 				dn := &f.Nodes[nd.Arg1]
