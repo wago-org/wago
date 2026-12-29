@@ -3858,6 +3858,8 @@ const (
 	opVPmovzxbw  simdUnaryOp = 0x30 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
 	opVPmovsxwd  simdUnaryOp = 0x23 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
 	opVPmovzxwd  simdUnaryOp = 0x33 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
+	opVPmovsxdq  simdUnaryOp = 0x25 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
+	opVPmovzxdq  simdUnaryOp = 0x35 | 1<<8 | simdUnaryOp(shared.AMD64SSE41)<<12
 	opVcvtdq2pd  simdUnaryOp = 0xe6 | 2<<8
 	opVcvtdq2ps  simdUnaryOp = 0x5b
 	opVcvtpd2ps  simdUnaryOp = 0x5a | 1<<8
