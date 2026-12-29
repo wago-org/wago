@@ -1667,6 +1667,15 @@ func (f *Func) markPreRegAllocFusions() {
 				if nd.NeedOF() {
 					continue
 				}
+				isExt32 := func(v uint16) bool {
+					if v == NoVal || int(v) >= n || useCount[v] != 1 || f.Fused[v] {
+						return false
+					}
+					en := &f.Nodes[v]
+					return !en.Dead && en.Block == bid && defEpoch[v] == epoch &&
+						(en.Op == OpI64ExtendI32U || en.Op == OpI64ExtendI32S) &&
+						en.Arg0 != NoVal && !f.Nodes[en.Arg0].Op.IsConst() && !hasFusedInput(en)
+				}
 				if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Block == bid && defEpoch[nd.Arg1] == epoch && isConstShift(nd.Arg1, true) {
 					f.Fused[nd.Arg1] = true
 				} else if nd.Arg0 != NoVal && f.Nodes[nd.Arg0].Block == bid && defEpoch[nd.Arg0] == epoch && isConstShift(nd.Arg0, true) {
@@ -1675,6 +1684,16 @@ func (f *Func) markPreRegAllocFusions() {
 					f.Fused[nd.Arg1] = true
 				} else if nd.Arg0 != NoVal && nd.Arg1 != NoVal && !f.Nodes[nd.Arg1].Op.IsConst() && f.Nodes[nd.Arg0].Block == bid && defEpoch[nd.Arg0] == epoch && isNearNode(nd.Arg0, ni) && isFusableMul(nd.Arg0, true, true) {
 					f.Fused[nd.Arg0] = true
+				} else if nd.Arg1 != NoVal && nd.Arg0 != NoVal && !f.Nodes[nd.Arg0].Op.IsConst() && isExt32(nd.Arg1) {
+					f.Fused[nd.Arg1] = true
+					if en := &f.Nodes[nd.Arg1]; en.Op == OpI64ExtendI32U && isIntCmp(en.Arg0, bid, epoch) {
+						f.Fused[en.Arg0] = true
+					}
+				} else if nd.Arg0 != NoVal && nd.Arg1 != NoVal && !f.Nodes[nd.Arg1].Op.IsConst() && isExt32(nd.Arg0) {
+					f.Fused[nd.Arg0] = true
+					if en := &f.Nodes[nd.Arg0]; en.Op == OpI64ExtendI32U && isIntCmp(en.Arg0, bid, epoch) {
+						f.Fused[en.Arg0] = true
+					}
 				}
 			case OpI64And, OpI64Or, OpI64Xor:
 				if nd.Op == OpI64Or && nd.Arg0 != NoVal && nd.Arg1 != NoVal && nd.Arg0 != nd.Arg1 &&
@@ -1728,6 +1747,14 @@ func (f *Func) markPreRegAllocFusions() {
 					f.Fused[nd.Arg1] = true
 				} else if nd.Arg1 != NoVal && nd.Arg0 != NoVal && !f.Nodes[nd.Arg0].Op.IsConst() && f.Nodes[nd.Arg1].Block == bid && defEpoch[nd.Arg1] == epoch && isNearNode(nd.Arg1, ni) && isFusableMul(nd.Arg1, true, false) {
 					f.Fused[nd.Arg1] = true
+				} else if nd.Arg1 != NoVal && nd.Arg0 != NoVal && !f.Nodes[nd.Arg0].Op.IsConst() &&
+					int(nd.Arg1) < n && useCount[nd.Arg1] == 1 && !f.Fused[nd.Arg1] {
+					en := &f.Nodes[nd.Arg1]
+					if !en.Dead && en.Block == bid && defEpoch[nd.Arg1] == epoch &&
+						(en.Op == OpI64ExtendI32U || en.Op == OpI64ExtendI32S) &&
+						en.Arg0 != NoVal && !f.Nodes[en.Arg0].Op.IsConst() && !hasFusedInput(en) {
+						f.Fused[nd.Arg1] = true
+					}
 				}
 			case OpI32ShrU, OpI32ShrS:
 				// UBFX/SBFX fusion: (x << s1) >>{u,s} s2 when s2 >= s1 && s2 > 0 -> {U,S}BFX d, x, #(s2-s1), #(32-s2).
