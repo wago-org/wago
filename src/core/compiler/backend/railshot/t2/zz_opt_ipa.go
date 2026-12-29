@@ -104,11 +104,12 @@ func (f *Func) nodeReturnFact(nid uint16, depth int) analysis.ReturnFact {
 			}
 			return analysis.ReturnFact{Flags: flags, GCTypeIdx: nd.Imm32}
 		case OpGCV6AsNonNull:
-			flags := analysis.ReturnFactNonNullRef
+			rf := f.nodeReturnFact(nd.Arg0, depth+1)
+			rf.Flags |= analysis.ReturnFactNonNullRef
 			if nd.RefKind == 2 {
-				flags |= analysis.ReturnFactConcreteGCRef
+				rf.Flags |= analysis.ReturnFactConcreteGCRef
 			}
-			return analysis.ReturnFact{Flags: flags}
+			return rf
 		case OpCall:
 			if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) {
 				rf := f.CalleeReturnFacts[nd.Imm32]
@@ -146,7 +147,12 @@ func (f *Func) nodeReturnFact(nid uint16, depth int) analysis.ReturnFact {
 			KnownZero: ^v,
 			KnownOne:  v,
 		}
-	case OpI32Eqz, OpI64Eqz,
+	case OpCall:
+		if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) {
+			return f.CalleeReturnFacts[nd.Imm32]
+		}
+	case OpGCV6RefTest,
+		OpI32Eqz, OpI64Eqz,
 		OpI32Eq, OpI32Ne, OpI32LtS, OpI32LtU, OpI32GtS, OpI32GtU, OpI32LeS, OpI32LeU, OpI32GeS, OpI32GeU,
 		OpI64Eq, OpI64Ne, OpI64LtS, OpI64LtU, OpI64GtS, OpI64GtU, OpI64LeS, OpI64LeU, OpI64GeS, OpI64GeU,
 		OpF32Eq, OpF32Ne, OpF32Lt, OpF32Gt, OpF32Le, OpF32Ge,
@@ -154,6 +160,11 @@ func (f *Func) nodeReturnFact(nid uint16, depth int) analysis.ReturnFact {
 		return analysis.ReturnFact{
 			Flags:     analysis.ReturnFactKnownBits | analysis.ReturnFactNonNegI32,
 			KnownZero: ^uint64(1) & 0xFFFFFFFF,
+		}
+	case OpI64ExtendI32U:
+		return analysis.ReturnFact{
+			Flags:     analysis.ReturnFactKnownBits,
+			KnownZero: 0xFFFFFFFF00000000,
 		}
 	case OpI32Clz, OpI32Ctz, OpI32Popcnt:
 		return analysis.ReturnFact{
