@@ -553,3 +553,134 @@ func TestFLoadStoreDispOutOfRangeFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestNeonFmulElemSAllowsFullV0ToV31Range(t *testing.T) {
+	for _, tc := range []struct {
+		m    Reg
+		want uint32
+	}{
+		{2, 0x4f829020},
+		{16, 0x4f909020},
+		{31, 0x4f9f9020},
+	} {
+		var a Asm
+		a.NeonFmulElemS(0, 1, tc.m)
+		if got := a.wordAt(0); got != tc.want {
+			t.Fatalf("NeonFmulElemS(v0, v1, v%d) = %#08x, want %#08x", tc.m, got, tc.want)
+		}
+	}
+}
+
+func TestNeonHaddEncodesValidAddp(t *testing.T) {
+	var a Asm
+	a.NeonHaddH(0, 1, 2)
+	a.NeonHaddS(0, 1, 2)
+	if got, want := a.wordAt(0), uint32(0x4e62bc20); got != want {
+		t.Fatalf("NeonHaddH = %#08x, want %#08x (addp.8h)", got, want)
+	}
+	if got, want := a.wordAt(4), uint32(0x4ea2bc20); got != want {
+		t.Fatalf("NeonHaddS = %#08x, want %#08x (addp.4s)", got, want)
+	}
+}
+
+func TestBranchPatchValidationAndRepatch(t *testing.T) {
+	var a Asm
+	b26 := a.Branch()
+	b19 := a.Bcond(CondEQ)
+	b14 := a.Len()
+	a.TbzTo(X0, 0, 0)
+	a.Nop()
+
+	// Unaligned targets must be rejected without modifying bytes.
+	if a.PatchBranch26(b26, b26+2) || a.PatchBranch19(b19, b19+2) || a.PatchBranch14(b14, b14+2) {
+		t.Fatal("unaligned branch target accepted")
+	}
+	// Out-of-range TBZ displacement must be rejected.
+	if a.PatchBranch14(b14, b14+(1<<15)) || a.PatchBranch14(b14, b14-(1<<15)-4) {
+		t.Fatal("out-of-range imm14 target accepted")
+	}
+	// Patch and re-patch with different displacements must overwrite cleanly.
+	if !a.PatchBranch26(b26, b26+12) || !a.PatchBranch26(b26, b26+4) {
+		t.Fatal("PatchBranch26 repatch failed")
+	}
+	if got, want := a.wordAt(b26), uint32(0x14000001); got != want {
+		t.Fatalf("repatched B = %#08x, want %#08x", got, want)
+	}
+	if !a.PatchBranch19(b19, b19+12) || !a.PatchBranch19(b19, b19+4) {
+		t.Fatal("PatchBranch19 repatch failed")
+	}
+	if got, want := a.wordAt(b19), uint32(0x54000020); got != want {
+		t.Fatalf("repatched B.eq = %#08x, want %#08x", got, want)
+	}
+	if !a.PatchBranch14(b14, b14+12) || !a.PatchBranch14(b14, b14+4) {
+		t.Fatal("PatchBranch14 repatch failed")
+	}
+	if got, want := a.wordAt(b14), uint32(0x36000020); got != want {
+		t.Fatalf("repatched TBZ = %#08x, want %#08x", got, want)
+	}
+
+	// PatchBranch14 must note the branch target so indexed reuse does not cross it.
+	r := Asm{DenseIdxDisp: true, ReuseIndexedBase: true}
+	tbz := r.Len()
+	r.TbzTo(X0, 0, 0)
+	r.LoadIdx(X1, X26, X22, 8, 4, false, false)
+	target := r.Len()
+	if !r.PatchBranch14(tbz, target) {
+		t.Fatal("PatchBranch14 failed")
+	}
+	r.LoadIdx(X2, X26, X22, 16, 4, false, false)
+	if r.IndexedBaseReuses != 0 {
+		t.Fatalf("indexed reuse crossed PatchBranch14 target (%d reuses)", r.IndexedBaseReuses)
+	}
+}
+
+func TestPairAndShiftOperandValidationPanics(t *testing.T) {
+	cases := []struct {
+		name string
+		emit func(*Asm)
+	}{
+		{"stp-unaligned", func(a *Asm) { a.StpOffset(X0, X1, SP, 4) }},
+		{"stp-high", func(a *Asm) { a.StpOffset(X0, X1, SP, 512) }},
+		{"ldp-low", func(a *Asm) { a.LdpOffset(X0, X1, SP, -520) }},
+		{"fldp64-unaligned", func(a *Asm) { a.FLdpOffset64(0, 1, SP, 4) }},
+		{"stp32-unaligned", func(a *Asm) { a.StpOffset32(X0, X1, SP, 2) }},
+		{"stp32-high", func(a *Asm) { a.StpOffset32(X0, X1, SP, 256) }},
+		{"ldp32-low", func(a *Asm) { a.LdpOffset32(X0, X1, SP, -260) }},
+		{"lsl32-32", func(a *Asm) { a.LslImm(X0, X1, 32, true) }},
+		{"lsr32-32", func(a *Asm) { a.LsrImm(X0, X1, 32, true) }},
+		{"asr32-32", func(a *Asm) { a.AsrImm(X0, X1, 32, true) }},
+		{"ror32-32", func(a *Asm) { a.RorImm(X0, X1, 32, true) }},
+		{"extr32-32", func(a *Asm) { a.Extr(X0, X1, X2, 32, true) }},
+		{"lsl64-64", func(a *Asm) { a.LslImm(X0, X1, 64, false) }},
+		{"ror64-64", func(a *Asm) { a.RorImm(X0, X1, 64, false) }},
+		{"neon-shl-b-8", func(a *Asm) { a.NeonShlB(0, 1, 8) }},
+		{"neon-shl-d-64", func(a *Asm) { a.NeonShlD(0, 1, 64) }},
+		{"neon-sli-s-32", func(a *Asm) { a.NeonSliS(0, 1, 32) }},
+		{"neon-sshr-b-0", func(a *Asm) { a.NeonSshrB(0, 1, 0) }},
+		{"neon-ushr-s-33", func(a *Asm) { a.NeonUshrS(0, 1, 33) }},
+		{"neon-ins-b-16", func(a *Asm) { a.NeonInsB(0, X1, 16) }},
+		{"neon-umov-s-4", func(a *Asm) { a.NeonUmovS(X0, 1, 4) }},
+		{"neon-umov-d-2", func(a *Asm) { a.NeonUmovD(X0, 1, 2) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("invalid operand did not panic")
+				}
+			}()
+			var a Asm
+			tc.emit(&a)
+		})
+	}
+}
+
+func TestStoreImmIdxSize8SignExtendsNegativeImmediate(t *testing.T) {
+	var got, want Asm
+	got.StoreImmIdx(X0, X1, 0, -1, 8)
+	want.MovImm64(X17, ^uint64(0))
+	want.StrIdx(X17, X0, X1, 8)
+	if !bytes.Equal(got.B, want.B) {
+		t.Fatalf("StoreImmIdx(size=8, -1) = %x, want %x", got.B, want.B)
+	}
+}

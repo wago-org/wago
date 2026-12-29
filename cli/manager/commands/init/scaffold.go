@@ -18,7 +18,7 @@ import (
 	"github.com/wago-org/wago"
 )
 
-func writePluginScaffold(dir string, pkg map[string]any) error {
+func buildPluginCatalog(pkg map[string]any) ([]byte, error) {
 	module, _ := pkg["module"].(string)
 	name, _ := pkg["name"].(string)
 	description, _ := pkg["description"].(string)
@@ -30,6 +30,37 @@ func writePluginScaffold(dir string, pkg map[string]any) error {
 	engineValues := stringMap(pkg["engines"])
 	platformValues := stringSlice(pkg["platforms"], false)
 	authorValues := stringSlice(pkg["authors"], true)
+	if version == "" {
+		version = "0.1.0"
+	}
+	definition := wago.PluginDefinition{
+		ID: module, Name: name, Version: version, Description: description, Stability: wago.Stability(stability),
+		Compatibility: wago.Compatibility{Engines: engineValues, Platforms: platformValues},
+		Provenance:    wago.PluginProvenance{Repository: repository, Homepage: homepage, License: license, Authors: authorValues},
+	}
+	catalog, err := wago.EncodeProviderCatalog(module+"/register", []wago.PluginProvider{{
+		Definition: definition,
+		New:        func() wago.Plugin { return nil },
+	}})
+	if err != nil {
+		return nil, fmt.Errorf("build provider catalog: %w", err)
+	}
+	return catalog, nil
+}
+
+func writePluginScaffold(dir string, pkg map[string]any) error {
+	catalog, err := buildPluginCatalog(pkg)
+	if err != nil {
+		return err
+	}
+	module, _ := pkg["module"].(string)
+	name, _ := pkg["name"].(string)
+	description, _ := pkg["description"].(string)
+	version, _ := pkg["version"].(string)
+	stability, _ := pkg["stability"].(string)
+	license, _ := pkg["license"].(string)
+	repository, _ := pkg["repository"].(string)
+	homepage, _ := pkg["homepage"].(string)
 	engines := goStringMapLiteral(pkg["engines"])
 	platforms := goStringSliceLiteral(pkg["platforms"], false)
 	authors := goAuthorNamesLiteral(pkg["authors"])
@@ -123,18 +154,6 @@ func TestProviderCatalog(t *testing.T) {
 	}
 	catalogPath := filepath.Join(dir, wago.ProviderCatalogFile)
 	if _, err := os.Stat(catalogPath); os.IsNotExist(err) {
-		definition := wago.PluginDefinition{
-			ID: module, Name: name, Version: version, Description: description, Stability: wago.Stability(stability),
-			Compatibility: wago.Compatibility{Engines: engineValues, Platforms: platformValues},
-			Provenance:    wago.PluginProvenance{Repository: repository, Homepage: homepage, License: license, Authors: authorValues},
-		}
-		catalog, err := wago.EncodeProviderCatalog(module+"/register", []wago.PluginProvider{{
-			Definition: definition,
-			New:        func() wago.Plugin { return nil },
-		}})
-		if err != nil {
-			return fmt.Errorf("build provider catalog: %w", err)
-		}
 		if err := writeNewRegularFile(catalogPath, catalog); err != nil {
 			return err
 		}

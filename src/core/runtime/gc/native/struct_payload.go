@@ -7,10 +7,38 @@
 
 package gc
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"unsafe"
+
+	"github.com/wago-org/wago/internal/gc/cage"
+)
 
 func (c *Collector) StructPayloadReadOnly(ref Ref, expected TypeID) ([]byte, error) {
-	return nil, fmt.Errorf("gc: StructPayloadReadOnly is unsupported on cage collector")
+	if err := c.errIfClosed(); err != nil {
+		return nil, err
+	}
+	defer c.v6LeaveDredge(c.v6EnterDredge())
+	d, v6Desc, addr, err := c.v6LookupDesc(ref)
+	if err != nil {
+		return nil, err
+	}
+	if d.Kind != KindStruct {
+		return nil, errors.New("gc: ref is not struct")
+	}
+	if d.ID != expected {
+		return nil, fmt.Errorf("gc: struct type mismatch %d != %d", d.ID, expected)
+	}
+	if len(v6Desc.Fields) == 0 {
+		return nil, nil
+	}
+	startOff := uintptr(v6Desc.Fields[0].Offset)
+	endOff := uintptr(v6Desc.Size)
+	if startOff >= endOff {
+		return nil, nil
+	}
+	return unsafe.Slice((*byte)(cage.Ptr(addr+startOff)), int(endOff-startOff)), nil
 }
 
 // TypeCount reports the immutable descriptor count under the collector lease.

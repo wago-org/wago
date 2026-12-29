@@ -129,9 +129,17 @@ func ScheduleTargetRemoval(_ string, targets []string, lockPath string, emptyDir
 		return false, err
 	}
 	started := false
+	undo := func() error {
+		if undoPending == nil {
+			return nil
+		}
+		fn := undoPending
+		undoPending = nil
+		return fn()
+	}
 	defer func() {
 		if !started {
-			_ = undoPending()
+			_ = undo()
 		}
 	}()
 	script, err := os.CreateTemp("", "wago-uninstall-*.ps1")
@@ -153,13 +161,13 @@ func ScheduleTargetRemoval(_ string, targets []string, lockPath string, emptyDir
 	process.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow | createNewProcessGroup}
 	if err := process.Start(); err != nil {
 		_ = os.Remove(scriptPath)
-		return false, errors.Join(err, undoPending())
+		return false, errors.Join(err, undo())
 	}
 	if err := managedrelease.BindUninstallWorker(lockPath, operation, process.Process.Pid); err != nil {
 		_ = process.Process.Kill()
 		_ = process.Wait()
 		_ = os.Remove(scriptPath)
-		return false, errors.Join(err, undoPending())
+		return false, errors.Join(err, undo())
 	}
 	started = true
 	_ = process.Process.Release()

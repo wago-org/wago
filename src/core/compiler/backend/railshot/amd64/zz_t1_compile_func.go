@@ -331,7 +331,7 @@ func (*zT1Fn) compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeL
 			return false
 		}
 		heap := typ.Ref().Heap()
-		if heap.Kind() == wasm.HeapTypeIndex {
+		if heap.Kind() == wasm.HeapTypeIndex && !heap.Type().Rec {
 			index := heap.Type().Index
 			if int(index) < len(gcTypeLayouts) && gcTypeLayouts[index].Type != nil {
 				kind := gcTypeLayouts[index].Type.Comp.Kind

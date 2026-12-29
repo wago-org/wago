@@ -473,6 +473,10 @@ func (t *Table) validateImportWithRetainedOwner(elementType ValType, exact Value
 		if !immediateOnly && (source == nil || source.gc == nil || store == nil || collector == nil || source.gc != collector || source.refStore != store || !store.ownsGCCollector(collector)) {
 			return fmt.Errorf("collector-reference table requires producer and importer in the same Runtime GC domain")
 		}
+		if !immediateOnly {
+			v6Held := collector.V6EnterRunning()
+			defer collector.V6LeaveRunning(v6Held)
+		}
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		size := uint64(binary.LittleEndian.Uint32(t.desc))

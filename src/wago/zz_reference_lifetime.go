@@ -95,10 +95,10 @@ func (lifetime referenceLifetime) finalize() {
 	in.finalizers = nil
 	in.lifeMu.Unlock()
 
+	in.releaseResources(&cleanup)
 	if referenceStoreForImage {
 		cleanup.run(func() { lifetime.notifyStore(store, referenceLifetimeResourcesReleased) })
 	}
-	in.releaseResources(&cleanup)
 	if finalizers != nil && finalizers.physical != nil {
 		cleanup.run(finalizers.physical)
 	}

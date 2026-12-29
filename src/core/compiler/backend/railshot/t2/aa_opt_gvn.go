@@ -913,9 +913,17 @@ func (f *Func) promoteLoopGlobals(
 	type gRemapPair struct{ old, new uint16 }
 	var remap []gRemapPair
 	lookupRemap := func(v uint16) uint16 {
-		for _, p := range remap {
-			if p.old == v {
-				return p.new
+		for steps := 0; steps < len(remap); steps++ {
+			progressed := false
+			for _, p := range remap {
+				if p.old == v && p.new != v {
+					v = p.new
+					progressed = true
+					break
+				}
+			}
+			if !progressed {
+				break
 			}
 		}
 		return v
@@ -1473,13 +1481,13 @@ func (f *Func) forwardDominatedLoads() {
 										if s1.Arg2 != NoVal {
 											if condImplies(cond, s1.Arg2) && sameAddr(s1.Arg0, pn.Imm32, tAddr, loadOff) {
 												candLoad1 = pid
-												if sameAddr(s1.Arg1, pn.Imm32, fAddr, loadOff) {
+												if cond == s1.Arg2 && sameAddr(s1.Arg1, pn.Imm32, fAddr, loadOff) {
 													fAddrSafe = true
 												}
 											} else if int(s1.Arg2) < len(f.Nodes) && f.Nodes[s1.Arg2].Op == OpI32Eqz &&
 												condImplies(cond, f.Nodes[s1.Arg2].Arg0) && sameAddr(s1.Arg1, pn.Imm32, tAddr, loadOff) {
 												candLoad1 = pid
-												if sameAddr(s1.Arg0, pn.Imm32, fAddr, loadOff) {
+												if cond == f.Nodes[s1.Arg2].Arg0 && sameAddr(s1.Arg0, pn.Imm32, fAddr, loadOff) {
 													fAddrSafe = true
 												}
 											}

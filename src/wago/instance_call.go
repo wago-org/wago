@@ -192,7 +192,7 @@ func (in *Instance) callInnerAdmitted(export string, slots []uint64, results []V
 	var err error
 	if !(codeProfileEnabled && in.boundaryProfile() != nil) && !hasPluginReservation(reservation) && contexts.interrupt == nil && contexts.callback == nil && (in.refStore == nil || in.refStore.private) {
 		ic := in.findInvokeCache(export)
-		if ic != nil && (directIntegerForImage && ic.directIntFast || directFloatOrMixedForImage && ic.directFloatFast) && len(slots) == int(ic.paramSlots) && in.lockPreparedFastState() {
+		if ic != nil && (directIntegerForImage && ic.directIntFast || directFloatOrMixedForImage && ic.directFloatFast) && ic.li >= 0 && ic.li < len(in.c.InternalEntry) && len(slots) == int(ic.paramSlots) && in.lockPreparedFastState() {
 			defer in.unlockPreparedFastState()
 			entry := in.base + uintptr(internalEntryOffset(in.c.InternalEntry[ic.li]))
 			raw, err = in.invokeCachedDirectNumeric(ic, entry, slots)
@@ -240,30 +240,62 @@ func (in *Instance) GlobalValue(name string) (Value, error) {
 		if err != nil {
 			return Value{}, fmt.Errorf("global %q exact type: %w", name, err)
 		}
-		if bits != uint64(uint32(bits)) {
-			return Value{}, fmt.Errorf("global %q contains a non-compact collector reference", name)
+		for {
+			in.lifeMu.Lock()
+			store := in.refStore
+			in.lifeMu.Unlock()
+			lockedDomain := in.lockGCCollector()
+			state := in.publicGCState()
+			state.mu.Lock()
+			v6Held := in.gc != nil && in.gc.V6EnterRunning()
+			bits := readGlobalObject(cell, g.Type)
+			if bits != uint64(uint32(bits)) {
+				if in.gc != nil {
+					in.gc.V6LeaveRunning(v6Held)
+				}
+				state.mu.Unlock()
+				unlockGCCollector(lockedDomain)
+				return Value{}, fmt.Errorf("global %q contains a non-compact collector reference", name)
+			}
+			ref := gc.Ref(uint32(bits))
+			if !in.gcRefMatchesValueType(ref, exact) {
+				if in.gc != nil {
+					in.gc.V6LeaveRunning(v6Held)
+				}
+				state.mu.Unlock()
+				unlockGCCollector(lockedDomain)
+				return Value{}, fmt.Errorf("global %q contains a collector reference with an incompatible exact structural type", name)
+			}
+			if ref.IsNull() || ref.IsI31() {
+				if in.gc != nil {
+					in.gc.V6LeaveRunning(v6Held)
+				}
+				state.mu.Unlock()
+				unlockGCCollector(lockedDomain)
+				return Value{typ: g.Type, bits: bits}, nil
+			}
+			if store == nil {
+				if in.gc != nil {
+					in.gc.V6LeaveRunning(v6Held)
+				}
+				state.mu.Unlock()
+				unlockGCCollector(lockedDomain)
+				if _, err := in.referenceStoreForBoundary(); err != nil {
+					return Value{}, fmt.Errorf("global %q collector reference store: %w", name, err)
+				}
+				continue
+			}
+			token, err := store.issueGCRefLocked(in, state, ref, exact)
+			if in.gc != nil {
+				in.gc.V6LeaveRunning(v6Held)
+			}
+			state.mu.Unlock()
+			unlockGCCollector(lockedDomain)
+			if err != nil {
+				return Value{}, fmt.Errorf("global %q collector reference: %w", name, err)
+			}
+			return Value{typ: g.Type, bits: token}, nil
 		}
-		ref := gc.Ref(uint32(bits))
-		if !in.gcRefMatchesValueType(ref, exact) {
-			return Value{}, fmt.Errorf("global %q contains a collector reference with an incompatible exact structural type", name)
-		}
-		if ref.IsNull() || ref.IsI31() {
-			return Value{typ: g.Type, bits: bits}, nil
-		}
-		store, err := in.referenceStoreForBoundary()
-		if err != nil {
-			return Value{}, fmt.Errorf("global %q collector reference store: %w", name, err)
-		}
-		lockedDomain := in.lockGCCollector()
-		defer unlockGCCollector(lockedDomain)
-		state := in.publicGCState()
-		state.mu.Lock()
-		defer state.mu.Unlock()
-		token, err := store.issueGCRefLocked(in, state, ref, exact)
-		if err != nil {
-			return Value{}, fmt.Errorf("global %q collector reference: %w", name, err)
-		}
-		return Value{typ: g.Type, bits: token}, nil
 	}
 	if isReferenceValType(g.Type) && cell.owner != nil {
 		value, err := cell.getValueNoLease()

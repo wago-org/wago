@@ -12,11 +12,19 @@ import "encoding/binary"
 // WithMaxAggregateMemoryBytes sets the aggregate declared-memory ceiling across
 // direct instances owned by a Runtime. Zero removes the ceiling.
 func (c *RuntimeConfig) WithMaxAggregateMemoryBytes(bytes uint64) *RuntimeConfig {
-	if c.instanceLimits == nil {
-		c.instanceLimits = &runtimeInstanceLimits{}
+	var n RuntimeConfig
+	if c != nil {
+		n = *c
+	} else {
+		n = *NewRuntimeConfig()
 	}
-	c.instanceLimits.maxMemoryBytes = bytes
-	return c
+	limits := runtimeInstanceLimits{}
+	if n.instanceLimits != nil {
+		limits = *n.instanceLimits
+	}
+	limits.maxMemoryBytes = bytes
+	n.instanceLimits = &limits
+	return &n
 }
 
 // AggregateMemoryStats reports live memory usage across all attached instances

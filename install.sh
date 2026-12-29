@@ -21,7 +21,18 @@ die() {
 cleanup() {
 	[ -z "$tmp" ] || rm -rf "$tmp"
 }
-trap cleanup EXIT HUP INT TERM
+on_signal() {
+	sig=$1
+	cleanup
+	tmp=""
+	trap - "$sig" EXIT
+	kill -s "$sig" "$$"
+	exit 128
+}
+trap cleanup EXIT
+trap 'on_signal HUP' HUP
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
 
 download() {
 	url=$1
@@ -85,39 +96,42 @@ release_tag_from_pages() {
 }
 
 resolve_release() {
-	tags=""
+	tag_primary=""
+	tag_fallback=""
 	case "$version" in
 		latest)
 			download "$release_api/latest" "$tmp/release.json" || return 1
-			tag=$(sed -n 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp/release.json" | head -1)
-			tags=$tag
+			tag_primary=$(sed -n 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp/release.json" | head -1)
 			;;
 		v*-canary.g???????)
-			install_version=$version
-			tags=$(release_tag_from_pages beta) || return 1
+			install_version="$version"
+			tag_primary=$(release_tag_from_pages beta) || return 1
 			;;
-		v*) tags=$version ;;
+		v*) tag_primary="$version" ;;
 		*)
 			case "$version" in
 				beta)
-					tags=$(release_tag_from_pages beta) || return 1
+					tag_primary=$(release_tag_from_pages beta) || return 1
 					;;
 				canary|canary@*)
-					install_version=$version
-					tags=$(release_tag_from_pages beta) || return 1
+					install_version="$version"
+					tag_primary=$(release_tag_from_pages beta) || return 1
 					;;
 				main)
 					if download "$release_api/latest" "$tmp/release.json"; then
-						tag=$(release_tag_from_json official "$tmp/release.json")
-						[ -z "$tag" ] || tags=$tag
+						tag_primary=$(release_tag_from_json official "$tmp/release.json")
 					fi
 					beta_tag=$(release_tag_from_pages beta || true)
-					[ -z "$beta_tag" ] || tags="$tags $beta_tag"
+					if [ -z "$tag_primary" ]; then
+						tag_primary="$beta_tag"
+					elif [ -n "$beta_tag" ] && [ "$beta_tag" != "$tag_primary" ]; then
+						tag_fallback="$beta_tag"
+					fi
 					;;
 			esac
 			;;
 	esac
-	[ -n "${tags# }" ] || return 1
+	[ -n "$tag_primary" ] || return 1
 }
 
 target_name() {
@@ -218,7 +232,8 @@ if ! resolve_release; then
 fi
 downloaded=""
 installer_bin=""
-for tag in $tags; do
+for tag in "$tag_primary" "$tag_fallback"; do
+	[ -n "$tag" ] || continue
 	for candidate in "wago-installer.com" "$asset"; do
 		url="$release_download_base/download/$tag/$candidate"
 		target_file="$tmp/$candidate"

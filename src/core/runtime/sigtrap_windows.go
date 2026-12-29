@@ -29,8 +29,12 @@ const (
 
 var (
 	procAddVectoredExceptionHandler = kernel32.NewProc("AddVectoredExceptionHandler")
+	procRtlRestoreContext           = kernel32.NewProc("RtlRestoreContext")
+	procGetEnabledXStateFeatures    = kernel32.NewProc("GetEnabledXStateFeatures")
 	guardTrapExitHandlerJumpPC      uintptr
 	guardVirtualAllocPC             uintptr
+	guardRtlRestoreContextPC        uintptr
+	guardHasAVX                     uint32
 )
 
 func installWindowsExceptionHandler() error {
@@ -38,6 +42,15 @@ func installWindowsExceptionHandler() error {
 		return fmt.Errorf("resolve VirtualAlloc: %w", err)
 	}
 	guardVirtualAllocPC = procVirtualAlloc.Addr()
+	if err := procRtlRestoreContext.Find(); err != nil {
+		return fmt.Errorf("resolve RtlRestoreContext: %w", err)
+	}
+	guardRtlRestoreContextPC = procRtlRestoreContext.Addr()
+	if procGetEnabledXStateFeatures.Find() == nil {
+		if features, _, _ := procGetEnabledXStateFeatures.Call(); features&0x4 != 0 {
+			guardHasAVX = 1
+		}
+	}
 	guardTrapExitHandlerJumpPC = addrNativeTrapExitHandlerJump()
 	handle, _, callErr := procAddVectoredExceptionHandler.Call(1, addrGuardExceptionHandler())
 	if handle == 0 {

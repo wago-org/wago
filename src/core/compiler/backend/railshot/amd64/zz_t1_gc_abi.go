@@ -195,6 +195,7 @@ func (f *zT1Body) emitV6DirectStructGet(typeIndex, fieldIndex, sub uint32) bool 
 	mt := v6ValMachineType(vt)
 	isTraced := v6types.IsTracedRef(sk)
 
+	f.materializePendingTraps()
 	objElem := f.popValue()
 	ref := f.materialize(objElem)
 	// Zero-extend 32-bit WasmRef and check null (elided in guardMode when off < 64 KiB).
@@ -253,6 +254,7 @@ func (f *zT1Body) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 	}
 	mt := v6ValMachineType(vt)
 
+	f.materializePendingTraps()
 	valNode := f.s.back()
 	objNode := f.s.prev(f.s.baseOfValentBlock(valNode))
 	if objNode.isDeferred() {
@@ -265,12 +267,10 @@ func (f *zT1Body) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 			f.materialize(valNode)
 		}
 	}
-	valElem := f.popValue()
-	objElem := f.popValue()
 	if mt.isFloat() {
-		fval := f.materializeF(valElem)
+		fval := f.materializeF(f.popValue())
 		f.fpinned = f.fpinned.add(fval)
-		ref := f.materialize(objElem)
+		ref := f.materialize(f.popValue())
 		f.a.MovRegReg32(ref, ref)
 		if !f.gcNullGuardElide() {
 			f.a.TestSelf(ref, false)
@@ -284,9 +284,9 @@ func (f *zT1Body) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 		f.fpinned = f.fpinned.remove(fval)
 		f.releaseF(fval)
 	} else {
-		val := f.materialize(valElem)
+		val := f.materialize(f.popValue())
 		f.pinned |= maskOf(val)
-		ref := f.materialize(objElem)
+		ref := f.materialize(f.popValue())
 		f.a.MovRegReg32(ref, ref)
 		if !f.gcNullGuardElide() {
 			f.a.TestSelf(ref, false)
@@ -310,6 +310,7 @@ func (f *zT1Body) emitV6DirectStructSet(typeIndex, fieldIndex uint32) bool {
 //	LEA   addr, [R12 + ref*4]
 //	MOV   dst, dword [addr + 4]
 func (f *zT1Body) emitV6DirectArrayLen() bool {
+	f.materializePendingTraps()
 	objElem := f.popValue()
 	ref := f.materialize(objElem)
 	f.a.MovRegReg32(ref, ref)
@@ -354,6 +355,7 @@ func (f *zT1Body) emitV6DirectArrayGet(typeIndex, sub uint32) bool {
 	mt := v6ValMachineType(vt)
 	isTraced := v6types.IsTracedRef(sk)
 
+	f.materializePendingTraps()
 	idxNode := f.s.back()
 	objNode := f.s.prev(f.s.baseOfValentBlock(idxNode))
 	if objNode.isDeferred() {
@@ -362,11 +364,9 @@ func (f *zT1Body) emitV6DirectArrayGet(typeIndex, sub uint32) bool {
 	if idxNode.isDeferred() {
 		f.materialize(idxNode)
 	}
-	idxElem := f.popValue()
-	objElem := f.popValue()
-	idx := f.materialize(idxElem)
+	idx := f.materialize(f.popValue())
 	f.pinned |= maskOf(idx)
-	ref := f.materialize(objElem)
+	ref := f.materialize(f.popValue())
 	f.a.MovRegReg32(ref, ref)
 	if !f.gcNullGuardElide() {
 		f.a.TestSelf(ref, false)
@@ -461,6 +461,7 @@ func (f *zT1Body) emitV6DirectArraySet(typeIndex uint32) bool {
 		scale = 3
 	}
 
+	f.materializePendingTraps()
 	valNode := f.s.back()
 	idxNode := f.s.prev(f.s.baseOfValentBlock(valNode))
 	objNode := f.s.prev(f.s.baseOfValentBlock(idxNode))
@@ -477,16 +478,13 @@ func (f *zT1Body) emitV6DirectArraySet(typeIndex uint32) bool {
 			f.materialize(valNode)
 		}
 	}
-	valElem := f.popValue()
-	idxElem := f.popValue()
-	objElem := f.popValue()
 
 	if mt.isFloat() {
-		fval := f.materializeF(valElem)
+		fval := f.materializeF(f.popValue())
 		f.fpinned = f.fpinned.add(fval)
-		idx := f.materialize(idxElem)
+		idx := f.materialize(f.popValue())
 		f.pinned |= maskOf(idx)
-		ref := f.materialize(objElem)
+		ref := f.materialize(f.popValue())
 		f.a.MovRegReg32(ref, ref)
 		if !f.gcNullGuardElide() {
 			f.a.TestSelf(ref, false)
@@ -509,11 +507,11 @@ func (f *zT1Body) emitV6DirectArraySet(typeIndex uint32) bool {
 		f.fpinned = f.fpinned.remove(fval)
 		f.releaseF(fval)
 	} else {
-		val := f.materialize(valElem)
+		val := f.materialize(f.popValue())
 		f.pinned |= maskOf(val)
-		idx := f.materialize(idxElem)
+		idx := f.materialize(f.popValue())
 		f.pinned |= maskOf(idx)
-		ref := f.materialize(objElem)
+		ref := f.materialize(f.popValue())
 		f.a.MovRegReg32(ref, ref)
 		if !f.gcNullGuardElide() {
 			f.a.TestSelf(ref, false)
@@ -1098,6 +1096,7 @@ func (f *zT1Body) emitV6DirectRefTest(heap int64, nullable bool) bool {
 		return false
 	}
 
+	f.materializePendingTraps()
 	ref := f.materialize(f.popValue())
 	res := f.allocReg(maskOf(ref))
 
@@ -1286,6 +1285,7 @@ func (f *zT1Body) emitV6DirectRefCast(heap int64, nullable bool) bool {
 		return false
 	}
 
+	f.materializePendingTraps()
 	ref := f.materialize(f.popValue())
 
 	switch {
@@ -1461,43 +1461,59 @@ func (f *zT1Body) emitV6DirectArrayFill(typeIndex uint32) bool {
 		return false
 	}
 
+	// Ensure at least 5 unpinned allocatable GPRs are available (4 operands + 1
+	// scratch) without triggering regExhausted under high local pin pressure.
+	var availMask regMask
+	for _, r := range gpAlloc {
+		availMask |= maskOf(r)
+	}
+	availMask &^= f.reserved | f.pinned | f.pinnedLocalMask
+	if bits.OnesCount32(uint32(availMask)) < 5 {
+		return false
+	}
+
 	// Stack args: arr, d (offset), val, n (count).
-	nElem := f.popValue()
-	valElem := f.popValue()
-	dElem := f.popValue()
-	arrElem := f.popValue()
+	// Materialize pending traps and any deferred/load operands in left-to-right
+	// Wasm order before popping one operand at a time so remaining operands stay
+	// on f.s (preserving spill slots and stLocalReg/stMemRef borrows).
+	f.materializePendingTraps()
+	nNode := f.s.back()
+	valNode := f.s.prev(f.s.baseOfValentBlock(nNode))
+	dNode := f.s.prev(f.s.baseOfValentBlock(valNode))
+	arrNode := f.s.prev(f.s.baseOfValentBlock(dNode))
+	for _, node := range []*elem{arrNode, dNode, valNode, nNode} {
+		if node.isDeferred() || node.st.kind == stMemRef {
+			f.materialize(node)
+		}
+	}
 
-	nReg := f.materialize(nElem)
+	nReg := f.materialize(f.popValue())
 	f.pinned |= maskOf(nReg)
-	valReg := f.materialize(valElem)
+	valReg := f.materialize(f.popValue())
 	f.pinned |= maskOf(valReg)
-	dReg := f.materialize(dElem)
+	dReg := f.materialize(f.popValue())
 	f.pinned |= maskOf(dReg)
-	arrReg := f.materialize(arrElem)
-	f.pinned |= maskOf(arrReg)
+	base := f.materialize(f.popValue())
+	f.pinned |= maskOf(base)
 
-	f.a.MovRegReg32(arrReg, arrReg)
+	f.a.MovRegReg32(base, base)
 	if !f.gcNullGuardElide() {
-		f.a.TestSelf(arrReg, false)
+		f.a.TestSelf(base, false)
 		f.trapIf(condE, trapNullReference)
 	}
 	f.a.MovRegReg32(dReg, dReg)
 	f.a.MovRegReg32(nReg, nReg)
 
-	base := f.allocReg(maskOf(arrReg) | maskOf(dReg) | maskOf(valReg) | maskOf(nReg))
-	f.a.LeaScaled(base, gcCageBaseReg, arrReg, 2, 0)
-	f.pinned &^= maskOf(arrReg)
-	f.release(arrReg)
+	f.a.LeaScaled(base, gcCageBaseReg, base, 2, 0)
 
-	// Overflow-safe 64-bit bounds check: uint64(d) + uint64(n) <= len.
+	// Overflow-safe 64-bit bounds check using 1 scratch reg: n <= len && d <= len - n.
 	tmp := f.allocReg(maskOf(base) | maskOf(dReg) | maskOf(valReg) | maskOf(nReg))
-	f.a.MovReg64(tmp, dReg)
-	f.a.Add64(tmp, nReg)
-	lenReg := f.allocReg(maskOf(base) | maskOf(dReg) | maskOf(valReg) | maskOf(nReg) | maskOf(tmp))
-	f.a.Load32(lenReg, base, v6types.ArrayLengthOffset)
-	f.a.Cmp64(tmp, lenReg)
+	f.a.Load32(tmp, base, v6types.ArrayLengthOffset)
+	f.a.Cmp64(nReg, tmp)
 	f.trapIf(condA, trapBuiltin)
-	f.release(lenReg)
+	f.a.Sub32(tmp, nReg)
+	f.a.Cmp64(dReg, tmp)
+	f.trapIf(condA, trapBuiltin)
 	f.release(tmp)
 
 	f.a.TestSelf(nReg, true)
@@ -1515,8 +1531,8 @@ func (f *zT1Body) emitV6DirectArrayFill(typeIndex uint32) bool {
 	f.a.PatchRel32(back, loopHead)
 
 	f.a.PatchRel32(doneEmpty, f.a.Len())
+	f.pinned &^= maskOf(base) | maskOf(valReg) | maskOf(nReg)
 	f.release(base)
-	f.pinned &^= maskOf(valReg) | maskOf(nReg)
 	f.release(valReg)
 	f.release(nReg)
 	f.stats.peep("gc-v6-array-fill-direct")
@@ -1581,6 +1597,7 @@ func (f *zT1Body) emitV6DirectArrayCopy(dstType, srcType uint32) bool {
 	// Stack args: dst, d (dstOff), src, s (srcOff), n (count).
 	// Pop and materialize one operand at a time so remaining operands stay on
 	// f.s (preserving any stLocalReg/stMemRef borrow tracking) until consumed.
+	f.materializePendingTraps()
 	nReg := f.materialize(f.popValue())
 	f.pinned |= maskOf(nReg)
 	sReg := f.materialize(f.popValue())

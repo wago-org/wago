@@ -1251,7 +1251,7 @@ func (f *zT1Body) opBlock(r *wasm.Reader, op byte) error {
 			if f.gcDisableLegacyHandleCast && f.gcArrayHelpers && f.v6ArrLoopDepth == 0 && rN == 0 {
 				f.tryHoistV6LoopArray(r)
 			}
-			if f.gcDisableLegacyHandleCast && f.gcStructHelpers && (f.v6ArrLoopDepth == 0 || f.v6ArrLocal2 < 0) && f.v6AllocLoopDepth == 0 && rN == 0 && !f.moduleEH {
+			if f.gcDisableLegacyHandleCast && f.gcStructHelpers && (f.v6ArrLoopDepth == 0 || f.v6ArrLocal2 < 0) && f.v6AllocLoopDepth == 0 && rN == 0 && !f.moduleEH && !f.loopInterruptible() {
 				f.tryHoistV6LoopAlloc(r)
 			}
 			f.preloadScopedLoopConsts(&fr, loopConstCallsPreservePins)
@@ -2953,6 +2953,7 @@ func (f *zT1Body) trySimpleIfLocalSet(r *wasm.Reader) (bool, error) {
 	if cond == nil {
 		return false, fmt.Errorf("arm64: if without condition")
 	}
+	f.recoverLocal(x)
 	f.realizeLocalRefs(x, f.s.baseOfValentBlock(cond))
 	creg, cOwned := f.materializeRead(f.popValue())
 	var toElse int
@@ -3169,7 +3170,8 @@ func (f *zT1Body) opBrTable(r *wasm.Reader) error {
 		f.recordPCRelative(adrSite)
 		if compactIDs {
 			f.stats.peep("br-table-compact")
-			f.a.LoadIdx(X17, X16, ireg, 0, 1, false, true) // X17 = target ID
+			f.a.MovReg32(X17, ireg)                       // zero-extend i32 index before 64-bit LoadIdx
+			f.a.LoadIdx(X17, X16, X17, 0, 1, false, true) // X17 = target ID
 			f.a.AddImm64(X16, X16, uint32(align4(len(labels))))
 			f.a.AddShifted(X17, X16, X17, 2, false) // X17 = &branchVector[ID]
 		} else {

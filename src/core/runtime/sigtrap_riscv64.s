@@ -27,14 +27,48 @@ scan:
  MOV 8(T2), T4
  BGEU T1, T4, next
  MOV 16(T2), T4
+ BEQ T4, ZERO, next
  MOV 24(T2), T5
+ BEQ T5, ZERO, next
  FENCE
  MOV const_guardRV64HomeOffset(T0), T6
- BNE T5, T6, next
+ BEQ T6, ZERO, next
+ BEQ T5, T6, matched
+ MOV $-1, A3
+ BNE T5, A3, next
+ MOV -104(T6), A3
+ BEQ A3, ZERO, next
+matched:
  SUB T4, T1, T1
  MOV -288(T4), T5
  BGEU T1, T5, dotrap
- // A0 = base + (reservation-relative offset rounded down to64KiB).
+ // Check hardware dirty-page tracking: if [region.linMem - 240] != 0 and
+ // off < [region.linMem - 248], atomically set page bit in dirtyBitmap and
+ // upgrade only that single host page to PROT_READ|PROT_WRITE.
+ MOV -240(T4), T2
+ BEQ T2, ZERO, lazyCommit64K
+ MOV -248(T4), T5
+ BGEU T1, T5, lazyCommit64K
+ MOV -256(T4), T3
+ SRL T3, T1, T5
+ SRL $6, T5, A3
+ SLL $3, A3, A3
+ ADD A3, T2, T2
+ AND $63, T5, A3
+ MOV $1, A4
+ SLL A3, A4, A4
+ AMOORD A4, (T2), ZERO
+ SLL T3, T5, A0
+ ADD T4, A0, A0
+ MOV $1, A1
+ SLL T3, A1, A1
+ MOV $3, A2
+ MOV $226, A7
+ ECALL
+ BLT A0, ZERO, commitfailed
+ RET
+lazyCommit64K:
+ // A0 = base + (reservation-relative offset rounded down to 64KiB).
  MOV $-65536, T5
  AND T5, T1, A0
  ADD T4, A0, A0
@@ -52,6 +86,7 @@ dotrap:
 settrap:
  MOV const_guardRV64HomeOffset(T0), T6
  MOV -104(T6), T4
+ BEQ T4, ZERO, chain
  MOVW T5, (T4)
  // Preserve source ownership for the cold trap decorator. The signal PC is
  // not a Wasm source offset; enterNative cleared that field before execution.
@@ -65,6 +100,7 @@ next:
  ADD $32, T2, T2
  ADD $-1, T3, T3
  BNE T3, ZERO, scan
+chain:
  MOV $7, T4
  BEQ A0, T4, chainbus
  MOV ·guardOldSEGVHandler(SB), T4

@@ -316,7 +316,7 @@ func (f *zT1Fn) allocFReg(avoid regMask) Reg {
 			return r
 		}
 	}
-	panic("arm64: no V register available to spill")
+	panic(regExhausted{class: "FP/vector"})
 }
 
 // Keep float operands through an immediate branch or select, which can consume FCMP's
@@ -682,7 +682,12 @@ func (f *zT1Body) materializeF(e *elem) Reg {
 		f.occupyF(e, x)
 		return x
 	case stSlot:
+		oldFloor := f.spillFloor
+		if end := e.st.slotIndex() + e.st.typ.stackSlots(); end > f.spillFloor {
+			f.spillFloor = end
+		}
 		x := f.allocFReg(0)
+		f.spillFloor = oldFloor
 		before := f.a.Len()
 		f.a.LdrF(x, a64.SP, f.spillOff(e.st.slotIndex()), true) // 8B; f32 uses the low 4
 		if profileEnabled {
@@ -1148,6 +1153,10 @@ func (f *zT1Body) fconst(bits uint64, typ machineType) {
 // folded here; operandRegF materializes it with an explicit LDR (loadFMemRef).
 // memOp is retained for caller-signature parity with the amd64 twin and is unused.
 func (f *zT1Body) fbin(vop func(dst, s1, s2 Reg, f64 bool), memOp byte, f64, poolRHS bool) {
+	oldFloor := f.spillFloor
+	if cur := f.curSpillSlot(); cur > f.spillFloor {
+		f.spillFloor = cur
+	}
 	b := f.popValue()
 	a := f.popValue()
 	s1, o1 := f.operandRegF(a)
@@ -1160,6 +1169,7 @@ func (f *zT1Body) fbin(vop func(dst, s1, s2 Reg, f64 bool), memOp byte, f64, poo
 	f.suppressFloatLiteral = !poolRHS
 	s2, o2 := f.operandRegF(b)
 	f.suppressFloatLiteral = oldSuppress
+	f.spillFloor = oldFloor
 	// Destination: reuse an owned operand's register in place (it is being
 	// consumed), else a fresh register so a borrowed pinned local isn't clobbered.
 	var dst Reg
@@ -1188,6 +1198,10 @@ func (f *zT1Body) fbin(vop func(dst, s1, s2 Reg, f64 bool), memOp byte, f64, poo
 }
 
 func (f *zT1Body) fbinInto(dst Reg, vop func(dst, s1, s2 Reg, f64 bool), memOp byte, f64 bool) {
+	oldFloor := f.spillFloor
+	if cur := f.curSpillSlot(); cur > f.spillFloor {
+		f.spillFloor = cur
+	}
 	b := f.popValue()
 	a := f.popValue()
 	s1, o1 := f.operandRegF(a)
@@ -1197,6 +1211,7 @@ func (f *zT1Body) fbinInto(dst Reg, vop func(dst, s1, s2 Reg, f64 bool), memOp b
 		read = checkProtectRead(f.zT1Fn, s1, true, f64)
 	}
 	s2, o2 := f.operandRegF(b)
+	f.spillFloor = oldFloor
 	f.fpinned = f.fpinned.remove(s1)
 	if regallocCheckEnabled {
 		checkRestoreRead(f.zT1Fn, read)
@@ -1227,11 +1242,16 @@ func (f *zT1Body) scalarFMinMaxInto(xa, xb Reg, f64, isMax bool) {
 // When dst is supplied, it is a pinned local's V register and the result
 // is sunk there directly; otherwise an owned operand register is reused.
 func (f *zT1Body) fminmaxInto(dst Reg, f64, isMax bool) {
+	oldFloor := f.spillFloor
+	if cur := f.curSpillSlot(); cur > f.spillFloor {
+		f.spillFloor = cur
+	}
 	b := f.popValue()
 	a := f.popValue()
 	xa, xaOwned := f.operandRegF(a)
 	f.fpinned = f.fpinned.add(xa)
 	xb, xbOwned := f.operandRegF(b) // read-only: compared and combined into xa
+	f.spillFloor = oldFloor
 	f.fpinned = f.fpinned.remove(xa)
 	if dst == regNone {
 		if xaOwned {
@@ -1364,9 +1384,14 @@ func (f *zT1Body) tryRoundedF32ToU32(r *wasm.Reader, mode byte) bool {
 // fcopysign selects the sign bit from b and all other bits from a. BSL is
 // bitwise, so even signaling NaN payloads are preserved without FP arithmetic.
 func (f *zT1Body) fcopysign(f64 bool) {
+	oldFloor := f.spillFloor
+	if cur := f.curSpillSlot(); cur > f.spillFloor {
+		f.spillFloor = cur
+	}
 	b := f.popValue()
 	a := f.popValue()
 	if a.st.kind == stConst && b.st.kind == stConst {
+		f.spillFloor = oldFloor
 		sign := uint64(fSignMask32)
 		if f64 {
 			sign = fSignMask64
@@ -1378,6 +1403,7 @@ func (f *zT1Body) fcopysign(f64 bool) {
 	xa, ownA := f.operandRegF(a)
 	f.fpinned = saved.add(xa)
 	xb, ownB := f.operandRegF(b)
+	f.spillFloor = oldFloor
 	f.fpinned = f.fpinned.add(xb)
 	dst := f.allocFReg(maskOf(xa, xb))
 	f.fpinned = f.fpinned.add(dst)
@@ -1398,6 +1424,10 @@ func (f *zT1Body) fcopysign(f64 bool) {
 // NZCV with a defined unordered result (V set, Z clear), so each wasm float compare
 // lowers directly to FCMP + Cset with the float condition (§4b) — no parity dance.
 func (f *zT1Body) fcmp(kind wOp, f64 bool) {
+	oldFloor := f.spillFloor
+	if cur := f.curSpillSlot(); cur > f.spillFloor {
+		f.spillFloor = cur
+	}
 	b := f.popValue()
 	a := f.popValue()
 	if isFloatZeroConst(b, f64) || isFloatZeroConst(a, f64) {
@@ -1407,6 +1437,7 @@ func (f *zT1Body) fcmp(kind wOp, f64 bool) {
 			val = b
 		}
 		xr, owned := f.operandRegF(val)
+		f.spillFloor = oldFloor
 		dst := f.allocReg(0)
 		f.a.FcmpZero(xr, f64)
 		f.a.Cset32(dst, floatZeroCompareCond(kind, swapped))
@@ -1421,6 +1452,7 @@ func (f *zT1Body) fcmp(kind wOp, f64 bool) {
 	saved := f.fpinned
 	f.fpinned = saved.add(xa)
 	xb, xbOwned := f.operandRegF(b) // read-only: only compared
+	f.spillFloor = oldFloor
 	f.fpinned = f.fpinned.add(xb)
 	dst := f.allocReg(0)
 	f.emitFCmpCset(kind, xa, xb, f64, dst)

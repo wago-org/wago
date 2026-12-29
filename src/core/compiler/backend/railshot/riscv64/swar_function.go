@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -425,6 +425,11 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 		if emit != nil {
 			emit.startExpressionInstruction(op, spill, true)
 		}
+		if !flow.live && emitter != nil && emitter.mode.gcFramePlan() != nil {
+			if err := emitter.recordDeadGCFrameSites(&profile.classifier, r, op); err != nil {
+				return swarSummary{}, err
+			}
+		}
 		if op != 0xfd && op != 0xfc && op != 0x01 && op != 0x0b && op != 0x1a {
 			bound := 256
 			_, _, _, _, integer := integerOpcode(op)
@@ -818,6 +823,9 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 			usesTraps = true
 			if emit != nil {
 				if tail {
+					if buildfeatures.ExceptionHandling != 0 && flow.live {
+						emit.restoreExceptionHandlers(0)
+					}
 					if dynamicTailCalls && flow.live {
 						emit.dynamicIndirectTailCall(typeIndex, sig, typeKeys[typeIndex], base, h-1, resolvedTable.Limits.Addr64, tableIndex, spill, 16)
 					} else if !dynamicTailCalls {
@@ -836,7 +844,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 			}
 			h = base
 			for _, typ := range sig.Results {
-				if err := push(swarClassOf(typ)); err != nil {
+				if err := push(functionClass(typ)); err != nil {
 					return swarSummary{}, err
 				}
 			}
@@ -865,8 +873,8 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					return swarSummary{}, unsupported("SWAR global write carrier/underflow")
 				}
 				h--
-				functionGlobal := global.Type.Kind() == wasm.ValRef && (global.Type.Ref().Heap().Kind() == wasm.HeapTypeIndex || global.Type.Ref().Heap() == wasm.AbsHeap(wasm.HeapFunc) || global.Type.Ref().Heap() == wasm.AbsHeap(wasm.HeapNoFunc))
-				indexedGlobalStore := reference && publicPrimitiveGlobals && functionGlobal
+				functionGlobal := global.Type.Kind() == wasm.ValRef && (tableModule != nil && wasm.FunctionReferenceType(tableModule, global.Type) || tableModule == nil && (global.Type.Ref().Heap().Kind() == wasm.HeapTypeIndex || global.Type.Ref().Heap() == wasm.AbsHeap(wasm.HeapFunc) || global.Type.Ref().Heap() == wasm.AbsHeap(wasm.HeapNoFunc)))
+				indexedGlobalStore := reference && (publicPrimitiveGlobals || gcRootedScalar) && functionGlobal
 				externGlobalStore := buildfeatures.RISCV64CollectorFrameRoots && gcRootedScalar && wasm.ExternReferenceType(global.Type)
 				parkedGlobalStore := buildfeatures.ReferenceSignatures && (externGlobalStore || indexedGlobalStore || reference && parkedMutableReferenceGlobals && index == 0)
 				if parkedGlobalStore {
@@ -954,7 +962,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					if op == 0x40 {
 						emit.Load(5, spill(h-1), address64)
 					}
-					emit.memorySizeGrowTypedAt(memoryIndex, op == 0x40, address64, 16)
+					emit.memorySizeGrowTypedAt(memoryIndex, op == 0x40, address64, profile.pageLog(memoryIndex))
 					emit.Store(spill(h-1), 5, true)
 					emit.Store(spill(h-1)+8, uint8(enc.Zero), true)
 				}
@@ -1306,7 +1314,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					return swarSummary{}, unsupported("SWAR table operand class/underflow")
 				}
 				usesTraps = true
-				collectorTable := buildfeatures.RISCV64CollectorFrameRoots && (gcRootedScalar && (rv64CollectorFrameRefType(tableModule, wasm.RefVal(resolvedTable.Ref)) || wasm.ExternReferenceType(wasm.RefVal(resolvedTable.Ref))) || ownedExceptions && exceptionReferenceType(wasm.RefVal(resolvedTable.Ref)))
+				collectorTable := buildfeatures.RISCV64CollectorFrameRoots && (gcRootedScalar && (rv64CollectorFrameRefType(tableModule, wasm.RefVal(resolvedTable.Ref)) || wasm.ExternReferenceType(wasm.RefVal(resolvedTable.Ref)) || exceptionReferenceType(wasm.RefVal(resolvedTable.Ref))) || ownedExceptions && exceptionReferenceType(wasm.RefVal(resolvedTable.Ref)))
 				if arity == 2 && collectorTable {
 					calls++
 					if calls > maxFunctionCallSites {
@@ -1321,7 +1329,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 							emit.Load(28, spill(base+1), true)
 						}
 						emit.Load(5, spill(base), resolvedTable.Limits.Addr64)
-						compact := collectorTable || wasm.EqualValType(wasm.RefVal(resolvedTable.Ref), wasm.ExternRef)
+						compact := collectorTable || wasm.ExternReferenceType(wasm.RefVal(resolvedTable.Ref)) || exceptionReferenceType(wasm.RefVal(resolvedTable.Ref))
 						emit.privateTableEntry(index, compact)
 						if arity == 1 {
 							offset := int32(24)
@@ -1365,7 +1373,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					if err := reserve(512); err != nil {
 						return swarSummary{}, err
 					}
-					collectorElement := gcRootedScalar && tableModule != nil && uint64(index) < uint64(len(tableModule.Elements)) && tableModule.Elements[index].Kind.Kind == wasm.ElemTypedExprs && (rv64CollectorFrameRefType(tableModule, wasm.RefVal(tableModule.Elements[index].Kind.Ref)) || wasm.ExternReferenceType(wasm.RefVal(tableModule.Elements[index].Kind.Ref)))
+					collectorElement := (gcRootedScalar || ownedExceptions) && tableModule != nil && uint64(index) < uint64(len(tableModule.Elements)) && tableModule.Elements[index].Kind.Kind == wasm.ElemTypedExprs && (rv64CollectorFrameRefType(tableModule, wasm.RefVal(tableModule.Elements[index].Kind.Ref)) || wasm.ExternReferenceType(wasm.RefVal(tableModule.Elements[index].Kind.Ref)) || exceptionReferenceType(wasm.RefVal(tableModule.Elements[index].Kind.Ref)))
 					if collectorElement {
 						calls++
 						if calls > maxFunctionCallSites {
@@ -1409,7 +1417,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					}
 				}
 				flow.usesLoops = true
-				collectorTable := buildfeatures.RISCV64CollectorFrameRoots && gcRootedScalar && (rv64CollectorFrameRefType(tableModule, wasm.RefVal(resolvedTable.Ref)) || wasm.ExternReferenceType(wasm.RefVal(resolvedTable.Ref)))
+				collectorTable := buildfeatures.RISCV64CollectorFrameRoots && (gcRootedScalar && (rv64CollectorFrameRefType(tableModule, wasm.RefVal(resolvedTable.Ref)) || wasm.ExternReferenceType(wasm.RefVal(resolvedTable.Ref)) || exceptionReferenceType(wasm.RefVal(resolvedTable.Ref))) || ownedExceptions && exceptionReferenceType(wasm.RefVal(resolvedTable.Ref)))
 				if collectorTable {
 					calls++
 					if calls > maxFunctionCallSites {
@@ -1424,7 +1432,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 						emit.Load(6, spill(base), resolvedTable.Limits.Addr64)
 						emit.Load(7, spill(base+1), false)
 						emit.Load(5, spill(base+2), false)
-						emit.privateTableInitAt(index, tableIndex, wasm.EqualValType(wasm.RefVal(resolvedTable.Ref), wasm.ExternRef))
+						emit.privateTableInitAt(index, tableIndex, wasm.ExternReferenceType(wasm.RefVal(resolvedTable.Ref)) || exceptionReferenceType(wasm.RefVal(resolvedTable.Ref)))
 					}
 				}
 				h = base
@@ -1454,8 +1462,13 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 					return swarSummary{}, err
 				}
 				wide, sourceWide := resolvedTable.Limits.Addr64, sourceTable.Limits.Addr64
-				compact := wasm.EqualValType(wasm.RefVal(resolvedTable.Ref), wasm.ExternRef)
-				if compact != wasm.EqualValType(wasm.RefVal(sourceTable.Ref), wasm.ExternRef) {
+				isCompactTableRef := func(ref wasm.RefType) bool {
+					t := wasm.RefVal(ref)
+					return wasm.ExternReferenceType(t) || exceptionReferenceType(t) ||
+						gcRootedScalar && rv64CollectorFrameRefType(tableModule, t)
+				}
+				compact := isCompactTableRef(resolvedTable.Ref)
+				if compact != isCompactTableRef(sourceTable.Ref) {
 					return swarSummary{}, unsupported("SWAR copy reference layout")
 				}
 				countClass := tableClass(resolvedTable)
@@ -1486,7 +1499,7 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 				}
 				usesTraps = true
 				flow.usesLoops = flow.usesLoops || sub != 16
-				collectorTable := buildfeatures.RISCV64CollectorFrameRoots && gcRootedScalar && (rv64CollectorFrameRefType(tableModule, wasm.RefVal(resolvedTable.Ref)) || wasm.ExternReferenceType(wasm.RefVal(resolvedTable.Ref)))
+				collectorTable := buildfeatures.RISCV64CollectorFrameRoots && (gcRootedScalar && (rv64CollectorFrameRefType(tableModule, wasm.RefVal(resolvedTable.Ref)) || wasm.ExternReferenceType(wasm.RefVal(resolvedTable.Ref)) || exceptionReferenceType(wasm.RefVal(resolvedTable.Ref))) || ownedExceptions && exceptionReferenceType(wasm.RefVal(resolvedTable.Ref)))
 				if collectorTable && sub != 16 {
 					calls++
 					if calls > maxFunctionCallSites {
@@ -1495,16 +1508,19 @@ func walkSWARPairsWithAdmittedDirectories(fn *wasm.Func, ft *wasm.CompType, prof
 				}
 				if collectorTable && sub != 16 {
 					if emit != nil {
-						emit.swarCompactGCArguments(base, len(operands), spill)
 						switch sub {
 						case 14:
+							emit.swarCompactGCArguments(base, len(operands), spill)
 							if buildfeatures.BulkMemoryOperations != 0 {
 								emit.gcObjectTableCopy(helperBase(base), index, sourceIndex, emit.externPersistentRoots(wasm.InstrTableCopy, index, sourceIndex, hiddenRefs(h))...)
 							}
 						case 15:
+							emit.swarCompactGCArguments(base, len(operands), spill)
 							emit.gcObjectTableGrow(helperBase(base), index, emit.externPersistentRoots(wasm.InstrTableGrow, index, 0, hiddenRefs(h))...)
 						case 17:
-							emit.gcObjectTableFill(helperBase(base), index, emit.externPersistentRoots(wasm.InstrTableFill, index, 0, hiddenRefs(h))...)
+							// Do not compact into spill(base)+16, which is the rooted
+							// fill-value slot spill(base+1) live across the helper safepoint.
+							emit.gcObjectTableFillAt(spill(base), spill(base+1), spill(base+2), index, emit.externPersistentRoots(wasm.InstrTableFill, index, 0, hiddenRefs(h))...)
 						}
 						if sub == 15 {
 							emit.Store(spill(base)+8, uint8(enc.Zero), true)

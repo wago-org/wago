@@ -50,13 +50,15 @@ scan:
 	// without dereferencing arbitrary frame memory.
 	MOVQ	16(R10), R9             // region.linMem (fault-address base)
 	MOVQ	24(R10), R13            // region.ownerLinMem (active primary)
+	TESTQ	R13, R13
+	JZ	next
 	MOVQ	128(R12), AX            // AX = saved RBX (x64 primary linMem)
+	TESTQ	AX, AX
+	JZ	next
 	CMPQ	AX, R13
 	JE	matched
 	CMPQ	R13, $-1                // GuardSharedOwner (^uintptr(0))?
 	JNE	next
-	TESTQ	AX, AX
-	JZ	next
 	CMPQ	96(R12), R9             // saved R15 (REG_R15=7 -> +96) == region.linMem
 	JNE	next
 matched:
@@ -221,11 +223,15 @@ resumeCopyXMM:
 	DECQ	CX
 	JNZ	resumeCopyXMM
 
-	// Restore upper YMM halves if captured and XSAVE header is present.
-	CMPL	212(R11), $0            // act.cont.HasYMM (64 + 148)
-	JE	resumePublish
+	// Mark SSE state present in XSAVE header if present so XRSTOR does not
+	// reset XMM0..XMM15 to zero when the trigger frame had clean SSE state.
 	CMPL	464(R9), $0x46505853    // FP_XSTATE_MAGIC1
 	JNE	resumePublish
+	ORQ	$2, 512(R9)             // xstate_hdr.xfeatures |= XFEATURE_MASK_SSE
+
+	// Restore upper YMM halves if captured.
+	CMPL	212(R11), $0            // act.cont.HasYMM (64 + 148)
+	JE	resumePublish
 	ORQ	$4, 512(R9)             // xstate_hdr.xfeatures |= XFEATURE_MASK_YMM
 	LEAQ	480(R11), R10           // act.cont.YMMH (64 + 416)
 	LEAQ	576(R9), R8             // xstate.ymmh

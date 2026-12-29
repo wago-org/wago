@@ -9,8 +9,6 @@
 package grant
 
 import (
-	"strings"
-
 	"github.com/wago-org/wago/cli/internal/automation"
 	"github.com/wago-org/wago/cli/internal/command"
 	"github.com/wago-org/wago/cli/internal/project"
@@ -45,8 +43,13 @@ func Command(environment Environment) *command.Cmd {
 		},
 		Run: func(c *command.Ctx) {
 			name := c.Optional("[plugin-id]")
+			allowRaw := c.Str("allow")
+			authorities := plugin.SplitCommaList(allowRaw)
+			if allowRaw != "" && len(authorities) == 0 {
+				ui.Usage("plugin grant: --allow requires at least one authority (use --deny-all to deny all)")
+			}
 			selected := 0
-			for _, explicit := range []bool{c.Str("allow") != "", c.Bool("all"), c.Bool("deny-all")} {
+			for _, explicit := range []bool{len(authorities) != 0, c.Bool("all"), c.Bool("deny-all")} {
 				if explicit {
 					selected++
 				}
@@ -60,12 +63,6 @@ func Command(environment Environment) *command.Cmd {
 			scopes, err := plugin.ParseAuthorityScopeOverrides(c.Str("scopes"))
 			if err != nil {
 				ui.Usage("plugin grant: %v", err)
-			}
-			var authorities []string
-			for _, value := range strings.Split(c.Str("allow"), ",") {
-				if value = strings.TrimSpace(value); value != "" {
-					authorities = append(authorities, value)
-				}
 			}
 			environment.Grant(Options{
 				Name: name, Global: c.Bool("global"), Local: c.Bool("local"),

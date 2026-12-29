@@ -2338,13 +2338,14 @@ func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 		}
 	}
 	loadEpoch := SlabMake[int32](f.TmpSlab, nNodes)
+	var epoch int32
 	changed := false
 	for _, bid := range f.RPO {
 		b := &f.Blocks[bid]
 		if len(b.Nodes) < 4 {
 			continue
 		}
-		var epoch int32 = 1
+		epoch++
 		var newNodes []uint16
 		for i, nid := range b.Nodes {
 			nd := &f.Nodes[nid]
@@ -2505,11 +2506,14 @@ func (f *Func) foldSafeLoadOffsets() {
 	}
 	var maxBuf [16]baseMax
 	isBarrier := func(op Op) bool {
-		switch op {
-		case OpStore, OpCall, OpCallIndirect, OpGlobalSet, OpMemCopy, OpMemFill, OpMemGrow, OpUnreachable:
-			return true
+		if op.IsPure() {
+			return false
 		}
-		return false
+		switch op {
+		case OpLoad, OpGlobalGet, OpMemSize:
+			return false
+		}
+		return true
 	}
 	for _, bid := range f.RPO {
 		nodes := f.Blocks[bid].Nodes

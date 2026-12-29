@@ -58,6 +58,16 @@ func TestReportJSONPreservesZeroAndFalseExportProperties(t *testing.T) {
 	}
 }
 
+func TestBuildReportZeroExportsMarshalsToEmptyJSONArray(t *testing.T) {
+	payload, err := json.Marshal(BuildReport(wago.ModuleMetadata{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(payload) != "[]" {
+		t.Fatalf("zero-export JSON = %s, want []", payload)
+	}
+}
+
 func TestExportDetails(t *testing.T) {
 	mutable := true
 	min, max := uint64(1), uint64(4)

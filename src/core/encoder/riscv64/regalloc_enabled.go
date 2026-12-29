@@ -131,10 +131,12 @@ func (a *Asm) regallocImmediate(op, f3 uint32, dst, src Reg, imm int32) {
 	if op == 0x13 && f3 == 0 && imm == 0 && src != Zero {
 		e.Kind, e.Src = regalloccheck.Copy, gp(src)
 	} else if op == 0x03 {
-		if f3 == 2 || f3 == 6 {
+		switch f3 {
+		case 2, 6:
 			e.Size, e.ClearTo = 4, 8
-		}
-		if f3 == 4 {
+		case 5:
+			e.Size, e.ClearTo = 2, 8
+		case 4:
 			e.Size, e.ClearTo = 1, 8
 		}
 		if src == SP {
@@ -159,17 +161,30 @@ func (a *Asm) regallocStore(src, base Reg, off int32, f3 uint32) {
 		return
 	}
 	size := 8
-	if f3 == 2 {
-		size = 4
-	}
-	if f3 == 0 {
+	switch f3 {
+	case 0:
 		size = 1
+	case 1:
+		size = 2
+	case 2:
+		size = 4
 	}
 	e := regalloccheck.Effect{Kind: regalloccheck.Kill, Dst: regalloccheck.Slot(off), Size: size}
 	if src != Zero {
 		e.Kind, e.Src = regalloccheck.Copy, gp(src)
 	}
 	a.regallocObserver(e)
+}
+
+func (a *Asm) regallocFloatStore(base Reg, off int32, f3 uint32) {
+	if a.regallocObserver == nil || base != SP {
+		return
+	}
+	size := 8
+	if f3 == 2 {
+		size = 4
+	}
+	a.regallocObserver(regalloccheck.Effect{Kind: regalloccheck.Kill, Dst: regalloccheck.Slot(off), Size: size})
 }
 
 // LR/SC definitions destroy all prior GP identity, including sign-extended W

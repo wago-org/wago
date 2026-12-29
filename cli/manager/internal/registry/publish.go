@@ -352,9 +352,15 @@ func downloadModuleSource(ctx context.Context, module, version string) (download
 	command.Dir = dir
 	command.Env = isolatedGoEnvironment(os.Environ())
 	automation.ConfigureCommand(command)
-	output, err := command.CombinedOutput()
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	output, err := command.Output()
 	if err != nil {
-		return downloadedModule{}, fmt.Errorf("download %s@%s: %w: %s", module, version, err, strings.TrimSpace(string(output)))
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(string(output))
+		}
+		return downloadedModule{}, fmt.Errorf("download %s@%s: %w: %s", module, version, err, detail)
 	}
 	var report struct{ Path, Version, Sum, Dir, Error string }
 	if err := json.Unmarshal(output, &report); err != nil {

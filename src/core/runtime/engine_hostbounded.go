@@ -41,7 +41,9 @@ func (e *Engine) CallWithHostBaseScalarBounded(access runtimebridge.HostScalarCa
 	if err := initBoundedGoHostCtrlFrame(ctrl); err != nil {
 		return err
 	}
-	clearTrapUnlessInterrupted(trap)
+	if clearTrapUnlessInterrupted(trap) {
+		return trapErrorFromBuffer(TrapInterrupted, trap)
+	}
 	storeOffHeapU64(linMemBase-abi.TrapCellPtrOffset, uint64(slicePtr(trap)))
 	var err error
 	if goruntime.GOARCH == "arm64" {
@@ -123,16 +125,12 @@ func (e *Engine) CallWithHostBaseFixedViewBounded(access runtimebridge.HostScala
 	if err := validateTrapBuffer(trap); err != nil {
 		return err
 	}
-	var initErr error
-	if goruntime.GOARCH == "arm64" {
-		initErr = initBoundedGoHostCtrlFrame(ctrl)
-	} else {
-		initErr = InitHostCtrlFrame(ctrl)
+	if err := initBoundedGoHostCtrlFrame(ctrl); err != nil {
+		return err
 	}
-	if initErr != nil {
-		return initErr
+	if clearTrapUnlessInterrupted(trap) {
+		return trapErrorFromBuffer(TrapInterrupted, trap)
 	}
-	clearTrapUnlessInterrupted(trap)
 	storeOffHeapU64(linMemBase-abi.TrapCellPtrOffset, uint64(slicePtr(trap)))
 	var err error
 	used := false

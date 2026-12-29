@@ -246,7 +246,10 @@ func AcquireJobMemoryGrowableWithPageSize(initialBytes, maxBytes int, pageSizeLo
 		jobMemoryCache.Unlock()
 		prepareReusedLinearPages(j.mem, initialBytes)
 		if warmEnd != 0 && warmEnd > roundUpPage(basedataSize+initialBytes) {
-			_ = madviseDontNeed(j.mem[warmStart:warmEnd])
+			if err := madviseDontNeed(j.mem[warmStart:warmEnd]); err != nil {
+				_ = j.Close()
+				return NewJobMemoryGrowableWithPageSize(initialBytes, maxBytes, pageSizeLog2)
+			}
 		}
 		j.resetWithPageSize(initialBytes, maxBytes, reserveBytes, pageSizeLog2, false)
 		return j, nil
@@ -695,6 +698,8 @@ func (j *JobMemory) Close() error {
 	}
 	j.linOff, j.linLen = 0, 0
 	j.reserveBase, j.reserveLen = 0, 0
+	j.dirtyTracked = 0
+	j.dirtyBitmap = nil
 	return nil
 }
 

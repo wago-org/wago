@@ -32,13 +32,17 @@ func ResolveScope(localDir, globalDir string) (Scope, error) {
 	}
 	local := Truthy(LocalEnv)
 	if local || !Truthy(GlobalEnv) {
-		if _, err := os.Stat(Path(localDir)); local || err == nil {
-			if local && os.IsNotExist(err) {
-				return Scope{}, fmt.Errorf(
-					"no local manifest at %s; run 'wago init' or omit --local to use global plugins",
-					DisplayPath(localDir),
-				)
-			}
+		_, err := os.Stat(Path(localDir))
+		if err != nil && !os.IsNotExist(err) {
+			return Scope{}, err
+		}
+		if local && os.IsNotExist(err) {
+			return Scope{}, fmt.Errorf(
+				"no local manifest at %s; run 'wago init' or omit --local to use global plugins",
+				DisplayPath(localDir),
+			)
+		}
+		if err == nil {
 			dependencies, err := Dependencies(localDir)
 			if err != nil {
 				return Scope{}, err

@@ -221,6 +221,25 @@ func LocalFuncRefsMayEscape(m *wasm.Module) bool {
 			return false
 		}
 	}
+	var scanInstrs func([]wasm.Instruction) bool
+	scanInstrs = func(instrs []wasm.Instruction) bool {
+		for idx := range instrs {
+			in := &instrs[idx]
+			if isDynamicCall(in.Kind) && funcTypeHasRef(in.Index) {
+				return true
+			}
+			if body := in.Body().Instrs; len(body) != 0 && scanInstrs(body) {
+				return true
+			}
+			if thenInstrs := in.Then(); len(thenInstrs) != 0 && scanInstrs(thenInstrs) {
+				return true
+			}
+			if elseInstrs := in.Else(); len(elseInstrs) != 0 && scanInstrs(elseInstrs) {
+				return true
+			}
+		}
+		return false
+	}
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	for i := range m.Code {
 		if body := m.Code[i].BodyBytes; len(body) != 0 {
@@ -237,10 +256,8 @@ func LocalFuncRefsMayEscape(m *wasm.Module) bool {
 			}
 			continue
 		}
-		for _, in := range m.Code[i].Body.Instrs {
-			if isDynamicCall(in.Kind) && funcTypeHasRef(in.Index) {
-				return true
-			}
+		if scanInstrs(m.Code[i].Body.Instrs) {
+			return true
 		}
 	}
 	return false

@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
+//go:build !wago_runtime_no_plugins && (!wago_standalone || !wago_standalone_no_plugins)
+
 // Example 09: plugin configuration, guest arguments, and lifecycle.
 //
 // Run:

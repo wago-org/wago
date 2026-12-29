@@ -33,9 +33,12 @@ type managedFunctionReceiptProof struct {
 	record dependencyRecord
 }
 
+const maxManagedFunctionDenseSeenWords = 1 << 16 // 512 KiB cap on dense seen bitset
+
 type managedFunctionMarkDomain struct {
 	state         *managedFunctionCollector
-	seen          []uint64 // one bit per compact handle; no per-object Go map entry
+	seen          []uint64            // dense bitset for compact low-index handles
+	seenLarge     map[gc.Ref]struct{} // sparse fallback for high-index refs
 	work          []managedFunctionObjectWork
 	at            int
 	liveEnvs      []gc.Root
@@ -44,6 +47,32 @@ type managedFunctionMarkDomain struct {
 	seedsDone     bool
 	mark          *managedFunctionMark
 	transient     gc.RootSet
+}
+
+func (d *managedFunctionMarkDomain) isSeen(ref gc.Ref) bool {
+	index := uint32(ref) >> 1
+	word, bit := int(index>>6), uint64(1)<<(index&63)
+	if word < maxManagedFunctionDenseSeenWords {
+		return word < len(d.seen) && d.seen[word]&bit != 0
+	}
+	_, ok := d.seenLarge[ref]
+	return ok
+}
+
+func (d *managedFunctionMarkDomain) markSeen(ref gc.Ref) {
+	index := uint32(ref) >> 1
+	word, bit := int(index>>6), uint64(1)<<(index&63)
+	if word < maxManagedFunctionDenseSeenWords {
+		if word >= len(d.seen) {
+			d.seen = append(d.seen, make([]uint64, word+1-len(d.seen))...)
+		}
+		d.seen[word] |= bit
+		return
+	}
+	if d.seenLarge == nil {
+		d.seenLarge = make(map[gc.Ref]struct{})
+	}
+	d.seenLarge[ref] = struct{}{}
 }
 
 type managedFunctionMark struct {
@@ -166,9 +195,7 @@ func (d *managedFunctionMarkDomain) VisitObjectRef(ref gc.Ref) {
 	if d.mark.err != nil || !ref.IsObj() {
 		return
 	}
-	index := uint32(ref) >> 1
-	word, bit := int(index>>6), uint64(1)<<(index&63)
-	if word < len(d.seen) && d.seen[word]&bit != 0 {
+	if d.isSeen(ref) {
 		return
 	}
 	hasChildren, err := d.state.collector.ObjectMayHaveChildren(ref)
@@ -176,10 +203,7 @@ func (d *managedFunctionMarkDomain) VisitObjectRef(ref gc.Ref) {
 		d.mark.err = err
 		return
 	}
-	if word >= len(d.seen) {
-		d.seen = append(d.seen, make([]uint64, word+1-len(d.seen))...)
-	}
-	d.seen[word] |= bit
+	d.markSeen(ref)
 	if env := d.state.envs[ref]; env != nil {
 		d.liveEnvs = append(d.liveEnvs, gc.Root(ref))
 		d.mark.visitOwner(env.member)

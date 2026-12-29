@@ -430,23 +430,34 @@ func (rt *Runtime) NewFuncRefGlobal(initial FuncRef, mutable bool) (*Global, err
 	}
 	defer operation.end()
 	descriptor := uint64(0)
+	var owner *Instance
 	if initial.token != 0 {
 		var ok bool
-		descriptor, ok = rt.references().resolve(initial.token)
+		descriptor, owner, ok = rt.references().resolveFuncrefTokenOwner(initial.token)
 		if !ok {
 			return nil, fmt.Errorf("wago: invalid funcref token for global initializer")
 		}
 	}
 	arena, err := coreruntime.NewArena(8)
 	if err != nil {
+		if owner != nil {
+			owner.releaseResourceRoot()
+		}
 		return nil, err
 	}
 	if err := rt.references().registerStoreObject(); err != nil {
 		_ = arena.Close()
+		if owner != nil {
+			owner.releaseResourceRoot()
+		}
 		return nil, err
 	}
 	g := newGlobalInCell(ValFuncRef, descriptor, V128{}, mutable, arena.Alloc(8), arena)
 	g.owner.store = rt.references()
+	if owner != nil {
+		g.owner.retained = map[*Instance]*retainedInstanceRoot{owner: {precise: true}}
+		owner.markNativeControlShared()
+	}
 	return g, nil
 }
 
@@ -619,6 +630,8 @@ func (g *Global) Set(bits uint64) error {
 		if g.owner.closed || len(g.cell) < globalCellSize(typ) {
 			return fmt.Errorf("global storage is closed")
 		}
+	} else if len(g.cell) < globalCellSize(typ) {
+		return fmt.Errorf("global storage is closed")
 	}
 	writeGlobalObject(g, typ, bits)
 	return nil
@@ -719,6 +732,20 @@ func (g *Global) getValueNoLease() (Value, error) {
 		if !collectorObjectTokensBuilt || source == nil || source.gc == nil || source.c == nil || !hasExact {
 			return Value{}, fmt.Errorf("global has no compatible collector-reference owner")
 		}
+		lockedDomain := source.lockGCCollector()
+		defer unlockGCCollector(lockedDomain)
+		state := source.publicGCState()
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		v6Held := source.gc.V6EnterRunning()
+		defer source.gc.V6LeaveRunning(v6Held)
+		o.mu.Lock()
+		if o.closed || len(g.cell) < 8 {
+			o.mu.Unlock()
+			return Value{}, fmt.Errorf("global reference owner metadata is invalid")
+		}
+		bits = readGlobalObject(g, typ)
+		o.mu.Unlock()
 		if bits != uint64(uint32(bits)) {
 			return Value{}, fmt.Errorf("global contains a non-compact collector reference")
 		}
@@ -732,11 +759,6 @@ func (g *Global) getValueNoLease() (Value, error) {
 		if store == nil || source.refStore != store {
 			return Value{}, fmt.Errorf("global has no compatible collector-reference store")
 		}
-		lockedDomain := source.lockGCCollector()
-		defer unlockGCCollector(lockedDomain)
-		state := source.publicGCState()
-		state.mu.Lock()
-		defer state.mu.Unlock()
 		token, err := store.issueGCRefLocked(source, state, ref, exact)
 		if err != nil {
 			return Value{}, fmt.Errorf("global contains an invalid collector reference: %w", err)
@@ -987,6 +1009,8 @@ func (g *Global) SetV128(v V128) error {
 		if g.owner.closed || len(g.cell) < 16 {
 			return fmt.Errorf("global storage is closed")
 		}
+	} else if len(g.cell) < 16 {
+		return fmt.Errorf("global storage is closed")
 	}
 	writeGlobalObjectV128(g, v)
 	return nil
@@ -1603,10 +1627,19 @@ func (c *Compiled) memorySizeBytes() (initial, max int) {
 
 // ImportedGlobalCount returns the number of imported globals at the front of
 // the wasm global-index space.
-func (c *Compiled) ImportedGlobalCount() int { return len(c.executionView().GlobalImports) }
+func (c *Compiled) ImportedGlobalCount() int {
+	c = c.executionView()
+	if c == nil {
+		return 0
+	}
+	return len(c.GlobalImports)
+}
 
 //lint:ignore U1000 Used by RISC-V admission and the standalone generator.
 func (c *Compiled) hasMutableFuncrefGlobals() bool {
+	if c == nil {
+		return false
+	}
 	for _, global := range c.Globals {
 		if global.Mutable && global.Type == ValFuncRef {
 			return true
@@ -1618,6 +1651,9 @@ func (c *Compiled) hasMutableFuncrefGlobals() bool {
 // LocalGlobalCount returns the number of module-defined globals.
 func (c *Compiled) LocalGlobalCount() int {
 	c = c.executionView()
+	if c == nil {
+		return 0
+	}
 	return len(c.Globals) - len(c.GlobalImports)
 }
 
@@ -1627,6 +1663,9 @@ func (c *Compiled) GlobalSlot(idx int) int { return idx * 8 }
 // ExportedGlobal returns metadata for a named exported global.
 func (c *Compiled) ExportedGlobal(name string) (GlobalDef, bool) {
 	c = c.executionView()
+	if c == nil {
+		return GlobalDef{}, false
+	}
 	idx, ok := c.GlobalExports[name]
 	if !ok || idx < 0 || idx >= len(c.Globals) {
 		return GlobalDef{}, false
@@ -1897,6 +1936,15 @@ func (g *Global) validateReferenceImportWithCollector(store *referenceStore, col
 		if !collectorObjectTokensBuilt || source == nil || source.gc == nil || store == nil || collector == nil || source.gc != collector || source.refStore != store || !store.ownsGCCollector(collector) {
 			return fmt.Errorf("collector-reference global requires producer and importer in the same Runtime GC domain")
 		}
+		v6Held := collector.V6EnterRunning()
+		defer collector.V6LeaveRunning(v6Held)
+		o.mu.Lock()
+		if o.closed || len(g.cell) < 8 {
+			o.mu.Unlock()
+			return fmt.Errorf("reference global owner is closed")
+		}
+		bits = readGlobalObject(g, typ)
+		o.mu.Unlock()
 		ref := gc.Ref(uint32(bits))
 		if bits != uint64(ref) {
 			return fmt.Errorf("collector-reference global contains non-compact reference %#x", bits)

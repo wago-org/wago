@@ -36,14 +36,16 @@ func (s *referenceStore) takeGCCollectorsLocked() []*gc.Collector {
 		return nil
 	}
 	var collectors []*gc.Collector
-	for domain := topology.first; domain != nil; domain = domain.next {
-		collectors = append(collectors, domain.collector)
+	for domain := topology.first; domain != nil; {
+		next := domain.next
+		if domain.refs == 0 && domain.claims == 0 && topology.unlinkDomainLocked(domain) {
+			collectors = append(collectors, domain.collector)
+		}
+		domain = next
 	}
-	topology.first = nil
-	topology.last = nil
-	topology.n = 0
-	topology.byCollector = nil
-	topology.gcFrameCodeDirectory = gcFrameCodeDirectory{}
+	if topology.n == 0 {
+		topology.gcFrameCodeDirectory = gcFrameCodeDirectory{}
+	}
 	// Table attachments can outlive logical closure and token/GC retirement.
 	// Their physical owners consume these exact counts at final detach.
 	return collectors

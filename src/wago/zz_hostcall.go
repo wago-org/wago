@@ -1265,11 +1265,15 @@ func (h *HostFuncRef) Close() error {
 		return nil
 	}
 	var release referenceTokenEntries
+	topology := store.lockGCDomainTopology()
 	store.mu.Lock()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		store.mu.Unlock()
+		if topology != nil {
+			topology.gate.Unlock()
+		}
 		return nil
 	}
 	// A runtime-closed store with no live logical instances may finish closing the
@@ -1282,11 +1286,17 @@ func (h *HostFuncRef) Close() error {
 		count := h.importers
 		h.mu.Unlock()
 		store.mu.Unlock()
+		if topology != nil {
+			topology.gate.Unlock()
+		}
 		return fmt.Errorf("wago: host funcref has %d live importer(s); close consumers before the owner", count)
 	}
 	if h.tokenLive && !closingLastTokenRoot {
 		h.mu.Unlock()
 		store.mu.Unlock()
+		if topology != nil {
+			topology.gate.Unlock()
+		}
 		return fmt.Errorf("wago: host funcref has a live funcref token; close its runtime instances before the owner")
 	}
 	h.closed = true
@@ -1297,11 +1307,14 @@ func (h *HostFuncRef) Close() error {
 	if store.liveObjects > 0 {
 		store.liveObjects--
 	}
-	if store.runtimeClosed && store.liveInstances == 0 && store.liveObjects == 0 {
+	if store.canReleaseEntriesLocked() {
 		release = store.releaseEntriesLocked()
 	}
 	h.mu.Unlock()
 	store.mu.Unlock()
+	if topology != nil {
+		topology.gate.Unlock()
+	}
 	releaseReferenceEntries(release)
 	return nil
 }
@@ -2598,7 +2611,7 @@ func (in *Instance) translateHostReferenceArgsMode(values []uint64, types []ValT
 				break
 			}
 			ref := gc.Ref(uint32(bits))
-			if uint64(ref) != bits || (!ref.IsObj() && !ref.IsI31()) || !in.gcRefMatchesValueType(ref, required) {
+			if uint64(ref) != bits || (!ref.IsObj() && !ref.IsI31()) || !in.gcRefMatchesValueTypeWithTypes(ref, required, exactTypes) {
 				return fmt.Errorf("invalid GC reference argument %d", i)
 			}
 			if ref.IsI31() {
@@ -2610,9 +2623,9 @@ func (in *Instance) translateHostReferenceArgsMode(values []uint64, types []ValT
 			var token uint64
 			var err error
 			if caller != nil {
-				token, err = in.refStore.issueCallbackGCRef(*caller, ref, required)
+				token, err = in.refStore.issueCallbackGCRefWithTypes(*caller, ref, required, exactTypes)
 			} else {
-				token, err = in.refStore.issueGCRef(in, ref, required)
+				token, err = in.refStore.issueGCRefWithTypes(in, ref, required, exactTypes)
 			}
 			if err != nil {
 				return fmt.Errorf("GC reference argument %d: %w", i, err)
@@ -2687,7 +2700,7 @@ func (in *Instance) translateHostReferenceResults(activation gcHostActivationTok
 			}
 			ref := gc.Ref(uint32(bits))
 			if uint64(ref) == bits && ref.IsI31() {
-				if !in.gcRefMatchesValueType(ref, required) {
+				if !in.gcRefMatchesValueTypeWithTypes(ref, required, exactTypes) {
 					return fmt.Errorf("i31 result %d does not match its exact structural type", i)
 				}
 				break
@@ -2698,7 +2711,7 @@ func (in *Instance) translateHostReferenceResults(activation gcHostActivationTok
 			if !collectorObjectTokensBuilt {
 				return fmt.Errorf("GC reference result %d: invalid GC host result token", i)
 			}
-			resolved, err := in.refStore.stageGCHostResult(in, activation, bits, required, uint8(slot))
+			resolved, err := in.refStore.stageGCHostResultWithTypes(in, activation, bits, required, exactTypes, uint8(slot))
 			if err != nil {
 				return fmt.Errorf("GC reference result %d: %w", i, err)
 			}
@@ -2794,6 +2807,7 @@ func (in *Instance) callNativeSyncWithTrapContext(entry uintptr, activeTrap []by
 			public.mu.Unlock()
 		}
 	}
+	v6Imported := in.enterV6NativeImportedDomains()
 	cleanup.run(func() {
 		// ARM64 benefits from recovering in the unprepared driver itself. Keep
 		// AMD64's existing boundary: paired measurements regressed its view calls.
@@ -2804,6 +2818,7 @@ func (in *Instance) callNativeSyncWithTrapContext(entry uintptr, activeTrap []by
 		}
 	})
 	cleanup.run(func() {
+		v6Imported.leave()
 		if v6Held {
 			if err == nil && !cleanup.panicked {
 				in.captureV6PendingResultRootsLocked()

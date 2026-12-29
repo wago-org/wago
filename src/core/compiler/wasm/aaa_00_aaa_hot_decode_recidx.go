@@ -54,6 +54,10 @@ func markRecursiveCompTypeIndexes(ct *CompType, base, limit uint32) {
 		}
 	case CompArray:
 		markRecursiveFieldTypeIndexes(&ct.Array, base, limit)
+	case CompCont:
+		idx := markRecursiveTypeIdx(ct.ContFuncTypeIdx(), base, limit)
+		ct.ContFunc = idx.Index
+		ct.ContFuncRec = idx.Rec
 	}
 }
 

@@ -200,7 +200,8 @@ func isZeroInstantiateOptions(opts *InstantiateOptions) bool {
 		opts.pluginGC == nil && opts.pluginGCImports == nil &&
 		!opts.hasExecutionPolicy && opts.origin == InstantiateDirect &&
 		opts.memoryLimitPages == 0 && opts.maxInstanceMetadataBytes == 0 &&
-		opts.nativeStackBytes == 0 && opts.moduleIdentity == (ModuleIdentity{})
+		opts.nativeStackBytes == 0 && opts.moduleIdentity == (ModuleIdentity{}) &&
+		!opts.skipStart
 }
 
 func instantiateArgs(args []any) (InstantiateOptions, error) {
@@ -281,7 +282,7 @@ func instantiateCoreWithModuleLease(c, mappingOwner *Compiled, opts InstantiateO
 		opts.MaxCompiledMetadataBytes == 0 && opts.maxInstanceMetadataBytes == 0 &&
 		opts.memoryLimitPages == 0 && opts.nativeStackBytes == 0 &&
 		opts.InvokeCacheSlots == 0 && opts.startContext == nil &&
-		opts.runtime == nil && moduleUse.release == nil {
+		opts.runtime == nil && moduleUse.release == nil && !opts.skipStart {
 		if memo := c.loadValidateMemo(); memo != nil && memo.fastLazyEligible {
 			if snapshot := memo.executionView(); snapshot != nil {
 				if indexes := mappingOwner.loadCompileIndexes(); indexes == nil || indexes.sealCode == nil {
@@ -608,9 +609,9 @@ func (b *instanceBuilder) rollbackPreparedState() {
 			b.rollbackTagImports(&cleanup)
 		}
 	}
-	if b.registeredInstance != nil && b.registeredInstance.refStore != nil {
+	if referenceStoreForImage && b.registeredInstance != nil && b.registeredInstance.refStore != nil {
 		cleanup.run(func() {
-			b.registeredInstance.referenceLifetime().notifyStore(b.registeredInstance.refStore, referenceLifetimeClosed)
+			b.registeredInstance.refStore.abortRegisteredInstance(b.registeredInstance)
 		})
 	}
 	if collectorRuntimeForImage {
@@ -1245,11 +1246,27 @@ func callImportedStart(fn syncHostBinding, caller instanceHostModule) (err error
 }
 
 func (c *Compiled) needsPublicFuncrefHostReentry() bool {
-	if !tablesForImage || c == nil || !c.hasFuncrefTable() {
+	if c == nil {
 		return false
 	}
 	for _, sig := range c.Funcs {
 		if hasValType(sig.Params, ValFuncRef) {
+			return true
+		}
+	}
+	if tablesForImage && c.hasFuncrefTable() {
+		if c.hasTableExportMetadata {
+			for _, tableIdx := range c.tableExports {
+				if c.tableElementType(tableIdx) == ValFuncRef {
+					return true
+				}
+			}
+		} else if c.HasTable && c.tableElementType(0) == ValFuncRef {
+			return true
+		}
+	}
+	for i := range c.Globals {
+		if c.Globals[i].Type == ValFuncRef {
 			return true
 		}
 	}

@@ -578,6 +578,9 @@ func run(command *exec.Cmd, started func()) (int, error) {
 	exited := make(chan childExit, 1)
 	go waitDirectChild(command.Process.Pid, states, exited)
 	stopChild := func(received os.Signal) (int, error) {
+		if sig, ok := received.(syscall.Signal); ok && sig != syscall.SIGINT && sig != syscall.SIGQUIT {
+			_ = signalProcessIdentity(directChild, sig)
+		}
 		timer := time.NewTimer(stopGrace)
 		select {
 		case <-exited:
@@ -600,7 +603,6 @@ func run(command *exec.Cmd, started func()) (int, error) {
 		select {
 		case <-parentExited:
 			_ = childLifetime.Close()
-			_ = signalProcessIdentity(directChild, syscall.SIGTERM)
 			return stopChild(syscall.SIGTERM)
 		case result := <-exited:
 			if cleanupErr := cleanup(); cleanupErr != nil {
@@ -782,7 +784,7 @@ func descendants(root, limit int) ([]processInfo, error) {
 			continue
 		}
 		tasks, err := processTasks(parent.pid, maxThreads)
-		if errors.Is(err, os.ErrNotExist) {
+		if isProcGone(err) {
 			continue
 		}
 		if err != nil {
@@ -790,7 +792,7 @@ func descendants(root, limit int) ([]processInfo, error) {
 		}
 		for _, task := range tasks {
 			file, openErr := os.Open("/proc/" + strconv.Itoa(parent.pid) + "/task/" + strconv.Itoa(task) + "/children")
-			if errors.Is(openErr, os.ErrNotExist) {
+			if isProcGone(openErr) {
 				continue
 			}
 			if openErr != nil {
@@ -817,6 +819,9 @@ func descendants(root, limit int) ([]processInfo, error) {
 			}
 			scanErr := scanner.Err()
 			closeErr := file.Close()
+			if isProcGone(scanErr) || isProcGone(closeErr) {
+				continue
+			}
 			if scanErr != nil {
 				return processes, scanErr
 			}
@@ -826,6 +831,10 @@ func descendants(root, limit int) ([]processInfo, error) {
 		}
 	}
 	return processes, nil
+}
+
+func isProcGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 func processTasks(pid, limit int) ([]int, error) {

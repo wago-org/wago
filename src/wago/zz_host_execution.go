@@ -557,6 +557,10 @@ func (a *hostLoopActivation) dispatchParkedHost(active *Instance, ctrl uintptr, 
 	// Descriptor validation above can fail. Keep the original GC lease until
 	// it succeeds so entry cleanup never releases a reader already suspended
 	// before the parked-host resume journal was installed.
+	var v6ParkedImported v6EnteredStores
+	if collectorRuntimeForImage {
+		v6ParkedImported = leaseOwner.snapshotV6ImportedDomains(active, root)
+	}
 	if leaseOwner.hostCallNeedsGCSuspension() {
 		suspension := leaseOwner.suspendGCInvocation(id)
 		gcSuspension = &suspension
@@ -567,6 +571,7 @@ func (a *hostLoopActivation) dispatchParkedHost(active *Instance, ctrl uintptr, 
 		if root != nil && root != active && root.gc != active.gc {
 			v6ParkedRoot = root.parkV6ForHostCall()
 		}
+		v6ParkedImported.park()
 	}
 	if localMu != nil {
 		localMu.Unlock()
@@ -612,6 +617,9 @@ func (a *hostLoopActivation) dispatchParkedHost(active *Instance, ctrl uintptr, 
 			}
 		} else {
 			nativeExecutionMu.Lock()
+		}
+		if collectorRuntimeForImage {
+			v6ParkedImported.unpark()
 		}
 		if collectorRuntimeForImage && v6ParkedRoot {
 			root.unparkV6StoreOnly()
@@ -729,6 +737,11 @@ func (a *hostLoopActivation) dispatchSharedAtomicWait(active *Instance, ctrl uin
 		defer popGCHostActivation(activation)
 	}
 	leaseOwner := hostGCLeaseOwner(active, a.root)
+	parkedNativeInvocation := railshotParkedNativeInvocation(active)
+	var v6ParkedImported v6EnteredStores
+	if collectorRuntimeForImage {
+		v6ParkedImported = leaseOwner.snapshotV6ImportedDomains(active, a.root)
+	}
 	var gcSuspension *gcInvocationSuspension
 	if leaseOwner.hostCallNeedsGCSuspension() {
 		suspension := leaseOwner.suspendGCInvocation(a.context(active).id)
@@ -740,6 +753,7 @@ func (a *hostLoopActivation) dispatchSharedAtomicWait(active *Instance, ctrl uin
 		if a.root != nil && a.root != active && a.root.gc != active.gc {
 			v6ParkedRoot = a.root.parkV6ForHostCall()
 		}
+		v6ParkedImported.park()
 	}
 	nativeExecutionMu.Unlock()
 	defer func() {
@@ -748,6 +762,7 @@ func (a *hostLoopActivation) dispatchSharedAtomicWait(active *Instance, ctrl uin
 		}
 		nativeExecutionMu.Lock()
 		if collectorRuntimeForImage {
+			v6ParkedImported.unpark()
 			if v6ParkedRoot {
 				a.root.unparkV6StoreOnly()
 			}
@@ -759,8 +774,17 @@ func (a *hostLoopActivation) dispatchSharedAtomicWait(active *Instance, ctrl uin
 		if err := active.bindNativeContext(); err != nil {
 			panic(invalidHostReference{err: err})
 		}
+		stackOwner := active
+		if railshotNativeContextTrapABI() && a.root != nil {
+			stackOwner = a.root
+		}
+		active.jm.SetStackFence(stackOwner.eng.StackLimit())
+		if err := active.jm.RebindTrapCell(stackOwner.trap); err != nil {
+			panic(invalidHostReference{err: err})
+		}
 		active.jm.SetCustomCtx(ctrl)
 		*control = saved
+		railshotRestoreNativeInvocation(active, a.root, parkedNativeInvocation)
 	}()
 	active.dispatchAtomicWaitHelperContext(helper, args, results, ctx)
 }

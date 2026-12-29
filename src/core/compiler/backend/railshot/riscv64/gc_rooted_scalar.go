@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -896,10 +896,11 @@ func (p *rootedScalarReferenceInitializer) valueMatches(value rootedScalarAggreg
 		ref := want.Ref()
 		heap := ref.Heap()
 		if heap.Kind() == wasm.HeapTypeIndex && heap.Type().Rec {
-			if heap.Type().Index != 0 {
+			resolved, ok := p.resolveRecTypeIndex(owner, heap.Type().Index)
+			if !ok {
 				return false
 			}
-			want = wasm.RefVal(wasm.Ref(ref.Nullable(), wasm.IndexedHeap(wasm.TypeIdx{Index: owner}), ref.Exact()))
+			want = wasm.RefVal(wasm.Ref(ref.Nullable(), wasm.IndexedHeap(wasm.TypeIdx{Index: resolved}), ref.Exact()))
 		}
 	}
 	if want.Kind() != wasm.ValRef {
@@ -912,6 +913,24 @@ func (p *rootedScalarReferenceInitializer) valueMatches(value rootedScalarAggreg
 		return p.constructedSubtype(value.typeIndex, want.Ref())
 	}
 	return p.m.ReferenceTypeSubtype(value.typ.Ref(), want.Ref())
+}
+
+func (p *rootedScalarReferenceInitializer) resolveRecTypeIndex(owner, member uint32) (uint32, bool) {
+	if p == nil || p.m == nil {
+		return 0, false
+	}
+	var base uint32
+	for _, group := range p.m.Types {
+		n := uint32(len(group.SubTypes))
+		if owner >= base && owner-base < n {
+			if member >= n {
+				return 0, false
+			}
+			return base + member, true
+		}
+		base += n
+	}
+	return 0, false
 }
 
 func (p *rootedScalarReferenceInitializer) validateAggregateExpression(expr wasm.Expr, required wasm.RefType, globalLimit int) bool {
@@ -1437,6 +1456,12 @@ func rootedScalarHelperSlots(m *wasm.Module) int {
 				slots = max(slots, 4)
 			case wasm.InstrTableCopy:
 				slots = max(slots, 5)
+			case wasm.InstrArrayFill:
+				slots = max(slots, 5)
+			case wasm.InstrArrayInitData, wasm.InstrArrayInitElem:
+				slots = max(slots, 6)
+			case wasm.InstrArrayCopy:
+				slots = max(slots, 7)
 			}
 		}
 	}

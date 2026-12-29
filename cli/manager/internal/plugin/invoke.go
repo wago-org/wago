@@ -51,8 +51,8 @@ func ApplyScope(args []string, environment Environment) error {
 			return nil
 		}
 		if err := environment.SelectScope(
-			hasBoolFlag(args[2:], "--global", "-g"),
-			hasBoolFlag(args[2:], "--local", "-l"),
+			hasBoolFlag(args[2:], nil, "--global", "-g"),
+			hasBoolFlag(args[2:], nil, "--local", "-l"),
 			false,
 		); err != nil {
 			return fmt.Errorf("plugin %s: %w", args[1], err)
@@ -60,10 +60,14 @@ func ApplyScope(args []string, environment Environment) error {
 		return nil
 	}
 	if args[0] == "build" {
+		buildValueFlags := map[string]bool{
+			"--output": true, "-o": true, "--core": true, "--target": true,
+			"--os": true, "--arch": true, "--invoke": true, "-e": true,
+		}
 		if err := environment.SelectScope(
-			hasBoolFlag(args[1:], "--global", "-g"),
-			hasBoolFlag(args[1:], "--local"),
-			hasBoolFlag(args[1:], "--bare"),
+			hasBoolFlag(args[1:], buildValueFlags, "--global", "-g"),
+			hasBoolFlag(args[1:], buildValueFlags, "--local"),
+			hasBoolFlag(args[1:], buildValueFlags, "--bare"),
 		); err != nil {
 			return fmt.Errorf("build: %w", err)
 		}
@@ -116,8 +120,30 @@ func applyRunScope(args []string, environment Environment) error {
 	return nil
 }
 
-func hasBoolFlag(args []string, names ...string) bool {
-	for _, arg := range args {
+func hasBoolFlag(args []string, valueFlags map[string]bool, names ...string) bool {
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		if arg == "--" {
+			return false
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		flagName, _, inline := strings.Cut(arg, "=")
+		if valueFlags[flagName] {
+			if !inline && index+1 < len(args) {
+				index++
+			}
+			continue
+		}
+		if flagName == "--parallel" || flagName == "-p" {
+			if !inline && index+1 < len(args) {
+				if _, err := strconv.Atoi(args[index+1]); err == nil {
+					index++
+				}
+			}
+			continue
+		}
 		for _, name := range names {
 			if arg == name {
 				return true

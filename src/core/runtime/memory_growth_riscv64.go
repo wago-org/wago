@@ -11,7 +11,6 @@ package runtime
 
 import (
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/wago-org/wago/src/core/runtime/abi"
 )
@@ -38,8 +37,8 @@ func (j *JobMemory) GrowSharedMemory(delta, policyMax uint32) uint32 {
 		}
 	}
 	base := j.LinMemBase()
-	atomic.StoreUint32((*uint32)(unsafe.Pointer(base-abi.LinMemCurrentPagesOffset)), uint32(next))
-	atomic.StoreUint32((*uint32)(unsafe.Pointer(base-abi.LinMemLegacyBytesOffset)), uint32(bytes))
-	atomic.StoreUint64((*uint64)(unsafe.Pointer(base-abi.ActualLinMemByteSize64Offset)), uint64(bytes))
+	atomic.StoreUint32((*uint32)(offHeapPointer(base-abi.LinMemCurrentPagesOffset)), uint32(next))
+	atomic.StoreUint32((*uint32)(offHeapPointer(base-abi.LinMemLegacyBytesOffset)), uint32(bytes))
+	atomic.StoreUint64((*uint64)(offHeapPointer(base-abi.ActualLinMemByteSize64Offset)), uint64(bytes))
 	return old
 }

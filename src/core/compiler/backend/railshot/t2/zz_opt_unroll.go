@@ -717,12 +717,11 @@ func (f *zColdFunc) unrollPredicatedBitScanLoops(groupSizes []int) bool {
 			if nd.Dead {
 				continue
 			}
-			switch nd.Op {
-			case OpStore, OpCall, OpCallIndirect, OpMemGrow, OpMemCopy, OpMemFill, OpUnreachable, OpSpillGap, OpReloadGap, OpParam, OpPhi, OpGlobalSet, OpTableGet, OpTableSet, OpGCV6StructAlloc, OpGCV6ArrayAlloc, OpGCV6BoundsCheck:
-				okBody = false
-			case OpLoad:
+			if nd.Op == OpLoad {
 				loadCount++
 				ldNID = nid
+			} else if (!nd.Op.IsPure() && nd.Op != OpGlobalGet && nd.Op != OpMemSize) || nd.Op == OpParam || nd.Op == OpPhi {
+				okBody = false
 			}
 			if !okBody || loadCount > 1 {
 				okBody = false
@@ -1497,6 +1496,9 @@ func (f *zColdFunc) unrollSmallInnerLoops(factor int) bool {
 			if f.Blocks[hdrID].TermCond != NoVal {
 				bumpUse(f.Blocks[hdrID].TermCond)
 			}
+			for _, up := range phis {
+				bumpUse(up.backVal)
+			}
 			for _, nid := range origHNodes {
 				nd := &f.Nodes[nid]
 				if nd.Dead || nd.Op.IsConst() {
@@ -1544,7 +1546,7 @@ func (f *zColdFunc) unrollSmallInnerLoops(factor int) bool {
 				if !((bn.Arg0 == up.phiID && bn.Arg1 != up.phiID) || (bn.Arg1 == up.phiID && bn.Arg0 != up.phiID)) {
 					continue
 				}
-				if phiUseCnt[pi] != 1 || backUseCnt[pi] != 0 {
+				if phiUseCnt[pi] != 1 || backUseCnt[pi] != 1 {
 					continue
 				}
 				if directUseBlks.hasVal(up.phiID) {

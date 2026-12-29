@@ -14,3 +14,7 @@ import "os"
 func replaceExisting(source, destination string) error {
 	return os.Rename(source, destination)
 }
+
+func removeTempFile(path string) error {
+	return os.Remove(path)
+}

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (linux || darwin) && !tinygo
+//go:build ((linux || darwin) && (amd64 || arm64) && !tinygo) || (linux && riscv64 && !tinygo && !wago_target_tinygo)
 
 package runtime
 
@@ -30,11 +30,12 @@ func (j *JobMemory) EnableDirtyTracking() error {
 	j.hostViewMu.Lock()
 	defer j.hostViewMu.Unlock()
 
-	curBytes := roundUpPage(j.curBytes())
-	if curBytes == 0 {
+	raw := j.curBytes()
+	if raw <= 0 {
 		j.clearDirtyTrackingLocked()
 		return nil
 	}
+	curBytes := roundUpPage(raw)
 	ps := pageSize
 	shift := uint32(bits.TrailingZeros(uint(ps)))
 	numPages := curBytes / ps
@@ -128,7 +129,10 @@ func (j *JobMemory) DirtyPages() (pages []uint32, hostPageSize int, tracked bool
 		}
 	}
 	// Any pages grown beyond dirtyTracked are conservatively treated as dirty.
-	curPages := roundUpPage(j.curBytes()) / ps
+	curPages := 0
+	if raw := j.curBytes(); raw > 0 {
+		curPages = roundUpPage(raw) / ps
+	}
 	for p := trackedPages; p < curPages; p++ {
 		pages = append(pages, uint32(p))
 	}
@@ -164,7 +168,10 @@ func (j *JobMemory) ClearDirtyPages() error {
 		}
 	}
 	// If memory grew since tracking started, expand tracking to cover the new size.
-	curBytes := roundUpPage(j.curBytes())
+	curBytes := 0
+	if raw := j.curBytes(); raw > 0 {
+		curBytes = roundUpPage(raw)
+	}
 	if curBytes > j.dirtyTracked {
 		extra := unsafe.Slice((*byte)(offHeapPointer(linBase+uintptr(j.dirtyTracked))), curBytes-j.dirtyTracked)
 		if err := syscall.Mprotect(extra, syscall.PROT_READ); err != nil {

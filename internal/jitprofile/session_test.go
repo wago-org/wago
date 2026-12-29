@@ -62,3 +62,22 @@ func TestBoundedJournalReportsLoss(t *testing.T) {
 		t.Fatal("published after close")
 	}
 }
+
+func TestRegisterStripsSourcesWhenSourceMapsDisabled(t *testing.T) {
+	s := New(Options{SourceMaps: false})
+	im := testImage()
+	im.Sources = []SourceRange{{Offset: 0, Size: 2, Function: 3, WasmOffset: 1}}
+	im.InlineFrames = []InlineFrame{{Function: 3, WasmOffset: 0}}
+	im.SourceCoverage = "sparse"
+	if id := s.Register(im, nil); id == 0 {
+		t.Fatal("Register unexpectedly dropped valid image")
+	}
+	events, status := s.Read(0)
+	if status.Dropped != 0 || len(events) != 1 || events[0].Image == nil {
+		t.Fatalf("events = %#v, status = %+v", events, status)
+	}
+	got := events[0].Image
+	if len(got.Sources) != 0 || len(got.InlineFrames) != 0 || got.SourceCoverage != "" {
+		t.Fatalf("Register retained source metadata with SourceMaps=false: %+v", got)
+	}
+}

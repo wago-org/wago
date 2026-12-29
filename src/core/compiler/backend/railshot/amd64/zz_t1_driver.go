@@ -1913,7 +1913,7 @@ func (f *zT1Body) releaseDroppedValue(e *elem) {
 				f.loadFMemRef(x, e)
 				f.releaseF(x)
 			} else {
-				r := f.memRefValue(e) // never write a borrowed address register
+				r := f.memRefValue(e, 0) // never write a borrowed address register
 				f.release(r)
 			}
 		}

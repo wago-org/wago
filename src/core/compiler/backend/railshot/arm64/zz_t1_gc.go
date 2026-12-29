@@ -199,16 +199,18 @@ func (f *zT1Body) emitFBInner(sub uint32, r *wasm.Reader) error {
 		nullable := sub == 21
 		if heap >= 0 {
 			top := f.s.back()
-			if _, targetIsFunc := f.m.TypeFunc(uint32(heap)); targetIsFunc && top != nil && top.elemKind() == ekValue && top.st.kind == stFuncRef && top.st.aux >= uint32(f.m.ImportedFuncCount()) && top.st.aux < uint32(len(f.m.FuncTypes)) {
-				f.popValue()
-				actual := wasm.Ref(false, wasm.IndexedHeap(f.m.FuncTypes[top.st.index()]), false)
-				required := wasm.Ref(nullable, wasm.IndexedHeap(wasm.TypeIdx{Index: uint32(heap)}), false)
-				matched := int64(0)
-				if f.m.ReferenceTypeSubtype(actual, required) {
-					matched = 1
+			if _, targetIsFunc := f.m.TypeFunc(uint32(heap)); targetIsFunc && top != nil && top.elemKind() == ekValue && top.st.kind == stFuncRef && top.st.aux >= uint32(f.m.ImportedFuncCount()) {
+				if actualType, ok := f.m.FuncTypeIndex(top.st.aux); ok {
+					f.popValue()
+					actual := wasm.Ref(false, wasm.IndexedHeap(actualType), false)
+					required := wasm.Ref(nullable, wasm.IndexedHeap(wasm.TypeIdx{Index: uint32(heap)}), false)
+					matched := int64(0)
+					if f.m.ReferenceTypeSubtype(actual, required) {
+						matched = 1
+					}
+					f.pushValue(storage{kind: stConst, typ: mtI32, cval: matched})
+					return nil
 				}
-				f.pushValue(storage{kind: stConst, typ: mtI32, cval: matched})
-				return nil
 			}
 		}
 		_, targetIsFunc := f.m.TypeFunc(uint32(heap))
@@ -298,15 +300,12 @@ func (f *zT1Body) emitFBInner(sub uint32, r *wasm.Reader) error {
 				f.trapIfZero(ref, true, true, trapCastFailure)
 			}
 			switch heap {
-			case -20, -19, -18: // i31, eq, any
-				tag := f.allocReg(maskOf(ref))
-				f.a.AndImm64(tag, ref, 1)
-				f.cmpImm(tag, 0, true)
-				f.release(tag)
+			case -20, -19: // i31, eq
+				f.a.TstImm32(ref, 1)
 				f.trapIf(condE, trapCastFailure)
 			case -15, -21, -22: // none, struct, array: no non-null inhabitant without collector types
 				f.trapAlways(trapCastFailure)
-			case -16, -17, -23: // func, extern, exn: every non-null value of the hierarchy passes
+			case -18, -16, -17, -23: // any, func, extern, exn: every non-null value of the hierarchy passes
 			case -13, -14, -12: // nofunc, noextern, noexn: no non-null inhabitant
 				f.trapAlways(trapCastFailure)
 			default:
@@ -451,13 +450,17 @@ func (f *zT1Body) emitFBInner(sub uint32, r *wasm.Reader) error {
 			if nextOp, ok := r.Peek(); ok && nextOp == 0x21 {
 				peek := *r
 				_, _ = peek.Byte()
-				if lidx, err := peek.U32(); err == nil && int(lidx) < f.nLocals {
-					if pr, isFloat, ok := f.pinReg(int(lidx)); ok && !isFloat &&
-						!maskOf(X14, X16, X17).has(pr) && f.locals[lidx].state != lsStackReg {
-						fusedSetLocal = int(lidx)
-						fusedSetNext = peek
-						f.v6StructSetDstReg = pr
-						f.v6StructSetFused = false
+				if lidx, err := peek.U32(); err == nil {
+					written := int(lidx) + f.localBase
+					if written < f.nLocals {
+						if pr, isFloat, ok := f.pinReg(written); ok && !isFloat &&
+							!maskOf(X14, X16, X17).has(pr) && f.locals[written].state != lsStackReg &&
+							!f.v6StackHasLocalBelowN(uint32(written), len(st.Comp.Fields)) {
+							fusedSetLocal = written
+							fusedSetNext = peek
+							f.v6StructSetDstReg = pr
+							f.v6StructSetFused = false
+						}
 					}
 				}
 			}
@@ -472,7 +475,22 @@ func (f *zT1Body) emitFBInner(sub uint32, r *wasm.Reader) error {
 		if fused && fusedSetLocal >= 0 {
 			*r = fusedSetNext
 			f.locals[fusedSetLocal].state = lsReg
+			f.invalidateLocalWriteFacts(fusedSetLocal)
 			f.setFactsForLocal(fusedSetLocal, 0)
+			if fusedSetLocal < 64 {
+				if f.v6IfGuardDepth != 0 && (fusedSetLocal == f.v6IfGuardIdx || fusedSetLocal == f.v6IfGuardBound) {
+					f.v6IfGuardDepth = 0
+				}
+				for j := range f.v6ArrLenLocal {
+					if f.v6ArrLenLocal[j] == int16(fusedSetLocal)+1 {
+						f.v6ArrLenLocal[j] = 0
+					}
+				}
+				f.v6ArrLenLocal[fusedSetLocal] = 0
+				f.v6NonNegMask &^= 1 << uint(fusedSetLocal)
+				f.localWritten |= 1 << uint(fusedSetLocal)
+			}
+			f.v6PendingArrLen = 0
 			f.v6MarkLocalNullChecked(fusedSetLocal)
 			if sz, ok := f.v6StructTotalSize(typeIndex); ok && sz <= 8192 {
 				f.v6MarkLocalFreshNursery(fusedSetLocal)
@@ -489,7 +507,7 @@ func (f *zT1Body) emitFBInner(sub uint32, r *wasm.Reader) error {
 		}
 		if forwardOK {
 			f.dropValue()
-			f.pushValue(forward)
+			f.pushForwardedStorage(forward)
 			*r = next
 			f.stats.peep("gc-constructor-get-forward")
 		} else {
@@ -549,12 +567,15 @@ func (f *zT1Body) emitFBInner(sub uint32, r *wasm.Reader) error {
 				if nextOp, ok := r.Peek(); ok && (nextOp == 0x21 || nextOp == 0x22) {
 					peek := *r
 					_, _ = peek.Byte()
-					if lidx, err := peek.U32(); err == nil && int(lidx) < f.nLocals {
-						if pr, isFloat, ok := f.pinReg(int(lidx)); ok && !isFloat && pr != X15 && !f.v6StackHasLocalBelowTop(lidx) {
-							fusedGetLocal = int(lidx)
-							fusedGetReg = pr
-							fusedGetTee = nextOp == 0x22
-							fusedGetNext = peek
+					if lidx, err := peek.U32(); err == nil {
+						written := int(lidx) + f.localBase
+						if written < f.nLocals {
+							if pr, isFloat, ok := f.pinReg(written); ok && !isFloat && pr != X15 && !f.v6StackHasLocalBelowTop(uint32(written)) {
+								fusedGetLocal = written
+								fusedGetReg = pr
+								fusedGetTee = nextOp == 0x22
+								fusedGetNext = peek
+							}
 						}
 					}
 				}
@@ -792,12 +813,15 @@ func (f *zT1Body) emitGCArray(sub uint32, r *wasm.Reader) error {
 				if nextOp, ok := r.Peek(); ok && (nextOp == 0x21 || nextOp == 0x22) {
 					peek := *r
 					_, _ = peek.Byte()
-					if lidx, err := peek.U32(); err == nil && int(lidx) < f.nLocals {
-						if pr, isFloat, ok := f.pinReg(int(lidx)); ok && !isFloat && pr != X15 && !f.v6StackHasLocalBelowTop2(lidx) {
-							fusedArrLocal = int(lidx)
-							fusedArrReg = pr
-							fusedArrTee = nextOp == 0x22
-							fusedArrNext = peek
+					if lidx, err := peek.U32(); err == nil {
+						written := int(lidx) + f.localBase
+						if written < f.nLocals {
+							if pr, isFloat, ok := f.pinReg(written); ok && !isFloat && pr != X15 && !f.v6StackHasLocalBelowTop2(uint32(written)) {
+								fusedArrLocal = written
+								fusedArrReg = pr
+								fusedArrTee = nextOp == 0x22
+								fusedArrNext = peek
+							}
 						}
 					}
 				}
@@ -1046,22 +1070,22 @@ func (f *zT1Body) emitDynamicFunctionSubtypeTest(targetType uint32, nullable boo
 		return fmt.Errorf("arm64: dynamic function ref.test lost canonical operand")
 	}
 	value := f.allocReg(0)
+	base := f.allocReg(maskOf(value))
+	end := f.allocReg(maskOf(value, base))
+	quotient := f.allocReg(maskOf(value, base, end))
+	remainder := f.allocReg(maskOf(value, base, end, quotient))
 	f.ld64(value, SP, f.spillOff(valueElem.st.slotIndex()))
 	nullSite := f.zeroBranch(value, true, true)
-	base := f.allocReg(maskOf(value))
 	f.ld64(base, linMemReg, -int32(offFuncRefDescPtr))
 	f.cmpRR(value, base, true)
 	unknownSites := []int{f.a.Bcond(condBE)}
-	end := f.allocReg(maskOf(value, base))
 	f.a.MovImm64(end, uint64((f.m.ImportedFuncCount()+len(f.m.FuncTypes)+1)*runtime.FuncRefDescBytes))
 	f.a.Add64(end, base, end)
 	f.cmpRR(value, end, true)
 	unknownSites = append(unknownSites, f.a.Bcond(condAE))
 	f.a.Sub64(value, value, base)
 	f.a.MovImm64(end, runtime.FuncRefDescBytes)
-	quotient := f.allocReg(maskOf(value, base, end))
 	f.a.Udiv64(quotient, value, end)
-	remainder := f.allocReg(maskOf(value, base, end, quotient))
 	f.a.Msub64(remainder, quotient, end, value)
 	unknownSites = append(unknownSites, f.zeroBranch(remainder, true, false))
 	f.a.SubImm64(quotient, quotient, 1)
@@ -1157,12 +1181,12 @@ func (f *zT1Body) emitDynamicFunctionSubtypeTest(targetType uint32, nullable boo
 
 func (f *zT1Body) emitLocalFunctionSubtypeIdentityCheck(value Reg, targetType uint32, nullable, exactTarget bool, trapCode uint32) {
 	success := make([]int, 0, f.m.ImportedFuncCount()+len(f.m.FuncTypes)+1)
+	base := f.allocReg(maskOf(value))
+	candidate := f.allocReg(maskOf(value).add(base))
 	if nullable {
 		success = append(success, f.zeroBranch(value, true, true))
 	}
-	base := f.allocReg(maskOf(value))
 	f.ld64(base, linMemReg, -int32(offFuncRefDescPtr))
-	candidate := f.allocReg(maskOf(value).add(base))
 	required := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: targetType}), exactTarget)
 	total := f.m.ImportedFuncCount() + len(f.m.FuncTypes)
 	for functionIndex := 0; functionIndex < total; functionIndex++ {
@@ -1202,9 +1226,6 @@ func moduleHasCollectorTypes(m *wasm.Module) bool {
 }
 
 func (f *zT1Body) emitGCBranchCast(sub uint32, r *wasm.Reader) error {
-	if !f.gcStructHelpers {
-		return fmt.Errorf("arm64: unsupported staged branch cast without GC helpers")
-	}
 	flags, err := r.Byte()
 	if err != nil {
 		return err
@@ -1223,6 +1244,14 @@ func (f *zT1Body) emitGCBranchCast(sub uint32, r *wasm.Reader) error {
 	if err != nil {
 		return err
 	}
+	targetIsFunc := false
+	if target >= 0 {
+		_, targetIsFunc = f.m.TypeFunc(uint32(target))
+	}
+	isAbsNonAny := target == -16 || target == -17 || target == -13 || target == -14
+	if !f.gcStructHelpers && !(f.gcTypeSubtypingRefTest && targetIsFunc) && !isAbsNonAny {
+		return fmt.Errorf("arm64: unsupported staged branch cast without GC helpers")
+	}
 	f.materializePendingTraps()
 	original := f.popValue()
 	gcRoot := original.st.hasGCRoot()
@@ -1231,6 +1260,39 @@ func (f *zT1Body) emitGCBranchCast(sub uint32, r *wasm.Reader) error {
 	f.a.MovReg64(copyReg, value)
 	f.pushReg(value, mtI64).st.setGCRoot(gcRoot)
 	f.pushReg(copyReg, mtI64).st.setGCRoot(gcRoot)
+	if targetIsFunc {
+		if exactTarget {
+			return fmt.Errorf("arm64: exact function br_on_cast target %d is unsupported", target)
+		}
+		if !f.gcTypeSubtypingRefTest {
+			return fmt.Errorf("arm64: function br_on_cast target %d requires function subtype helper", target)
+		}
+		if err := f.emitDynamicFunctionSubtypeTest(uint32(target), flags&2 != 0); err != nil {
+			return err
+		}
+		return f.brOnCastResult(depth, sub == 24)
+	}
+	if isAbsNonAny {
+		f.flush()
+		ref := f.materialize(f.popValue())
+		nullable := flags&2 != 0
+		switch {
+		case target == -16 || target == -17:
+			if nullable {
+				f.a.MovImm32(ref, 1)
+			} else {
+				f.cmpImm(ref, 0, true)
+				f.a.Cset32(ref, condNE)
+			}
+		case nullable:
+			f.cmpImm(ref, 0, true)
+			f.a.Cset32(ref, condE)
+		default:
+			f.a.MovImm32(ref, 0)
+		}
+		f.pushReg(ref, mtI32)
+		return f.brOnCastResult(depth, sub == 24)
+	}
 	if !exactTarget && target >= 0 && !f.gcDisableLegacyHandleCast {
 		_, isStruct := f.stagedStructType(uint32(target))
 		_, isArray := f.stagedArraySubtype(uint32(target))
@@ -1624,7 +1686,13 @@ func (f *zT1Body) emitNurseryAllocation(typeIndex uint32, fallback []int, initOb
 	// No fallbacks or safepoints after this point. Publish only initialized data.
 	f.ld64(X17, linMemReg, -int32(abi.GCNativeViewPtrOffset))
 	f.ld64(X17, X17, gc.NativeInstanceViewLocalTypesOffset)
-	f.ld32(X17, X17, int32(typeIndex*4))
+	if typeIndex <= 4095 {
+		f.ld32(X17, X17, int32(typeIndex*4))
+	} else {
+		f.a.MovImm64(X11, uint64(typeIndex)*4)
+		f.a.Add64(X17, X17, X11)
+		f.ld32(X17, X17, 0)
+	}
 	f.st32(X16, 0, X17)
 	f.st32(X16, 4, X3)
 	initObject()
@@ -1716,7 +1784,7 @@ func (f *zT1Body) emitGCArrayCopyPrefix(source *wasm.Reader) {
 		return
 	}
 	plan, ok := f.inspectGCArrayCopyLoop(source)
-	if !ok {
+	if !ok || f.localConstZero(plan.dst) || f.localConstZero(plan.src) || f.localConstZero(plan.index) {
 		return
 	}
 	var regs [3]Reg
@@ -1734,16 +1802,11 @@ func (f *zT1Body) emitGCArrayCopyPrefix(source *wasm.Reader) {
 	if f.loopInterruptible() {
 		f.emitInterruptCheck(true)
 	}
-	// Establish local homes on both the fast and slow edges.
-	for _, local := range []int{plan.dst, plan.src, plan.index} {
-		if _, _, pinned := f.pinReg(local); pinned {
-			f.recoverLocal(local)
-		} else if f.localConstZero(local) {
-			f.materializeZeroLocal(local, true)
-		}
-	}
+	// Do not mutate pinned-local states after convergeFrameBranchState has
+	// recorded the loop entry state: caller-saved pins demoted to lsMem must
+	// remain in memory across both the prefix and the loop header.
 	readLocal := func(local int, reg Reg) {
-		if home, _, pinned := f.pinReg(local); pinned {
+		if home, _, pinned := f.pinReg(local); pinned && (f.locals[local].state == lsReg || f.locals[local].state == lsStackReg) {
 			f.a.MovReg64(reg, home)
 		} else {
 			f.ld64(reg, SP, f.localOff(local))
@@ -1788,7 +1851,7 @@ func (f *zT1Body) emitGCArrayCopyPrefix(source *wasm.Reader) {
 	f.a.SubImm32(index, index, 1)
 	f.patchBranch19(f.a.Cbnz32(index), scalarLoop)
 	f.patchBranch19(finish, f.a.Len())
-	if home, _, pinned := f.pinReg(plan.index); pinned {
+	if home, _, pinned := f.pinReg(plan.index); pinned && (f.locals[plan.index].state == lsReg || f.locals[plan.index].state == lsStackReg) {
 		f.a.MovReg32(home, X17)
 		if f.locals[plan.index].state == lsStackReg {
 			f.storeLocalReg(plan.index, home, false)
@@ -1943,7 +2006,13 @@ func (f *zT1Body) resolveExactGCObject(typeIndex uint32, nurseryOnly bool, cold 
 	// Resolve the module-local type into this collector's canonical domain.
 	f.ld64(X9, linMemReg, -int32(abi.GCNativeViewPtrOffset))
 	f.ld64(X9, X9, gc.NativeInstanceViewLocalTypesOffset)
-	f.ld32(X17, X9, int32(typeIndex*4))
+	if typeIndex <= 4095 {
+		f.ld32(X17, X9, int32(typeIndex*4))
+	} else {
+		f.a.MovImm64(X17, uint64(typeIndex)*4)
+		f.a.Add64(X17, X9, X17)
+		f.ld32(X17, X17, 0)
+	}
 	f.ld32(X16, X10, 0)
 	f.cmpRR(X16, X17, false)
 	cold(f.a.Bcond(condNE))
@@ -1962,7 +2031,7 @@ func (f *zT1Body) arrayReferenceStoreShortcut(typeIndex uint32, argSlot int) int
 	if heap.Kind() != wasm.HeapTypeIndex {
 		return -1
 	}
-	child := heap.Type().Index
+	child := resolveV6RecTypeIdx(f.m, typeIndex, heap.Type())
 	childLayout, ok := f.gcTypeLayout(child, wasm.CompStruct)
 	if !ok {
 		childLayout, ok = f.gcTypeLayout(child, wasm.CompArray)
@@ -2147,6 +2216,9 @@ func (f *zT1Body) tryForwardGCArrayConstructorGet(r *wasm.Reader, typeIndex uint
 	switch forward.kind {
 	case stConst:
 	case stLocalRef, stLocalReg:
+		if f.localDeadAtCallStore(int(forward.aux)) {
+			return storage{}, wasm.Reader{}, false
+		}
 		forward.kind = stLocalRef
 		forward.reg = regNone
 	default:
@@ -2469,6 +2541,9 @@ func (f *zT1Body) tryForwardGCConstructorGet(r *wasm.Reader, sourceType uint32, 
 	switch forward.kind {
 	case stConst:
 	case stLocalRef, stLocalReg:
+		if f.localDeadAtCallStore(int(forward.aux)) {
+			return storage{}, wasm.Reader{}, false
+		}
 		forward.kind = stLocalRef
 		forward.reg = regNone
 	default:
@@ -2489,6 +2564,21 @@ func (f *zT1Body) tryForwardGCConstructorGet(r *wasm.Reader, sourceType uint32, 
 	return forward, next, true
 }
 
+func (f *zT1Body) localDeadAtCallStore(x int) bool {
+	if x < 0 || x >= len(f.locals) {
+		return false
+	}
+	if pos, ok := f.deadCallLocalPosition(); ok && x < len(f.intervalLast) {
+		if f.intervalLast[x] == 0 || f.intervalLast[x] <= pos {
+			return true
+		}
+	}
+	if f.v6IsLocalDeadAtCurPC(x) {
+		return true
+	}
+	return x < 64 && f.gcCallDeadRefMask&(1<<uint(x)) != 0
+}
+
 func (f *zT1Body) constructorSubtypeProof(source, target uint32) bool {
 	actual := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: source}), false)
 	required := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: target}), false)
@@ -2498,7 +2588,17 @@ func (f *zT1Body) constructorSubtypeProof(source, target uint32) bool {
 func (f *zT1Body) pushForwardedStorage(st storage) {
 	if st.kind == stLocalRef {
 		x := int(st.aux)
-		if reg, _, ok := f.pinReg(x); ok && (f.locals[x].state == lsReg || f.locals[x].state == lsStackReg) {
+		if f.localConstZero(x) {
+			if reg, _, ok := f.pinReg(x); ok {
+				f.recoverLocal(x)
+				f.pushValue(storage{kind: stLocalReg, typ: st.typ, reg: reg, aux: st.aux})
+				return
+			}
+			f.pushValue(zeroStorage(st.typ))
+			return
+		}
+		if reg, _, ok := f.pinReg(x); ok {
+			f.recoverLocal(x)
 			f.pushValue(storage{kind: stLocalReg, typ: st.typ, reg: reg, aux: st.aux})
 			return
 		}

@@ -737,13 +737,20 @@ func sortedLockKeys(values map[string]LockEntry) []string {
 }
 
 func displayFilePath(path string) string {
-	dir := filepath.Dir(path)
-	if filepath.Base(path) == File {
-		return DisplayPath(dir)
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
 	}
-	displayDir := DisplayPath(dir)
-	if displayDir == "~" {
-		return "~/" + filepath.Base(path)
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return abs
 	}
-	return filepath.Join(displayDir, filepath.Base(path))
+	abs, home = filepath.Clean(abs), filepath.Clean(home)
+	if abs == home {
+		return "~"
+	}
+	if strings.HasPrefix(abs, home+string(filepath.Separator)) {
+		return "~" + strings.TrimPrefix(abs, home)
+	}
+	return abs
 }

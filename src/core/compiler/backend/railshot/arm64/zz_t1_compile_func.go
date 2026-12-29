@@ -563,8 +563,10 @@ func (*zT1Fn) compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeL
 		((m.ImportedFuncCount() == 0 && (m.MemCount() == 0 || !hasCall)) ||
 			policy.EnabledOption(optNativeLeafHost) && policy.EnabledOption(optPreparedBoundedEntry) && m.ImportedFuncCount() == 1 && sc.hostSegmentProofs.Bounded(m, funcIdx, true))
 	f.hasLoop = hints.flags.has(hintHasLoop)
+	pageShift0 := mt0.EffectivePageSizeLog2()
+	minMemAtLeast4 := mt0.Limits.Min != 0 && (pageShift0 >= 2 || mt0.Limits.Min >= uint64(4)>>pageShift0)
 	if !f.threadedMemory0 && commonBoundsLimitEnabled && hints.bounds4OpCount() >= 2 && f.memSizeReg != regNone && !hasCall && hints.flags.has(hintHasControlFlow) && len(modGlobals) == 0 &&
-		mt0.Limits.Min != 0 && touchesMemory {
+		minMemAtLeast4 && touchesMemory {
 		f.memLimitReg, f.memLimitExtent = X25, 4
 		f.reserved = f.reserved.add(f.memLimitReg)
 		f.stats.peep("common-bounds-limit")
@@ -2332,12 +2334,12 @@ func (f *zT1Fn) ldst(store bool, size int, rt, base Reg, disp int32) {
 		} else {
 			f.a.Load32(rt, rt, 0)
 		}
-	case base == SP && disp >= 0:
+	case disp >= 0:
 		addr := rt
 		remaining := uint32(disp)
 		if store {
 			addr = X16
-			if rt == X16 {
+			if rt == X16 || (base == X16 && base != SP) {
 				// X17 can hold an exception root or indirect call target here.
 				// Preserve it across the address calculation without enlarging
 				// the function's permanent frame.
@@ -2346,10 +2348,12 @@ func (f *zT1Fn) ldst(store bool, size int, rt, base Reg, disp int32) {
 				f.a.Store64(X17, SP, 0)
 				f.a.ObserveRegalloc(previous)
 				addr = X17
-				remaining += 16
+				if base == SP {
+					remaining += 16
+				}
 			}
 		}
-		from := SP
+		from := base
 		for remaining >= 0x1000 {
 			step := remaining &^ uint32(0xfff)
 			if step > 0xfff000 {
@@ -2372,10 +2376,12 @@ func (f *zT1Fn) ldst(store bool, size int, rt, base Reg, disp int32) {
 		default:
 			f.a.Load32(rt, addr, 0)
 		}
-		if store {
-			f.a.ObserveFrameStore(rt, disp, size)
-		} else {
-			f.a.ObserveFrameLoad(rt, disp, size)
+		if base == SP {
+			if store {
+				f.a.ObserveFrameStore(rt, disp, size)
+			} else {
+				f.a.ObserveFrameLoad(rt, disp, size)
+			}
 		}
 		if store && addr == X17 {
 			previous := f.a.ObserveRegalloc(nil)

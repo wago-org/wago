@@ -333,19 +333,52 @@ func (s *gcExternConversionState) internalAnyFromPublic(word uint64) (uint64, er
 }
 
 // stageExternConversionAnyArgument resolves a public anyref token on a
-// staged-extern-conversion instance and roots any non-null, non-i31 WasmRef
-// (heap ref or ExternVal handle) in argumentRoots under the strict lock order
+// staged-extern-conversion instance, enforces exact WasmGC nullability and
+// structural subtyping, and roots any non-null, non-i31 WasmRef (heap ref or
+// ExternVal handle) in argumentRoots under the strict lock order
 // nativeMu -> domain -> public.mu -> conversion.mu -> Store.mu so concurrent
 // DREDGE cycles relocate and refresh in.serArgs cleanly before native entry.
-func (in *Instance) stageExternConversionAnyArgument(conversion *gcExternConversionState, word uint64, argSlot uint32) (uint64, error) {
+func (in *Instance) stageExternConversionAnyArgument(conversion *gcExternConversionState, word uint64, required ValueTypeDescriptor, argSlot uint32) (uint64, error) {
 	if conversion == nil {
 		return 0, fmt.Errorf("GC extern conversion state is unavailable")
 	}
+	if required.Kind != ValueTypeReference {
+		return 0, fmt.Errorf("invalid required GC reference type")
+	}
 	if word == 0 {
+		if !required.Ref.Nullable {
+			return 0, fmt.Errorf("null GC reference for non-null argument")
+		}
 		return 0, nil
 	}
+	checkType := func(internal uint64) error {
+		if internal == 0 {
+			if !required.Ref.Nullable {
+				return fmt.Errorf("null GC reference for non-null argument")
+			}
+			return nil
+		}
+		if internal>>32 != 0 {
+			if required.Ref.Heap.Defined || required.Ref.Heap.Abstract != AbstractHeapAny {
+				return fmt.Errorf("foreign anyref does not match required structural type")
+			}
+			return nil
+		}
+		ref := gc.Ref(uint32(internal))
+		if !in.gcRefMatchesValueType(ref, required) {
+			return fmt.Errorf("GC reference argument does not match its exact structural type")
+		}
+		return nil
+	}
 	if in == nil || in.gc == nil || in.gc.V6Store() == nil {
-		return conversion.internalAnyFromPublic(word)
+		internal, err := conversion.internalAnyFromPublic(word)
+		if err != nil {
+			return 0, err
+		}
+		if err := checkType(internal); err != nil {
+			return 0, err
+		}
+		return internal, nil
 	}
 	unlockNative := in.lockInstanceNativeStateForHostAccess()
 	defer unlockNative()
@@ -362,9 +395,12 @@ func (in *Instance) stageExternConversionAnyArgument(conversion *gcExternConvers
 	if err != nil {
 		return 0, err
 	}
+	if err := checkType(internal); err != nil {
+		return 0, err
+	}
 	if internal != 0 {
 		ref := gc.Ref(uint32(internal))
-		if uint64(ref) == internal && !ref.IsI31() && !in.gc.V6IsExternValRef(ref) {
+		if uint64(ref) == internal && !ref.IsI31() {
 			if err := public.argumentRoots().stage(in.gc, ref); err != nil {
 				return 0, fmt.Errorf("root converted anyref argument: %w", err)
 			}
@@ -581,32 +617,14 @@ func (s *gcExternConversionState) replaceExtern(oldWord, newWord uint64) error {
 	if err != nil {
 		return err
 	}
-	if oldEntry != nil && oldEntry.uses == 0 {
-		return fmt.Errorf("GC extern conversion ownership underflow")
-	}
-	if oldEntry != nil && oldEntry.uses == 1 && oldEntry.hasRoot {
-		if err := s.collector.SetTableSlot(oldEntry.rootSlot, gc.Null()); err != nil {
-			return err
-		}
+	if oldEntry != nil && oldEntry.uses > 0 {
+		oldEntry.uses--
 	}
 	if newEntry != nil {
 		if newEntry.uses == ^uint32(0) {
 			return fmt.Errorf("GC extern conversion ownership overflow")
 		}
 		newEntry.uses++
-	}
-	if oldEntry != nil {
-		oldEntry.uses--
-		if oldEntry.uses == 0 {
-			idx := int(uintptr(0))
-			if idxFound, ok := s.byExtern[oldWord]; ok {
-				idx = idxFound
-				s.removeEntryIndexLocked(idx)
-				s.freeList = append(s.freeList, idx)
-			}
-			*oldEntry = gcExternConversionEntry{}
-			s.count--
-		}
 	}
 	return nil
 }

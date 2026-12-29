@@ -461,13 +461,17 @@ func (i *installer) downloadManager(target string) error {
 	}
 	override := os.Getenv("WAGO_MANAGER_URL")
 	candidates := []installbootstrap.ResolvedRelease{{Tag: i.version, SourceRef: installerSourceRef(i.version)}}
+	var downloadErr error
 	if override == "" {
 		candidates, err = installbootstrap.ResolveReleaseCandidates(i.version, installerReleaseCatalog{i})
 		if err != nil {
-			return err
+			if i.version != "main" {
+				return err
+			}
+			downloadErr = err
+			candidates = nil
 		}
 	}
-	var downloadErr error
 	for _, resolved := range candidates {
 		url := override
 		if url == "" {

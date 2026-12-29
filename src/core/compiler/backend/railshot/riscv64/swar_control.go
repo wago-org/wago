@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -390,6 +390,9 @@ func (flow *swarFlow) instruction(op byte, r *wasm.Reader) (done, trap bool, err
 			if err != nil {
 				return false, false, err
 			}
+			if err := flow.reserve(len(control.clauses)*512 + 512); err != nil {
+				return false, false, err
+			}
 			for _, clause := range control.clauses {
 				target := &flow.frames[clause.target]
 				values := target.results
@@ -419,7 +422,7 @@ func (flow *swarFlow) instruction(op byte, r *wasm.Reader) (done, trap bool, err
 				flow.exceptionControls = make(map[int]*exceptionControl)
 			}
 			if flow.live && flow.emit != nil && flow.emit.mode.ownedExceptionReferences {
-				refs := flow.hiddenRefs(*flow.h)
+				refs := flow.hiddenRefs(fr.base)
 				for i := range control.clauses {
 					control.clauses[i].hiddenRefs = refs
 					control.clauses[i].collectorPC = flow.emit.sourcePC

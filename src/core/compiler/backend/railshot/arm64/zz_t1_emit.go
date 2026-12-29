@@ -181,6 +181,11 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 	w := node.st.typ.is64()
 	left := f.s.arg0(node)
 	right := f.s.arg1(node)
+	// Preserve WebAssembly left-to-right trap order before any path condenses
+	// right ahead of left.
+	if f.treeMayTrap(left) && f.treeMayTrap(right) {
+		f.materialize(left)
+	}
 	if !f.coldLarge {
 		if operation == opAnd || operation == opOr {
 			if r := f.tryCompareAndChain(node, dest); r != regNone {
@@ -266,9 +271,10 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 	if f.opt(optOldDestRHSSink) && dest != regNone && right.elemKind() == ekValue &&
 		(right.st.kind == stReg || right.st.kind == stLocalReg || right.st.kind == stGlobReg) &&
 		right.st.reg == dest {
+		savedPinned := f.pinned
 		f.pinned = f.pinned.add(dest)
 		lr, owned := f.materializeRead(left)
-		f.pinned = f.pinned.remove(dest)
+		f.pinned = savedPinned
 		f.aluRR3(operation, dest, lr, dest, w)
 		if owned && lr != dest {
 			f.release(lr)
@@ -282,8 +288,8 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 	// Materialize the RHS into a safe, foldable operand BEFORE the LHS overwrites
 	// dest: condense a deferred RHS to a fresh register, and copy a register RHS
 	// out if it aliases dest.
+	savedPinned := f.pinned
 	rightReleaseAfter := regNone
-	pinnedRight := regNone
 	if right.isDeferred() {
 		rr := f.condense(right, regNone)
 		// Computing the LHS next can clobber the just-condensed RHS register when it
@@ -299,7 +305,6 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 				f.release(rr)
 				rr = safe
 				f.pinned = f.pinned.add(rr)
-				pinnedRight = rr
 				replacement := elem{st: storage{kind: stReg, typ: node.st.typ, reg: rr}}
 				replacement.setElemKind(ekValue)
 				right = &replacement
@@ -329,7 +334,7 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 			f.materialize(right)
 			f.pinned = f.pinned.add(dest)
 			lr, owned := f.materializeRead(left)
-			f.pinned = f.pinned.remove(dest)
+			f.pinned = savedPinned
 			f.aluRR3(operation, dest, lr, dest, w)
 			if owned && lr != dest {
 				f.release(lr)
@@ -387,6 +392,7 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 			dest = f.allocReg(maskOf(left.st.reg, right.st.reg))
 		}
 		f.aluRR3(operation, dest, left.st.reg, right.st.reg, w)
+		f.pinned = savedPinned
 		f.release(rightReleaseAfter)
 		f.consumeBlockBelow(node)
 		f.occupy(node, dest)
@@ -396,10 +402,8 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 
 	if dest != regNone {
 		if r := f.tryOwnedResultSink(node, left, right, dest); r != regNone {
+			f.pinned = savedPinned
 			f.release(rightReleaseAfter)
-			if pinnedRight != regNone {
-				f.pinned = f.pinned.remove(pinnedRight)
-			}
 			return r
 		}
 	}
@@ -414,6 +418,7 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 		if operation == opAdd && left.elemKind() == ekValue && (left.st.kind == stLocalReg || left.st.kind == stGlobReg) && leaRightOK(right) {
 			dest = f.allocReg(0)
 			f.emitLeaAdd(dest, left.st.reg, right, w)
+			f.pinned = savedPinned
 			f.release(rightReleaseAfter)
 			f.consumeBlockBelow(node)
 			f.occupy(node, dest)
@@ -430,10 +435,7 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 	} else {
 		f.applyALU(aluTable[operation], dest, right, w)
 	}
-	f.pinned = f.pinned.remove(dest)
-	if pinnedRight != regNone {
-		f.pinned = f.pinned.remove(pinnedRight)
-	}
+	f.pinned = savedPinned
 	f.release(rightReleaseAfter)
 
 	f.consumeBlockBelow(node)
@@ -697,6 +699,10 @@ func (f *zT1Body) tryShiftedRegisterALU(node, left, right *elem, dest Reg) Reg {
 	// This matches condenseBinary's normal realization order: its deferred RHS
 	// (the whole shift) is condensed before the LHS. Pin each realized source
 	// while obtaining the other so allocator pressure cannot silently reuse it.
+	// Preserve left-to-right trap order before realizing shiftArg ahead of left.
+	if f.treeMayTrap(left) && f.treeMayTrap(shiftArg) {
+		f.materialize(left)
+	}
 	savedPins := f.pinned
 	rm, ownRM := f.materializeRead(shiftArg)
 	f.pinned = f.pinned.add(rm)
@@ -780,6 +786,9 @@ func (f *zT1Body) tryInvertedLogical(node, left, right *elem, dest Reg) Reg {
 	}
 	if (left.isDeferred() || left.st.kind == stMemRef) && f.unblockedGPCount() <= 4 {
 		return regNone
+	}
+	if f.treeMayTrap(left) && f.treeMayTrap(inverted) {
+		f.materialize(left)
 	}
 	savedPinned := f.pinned
 	rm, ownRM := f.materializeRead(inverted)
@@ -1087,10 +1096,11 @@ func (f *zT1Body) condenseShift(node *elem, dest Reg) Reg {
 			dest = f.materialize(left)
 			f.shiftImm(digit, dest, byte(right.st.cval&mask), w)
 		} else {
+			savedPinned := f.pinned
 			f.pinned = f.pinned.add(dest)
 			f.condenseInto(left, dest)
 			f.shiftImm(digit, dest, byte(right.st.cval&mask), w)
-			f.pinned = f.pinned.remove(dest)
+			f.pinned = savedPinned
 		}
 		f.consumeBlockBelow(node)
 		f.occupy(node, dest)
@@ -1116,14 +1126,14 @@ func (f *zT1Body) condenseShift(node *elem, dest Reg) Reg {
 	if val == regNone {
 		val = f.allocReg(0)
 	}
+	savedPinned := f.pinned
 	f.pinned = f.pinned.add(val)
 	f.condenseInto(left, val)
 	cnt := f.materialize(right)
 	f.pinned = f.pinned.add(cnt)
 	f.shiftVar(digit, val, cnt, w)
-	f.pinned = f.pinned.remove(cnt)
+	f.pinned = savedPinned
 	f.release(cnt)
-	f.pinned = f.pinned.remove(val)
 	result := val
 	if dest != regNone && dest != val {
 		f.a.MovReg64(dest, val)
@@ -1393,7 +1403,7 @@ func (f *zT1Body) applyALU(enc aluEnc, dest Reg, right *elem, w bool) {
 		f.release(t)
 	case stMemRef:
 		// arm64: no memory-operand ALU (memRefFoldable is always false) — load then reg-reg.
-		r := f.memRefValue(right)
+		r := f.memRefValueAvoid(right, maskOf(dest))
 		f.aluRR(enc.op, dest, r, w)
 		f.release(r)
 		f.releaseMemRef(right.st)
@@ -1596,7 +1606,7 @@ func (f *zT1Body) applyMul(dest Reg, right *elem, w bool) {
 		f.release(t)
 	case stMemRef:
 		// arm64: no memory-operand MUL (memRefFoldable is always false) — load then reg-reg.
-		r := f.memRefValue(right)
+		r := f.memRefValueAvoid(right, maskOf(dest))
 		f.mulRR(dest, r, w)
 		f.release(r)
 		f.releaseMemRef(right.st)
@@ -2739,18 +2749,14 @@ func (f *zT1Body) condenseBorrowedDivRem(node *elem, dest Reg) Reg {
 		f.a.MovImm64(result, 0) // remainder is 0
 		done := f.a.Branch()
 		f.patchBranch19(notM1, f.a.Len())
-		q := f.allocReg(maskOf(divisor, dividend, result))
-		f.sdiv(q, dividend, divisor, w)
-		f.msub(result, q, divisor, dividend, w) // rem = dividend - q*divisor
-		f.release(q)
+		f.sdiv(X16, dividend, divisor, w)
+		f.msub(result, X16, divisor, dividend, w) // rem = dividend - q*divisor
 		f.patchBranch26(done, f.a.Len())
 	case !wantRem: // div_u
 		f.udiv(result, dividend, divisor, w)
 	default: // rem_u
-		q := f.allocReg(maskOf(divisor, dividend, result))
-		f.udiv(q, dividend, divisor, w)
-		f.msub(result, q, divisor, dividend, w) // rem = dividend - q*divisor
-		f.release(q)
+		f.udiv(X16, dividend, divisor, w)
+		f.msub(result, X16, divisor, dividend, w) // rem = dividend - q*divisor
 	}
 
 	f.pinned = previousPins
@@ -3217,7 +3223,7 @@ func (f *zT1Body) condenseCompare(node *elem, dest Reg) Reg {
 			// always false), so materialize it and compare register-register. A load
 			// whose address borrows a pinned local must use a fresh destination and
 			// must not release the local's register.
-			r := f.memRefValue(right)
+			r := f.memRefValueAvoid(right, maskOf(L))
 			f.cmpRR(L, r, w)
 			f.release(r)
 			f.releaseMemRef(right.st)
@@ -3325,8 +3331,14 @@ func (f *zT1Body) condenseDivRem(node *elem, dest Reg) Reg {
 	left := f.s.arg0(node)
 	right := f.s.arg1(node)
 
+	// Preserve left-to-right trap order before evaluating the divisor.
+	if f.treeMayTrap(left) {
+		f.materialize(left)
+	}
+
 	// Divisor and dividend into ordinary registers (SDIV/UDIV read both without
 	// clobbering either).
+	savedPinned := f.pinned
 	divisor := f.materialize(right)
 	f.pinned = f.pinned.add(divisor)
 	dividend := f.allocReg(maskOf(divisor))
@@ -3341,8 +3353,7 @@ func (f *zT1Body) condenseDivRem(node *elem, dest Reg) Reg {
 	}
 
 	// The result register: honor the caller hint when it is free of the operand
-	// registers, else a fresh temp (the remainder path also needs a scratch quotient
-	// distinct from result).
+	// registers, else a fresh temp.
 	result := dest
 	if result == regNone || result == divisor || result == dividend {
 		result = f.allocReg(maskOf(divisor, dividend))
@@ -3362,22 +3373,17 @@ func (f *zT1Body) condenseDivRem(node *elem, dest Reg) Reg {
 		f.a.MovImm64(result, 0) // remainder is 0
 		done := f.a.Branch()
 		f.patchBranch19(notM1, f.a.Len())
-		q := f.allocReg(maskOf(divisor, dividend, result))
-		f.sdiv(q, dividend, divisor, w)
-		f.msub(result, q, divisor, dividend, w) // rem = dividend - q*divisor
-		f.release(q)
+		f.sdiv(X16, dividend, divisor, w)
+		f.msub(result, X16, divisor, dividend, w) // rem = dividend - q*divisor
 		f.patchBranch26(done, f.a.Len())
 	case !wantRem: // div_u
 		f.udiv(result, dividend, divisor, w)
 	default: // rem_u
-		q := f.allocReg(maskOf(divisor, dividend, result))
-		f.udiv(q, dividend, divisor, w)
-		f.msub(result, q, divisor, dividend, w) // rem = dividend - q*divisor
-		f.release(q)
+		f.udiv(X16, dividend, divisor, w)
+		f.msub(result, X16, divisor, dividend, w) // rem = dividend - q*divisor
 	}
 
-	f.pinned = f.pinned.remove(divisor)
-	f.pinned = f.pinned.remove(dividend)
+	f.pinned = savedPinned
 	f.release(divisor)
 	f.release(dividend)
 

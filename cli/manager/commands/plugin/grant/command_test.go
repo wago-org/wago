@@ -2,6 +2,8 @@ package grant
 
 import (
 	"bytes"
+	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -66,5 +68,22 @@ func TestGrantRequiresExplicitFullPluginID(t *testing.T) {
 	Command(environment).Run(command.NewContext([]string{"github.com/wago-org/wasi"}, nil, nil))
 	if environment.options.Name != "github.com/wago-org/wasi" {
 		t.Fatalf("name = %q", environment.options.Name)
+	}
+}
+
+func TestGrantRejectsEmptyAllowTokens(t *testing.T) {
+	if os.Getenv("WAGO_TEST_GRANT_EMPTY_ALLOW") == "1" {
+		cmd := Command(&testEnvironment{})
+		cmd.Dispatch("wago plugin grant", []string{"--allow", ",", "github.com/acme/plugin"})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestGrantRejectsEmptyAllowTokens$")
+	cmd.Env = append(os.Environ(), "WAGO_TEST_GRANT_EMPTY_ALLOW=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("grant --allow=, exited 0; output = %q", out)
+	}
+	if !strings.Contains(string(out), "--allow requires at least one authority") {
+		t.Fatalf("unexpected diagnostic: %q", out)
 	}
 }

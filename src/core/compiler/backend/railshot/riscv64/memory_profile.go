@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -23,12 +23,13 @@ type memoryProfile struct {
 	shared     bool
 	count      int
 	indexed    bool
+	memories   []wasm.MemType
 	address64  [memory64WidthWords]uint64
 	classifier wasm.ModuleInstructionClassifier
 }
 
 func makeMemoryProfile(memories []wasm.MemType, indexed bool) memoryProfile {
-	p := memoryProfile{shared: len(memories) == 1 && memories[0].Shared, count: len(memories), indexed: indexed}
+	p := memoryProfile{shared: len(memories) == 1 && memories[0].Shared, count: len(memories), indexed: indexed, memories: memories}
 	if buildfeatures.Memory64 != 0 {
 		for i, memory := range memories {
 			if memory.Limits.Addr64 {
@@ -38,6 +39,13 @@ func makeMemoryProfile(memories []wasm.MemType, indexed bool) memoryProfile {
 	}
 	p.classifier = wasm.NewModuleInstructionClassifier(&wasm.Module{Memories: memories}, indexed)
 	return p
+}
+
+func (p memoryProfile) pageLog(index uint32) uint8 {
+	if uint64(index) < uint64(len(p.memories)) {
+		return p.memories[index].EffectivePageSizeLog2()
+	}
+	return 16
 }
 
 func (p memoryProfile) wide(index uint32) bool {

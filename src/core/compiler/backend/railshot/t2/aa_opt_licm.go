@@ -593,7 +593,7 @@ func (f *zColdFunc) rotateTopTestedLoops(idomValid bool) bool {
 					if (u.phiBlk != NoBlock && retiredHdr[u.phiBlk]) || (u.phiBlk == NoBlock && retiredHdr[u.useBlk]) {
 						continue
 					}
-					if u.useBlk != hdrID {
+					if u.phiBlk != NoBlock || u.useBlk != hdrID {
 						badUse = true
 						break
 					}
@@ -635,7 +635,7 @@ func (f *zColdFunc) rotateTopTestedLoops(idomValid bool) bool {
 						continue
 					}
 					if hdrNodeSet[eu.val] {
-						if eu.useBlk != hdrID {
+						if eu.phiBlk != NoBlock || eu.useBlk != hdrID {
 							badUse = true
 							break
 						}
@@ -1319,6 +1319,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 		if preCount != 1 || preID == NoBlock {
 			continue
 		}
+		preUncond := f.Blocks[preID].Term == TermJump
 		// Compute exact natural loop membership (blocks reaching a backedge of hdrID)
 		// BEFORE scanning for loop stores/calls/globals, so exit merge blocks sitting
 		// inside hdrRPO..endRPO (e.g. `(loop (if cond (then ... br 1)))` exit stores)
@@ -1902,6 +1903,16 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 						ndTyp, ndSub, ndImm32, ndIsGCRef, ndRefKind := nd.Typ, nd.Sub, nd.Imm32, nd.IsGCRef, nd.RefKind
 						mk := ndSub &^ MemFlagMask
 						g0 := findImmutableAllocField(sArg0, ndImm32, mk)
+						g1 := findImmutableAllocField(sArg1, ndImm32, mk)
+						// Only emit speculative OpGCV6StructGet loads for header word (off==0)
+						// on concrete non-null heap refs (RefKind==2) in unconditional header;
+						// otherwise require both arms to forward directly from dominating allocs.
+						canSpecHdr := preUncond && bid == hdrID && ndImm32 == 0 && mk == MemI32 &&
+							f.Nodes[sArg0].Op == OpGCV6Decode && f.Nodes[f.Nodes[sArg0].Arg0].RefKind == 2 &&
+							f.Nodes[sArg1].Op == OpGCV6Decode && f.Nodes[f.Nodes[sArg1].Arg0].RefKind == 2
+						if (g0 == NoVal || g1 == NoVal) && !canSpecHdr {
+							continue
+						}
 						if g0 == NoVal {
 							g0 = uint16(len(f.Nodes))
 							f.Nodes = SlabAppendOne(f.Slab,
@@ -1913,7 +1924,6 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 								})
 							appendToPreheader(g0)
 						}
-						g1 := findImmutableAllocField(sArg1, ndImm32, mk)
 						if g1 == NoVal {
 							g1 = uint16(len(f.Nodes))
 							f.Nodes = SlabAppendOne(f.Slab,
@@ -2062,8 +2072,16 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 			}
 			return isSafeConstDivRem(nd)
 		}
+		isArrayAllocAddr := func(addrID uint16) bool {
+			if addrID == NoVal || int(addrID) >= len(f.Nodes) {
+				return false
+			}
+			an := &f.Nodes[addrID]
+			return an.Op == OpGCV6Decode && an.Arg0 != NoVal && int(an.Arg0) < len(f.Nodes) &&
+				f.Nodes[an.Arg0].Op == OpGCV6ArrayAlloc
+		}
 		// Hoisting from hdrID alone guarantees unconditional first-iteration execution
-		// (5-part LICM safety without speculating past any branch or trap!).
+		// only when preID jumps unconditionally into hdrID (preUncond).
 		kept := hdr.Nodes[:0]
 		sawEffectOrTrap := false
 		for _, nid := range hdr.Nodes {
@@ -2076,13 +2094,13 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 				canHoist = true
 			} else if isHoistablePure(nd) {
 				canHoist = true
-			} else if nd.Op == OpLoad && (!sawEffectOrTrap || loadDominatedAccess(nd) || loadNeverTraps(nd)) && loadUnaliased(nd) {
+			} else if nd.Op == OpLoad && ((preUncond && !sawEffectOrTrap) || loadDominatedAccess(nd) || loadNeverTraps(nd)) && loadUnaliased(nd) {
 				canHoist = isInvariant(nd.Arg0)
-			} else if nd.Op == OpGCV6ArrayLen && (!sawEffectOrTrap || f.isNonNullAddr(nd.Arg0)) {
+			} else if nd.Op == OpGCV6ArrayLen && ((preUncond && !sawEffectOrTrap) || isArrayAllocAddr(nd.Arg0)) {
 				canHoist = isInvariant(nd.Arg0)
-			} else if nd.Op == OpGCV6AsNonNull && !sawEffectOrTrap {
+			} else if nd.Op == OpGCV6AsNonNull && preUncond && !sawEffectOrTrap {
 				canHoist = isInvariant(nd.Arg0)
-			} else if nd.Op == OpGCV6StructGet && (!sawEffectOrTrap || f.isNonNullAddr(nd.Arg0)) && gcStructGetUnaliased(nd) {
+			} else if nd.Op == OpGCV6StructGet && preUncond && !sawEffectOrTrap && gcStructGetUnaliased(nd) {
 				canHoist = isInvariant(nd.Arg0)
 			} else if nd.Op == OpMemSize && !loopHasCall {
 				canHoist = true
@@ -2100,7 +2118,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 				appendToPreheader(nid)
 				continue
 			}
-			if !nd.Op.IsPure() && !isSafeConstDivRem(nd) && nd.Op != OpLoad && nd.Op != OpGlobalGet {
+			if !nd.Op.IsPure() && !isSafeConstDivRem(nd) && nd.Op != OpGlobalGet && nd.Op != OpMemSize {
 				sawEffectOrTrap = true
 			}
 			kept = append(kept, nid)
@@ -2120,7 +2138,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 				bodyBlk = hdr.Succ1
 			}
 			guaranteedFirstTrip := false
-			if bodyBlk != NoBlock && !sawEffectOrTrap && hdr.TermCond != NoVal && int(hdr.TermCond) < len(f.Nodes) {
+			if preUncond && bodyBlk != NoBlock && !sawEffectOrTrap && hdr.TermCond != NoVal && int(hdr.TermCond) < len(f.Nodes) {
 				var evalEntryConst func(v uint16, depth int) (uint64, bool)
 				evalEntryConst = func(v uint16, depth int) (uint64, bool) {
 					if depth > 4 || v == NoVal || int(v) >= len(f.Nodes) {
@@ -2306,11 +2324,11 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 							if canHoist && loadNeverTraps(nd) {
 								hoistedConstLoad = true
 							}
-						} else if nd.Op == OpGCV6ArrayLen && ((guaranteedFirstTrip && !sawBodyEffectOrTrap) || f.isNonNullAddr(nd.Arg0)) {
+						} else if nd.Op == OpGCV6ArrayLen && ((guaranteedFirstTrip && !sawBodyEffectOrTrap) || isArrayAllocAddr(nd.Arg0)) {
 							canHoist = isInvariant(nd.Arg0)
 						} else if nd.Op == OpGCV6AsNonNull && guaranteedFirstTrip && !sawBodyEffectOrTrap {
 							canHoist = isInvariant(nd.Arg0)
-						} else if nd.Op == OpGCV6StructGet && ((guaranteedFirstTrip && !sawBodyEffectOrTrap) || f.isNonNullAddr(nd.Arg0)) && gcStructGetUnaliased(nd) {
+						} else if nd.Op == OpGCV6StructGet && guaranteedFirstTrip && !sawBodyEffectOrTrap && gcStructGetUnaliased(nd) {
 							canHoist = isInvariant(nd.Arg0)
 						}
 					}
@@ -2320,7 +2338,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 						bodyHoisted++
 						continue
 					}
-					if !nd.Op.IsPure() && !isSafeConstDivRem(nd) && nd.Op != OpLoad && nd.Op != OpGlobalGet {
+					if !nd.Op.IsPure() && !isSafeConstDivRem(nd) && nd.Op != OpGlobalGet && nd.Op != OpMemSize {
 						sawBodyEffectOrTrap = true
 					}
 					bkept = append(bkept, nid)
@@ -2329,7 +2347,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 			}
 		}
 		// Also hoist non-remat constants and provably non-null invariant
-		// OpGCV6Decode / OpGCV6ArrayLen / payload(+8) from all inner blocks
+		// OpGCV6Decode / OpGCV6ArrayLen(alloc) / payload(+8) from all inner blocks
 		// dominated by hdrID to preID (they are immutable and can never trap).
 		innerConstLoadsHoisted := 0
 		for ri := hdrRPO + 1; ri <= endRPO; ri++ {
@@ -2353,9 +2371,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 						hoistedConstLoad = true
 					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.Op == OpGCV6Decode && isInvariant(nd.Arg0) {
 						hoistInner = true
-					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.Op == OpGCV6ArrayLen && f.isNonNullAddr(nd.Arg0) && isInvariant(nd.Arg0) {
-						hoistInner = true
-					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.Op == OpGCV6StructGet && f.isNonNullAddr(nd.Arg0) && isInvariant(nd.Arg0) && gcStructGetUnaliased(nd) {
+					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.Op == OpGCV6ArrayLen && isArrayAllocAddr(nd.Arg0) && isInvariant(nd.Arg0) {
 						hoistInner = true
 					} else if !loopHasGCAlloc && natEpoch[bid] == curNatEpoch && nd.Op == OpI64Add && nd.Arg0 != NoVal && nd.Arg1 != NoVal &&
 						f.Nodes[nd.Arg0].Op == OpGCV6Decode && f.Nodes[nd.Arg1].Op == OpConstI64 && f.Nodes[nd.Arg1].Imm64 == 8 &&
@@ -3781,39 +3797,17 @@ func (f *zColdFunc) promoteLoopMemScalars(
 		return true
 	}
 
-	// Canonicalize (arg0, imm32) into (base, off) by peeling one invariant
-	// OpI32Add/OpI32Sub(base, smallConst) so [FP + 8], [FP - 56], and [add(FP, 12) + 0] share base=FP.
+	// Canonicalize (arg0, imm32) without equating 32-bit wrapping OpI32Add/OpI32Sub
+	// with non-wrapping memarg offsets (e.g., i32.add(FP, 12)+0 wraps modulo 2^32
+	// whereas FP+12 traps OOB when FP >= 2^32-12).
 	canonMem := func(arg0 uint16, imm32 uint32) (uint16, uint64, bool) {
 		if arg0 == NoVal || int(arg0) >= len(f.Nodes) {
 			return NoVal, 0, false
 		}
-		base := arg0
-		off := uint64(imm32) + 0x10000
-		bn := &f.Nodes[base]
-		if bn.Op == OpI32Add && bn.Arg0 != NoVal && bn.Arg1 != NoVal {
-			a0, a1 := &f.Nodes[bn.Arg0], &f.Nodes[bn.Arg1]
-			if a1.Op == OpConstI32 && !a0.Op.IsConst() {
-				if sc := int32(a1.Imm64); sc >= -0x10000 && sc <= 0x10000 {
-					base = bn.Arg0
-					off = uint64(int64(off) + int64(sc))
-				}
-			} else if a0.Op == OpConstI32 && !a1.Op.IsConst() {
-				if sc := int32(a0.Imm64); sc >= -0x10000 && sc <= 0x10000 {
-					base = bn.Arg1
-					off = uint64(int64(off) + int64(sc))
-				}
-			}
-		} else if bn.Op == OpI32Sub && bn.Arg0 != NoVal && bn.Arg1 != NoVal {
-			a0, a1 := &f.Nodes[bn.Arg0], &f.Nodes[bn.Arg1]
-			if a1.Op == OpConstI32 && !a0.Op.IsConst() && uint32(a1.Imm64) <= 0x10000 {
-				base = bn.Arg0
-				off -= uint64(uint32(a1.Imm64))
-			}
-		}
-		if !isInv(base) || f.Nodes[base].Op.IsConst() {
+		if !isInv(arg0) || f.Nodes[arg0].Op.IsConst() {
 			return NoVal, 0, false
 		}
-		return base, off, true
+		return arg0, uint64(imm32), true
 	}
 
 	type slotKey struct {
@@ -4084,7 +4078,7 @@ func (f *zColdFunc) promoteLoopMemScalars(
 		f.Phis = SlabAppendOne(f.Slab,
 
 			f.Phis, PhiDesc{
-				ValID: vPhi, Block: hdrID, InStart: inStart, InCount: 2,
+				ValID: vPhi, Local: NoVal, Typ: c.key.typ, Block: hdrID, InStart: inStart, InCount: 2, InCap: 2,
 			})
 		f.Nodes = SlabAppendOne(f.Slab,
 
@@ -4122,7 +4116,7 @@ func (f *zColdFunc) promoteLoopMemScalars(
 			} else if nd.Op == OpStore && f.Nodes[nd.Arg1].Typ == c.key.typ {
 				nd.Dead = true
 				val := nd.Arg1
-				if remap != nil && int(val) < len(remap) && remap[val] != NoVal {
+				for remap != nil && int(val) < len(remap) && remap[val] != NoVal && remap[val] != val {
 					val = remap[val]
 				}
 				curVal = val
@@ -4365,7 +4359,7 @@ func (f *zColdFunc) reduceLoopMulIVs(
 		var remapBuf [4]remapPair
 		remap := remapBuf[:0]
 		for _, c := range cands {
-			if len(f.Nodes) >= MaxNodes-8 {
+			if len(f.Nodes) >= MaxNodes-10 {
 				break
 			}
 			is64 := c.iv.typ == MtI64
@@ -4480,7 +4474,7 @@ func (f *zColdFunc) reduceLoopMulIVs(
 			f.Phis = SlabAppendOne(f.Slab,
 
 				f.Phis, PhiDesc{
-					ValID: mPhi, Block: hdrID, InStart: inStart, InCount: 2,
+					ValID: mPhi, Local: NoVal, Typ: c.iv.typ, Block: hdrID, InStart: inStart, InCount: 2, InCap: 2,
 				})
 			f.Nodes = SlabAppend(f.Slab,
 
@@ -4705,11 +4699,28 @@ func (f *zColdFunc) reduceLoopMulIVs(
 			return
 		}
 	}
+	ensurePreConst := func(v uint16) uint16 {
+		if v == NoVal || int(v) >= len(f.Nodes) {
+			return v
+		}
+		vn := &f.Nodes[v]
+		if !vn.Op.IsConst() || dominates(vn.Block, preID) {
+			return v
+		}
+		cid := uint16(len(f.Nodes))
+		f.Nodes = SlabAppendOne(f.Slab,
+			f.Nodes, Node{
+				Op: vn.Op, Typ: vn.Typ, Imm64: vn.Imm64, Block: preID,
+				PhysReg: RegNone, HomeSlot: NoSlot, Remat: vn.Remat,
+			})
+		f.appendPureToPreheader(preID, cid)
+		return cid
+	}
 	type aRemapPair struct{ old, new uint16 }
 	var aRemapBuf [4]aRemapPair
 	aRemap := aRemapBuf[:0]
 	for _, c := range aCands {
-		if len(f.Nodes) >= MaxNodes-10 {
+		if len(f.Nodes) >= MaxNodes-12 {
 			break
 		}
 		is64 := c.iv.typ == MtI64
@@ -4717,11 +4728,13 @@ func (f *zColdFunc) reduceLoopMulIVs(
 		if is64 {
 			constOp, addOp, shlOp = OpConstI64, OpI64Add, OpI64Shl
 		}
+		invBase := ensurePreConst(c.invBase)
+		invOff := ensurePreConst(c.invOff)
 		var initAddr uint16
-		if c.invOff == NoVal {
+		if invOff == NoVal {
 			curInit := c.iv.initVal
 			if f.Nodes[curInit].Op.IsConst() && f.Nodes[curInit].Imm64 == 0 {
-				initAddr = c.invBase
+				initAddr = invBase
 			} else {
 				term := curInit
 				if c.s2 > 0 {
@@ -4744,7 +4757,7 @@ func (f *zColdFunc) reduceLoopMulIVs(
 				initAddr = uint16(len(f.Nodes))
 				f.Nodes = SlabAppendOne(f.Slab,
 
-					f.Nodes, Node{Op: addOp, Typ: c.iv.typ, Arg0: c.invBase, Arg1: term, Arg2: NoVal, Block: preID, PhysReg: RegNone, HomeSlot: NoSlot})
+					f.Nodes, Node{Op: addOp, Typ: c.iv.typ, Arg0: invBase, Arg1: term, Arg2: NoVal, Block: preID, PhysReg: RegNone, HomeSlot: NoSlot})
 				pre.Nodes = SlabAppendOne(f.Slab,
 
 					pre.Nodes, initAddr)
@@ -4752,7 +4765,7 @@ func (f *zColdFunc) reduceLoopMulIVs(
 		} else {
 			curInit := c.iv.initVal
 			if f.Nodes[curInit].Op.IsConst() && f.Nodes[curInit].Imm64 == 0 {
-				curInit = c.invOff
+				curInit = invOff
 			} else {
 				if c.s1 > 0 {
 					cS1 := uint16(len(f.Nodes))
@@ -4774,7 +4787,7 @@ func (f *zColdFunc) reduceLoopMulIVs(
 				sumID := uint16(len(f.Nodes))
 				f.Nodes = SlabAppendOne(f.Slab,
 
-					f.Nodes, Node{Op: addOp, Typ: c.iv.typ, Arg0: c.invOff, Arg1: curInit, Arg2: NoVal, Block: preID, PhysReg: RegNone, HomeSlot: NoSlot})
+					f.Nodes, Node{Op: addOp, Typ: c.iv.typ, Arg0: invOff, Arg1: curInit, Arg2: NoVal, Block: preID, PhysReg: RegNone, HomeSlot: NoSlot})
 				pre.Nodes = SlabAppendOne(f.Slab,
 
 					pre.Nodes, sumID)
@@ -4797,7 +4810,7 @@ func (f *zColdFunc) reduceLoopMulIVs(
 			initAddr = uint16(len(f.Nodes))
 			f.Nodes = SlabAppendOne(f.Slab,
 
-				f.Nodes, Node{Op: addOp, Typ: c.iv.typ, Arg0: c.invBase, Arg1: scaledInit, Arg2: NoVal, Block: preID, PhysReg: RegNone, HomeSlot: NoSlot})
+				f.Nodes, Node{Op: addOp, Typ: c.iv.typ, Arg0: invBase, Arg1: scaledInit, Arg2: NoVal, Block: preID, PhysReg: RegNone, HomeSlot: NoSlot})
 			pre.Nodes = SlabAppendOne(f.Slab,
 
 				pre.Nodes, initAddr)
@@ -5121,8 +5134,11 @@ func (f *zColdFunc) promoteLoopHostPtrIVs(
 		// backPred for while-loops) that satisfies non-wraparound.
 		hasHdrMemUse := false
 		var maxHdrEnd uint64
-		scanUncondBlk := func(blk *Block) {
-			for _, nid := range blk.Nodes {
+		validBlk := uint16(NoBlock)
+		validIdx := -1
+		var validEnd uint64
+		scanUncondBlk := func(blkID uint16, blk *Block) {
+			for idx, nid := range blk.Nodes {
 				nd := &f.Nodes[nid]
 				if !nd.Dead && (nd.Op == OpLoad || nd.Op == OpStore) &&
 					nd.Arg0 == p && (nd.Op == OpLoad || nd.Arg1 != p) &&
@@ -5132,11 +5148,16 @@ func (f *zColdFunc) promoteLoopHostPtrIVs(
 					if endOff > maxHdrEnd {
 						maxHdrEnd = endOff
 					}
+					if validIdx < 0 && (memBelow4GiB || endOff > uint64(stride)) {
+						validBlk = blkID
+						validIdx = idx
+						validEnd = endOff
+					}
 				}
 			}
 		}
-		scanUncondBlk(hdr)
-		if !hasHdrMemUse && hdr.Term == TermBranch {
+		scanUncondBlk(hdrID, hdr)
+		if validIdx < 0 && hdr.Term == TermBranch {
 			var bodyBlk uint16 = NoBlock
 			if hdr.Succ0 != NoBlock && inLoop[hdr.Succ0] && hdr.Succ0 != hdrID &&
 				len(f.Blocks[hdr.Succ0].Preds) == 1 && f.Blocks[hdr.Succ0].Preds[0] == hdrID &&
@@ -5148,11 +5169,17 @@ func (f *zColdFunc) promoteLoopHostPtrIVs(
 				bodyBlk = hdr.Succ1
 			}
 			if bodyBlk != NoBlock {
-				scanUncondBlk(&f.Blocks[bodyBlk])
+				scanUncondBlk(bodyBlk, &f.Blocks[bodyBlk])
 			}
 		}
-		if !hasHdrMemUse || (!memBelow4GiB && maxHdrEnd <= uint64(stride)) {
+		if !hasHdrMemUse || validIdx < 0 || (!memBelow4GiB && maxHdrEnd <= uint64(stride)) {
 			continue
+		}
+		isAfterValidMem := func(bid uint16, idx int) bool {
+			if bid == validBlk {
+				return idx > validIdx
+			}
+			return dominates(validBlk, bid)
 		}
 		if !neonChecked {
 			neonChecked = true
@@ -5238,7 +5265,7 @@ func (f *zColdFunc) promoteLoopHostPtrIVs(
 			if !valid {
 				break
 			}
-			for _, nid := range b.Nodes {
+			for nodeIdx, nid := range b.Nodes {
 				nd := &f.Nodes[nid]
 				if nd.Dead || nid == pNext {
 					continue
@@ -5286,7 +5313,7 @@ func (f *zColdFunc) promoteLoopHostPtrIVs(
 				}
 				if (usesP != usesPNext) && (nd.Op == OpLoad || nd.Op == OpStore) &&
 					((usesP && nd.Arg0 == p && (nd.Op == OpLoad || nd.Arg1 != p)) ||
-						(usesPNext && nd.Arg0 == pNext && (nd.Op == OpLoad || nd.Arg1 != pNext))) &&
+						(usesPNext && nd.Arg0 == pNext && (nd.Op == OpLoad || nd.Arg1 != pNext) && isAfterValidMem(bid, nodeIdx))) &&
 					nd.Sub&MemFlagMask == 0 && f.target().OffEncodable(nd.Sub, nd.Imm32) {
 					memUses = append(memUses, nid)
 					if usesP && bid == hdrID {
@@ -5308,13 +5335,17 @@ func (f *zColdFunc) promoteLoopHostPtrIVs(
 						cOff = uint32(f.Nodes[nd.Arg0].Imm64)
 						okAdd = true
 					}
-					if okAdd && cOff > 0 && ((memBelow4GiB && uint64(cOff) <= uint64(stride)) || uint64(cOff) < maxHdrEnd) {
+					if okAdd && cOff > 0 && ((memBelow4GiB && uint64(cOff) <= uint64(stride)) || uint64(cOff) < validEnd) {
 						addUses = append(addUses, addOffUse{nid: nid, off: cOff})
 						continue
 					}
 				}
 				if nd.Op == OpI32LtU || nd.Op == OpI32LeU || nd.Op == OpI32GtU || nd.Op == OpI32GeU || nd.Op == OpI32Eq || nd.Op == OpI32Ne {
 					if usesP && usesPNext {
+						valid = false
+						break
+					}
+					if usesPNext && !isAfterValidMem(bid, nodeIdx) {
 						valid = false
 						break
 					}
@@ -5407,7 +5438,7 @@ func (f *zColdFunc) promoteLoopHostPtrIVs(
 					if !valid {
 						break
 					}
-					for _, nid := range b.Nodes {
+					for nodeIdx, nid := range b.Nodes {
 						nd := &f.Nodes[nid]
 						if nd.Dead || nid == aid {
 							continue
@@ -5443,6 +5474,7 @@ func (f *zColdFunc) promoteLoopHostPtrIVs(
 							break
 						}
 						if (nd.Op == OpLoad || nd.Op == OpStore) && nd.Arg0 == aid && (nd.Op == OpLoad || nd.Arg1 != aid) &&
+							isAfterValidMem(bid, nodeIdx) &&
 							nd.Sub&MemFlagMask == 0 && uint64(nd.Imm32)+uint64(au.off) <= 0xFFFFFFFF &&
 							f.target().OffEncodable(nd.Sub, nd.Imm32+au.off) {
 							foldedMems = append(foldedMems, foldedAddMem{memNID: nid, addOff: au.off})

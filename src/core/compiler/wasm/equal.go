@@ -43,5 +43,8 @@ func equalCompType(a, b CompType) bool {
 	if a.Kind == CompArray && !equalFieldType(a.Array, b.Array) {
 		return false
 	}
+	if a.Kind == CompCont && (a.ContFunc != b.ContFunc || a.ContFuncRec != b.ContFuncRec) {
+		return false
+	}
 	return true
 }

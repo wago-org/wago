@@ -301,7 +301,9 @@ func (p *PreparedHostScalarCall) Call(host HostCall, scalar ScalarHostCall) erro
 	if scalar == nil {
 		return fmt.Errorf("jit: prepared scalar host portal is nil")
 	}
-	clearTrapUnlessInterrupted(p.trap)
+	if clearTrapUnlessInterrupted(p.trap) {
+		return trapErrorFromBuffer(TrapInterrupted, p.trap)
+	}
 	ctrlPtr := slicePtr(p.ctrl)
 	var callErr error
 	if p.engine.hostScratchInUse {
@@ -332,7 +334,9 @@ func (p *PreparedHostScalarCall) CallFixed(host HostCall, scalar ScalarHostCall,
 	if fixed == nil {
 		return fmt.Errorf("jit: prepared fixed scalar host portal is nil")
 	}
-	clearTrapUnlessInterrupted(p.trap)
+	if clearTrapUnlessInterrupted(p.trap) {
+		return trapErrorFromBuffer(TrapInterrupted, p.trap)
+	}
 	ctrlPtr := slicePtr(p.ctrl)
 	var callErr error
 	if p.boundedSegments {

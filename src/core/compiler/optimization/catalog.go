@@ -99,7 +99,8 @@ type Selection struct {
 }
 
 // AllEnabledSelection returns a lightweight selection in which every
-// architecture option is enabled, without initializing the catalog bindings.
+// default-on architecture option is enabled, without initializing the catalog
+// bindings.
 func AllEnabledSelection() Selection {
 	return Selection{allEnabled: true}
 }
@@ -108,14 +109,23 @@ func AllEnabledSelection() Selection {
 // resolve these once during package initialization so hot lowering decisions
 // need only a pointer comparison and bit test, never a string/map lookup.
 type Option struct {
-	bindings *Bindings
-	mask     uint64
-	word     uint8
+	bindings   *Bindings
+	mask       uint64
+	word       uint8
+	defaultOff bool
 }
 
 // Enabled reports whether name is enabled in this selection. Unknown names and
 // selections from another architecture report false.
 func (s Selection) Enabled(name string) bool {
+	if s.allEnabled {
+		for _, definition := range definitions() {
+			if definition.Name == name {
+				return definition.Default
+			}
+		}
+		return false
+	}
 	if s.bindings == nil {
 		return false
 	}
@@ -127,7 +137,7 @@ func (s Selection) Enabled(name string) bool {
 // from another architecture is rejected just like an unknown string name.
 func (s Selection) EnabledOption(option Option) bool {
 	if s.allEnabled {
-		return true
+		return !option.defaultOff
 	}
 	return s.bindings != nil && s.bindings == option.bindings && s.bits[option.word]&option.mask != 0
 }
@@ -136,7 +146,7 @@ func (s Selection) EnabledOption(option Option) bool {
 // same Bindings that produced this Selection. Backend initialization validates
 // that ownership once, so per-instruction lowering need only test the bit.
 func (s *Selection) EnabledResolvedOption(option Option) bool {
-	return s.bits[option.word]&option.mask != 0 || s.allEnabled
+	return s.bits[option.word]&option.mask != 0 || (s.allEnabled && !option.defaultOff)
 }
 
 // Valid reports whether the selection was resolved by a Bindings owner.
@@ -157,7 +167,12 @@ func (b *Bindings) Option(name string) Option {
 }
 
 func (b *Bindings) optionAt(index int) Option {
-	return Option{bindings: b, mask: uint64(1) << uint(index%64), word: uint8(index / 64)}
+	return Option{
+		bindings:   b,
+		mask:       uint64(1) << uint(index%64),
+		word:       uint8(index / 64),
+		defaultOff: !b.entries[index].definition.Default,
+	}
 }
 
 // Bindings owns the complete, ordered set of bindings for one architecture.

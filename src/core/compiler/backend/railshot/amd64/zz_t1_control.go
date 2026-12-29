@@ -1073,6 +1073,9 @@ func (f *zT1Body) flushWithPressure(stageRegisterPressure bool) {
 	f.stats.addFlush()
 	f.invalidateGlobalsCache() // the cached cell ptr must not span a call/control boundary
 	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	if f.s.canonicalSlots {
 		return
 	}
@@ -2186,6 +2189,7 @@ func (f *zT1Body) opTryTable(r *wasm.Reader) error {
 	f.ehTryDepth++
 	f.reconcileLocals()
 	f.publishCalleeSavedLocalsForEH()
+	f.storePinnedGlobals(false)
 	f.flush()
 	for i := range eh.catches {
 		clause := &eh.catches[i]
@@ -2234,6 +2238,7 @@ func (f *zT1Body) opThrow(r *wasm.Reader) error {
 	}
 	f.reconcileLocals()
 	f.publishCalleeSavedLocalsForEH()
+	f.storePinnedGlobals(false)
 	f.flush()
 	f.a.MovReg64(R11, RBP)
 	f.a.TestSelf(R11, true)
@@ -2276,6 +2281,7 @@ func (f *zT1Body) opThrowRef() error {
 	refSlot := slotOfLogicalTypes(types, len(types)-1)
 	f.reconcileLocals()
 	f.publishCalleeSavedLocalsForEH()
+	f.storePinnedGlobals(false)
 	f.flush()
 	f.a.Load64(R10, RSP, f.spillOff(refSlot))
 	f.a.TestSelf(R10, true)
@@ -3031,6 +3037,7 @@ func (f *zT1Body) opBrTable(r *wasm.Reader) error {
 		leaSite := f.a.LeaRipPlaceholder(RAX) // RAX = &table
 		if compactIDs {
 			f.stats.peep("br-table-compact")
+			f.a.MovRegReg32(ireg, ireg)
 			f.a.LoadIdx(RDX, RAX, ireg, 0, 1, false, true) // RDX = target ID
 			f.a.LeaScaled(RDX, RDX, RDX, 2, 0)             // RDX = ID * 5
 			f.a.LeaScaled(RDX, RAX, RDX, 0, int32(len(labels)))
@@ -3355,7 +3362,17 @@ func BuildExceptionRootMaps(m *wasm.Module) ([]nativeabi.FunctionRootMap, error)
 		LegacyTryRecords: legacyEHTryRecords,
 		LegacyRootRecs:   legacyEHRootRecords,
 		LocalSlots: func(ft *wasm.CompType, locals wasm.Locals) (int, error) {
-			return countLocals(ft.Params, locals)
+			if _, err := countLocals(ft.Params, locals); err != nil {
+				return 0, err
+			}
+			nLocalSlots := 0
+			for _, p := range ft.Params {
+				nLocalSlots += mtOf(p).stackSlots()
+			}
+			for _, run := range locals.Runs {
+				nLocalSlots += int(run.Count) * mtOf(run.Type).stackSlots()
+			}
+			return nLocalSlots, nil
 		},
 	})
 }

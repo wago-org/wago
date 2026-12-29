@@ -144,6 +144,9 @@ func standaloneInvocationProfile(compiled *wago.Compiled, requested string) (str
 		return "", nil, nil, err
 	}
 	if invoke == "_start" {
+		if len(params) != 0 || len(results) != 0 {
+			return "", nil, nil, fmt.Errorf("_start must have signature () -> ()")
+		}
 		return invoke, nil, nil, nil
 	}
 	return invoke, params, results, nil

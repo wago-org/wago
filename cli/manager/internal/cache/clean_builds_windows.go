@@ -250,7 +250,7 @@ func openCacheObjectWithSharing(path string, remove, shareDelete bool) (*os.File
 	}
 	access := uint32(windows.GENERIC_READ)
 	if remove {
-		access |= windows.DELETE
+		access |= windows.DELETE | windows.FILE_WRITE_ATTRIBUTES
 	}
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE)
 	if shareDelete {
@@ -286,7 +286,7 @@ func openCacheChild(parent *os.File, name, path string, remove, cleanup bool) (*
 	// here, but native NT rejected it with STATUS_INVALID_PARAMETER.
 	access := uint32(windows.FILE_GENERIC_READ)
 	if remove {
-		access |= windows.DELETE
+		access |= windows.DELETE | windows.FILE_WRITE_ATTRIBUTES
 	}
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE)
 	if !cleanup {
@@ -347,6 +347,15 @@ func canonicalCachePathContained(path, root string) bool {
 	return path == root || len(path) > len(root) && path[len(root)] == '\\' && strings.HasPrefix(path, root)
 }
 
+type fileBasicInfo struct {
+	creationTime   int64
+	lastAccessTime int64
+	lastWriteTime  int64
+	changeTime     int64
+	fileAttributes uint32
+	_              uint32
+}
+
 func markCacheHandleForDeletion(file *os.File) error {
 	flags := uint32(windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS | windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
 	err := windows.SetFileInformationByHandle(windows.Handle(file.Fd()), windows.FileDispositionInfoEx,
@@ -355,6 +364,28 @@ func markCacheHandleForDeletion(file *os.File) error {
 		return nil
 	}
 	deleteOnClose := byte(1)
-	return windows.SetFileInformationByHandle(windows.Handle(file.Fd()), windows.FileDispositionInfo,
+	err = windows.SetFileInformationByHandle(windows.Handle(file.Fd()), windows.FileDispositionInfo,
 		&deleteOnClose, uint32(unsafe.Sizeof(deleteOnClose)))
+	if err == nil {
+		return nil
+	}
+	if clearErr := clearReadOnlyAttribute(file); clearErr == nil {
+		return windows.SetFileInformationByHandle(windows.Handle(file.Fd()), windows.FileDispositionInfo,
+			&deleteOnClose, uint32(unsafe.Sizeof(deleteOnClose)))
+	}
+	return err
+}
+
+func clearReadOnlyAttribute(file *os.File) error {
+	info, err := cacheHandleInfo(file)
+	if err != nil || info.FileAttributes&windows.FILE_ATTRIBUTE_READONLY == 0 {
+		return err
+	}
+	attrs := info.FileAttributes &^ windows.FILE_ATTRIBUTE_READONLY
+	if attrs == 0 {
+		attrs = windows.FILE_ATTRIBUTE_NORMAL
+	}
+	basic := fileBasicInfo{fileAttributes: attrs}
+	return windows.SetFileInformationByHandle(windows.Handle(file.Fd()), windows.FileBasicInfo,
+		(*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic)))
 }

@@ -16,6 +16,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/wago-org/wago/cli/internal/automation"
 )
 
 // prepareNativeRuntime copies the selected runtime sources into the private build
@@ -25,6 +27,7 @@ func prepareNativeRuntime(buildDir string, environment []string) (string, error)
 	command := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/wago-org/wago")
 	command.Dir = buildDir
 	command.Env = environment
+	automation.ConfigureCommand(command)
 	var diagnostic bytes.Buffer
 	command.Stderr = &diagnostic
 	output, err := command.Output()

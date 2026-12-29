@@ -103,33 +103,54 @@ func PrepareStandalone(buildDir string, verbose bool) (StandaloneInputs, error) 
 	if environment.scope == "bare" || len(environment.dependencies) == 0 {
 		return StandaloneInputs{Build: pluginbuild.Input{}}, pluginbuild.EnsureModule(buildDir)
 	}
-	requirements, err := project.Requirements(environment.manifestDir)
-	if err != nil {
-		return StandaloneInputs{}, err
-	}
-	lock, err := project.ReadLock(environment.manifestDir)
-	if err != nil {
-		return StandaloneInputs{}, err
-	}
-	if err := project.ValidateLockedResolution(requirements, lock); err != nil {
-		return StandaloneInputs{}, err
-	}
-	if err := pluginbuild.EnsureModule(buildDir); err != nil {
-		return StandaloneInputs{}, err
-	}
-	input, err := pluginbuild.InputFromLock(lock)
-	if err != nil {
-		return StandaloneInputs{}, err
-	}
-	for _, source := range input.Sources {
-		if err := pluginbuild.Get(buildDir, source.Module+"@"+source.Version, verbose); err != nil {
-			return StandaloneInputs{}, err
+	var input pluginbuild.Input
+	err = withPluginRuntimeLock(context.Background(), environment.manifestDir, func(mutation *project.Mutation) error {
+		manifest, err := mutation.ReadManifest()
+		if err != nil {
+			return err
 		}
-	}
-	if err := pluginbuild.RunGo(buildDir, verbose, "mod", "verify"); err != nil {
-		return StandaloneInputs{}, err
-	}
-	if err := verifySourceChecksums(buildDir, input.Sources); err != nil {
+		requirements, err := project.RequirementsFromManifest(manifest)
+		if err != nil {
+			return err
+		}
+		if len(requirements) == 0 {
+			return pluginbuild.EnsureModule(buildDir)
+		}
+		lock, err := mutation.ReadLock()
+		if err != nil {
+			return err
+		}
+		if err := project.ValidateLockedResolution(requirements, lock); err != nil {
+			return err
+		}
+		built, err := pluginbuild.InputFromLock(lock)
+		if err != nil {
+			return err
+		}
+		if err := pluginbuild.RejectLockedSourceReplacements(buildDir, built.Sources); err != nil {
+			return err
+		}
+		if err := pluginbuild.EnsureModule(buildDir); err != nil {
+			return err
+		}
+		if err := pluginbuild.RejectLockedSourceReplacements(buildDir, built.Sources); err != nil {
+			return err
+		}
+		for _, source := range built.Sources {
+			if err := pluginbuild.Get(buildDir, source.Module+"@"+source.Version, verbose); err != nil {
+				return err
+			}
+		}
+		if err := pluginbuild.RunGo(buildDir, verbose, "mod", "verify"); err != nil {
+			return err
+		}
+		if err := verifySourceChecksums(buildDir, built.Sources); err != nil {
+			return err
+		}
+		input = built
+		return nil
+	})
+	if err != nil {
 		return StandaloneInputs{}, err
 	}
 	return StandaloneInputs{Build: input}, nil

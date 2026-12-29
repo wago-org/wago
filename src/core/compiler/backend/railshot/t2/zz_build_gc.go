@@ -1404,21 +1404,15 @@ func (b *zColdBuilder) closedWorldCallRefTargets(typeIdx uint32) ([]int, bool) {
 	if b.m == nil || b.m.ImportedFuncCount() != 0 || len(b.m.Imports) != 0 || len(b.m.Tables) != 0 {
 		return nil, false
 	}
-	canon, ok := b.cachedTypeKey(typeIdx)
-	if !ok {
-		return nil, false
-	}
+	reqRef := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIdx}), false)
 	var targets []int
 	for i := range b.m.Code {
 		if i >= len(b.m.FuncTypes) {
 			return nil, false
 		}
 		ftIdx := b.m.FuncTypes[i].Index
-		fc, ok := b.cachedTypeKey(ftIdx)
-		if !ok {
-			return nil, false
-		}
-		if fc == canon {
+		actRef := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: ftIdx}), false)
+		if b.m.ReferenceTypeSubtype(actRef, reqRef) {
 			targets = append(targets, i)
 			if len(targets) > 2 {
 				return nil, false
@@ -1434,26 +1428,95 @@ func ModuleHasNoExternRef(m *wasm.Module) bool {
 	if m == nil || len(m.Imports) != 0 {
 		return false
 	}
-	isExtern := func(vt wasm.ValType) bool {
+	resolveRec := func(ownerTypeIdx uint32, tidx wasm.TypeIdx) uint32 {
+		if !tidx.Rec {
+			return tidx.Index
+		}
+		var base uint32
+		for _, g := range m.Types {
+			n := uint32(len(g.SubTypes))
+			if ownerTypeIdx < base+n {
+				return base + tidx.Index
+			}
+			base += n
+		}
+		return tidx.Index
+	}
+	visited := make(map[uint32]bool)
+	var heapMayContainExtern func(ownerTypeIdx uint32, ht wasm.HeapType) bool
+	var valMayContainExtern func(ownerTypeIdx uint32, vt wasm.ValType) bool
+	heapMayContainExtern = func(ownerTypeIdx uint32, ht wasm.HeapType) bool {
+		switch ht.Kind() {
+		case wasm.HeapAbs:
+			abs := ht.Abs()
+			return abs == wasm.HeapExtern || abs == wasm.HeapNoExtern || abs == wasm.HeapAny ||
+				abs == wasm.HeapEq || abs == wasm.HeapStruct || abs == wasm.HeapArray
+		case wasm.HeapTypeIndex:
+			flatIdx := resolveRec(ownerTypeIdx, ht.Type())
+			if visited[flatIdx] {
+				return false
+			}
+			visited[flatIdx] = true
+			st, ok := m.TypeSubType(flatIdx)
+			if !ok || !st.Final {
+				return true
+			}
+			switch st.Comp.Kind {
+			case wasm.CompStruct:
+				for _, fld := range st.Comp.Fields {
+					s := fld.Storage()
+					if !s.Packed() && valMayContainExtern(flatIdx, s.Val()) {
+						return true
+					}
+				}
+			case wasm.CompArray:
+				s := st.Comp.Array.Storage()
+				if !s.Packed() && valMayContainExtern(flatIdx, s.Val()) {
+					return true
+				}
+			case wasm.CompFunc:
+				for _, rt := range st.Comp.Results {
+					if valMayContainExtern(flatIdx, rt) {
+						return true
+					}
+				}
+			default:
+				return true
+			}
+			return false
+		default:
+			return true
+		}
+	}
+	valMayContainExtern = func(ownerTypeIdx uint32, vt wasm.ValType) bool {
 		if vt.Kind() != wasm.ValRef {
 			return false
 		}
-		ht := vt.Ref().Heap()
-		if ht.Kind() != wasm.HeapAbs {
-			return false
-		}
-		abs := ht.Abs()
-		return abs == wasm.HeapExtern || abs == wasm.HeapNoExtern || abs == wasm.HeapAny
+		return heapMayContainExtern(ownerTypeIdx, vt.Ref().Heap())
 	}
 	for _, exp := range m.Exports {
-		if exp.Index.Kind == wasm.ExternFunc {
+		switch exp.Index.Kind {
+		case wasm.ExternFunc:
 			fi := int(exp.Index.Index) - m.ImportedFuncCount()
 			if ft, ok := m.LocalFuncType(fi); ok {
 				for _, pt := range ft.Params {
-					if isExtern(pt) {
+					if valMayContainExtern(0, pt) {
 						return false
 					}
 				}
+			}
+		case wasm.ExternGlobal:
+			gt, ok := m.GlobalTypeByIndex(exp.Index.Index)
+			if !ok {
+				return false
+			}
+			if gt.Type.Kind() == wasm.ValRef && (gt.Mutable || valMayContainExtern(0, gt.Type)) {
+				return false
+			}
+		case wasm.ExternTable:
+			tt, ok := m.TableType(exp.Index.Index)
+			if !ok || heapMayContainExtern(0, tt.Ref.Heap()) {
+				return false
 			}
 		}
 	}

@@ -76,3 +76,42 @@ func TestProfileCommandRecordsAndParsesReports(t *testing.T) {
 		t.Fatal(ctx, err)
 	}
 }
+
+func TestProfileRecordDoesNotForwardJSONFlagWhenWagoJSONEnvSet(t *testing.T) {
+	t.Cleanup(func() { automation.Configure(automation.Options{}) })
+	t.Setenv(automation.EnvJSON, "1")
+	automation.Configure(automation.Options{})
+
+	root := Append(&command.Cmd{Name: "wago"})
+	recordCmd := root.Child("profile").Child("record")
+	if recordCmd.Supports(command.JSONOutput) {
+		t.Fatal("profile record unexpectedly advertises JSONOutput")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fixture.wasm")
+	out := filepath.Join(dir, "capture")
+	data := wasmtest.Module(
+		wasmtest.Section(1, wasmtest.Vec(wasmtest.FuncType(nil, []wasm.ValType{wasm.I32}))),
+		wasmtest.Section(3, wasmtest.Vec(wasmtest.ULEB(0))),
+		wasmtest.Section(7, wasmtest.Vec(wasmtest.ExportEntry("run", 0, 0))),
+		wasmtest.Section(10, wasmtest.Vec(wasmtest.Code([]byte{0x41, 7, 0x0b}))),
+	)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := command.NewContext(nil, map[string]string{
+		"module":     path,
+		"export":     "run",
+		"want":       "7",
+		"iterations": "1",
+		"warmup":     "0",
+		"out":        out,
+	}, nil)
+	ctx.Cmd = recordCmd
+	// Before the fix, this forwarded --json to profilecmd.Run("record", ...)
+	// which fatally exited with "flag provided but not defined: -json".
+	recordCmd.Run(ctx)
+	if _, err := os.Stat(filepath.Join(out, "manifest.json")); err != nil {
+		t.Fatalf("record with WAGO_JSON=1 did not produce manifest: %v", err)
+	}
+}

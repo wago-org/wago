@@ -74,10 +74,12 @@ func UnsignedOperationMaximum(op IntOp, a, b uint64, rightConstant uint64, right
 // It never depends on a cached shared extent or on growth by another instance.
 // Subtractions validate the entire access without overflowing address arithmetic.
 func ProvenMinimumAccess(mt wasm.MemType, maximum, offset uint64, size int) bool {
-	if size <= 0 || mt.Limits.Min > ^uint64(0)>>16 || (!mt.Limits.Addr64 && mt.Limits.Min > 65536) {
+	shift := mt.EffectivePageSizeLog2()
+	if size <= 0 || shift > 63 || mt.Limits.Min > ^uint64(0)>>shift ||
+		(!mt.Limits.Addr64 && (shift > 32 || mt.Limits.Min > uint64(1)<<(32-shift))) {
 		return false
 	}
-	minimum := mt.Limits.Min << 16
+	minimum := mt.Limits.Min << shift
 	if uint64(size) > minimum {
 		return false
 	}

@@ -51,6 +51,9 @@ func disabledOpcodeFeature(op byte) string {
 	if buildfeatures.TypedFunctionReferences == 0 && (op == 0x14 || op == 0x15 || op >= 0xd4 && op <= 0xd6) {
 		return "typed-function-references"
 	}
+	if buildfeatures.StackSwitching == 0 && op >= 0xe0 && op <= 0xe6 {
+		return "stack-switching"
+	}
 	return ""
 }
 

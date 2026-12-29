@@ -1979,6 +1979,22 @@ func (f *zT1Body) emitFC(r *wasm.Reader) error {
 // stack holds a, then b, then cond on top. Lowered to compare + CSEL (if cond == 0,
 // move b into a). Materialized eagerly (select is a sink for its operands).
 func (f *zT1Body) emitSelect() {
+	// Preserve WebAssembly left-to-right trap evaluation order (a, then b, then cond).
+	if condRoot := f.s.back(); condRoot != f.s.head {
+		if bRoot := f.s.prev(f.s.baseOfValentBlock(condRoot)); bRoot != f.s.head {
+			if aRoot := f.s.prev(f.s.baseOfValentBlock(bRoot)); aRoot != f.s.head {
+				aTraps := f.treeMayTrap(aRoot)
+				bTraps := f.treeMayTrap(bRoot)
+				cTraps := f.treeMayTrap(condRoot)
+				if aTraps && (bTraps || cTraps) {
+					f.materializeByType(aRoot)
+				}
+				if bTraps && cTraps {
+					f.materializeByType(bRoot)
+				}
+			}
+		}
+	}
 	// Flags-select: when the condition is a deferred relational/eqz compare and both
 	// branches are integers, emit the compare's CMP and a CSEL on its flags directly
 	// — skipping the Cset + TEST that materializing the boolean costs. The compare is
@@ -1996,6 +2012,10 @@ func (f *zT1Body) emitSelect() {
 				aRoot.elemKind() == ekValue && (aRoot.st.kind == stLocalReg || aRoot.st.kind == stGlobReg)
 		}
 	}
+	oldFloor := f.spillFloor
+	if cur := f.curSpillSlot(); cur > f.spillFloor {
+		f.spillFloor = cur
+	}
 	cond := f.popValue()
 	condReg := f.materialize(cond) // condition is i32
 	f.pinned = f.pinned.add(condReg)
@@ -2012,8 +2032,9 @@ func (f *zT1Body) emitSelect() {
 		aX := f.materializeV128(a)
 		f.fpinned = f.fpinned.add(aX)
 		bX := f.materializeV128(b)
+		f.spillFloor = oldFloor
 		f.pinned = f.pinned.remove(condReg)
-		skip := f.a.Cbnz64(condReg) // cond != 0 → keep a (CBNZ fuses test+branch)
+		skip := f.a.Cbnz32(condReg) // cond != 0 → keep a (CBNZ fuses test+branch)
 		f.a.NeonMov16b(aX, bX)      // cond == 0 → a = b (all 128 bits)
 		f.patchBranch19(skip, f.a.Len())
 		f.fpinned = f.fpinned.remove(aX)
@@ -2034,6 +2055,7 @@ func (f *zT1Body) emitSelect() {
 		aX, aOwned := f.operandRegF(a)
 		f.fpinned = f.fpinned.add(aX)
 		bX, bOwned := f.operandRegF(b)
+		f.spillFloor = oldFloor
 		f.fpinned = f.fpinned.add(bX)
 		f.pinned = f.pinned.remove(condReg)
 		dest := aX
@@ -2067,6 +2089,7 @@ func (f *zT1Body) emitSelect() {
 	}
 	f.pinned = f.pinned.add(bReg)
 	aReg := f.materialize(a)
+	f.spillFloor = oldFloor
 	f.stats.peep("select-cmov")
 	if zeroRegArm {
 		f.stats.peep("select-source-read")
@@ -2722,6 +2745,10 @@ func (f *zT1Body) tryFscalarLocalSet(r *wasm.Reader, f64 bool, arity int, emit f
 		f.erase(result)
 	}
 	return true, nil
+}
+
+func (f *zT1Body) treeMayTrap(e *elem) bool {
+	return !f.treeDiscardable(e)
 }
 
 func (f *zT1Body) treeDiscardable(e *elem) bool {

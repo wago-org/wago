@@ -69,6 +69,8 @@ func compTypeHasRecIdx(ct *CompType) bool {
 		}
 	case CompArray:
 		return !ct.Array.Storage().Packed() && valTypeHasRecIdx(ct.Array.Storage().Val())
+	case CompCont:
+		return ct.ContFuncRec
 	}
 	return false
 }

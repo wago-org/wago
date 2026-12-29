@@ -53,7 +53,7 @@ func (f *Func) threadConstBranchEdges(allowShortCircuit bool) bool {
 	changed := false
 	for _, mID := range f.RPO {
 		m := &f.Blocks[mID]
-		if m.IsLoopHdr || m.Term != TermBranch || m.TermCond == NoVal ||
+		if mID == 0 || m.IsLoopHdr || m.Term != TermBranch || m.TermCond == NoVal ||
 			m.Succ0 == NoBlock || m.Succ1 == NoBlock || m.Succ0 == m.Succ1 {
 			continue
 		}
@@ -99,6 +99,32 @@ func (f *Func) threadConstBranchEdges(allowShortCircuit bool) bool {
 			continue
 		}
 		// Inspect each incoming edge P -> M.
+		origSucc0, origSucc1 := m.Succ0, m.Succ1
+		hoistedConsts := false
+		hoistMConsts := func() {
+			if hoistedConsts {
+				return
+			}
+			hoistedConsts = true
+			b0 := &f.Blocks[0]
+			kept := m.Nodes[:0]
+			for _, nid := range m.Nodes {
+				nd := &f.Nodes[nid]
+				if !nd.Dead && nd.Op.IsConst() {
+					nd.Block = 0
+					if b0.Term == TermBranch && b0.TermCond != NoVal && len(b0.Nodes) > 0 && b0.Nodes[len(b0.Nodes)-1] == b0.TermCond {
+						last := b0.Nodes[len(b0.Nodes)-1]
+						b0.Nodes[len(b0.Nodes)-1] = nid
+						b0.Nodes = SlabAppendOne(f.Slab, b0.Nodes, last)
+					} else {
+						b0.Nodes = SlabAppendOne(f.Slab, b0.Nodes, nid)
+					}
+					continue
+				}
+				kept = append(kept, nid)
+			}
+			m.Nodes = kept
+		}
 		for k := uint16(0); k < p.InCount; {
 			inp := f.PhiInputs[p.InStart+uint32(k)]
 			predID := inp.Pred
@@ -211,6 +237,7 @@ func (f *Func) threadConstBranchEdges(allowShortCircuit bool) bool {
 				k++
 				continue
 			}
+			hoistMConsts()
 			tgt.Preds = SlabAppendOne(f.Slab,
 
 				tgt.Preds, predID)
@@ -259,7 +286,43 @@ func (f *Func) threadConstBranchEdges(allowShortCircuit bool) bool {
 			}
 			m.Phis = m.Phis[:0]
 			m.Term = TermNone
+			m.TermCond = NoVal
 			m.Succ0, m.Succ1 = NoBlock, NoBlock
+			pruneDeadPred := func(sID uint16) {
+				if sID == NoBlock || int(sID) >= len(f.Blocks) {
+					return
+				}
+				sb := &f.Blocks[sID]
+				wp := 0
+				for _, pr := range sb.Preds {
+					if pr != mID {
+						sb.Preds[wp] = pr
+						wp++
+					}
+				}
+				sb.Preds = sb.Preds[:wp]
+				for _, pnid := range sb.Phis {
+					if f.Nodes[pnid].Dead || f.Nodes[pnid].Op != OpPhi {
+						continue
+					}
+					sp := &f.Phis[f.Nodes[pnid].Arg0]
+					for si := uint16(0); si < sp.InCount; {
+						if f.PhiInputs[sp.InStart+uint32(si)].Pred == mID {
+							last := sp.InCount - 1
+							if si < last {
+								f.PhiInputs[sp.InStart+uint32(si)] = f.PhiInputs[sp.InStart+uint32(last)]
+							}
+							sp.InCount--
+						} else {
+							si++
+						}
+					}
+				}
+			}
+			pruneDeadPred(origSucc0)
+			if origSucc1 != origSucc0 {
+				pruneDeadPred(origSucc1)
+			}
 		}
 	}
 	if changed {
@@ -314,7 +377,7 @@ func (f *Func) mergeSinglePredBlocks() bool {
 				break
 			}
 			b := &f.Blocks[bID]
-			if b.IsLoopHdr || len(b.Preds) != 1 || b.Preds[0] != aID || hasLivePhi(b) {
+			if b.IsLoopHdr || b.LoopDepth != a.LoopDepth || len(b.Preds) != 1 || b.Preds[0] != aID || hasLivePhi(b) {
 				break
 			}
 			// Avoid creating duplicate predecessor edges on any successor of B.
@@ -1028,7 +1091,7 @@ func (f *Func) tryIfConvertSemiDiamond(
 		reorderedInPlace := SlabMake[bool](f.TmpSlab, len(mBlk.Phis))
 		if mutuallyExclusive && jumpIsTrue && len(f.Nodes)+len(mBlk.Phis)+4 < int(NoVal) {
 			onlyTwoPredsPreview := len(mBlk.Preds) == 2 && !mBlk.IsLoopHdr
-			usedOutsideMPhi := func(val uint16) bool {
+			usedOutsideMPhi := func(val uint16, ownerPhiIdx int) bool {
 				if bCondID == val {
 					return true
 				}
@@ -1057,16 +1120,17 @@ func (f *Func) tryIfConvertSemiDiamond(
 							}
 						}
 					}
-					if bid == mID {
-						continue
-					}
-					for _, pnid := range b.Phis {
+					for otherPi, pnid := range b.Phis {
 						if f.Nodes[pnid].Dead || f.Nodes[pnid].Op != OpPhi {
 							continue
 						}
 						p := &f.Phis[f.Nodes[pnid].Arg0]
 						for k := uint16(0); k < p.InCount; k++ {
-							if f.PhiInputs[p.InStart+uint32(k)].Val == val {
+							inp := f.PhiInputs[p.InStart+uint32(k)]
+							if bid == mID && otherPi == ownerPhiIdx && inp.Pred == falsePred {
+								continue
+							}
+							if inp.Val == val {
 								return true
 							}
 						}
@@ -1094,7 +1158,7 @@ func (f *Func) tryIfConvertSemiDiamond(
 					if !vfn.Dead && vfn.Block == branchArm && vfn.Op == OpSelect &&
 						vfn.Arg2 == mutExInnerCond &&
 						vfn.Arg1 != NoVal && int(vfn.Arg1) < len(f.Nodes) &&
-						f.Nodes[vfn.Arg1].Block != branchArm && !usedOutsideMPhi(vF) {
+						f.Nodes[vfn.Arg1].Block != branchArm && !usedOutsideMPhi(vF, pi) {
 						// Associative recurrence delta extraction (i32 and i64):
 						// When `vT = x + K1`, `vInnerT = x + K2`, `vBase = x` (mutually exclusive
 						// headCond & innerCond), factor out `x` into `x + select(K2, select(K1, 0, headCond), innerCond)`
@@ -1189,14 +1253,6 @@ func (f *Func) tryIfConvertSemiDiamond(
 
 									f.Nodes, Node{Op: addOp, Typ: pnd.Typ, Arg0: xBase, Arg1: vF, Arg2: NoVal, Block: headID})
 							}
-							// In branchArm's exit select `select(oldSub, const, innerCond)`, when innerCond is true
-							// `d2 == K2` so `xNext == xBase + K2 == oldSub`; substitute `oldSub -> xNext` so `oldSub` becomes dead.
-							for _, bnid := range bb.Nodes {
-								bn := &f.Nodes[bnid]
-								if !bn.Dead && bn.Op == OpSelect && bn.Arg0 == oldSub && bn.Arg2 == innerCond {
-									bn.Arg0 = xNext
-								}
-							}
 							// Insert xNext right after vF inside bb.Nodes so it precedes any exit select using it.
 							posVF := -1
 							for bi, bnid := range bb.Nodes {
@@ -1206,6 +1262,15 @@ func (f *Func) tryIfConvertSemiDiamond(
 								}
 							}
 							if posVF >= 0 {
+								// In branchArm's exit select `select(oldSub, const, innerCond)` strictly AFTER vF,
+								// when innerCond is true `d2 == K2` so `xNext == xBase + K2 == oldSub`;
+								// substitute `oldSub -> xNext` without creating a use-before-def.
+								for bi := posVF + 1; bi < len(bb.Nodes); bi++ {
+									bn := &f.Nodes[bb.Nodes[bi]]
+									if !bn.Dead && bn.Op == OpSelect && bn.Arg0 == oldSub && bn.Arg2 == innerCond {
+										bn.Arg0 = xNext
+									}
+								}
 								bb.Nodes = SlabAppendOne(f.Slab,
 
 									bb.Nodes, 0)
@@ -2601,7 +2666,7 @@ func (f *Func) foldDominatedBranches() bool {
 		neg := false
 		if cnd.Op == OpI32Eqz && cnd.Arg0 != NoVal {
 			inner := &f.Nodes[cnd.Arg0]
-			if inner.Op.IsCompare() && !(inner.Typ).IsFPBank() {
+			if inner.Op.IsCompare() && !inner.Op.IsFloatCompare() {
 				cnd = inner
 				neg = true
 			}
@@ -2704,7 +2769,7 @@ func (f *Func) foldDominatedBranches() bool {
 						ng := false
 						if cn.Op == OpI32Eqz && cn.Arg0 != NoVal {
 							inn := &f.Nodes[cn.Arg0]
-							if inn.Op.IsCompare() && !(inn.Typ).IsFPBank() {
+							if inn.Op.IsCompare() && !inn.Op.IsFloatCompare() {
 								cn = inn
 								ng = true
 							}
@@ -2816,7 +2881,7 @@ func (f *Func) foldDominatedBranches() bool {
 		neg := false
 		if nd.Op == OpI32Eqz && nd.Arg0 != NoVal && int(nd.Arg0) < len(f.Nodes) {
 			inner := &f.Nodes[nd.Arg0]
-			if inner.Op.IsCompare() && !(inner.Typ).IsFPBank() {
+			if inner.Op.IsCompare() && !inner.Op.IsFloatCompare() {
 				nd = inner
 				neg = true
 			}
@@ -3473,6 +3538,41 @@ func (zr *zColdFunc) foldSwitchChainsToBrTable() bool {
 	if len(f.RPO) < 6 || len(f.Nodes) >= MaxNodes-4 {
 		return false
 	}
+	nInitNodes := len(f.Nodes)
+	useMark := f.TmpSlab.Mark()
+	defer f.TmpSlab.Rewind(useMark)
+	useCnt := SlabMake[uint16](f.TmpSlab, nInitNodes)
+	bumpUse := func(v uint16) {
+		if v != NoVal && int(v) < nInitNodes && useCnt[v] < 0xFFFF {
+			useCnt[v]++
+		}
+	}
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		bumpUse(b.TermCond)
+		for _, pnid := range b.Phis {
+			if f.Nodes[pnid].Dead || f.Nodes[pnid].Op != OpPhi {
+				continue
+			}
+			pd := &f.Phis[f.Nodes[pnid].Arg0]
+			for k := uint16(0); k < pd.InCount; k++ {
+				bumpUse(f.PhiInputs[pd.InStart+uint32(k)].Val)
+			}
+		}
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op.IsConst() {
+				continue
+			}
+			args, nA, extra := f.NodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				bumpUse(args[i])
+			}
+			for _, v := range extra {
+				bumpUse(v)
+			}
+		}
+	}
 
 	matchEqConst := func(b *Block) (key uint16, c int32, matchBlk, nextBlk uint16, ok bool) {
 		if b.Term != TermBranch || b.TermCond == NoVal || int(b.TermCond) >= len(f.Nodes) {
@@ -3512,15 +3612,18 @@ func (zr *zColdFunc) foldSwitchChainsToBrTable() bool {
 		return 0, 0, 0, 0, false
 	}
 
-	// Only allow intermediate link blocks that contain nothing except their branch
-	// comparison and pure constant nodes (which we hoist to head on fold).
+	// Only allow intermediate link blocks that contain nothing except their
+	// single-use branch comparison and pure constant nodes (which we hoist to head on fold).
 	isPureLinkBlock := func(b *Block) bool {
 		if len(b.Phis) != 0 {
 			return false
 		}
 		for _, nid := range b.Nodes {
 			nd := &f.Nodes[nid]
-			if nd.Dead || nid == b.TermCond || nd.Op.IsConst() {
+			if nd.Dead || nd.Op.IsConst() {
+				continue
+			}
+			if nid == b.TermCond && int(nid) < nInitNodes && useCnt[nid] == 1 {
 				continue
 			}
 			return false
@@ -4371,7 +4474,7 @@ func (f *Func) ifConvertDiamonds(allowCondStore bool) bool {
 						}
 						return false
 					}
-					seenAliasingLoad := false
+					seenLaterMemOp := false
 					for hi := len(head.Nodes) - 1; hi >= 0; hi-- {
 						hnid := head.Nodes[hi]
 						hnd := &f.Nodes[hnid]
@@ -4383,18 +4486,17 @@ func (f *Func) ifConvertDiamonds(allowCondStore bool) bool {
 								st.Arg0 = hnd.Arg0
 								return stID, hnid, false, true
 							}
-							if !isDisjointFromSt(hnd) {
-								seenAliasingLoad = true
-							}
+							seenLaterMemOp = true
 							continue
 						}
 						if hnd.Op == OpStore {
 							if hnd.Imm32 == st.Imm32 && hnd.Sub == st.Sub &&
 								hnd.Arg1 != NoVal && f.Nodes[hnd.Arg1].Typ == wantTyp && sameAddrExpr(hnd.Arg0, st.Arg0, 3) {
 								st.Arg0 = hnd.Arg0
-								return stID, hnid, seenAliasingLoad, true
+								return stID, hnid, seenLaterMemOp, true
 							}
 							if isDisjointFromSt(hnd) {
+								seenLaterMemOp = true
 								continue
 							}
 							break
@@ -5223,6 +5325,7 @@ func (zr *zColdFunc) sinkBitmaskSelectChains() bool {
 		chainID := uint16(len(f.Blocks))
 		mergeID := chainID + 1
 		origTerm := b.Term
+		origTermOvf := b.TermOvf
 		origTermCond := b.TermCond
 		origSucc0 := b.Succ0
 		origSucc1 := b.Succ1
@@ -5281,34 +5384,50 @@ func (zr *zColdFunc) sinkBitmaskSelectChains() bool {
 			f.Nodes, Node{Op: OpPhi, Typ: MtI32, Block: mergeID, Arg0: phiIdx, PhysReg: RegNone, HomeSlot: -1})
 
 		f.AppendBlock(Block{
-			Nodes:     chainNodes,
-			Preds:     SlabU16_1(f.Slab, bid),
-			Term:      TermJump,
-			Succ0:     mergeID,
-			Succ1:     NoBlock,
-			LoopDepth: origLoopDepth,
+			ID:            chainID,
+			Nodes:         chainNodes,
+			Preds:         SlabU16_1(f.Slab, bid),
+			Term:          TermJump,
+			TermCond:      NoVal,
+			Succ0:         mergeID,
+			Succ1:         NoBlock,
+			LoopDepth:     origLoopDepth,
+			LoopEndBlk:    NoBlock,
+			Idom:          NoBlock,
+			LoopScalarOff: -1,
 		})
 		f.AppendBlock(Block{
-			Phis:       SlabU16_1(f.Slab, resPhiID),
-			Nodes:      mergeNodes,
-			Preds:      SlabU16_2(f.Slab, bid, chainID),
-			Term:       origTerm,
-			TermCond:   origTermCond,
-			Succ0:      origSucc0,
-			Succ1:      origSucc1,
-			TableStart: origTableStart,
-			TableCount: origTableCount,
-			LoopDepth:  origLoopDepth,
+			ID:            mergeID,
+			Phis:          SlabU16_1(f.Slab, resPhiID),
+			Nodes:         mergeNodes,
+			Preds:         SlabU16_2(f.Slab, bid, chainID),
+			Term:          origTerm,
+			TermOvf:       origTermOvf,
+			TermCond:      origTermCond,
+			Succ0:         origSucc0,
+			Succ1:         origSucc1,
+			TableStart:    origTableStart,
+			TableCount:    origTableCount,
+			LoopDepth:     origLoopDepth,
+			LoopEndBlk:    NoBlock,
+			Idom:          NoBlock,
+			LoopScalarOff: -1,
 		})
 		// Re-fetch b after append.
 		b = &f.Blocks[bid]
 		b.Nodes = headNodes
 		b.Term = TermBranch
+		b.TermOvf = false
 		b.TermCond = tstID
 		b.Succ0 = chainID
 		b.Succ1 = mergeID
 		b.TableStart = 0
 		b.TableCount = 0
+		for bi := range f.Blocks {
+			if f.Blocks[bi].LoopEndBlk == bid {
+				f.Blocks[bi].LoopEndBlk = mergeID
+			}
+		}
 
 		for _, nid := range chainNodes {
 			f.Nodes[nid].Block = chainID

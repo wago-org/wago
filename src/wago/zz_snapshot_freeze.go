@@ -53,6 +53,7 @@ func (in *Instance) EnableDirtyTracking() error {
 		if err := jm.EnableDirtyTracking(); err != nil {
 			return err
 		}
+		dirtyTrackingEverEnabled.Store(1)
 	}
 	return nil
 }
@@ -148,11 +149,12 @@ type deltaMemory struct {
 // ONLY the host pages written by the guest (O(dirty) instead of O(heap)),
 // enabling kilobyte-sized checkpoints, branching, and time-travel rewind.
 type SnapshotDelta struct {
-	memories    []deltaMemory
-	globals     []snapshotGlobal
-	tables      []snapshotTable
-	passiveData []byte
-	hwTracked   bool
+	memories        []deltaMemory
+	globals         []snapshotGlobal
+	tables          []snapshotTable
+	passiveData     []byte
+	passiveElemLens []uint32
+	hwTracked       bool
 }
 
 // DeltaStats summarizes the size and dirty-page count of a SnapshotDelta.
@@ -200,7 +202,7 @@ func (s *InstanceSnapshot) Diff(in *Instance) (*SnapshotDelta, error) {
 	if s.closed.Load() || s.c == nil {
 		return nil, fmt.Errorf("wago: diff closed snapshot")
 	}
-	if in.c != s.c {
+	if in.c != s.c && in.c != s.c.executionView() {
 		return nil, fmt.Errorf("wago: diff compiled module mismatch")
 	}
 	if err := in.ensureMaterialized(); err != nil {
@@ -245,6 +247,9 @@ func (s *InstanceSnapshot) Diff(in *Instance) (*SnapshotDelta, error) {
 			hwAll = false
 			const diffPageSize = 4096
 			dm.pageSize = diffPageSize
+			if baseMem.backing == nil {
+				return nil, fmt.Errorf("wago: diff base memory %d has nil backing", i)
+			}
 			baseBytes, err := baseMem.backing.ReadBytes()
 			if err != nil {
 				return nil, fmt.Errorf("wago: diff read base memory %d: %w", i, err)
@@ -267,21 +272,10 @@ func (s *InstanceSnapshot) Diff(in *Instance) (*SnapshotDelta, error) {
 	}
 	delta.hwTracked = hwAll
 
-	// Capture globals.
-	if len(in.globalCells) > 0 {
-		delta.globals = make([]snapshotGlobal, len(in.globalCells))
-		for i, g := range in.globalCells {
-			if g == nil || len(g.cell) == 0 {
-				continue
-			}
-			n := len(g.cell)
-			if n > len(delta.globals[i].raw) {
-				n = len(delta.globals[i].raw)
-			}
-			sg := snapshotGlobal{typ: g.Type, mutable: g.Mutable, size: n}
-			copy(sg.raw[:n], g.cell[:n])
-			delta.globals[i] = sg
-		}
+	// Capture globals (translating funcref descriptors to portable indices).
+	delta.globals, err = in.captureSnapshotGlobals()
+	if err != nil {
+		return nil, err
 	}
 
 	// Capture tables.
@@ -295,6 +289,9 @@ func (s *InstanceSnapshot) Diff(in *Instance) (*SnapshotDelta, error) {
 			}
 			size := binary.LittleEndian.Uint32(desc[0:4])
 			stride := baseTbl.stride
+			if stride <= 0 {
+				return nil, fmt.Errorf("wago: diff table %d invalid stride %d", baseTbl.index, stride)
+			}
 			st := snapshotTable{
 				index:  baseTbl.index,
 				size:   size,
@@ -305,6 +302,9 @@ func (s *InstanceSnapshot) Diff(in *Instance) (*SnapshotDelta, error) {
 				st.funcIdxs = make([]int32, size)
 				for entry := uint32(0); entry < size; entry++ {
 					off := 8 + int(entry)*stride + wruntime.TableEntryRefSlotOffset
+					if off < 8 || off+8 > len(desc) {
+						return nil, fmt.Errorf("wago: diff table %d truncated at entry %d", baseTbl.index, entry)
+					}
 					identity := binary.LittleEndian.Uint64(desc[off:])
 					if identity == 0 {
 						st.funcIdxs[entry] = -1
@@ -327,6 +327,9 @@ func (s *InstanceSnapshot) Diff(in *Instance) (*SnapshotDelta, error) {
 					st.funcIdxs[entry] = found
 				}
 			} else {
+				if uint64(size)*uint64(stride) > uint64(len(desc)-8) {
+					return nil, fmt.Errorf("wago: diff table %d truncated", baseTbl.index)
+				}
 				dataBytes := int(size) * stride
 				st.raw = make([]byte, dataBytes)
 				copy(st.raw, desc[8:8+dataBytes])
@@ -335,11 +338,9 @@ func (s *InstanceSnapshot) Diff(in *Instance) (*SnapshotDelta, error) {
 		}
 	}
 
-	// Capture passive data descriptors.
-	if len(in.passiveDataDesc) > 0 {
-		delta.passiveData = make([]byte, len(in.passiveDataDesc))
-		copy(delta.passiveData, in.passiveDataDesc)
-	}
+	// Capture passive data & element segment lengths.
+	delta.passiveData = in.capturePassiveDataDesc()
+	delta.passiveElemLens = in.capturePassiveElemLens()
 	return delta, nil
 }
 
@@ -359,11 +360,12 @@ func (s *InstanceSnapshot) WithDelta(d *SnapshotDelta) (*InstanceSnapshot, error
 	}
 
 	out := &InstanceSnapshot{
-		c:        s.c,
-		rt:       s.rt,
-		imports:  cloneResolvedImports(s.imports),
-		syncMode: s.syncMode,
-		memories: make([]snapshotMemory, len(s.memories)),
+		c:          s.c,
+		rt:         s.rt,
+		imports:    cloneResolvedImports(s.imports),
+		rawImports: s.rawImports,
+		syncMode:   s.syncMode,
+		memories:   make([]snapshotMemory, len(s.memories)),
 	}
 	cleanup := func() {
 		for _, m := range out.memories {
@@ -375,6 +377,14 @@ func (s *InstanceSnapshot) WithDelta(d *SnapshotDelta) (*InstanceSnapshot, error
 
 	for i, baseMem := range s.memories {
 		dm := d.memories[i]
+		if baseMem.backing == nil {
+			cleanup()
+			return nil, fmt.Errorf("wago: WithDelta base memory %d has nil backing", i)
+		}
+		if uint64(dm.curBytes) > 4<<30 {
+			cleanup()
+			return nil, fmt.Errorf("wago: WithDelta memory %d size %d exceeds 4 GiB limit", i, dm.curBytes)
+		}
 		baseBytes, err := baseMem.backing.ReadBytes()
 		if err != nil {
 			cleanup()
@@ -383,12 +393,11 @@ func (s *InstanceSnapshot) WithDelta(d *SnapshotDelta) (*InstanceSnapshot, error
 		merged := make([]byte, dm.curBytes)
 		copy(merged, baseBytes)
 		for _, pg := range dm.pages {
-			end := int(pg.Offset) + len(pg.Data)
-			if end > len(merged) {
+			if uint64(pg.Offset)+uint64(len(pg.Data)) > uint64(len(merged)) {
 				cleanup()
 				return nil, fmt.Errorf("wago: WithDelta page offset %d+%d exceeds memory size %d", pg.Offset, len(pg.Data), len(merged))
 			}
-			copy(merged[pg.Offset:end], pg.Data)
+			copy(merged[pg.Offset:uint64(pg.Offset)+uint64(len(pg.Data))], pg.Data)
 		}
 		backing, err := wruntime.NewCoWMemoryBacking(merged, dm.maxPages)
 		if err != nil {
@@ -416,6 +425,11 @@ func (s *InstanceSnapshot) WithDelta(d *SnapshotDelta) (*InstanceSnapshot, error
 		out.passiveData = append([]byte(nil), d.passiveData...)
 	} else if len(s.passiveData) > 0 {
 		out.passiveData = append([]byte(nil), s.passiveData...)
+	}
+	if len(d.passiveElemLens) > 0 {
+		out.passiveElemLens = append([]uint32(nil), d.passiveElemLens...)
+	} else if len(s.passiveElemLens) > 0 {
+		out.passiveElemLens = append([]uint32(nil), s.passiveElemLens...)
 	}
 
 	if err := out.c.retainCodeRef(); err != nil {
@@ -537,6 +551,8 @@ func (s *InstanceSnapshot) MarshalBinary() ([]byte, error) {
 	// Passive data.
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(s.passiveData)))
 	buf.Write(s.passiveData)
+	// Passive element lengths.
+	writePassiveElemLens(&buf, s.passiveElemLens)
 
 	// Append CRC32 IEEE checksum.
 	payload := buf.Bytes()
@@ -561,7 +577,7 @@ func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*In
 	}
 	r := bytes.NewReader(payload)
 	var magic [4]byte
-	if _, err := r.Read(magic[:]); err != nil || magic != snapshotBinaryMagic {
+	if _, err := io.ReadFull(r, magic[:]); err != nil || magic != snapshotBinaryMagic {
 		return nil, fmt.Errorf("wago: invalid frozen snapshot magic")
 	}
 	var version uint32
@@ -616,6 +632,26 @@ func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*In
 			cleanup()
 			return nil, fmt.Errorf("wago: frozen snapshot memory %d size %d exceeds 4 GiB limit", i, curBytes)
 		}
+		def := compiled.memoryDef(int(i))
+		pageBytes := def.pageBytes()
+		if pageBytes > 0 {
+			if uint64(curBytes)%pageBytes != 0 {
+				cleanup()
+				return nil, fmt.Errorf("wago: frozen snapshot memory %d size %d is not a multiple of page size %d", i, curBytes, pageBytes)
+			}
+			if def.HasMax && uint64(curBytes)/pageBytes > def.Max {
+				cleanup()
+				return nil, fmt.Errorf("wago: frozen snapshot memory %d size %d exceeds module maximum", i, curBytes)
+			}
+			if maxPages > 0 && uint64(curBytes)/pageBytes > uint64(maxPages) {
+				cleanup()
+				return nil, fmt.Errorf("wago: frozen snapshot memory %d size %d exceeds maxPages %d", i, curBytes, maxPages)
+			}
+		}
+		if uint64(chunkCount)*8 > uint64(r.Len()) {
+			cleanup()
+			return nil, fmt.Errorf("wago: frozen snapshot memory %d chunk count %d exceeds remaining bytes", i, chunkCount)
+		}
 		memBuf := make([]byte, curBytes)
 		for c := uint32(0); c < chunkCount; c++ {
 			var off, clen uint32
@@ -627,7 +663,7 @@ func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*In
 				cleanup()
 				return nil, fmt.Errorf("wago: frozen snapshot chunk len: %w", err)
 			}
-			if uint64(off)+uint64(clen) > uint64(curBytes) || int(clen) > r.Len() {
+			if uint64(off)+uint64(clen) > uint64(curBytes) || uint64(clen) > uint64(r.Len()) {
 				cleanup()
 				return nil, fmt.Errorf("wago: frozen snapshot chunk out of bounds")
 			}
@@ -663,7 +699,7 @@ func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*In
 		return nil, fmt.Errorf("wago: frozen snapshot passive data len: %w", err)
 	}
 	if pdLen > 0 {
-		if int(pdLen) > r.Len() {
+		if uint64(pdLen) > uint64(r.Len()) {
 			cleanup()
 			return nil, fmt.Errorf("wago: frozen snapshot passive data truncated")
 		}
@@ -671,6 +707,12 @@ func UnmarshalSnapshot(mod *Module, data []byte, opts ...InstantiateOption) (*In
 		if _, err := io.ReadFull(r, snap.passiveData); err != nil {
 			cleanup()
 			return nil, fmt.Errorf("wago: frozen snapshot passive data: %w", err)
+		}
+	}
+	if r.Len() > 0 {
+		if snap.passiveElemLens, err = readPassiveElemLens(r); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("wago: frozen snapshot passive elems: %w", err)
 		}
 	}
 
@@ -785,6 +827,7 @@ func (d *SnapshotDelta) MarshalBinary() ([]byte, error) {
 	writeTables(&buf, d.tables)
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(d.passiveData)))
 	buf.Write(d.passiveData)
+	writePassiveElemLens(&buf, d.passiveElemLens)
 	sum := crc32.ChecksumIEEE(buf.Bytes())
 	_ = binary.Write(&buf, binary.LittleEndian, sum)
 	return buf.Bytes(), nil
@@ -802,7 +845,7 @@ func UnmarshalSnapshotDelta(data []byte) (*SnapshotDelta, error) {
 	}
 	r := bytes.NewReader(payload)
 	var magic [4]byte
-	if _, err := r.Read(magic[:]); err != nil || magic != deltaBinaryMagic {
+	if _, err := io.ReadFull(r, magic[:]); err != nil || magic != deltaBinaryMagic {
 		return nil, fmt.Errorf("wago: invalid delta magic")
 	}
 	var version, memCount uint32
@@ -811,6 +854,9 @@ func UnmarshalSnapshotDelta(data []byte) (*SnapshotDelta, error) {
 	}
 	if err := binary.Read(r, binary.LittleEndian, &memCount); err != nil {
 		return nil, err
+	}
+	if uint64(memCount)*16 > uint64(r.Len()) {
+		return nil, fmt.Errorf("wago: delta memory count %d exceeds remaining bytes", memCount)
 	}
 	d := &SnapshotDelta{memories: make([]deltaMemory, memCount)}
 	for i := uint32(0); i < memCount; i++ {
@@ -828,6 +874,9 @@ func UnmarshalSnapshotDelta(data []byte) (*SnapshotDelta, error) {
 		if err := binary.Read(r, binary.LittleEndian, &pageCount); err != nil {
 			return nil, err
 		}
+		if uint64(pageCount)*8 > uint64(r.Len()) {
+			return nil, fmt.Errorf("wago: delta page count %d exceeds remaining bytes", pageCount)
+		}
 		m.pages = make([]DirtyPage, pageCount)
 		for p := uint32(0); p < pageCount; p++ {
 			var off, plen uint32
@@ -837,9 +886,14 @@ func UnmarshalSnapshotDelta(data []byte) (*SnapshotDelta, error) {
 			if err := binary.Read(r, binary.LittleEndian, &plen); err != nil {
 				return nil, err
 			}
+			if uint64(plen) > uint64(r.Len()) || uint64(off)+uint64(plen) > uint64(m.curBytes) {
+				return nil, fmt.Errorf("wago: delta page %d out of bounds", p)
+			}
 			pg := make([]byte, plen)
-			if _, err := r.Read(pg); err != nil {
-				return nil, err
+			if plen > 0 {
+				if _, err := io.ReadFull(r, pg); err != nil {
+					return nil, err
+				}
 			}
 			m.pages[p] = DirtyPage{Offset: off, Data: pg}
 		}
@@ -857,12 +911,47 @@ func UnmarshalSnapshotDelta(data []byte) (*SnapshotDelta, error) {
 		return nil, err
 	}
 	if pdLen > 0 {
+		if uint64(pdLen) > uint64(r.Len()) {
+			return nil, fmt.Errorf("wago: delta passive data truncated")
+		}
 		d.passiveData = make([]byte, pdLen)
-		if _, err := r.Read(d.passiveData); err != nil {
+		if _, err := io.ReadFull(r, d.passiveData); err != nil {
+			return nil, err
+		}
+	}
+	if r.Len() > 0 {
+		if d.passiveElemLens, err = readPassiveElemLens(r); err != nil {
 			return nil, err
 		}
 	}
 	return d, nil
+}
+
+func writePassiveElemLens(buf *bytes.Buffer, lens []uint32) {
+	_ = binary.Write(buf, binary.LittleEndian, uint32(len(lens)))
+	for _, l := range lens {
+		_ = binary.Write(buf, binary.LittleEndian, l)
+	}
+}
+
+func readPassiveElemLens(r *bytes.Reader) ([]uint32, error) {
+	var n uint32
+	if err := binary.Read(r, binary.LittleEndian, &n); err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if uint64(n)*4 > uint64(r.Len()) {
+		return nil, fmt.Errorf("wago: passive elem count %d exceeds remaining bytes", n)
+	}
+	out := make([]uint32, n)
+	for i := uint32(0); i < n; i++ {
+		if err := binary.Read(r, binary.LittleEndian, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func writeGlobals(buf *bytes.Buffer, globals []snapshotGlobal) {
@@ -884,6 +973,9 @@ func readGlobals(r *bytes.Reader) ([]snapshotGlobal, error) {
 	if err := binary.Read(r, binary.LittleEndian, &n); err != nil {
 		return nil, err
 	}
+	if uint64(n)*3 > uint64(r.Len()) {
+		return nil, fmt.Errorf("wago: global count %d exceeds remaining bytes", n)
+	}
 	out := make([]snapshotGlobal, n)
 	for i := uint32(0); i < n; i++ {
 		tb, err := r.ReadByte()
@@ -898,14 +990,14 @@ func readGlobals(r *bytes.Reader) ([]snapshotGlobal, error) {
 		if err != nil {
 			return nil, err
 		}
-		if int(sb) > len(out[i].raw) {
+		if int(sb) > len(out[i].raw) || uint64(sb) > uint64(r.Len()) {
 			return nil, fmt.Errorf("wago: invalid global byte size %d", sb)
 		}
 		out[i].typ = ValType(tb)
 		out[i].mutable = mb != 0
 		out[i].size = int(sb)
 		if sb > 0 {
-			if _, err := r.Read(out[i].raw[:sb]); err != nil {
+			if _, err := io.ReadFull(r, out[i].raw[:sb]); err != nil {
 				return nil, err
 			}
 		}
@@ -937,6 +1029,9 @@ func readTables(r *bytes.Reader) ([]snapshotTable, error) {
 	if err := binary.Read(r, binary.LittleEndian, &n); err != nil {
 		return nil, err
 	}
+	if uint64(n)*13 > uint64(r.Len()) {
+		return nil, fmt.Errorf("wago: table count %d exceeds remaining bytes", n)
+	}
 	out := make([]snapshotTable, n)
 	for i := uint32(0); i < n; i++ {
 		var idx, size, stride uint32
@@ -949,6 +1044,9 @@ func readTables(r *bytes.Reader) ([]snapshotTable, error) {
 		if err := binary.Read(r, binary.LittleEndian, &stride); err != nil {
 			return nil, err
 		}
+		if stride == 0 || stride > 64 {
+			return nil, fmt.Errorf("wago: invalid frozen table stride %d", stride)
+		}
 		fb, err := r.ReadByte()
 		if err != nil {
 			return nil, err
@@ -960,6 +1058,9 @@ func readTables(r *bytes.Reader) ([]snapshotTable, error) {
 			isFunc: fb != 0,
 		}
 		if st.isFunc {
+			if uint64(size)*4 > uint64(r.Len()) {
+				return nil, fmt.Errorf("wago: frozen snapshot funcref table size %d exceeds remaining bytes", size)
+			}
 			st.funcIdxs = make([]int32, size)
 			for j := uint32(0); j < size; j++ {
 				if err := binary.Read(r, binary.LittleEndian, &st.funcIdxs[j]); err != nil {
@@ -971,8 +1072,8 @@ func readTables(r *bytes.Reader) ([]snapshotTable, error) {
 			if err := binary.Read(r, binary.LittleEndian, &rlen); err != nil {
 				return nil, err
 			}
-			if int(rlen) > r.Len() {
-				return nil, fmt.Errorf("wago: frozen snapshot table data truncated")
+			if uint64(rlen) > uint64(r.Len()) || uint64(size)*uint64(stride) != uint64(rlen) {
+				return nil, fmt.Errorf("wago: frozen snapshot table data truncated or size mismatch")
 			}
 			st.raw = make([]byte, rlen)
 			if rlen > 0 {
@@ -1033,11 +1134,21 @@ func (p *SnapshotPool) Acquire(ctx context.Context) (*Instance, error) {
 // Run acquires a clean CoW instance from the pool, invokes fn, and always
 // restores and returns the instance to the pool when fn finishes.
 func (p *SnapshotPool) Run(ctx context.Context, fn func(*Instance) error) error {
+	if fn == nil {
+		return fmt.Errorf("wago: snapshot pool nil callback")
+	}
 	inst, err := p.Acquire(ctx)
 	if err != nil {
 		return err
 	}
+	released := false
+	defer func() {
+		if !released {
+			_ = p.Release(inst)
+		}
+	}()
 	runErr := fn(inst)
+	released = true
 	relErr := p.Release(inst)
 	return errors.Join(runErr, relErr)
 }

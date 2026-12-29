@@ -172,7 +172,7 @@ func (s *memoryState) setDeclaredLimits(maximum uint64, hasMaximum bool) {
 	if !s.has(memoryStateAddr64) {
 		mask = memory32DeclaredMaxMask
 	}
-	if hasMaximum && maximum+1 > mask {
+	if hasMaximum && maximum >= mask {
 		s.customDeclaredMax = maximum
 		s.hasCustomMax = true
 		s.meta &^= mask
@@ -240,7 +240,20 @@ func parseMemoryPageSize(pageSize uint64) (uint8, error) {
 // PageSize returns this memory's WebAssembly page size in bytes (65536 by
 // default, or 1 for 1-byte custom-page-size memories).
 func (m *Memory) PageSize() uint64 {
-	if m == nil || m.jm == nil {
+	if m == nil {
+		return 65536
+	}
+	if s := m.state.Load(); s != nil {
+		s.mu.Lock()
+		if s.has(memoryStateClosed) || m.jm == nil {
+			s.mu.Unlock()
+			return 65536
+		}
+		ps := m.jm.PageSize()
+		s.mu.Unlock()
+		return ps
+	}
+	if m.jm == nil {
 		return 65536
 	}
 	return m.jm.PageSize()
@@ -599,13 +612,12 @@ func (m *Memory) validateLimits(min, max uint64, hasMax, addr64, shared bool, pa
 		return fmt.Errorf("memory has not been exported for import")
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.has(memoryStateClosed) || m.jm == nil {
-		s.mu.Unlock()
 		return fmt.Errorf("memory owner is closed")
 	}
 	providerPageLog := m.jm.PageSizeLog2()
 	if providerPageLog != pageSizeLog2 {
-		s.mu.Unlock()
 		return fmt.Errorf("memory page size mismatch: provider has page size %d, import requires %d", uint64(1)<<providerPageLog, uint64(1)<<pageSizeLog2)
 	}
 	providerAddr64, limitsKnown := s.has(memoryStateAddr64), s.has(memoryStateLimitsKnown)
@@ -615,22 +627,13 @@ func (m *Memory) validateLimits(min, max uint64, hasMax, addr64, shared bool, pa
 		providerShared = s.has(memoryStateDeclaredShared)
 	}
 	if sharedKnown && shared != providerShared {
-		s.mu.Unlock()
 		return fmt.Errorf("memory shared type mismatch: provider shared=%t, import shared=%t", providerShared, shared)
 	}
 	if shared && !providerShared {
-		s.mu.Unlock()
 		return fmt.Errorf("import requires shared memory, but provider is not shared")
-	}
-	// Pin host-created NewSharedMemory to the first importer's sharedness so
-	// shared and unshared importers cannot concurrently alias basedata slots.
-	if !sharedKnown && s.has(memoryStateWasmShared) {
-		s.set(memoryStateDeclaredShared, shared)
-		s.set(memoryStateWasmTypeKnown, true)
 	}
 	providerMax, providerHasMax := s.declaredLimits()
 	actualMin, actualMax := uint64(m.jm.CurrentPages()), uint64(m.jm.MaxPages())
-	s.mu.Unlock()
 	if limitsKnown && providerAddr64 != addr64 {
 		providerBits, importBits := 32, 32
 		if providerAddr64 {
@@ -654,6 +657,12 @@ func (m *Memory) validateLimits(min, max uint64, hasMax, addr64, shared bool, pa
 		if actualMax > max {
 			return fmt.Errorf("memory maximum %d pages exceeds required %d", actualMax, max)
 		}
+	}
+	// Pin host-created NewSharedMemory to the first valid importer's sharedness
+	// so shared and unshared importers cannot concurrently alias basedata slots.
+	if !sharedKnown && s.has(memoryStateWasmShared) {
+		s.set(memoryStateDeclaredShared, shared)
+		s.set(memoryStateWasmTypeKnown, true)
 	}
 	return nil
 }

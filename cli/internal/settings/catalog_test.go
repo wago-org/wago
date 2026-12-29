@@ -48,3 +48,25 @@ func TestLookupDoesNotRebuildCatalog(t *testing.T) {
 		t.Fatalf("Lookup+CanonicalKey allocate %.0f times per call; the catalog is being rebuilt", allocs)
 	}
 }
+
+func TestBoolSettingValueFallsBackToDefaultWhenMissing(t *testing.T) {
+	empty := Config{}
+	sawTrueOpt := false
+	sawTrueFeature := false
+	for _, setting := range allKnownBoolean() {
+		if got := setting.Value(empty); got != setting.Default {
+			t.Errorf("%s Value(empty) = %v, want Default %v", setting.Key, got, setting.Default)
+		}
+		if setting.Default {
+			switch setting.kind {
+			case optimizationSettingKind:
+				sawTrueOpt = true
+			case featureSettingKind:
+				sawTrueFeature = true
+			}
+		}
+	}
+	if !sawTrueOpt || !sawTrueFeature {
+		t.Fatalf("expected at least one default-true optimization (%v) and feature (%v)", sawTrueOpt, sawTrueFeature)
+	}
+}

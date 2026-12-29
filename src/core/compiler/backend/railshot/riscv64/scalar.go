@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 // Package riscv64 is an experimental integer/control compiler. It uses shared
 // scalar compilation and genuine RV64 whole-function lowering, without a public

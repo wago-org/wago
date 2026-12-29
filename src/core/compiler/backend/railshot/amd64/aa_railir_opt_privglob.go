@@ -134,9 +134,23 @@ func computeGlobalInitOnlyWriters(m *wasm.Module, nGlobals int, allHints []funcH
 	}
 	hasImports := m.ImportedFuncCount() > 0
 	var inTable []bool
+	var exportedFuncs []bool
 	nonFuncElems := false
 	if !hasImports {
 		importedFuncs := m.ImportedFuncCount()
+		if m.TableCount() > 0 {
+			for _, ex := range m.Exports {
+				if ex.Index.Kind == wasm.ExternFunc {
+					li := int(ex.Index.Index) - importedFuncs
+					if li >= 0 && li < len(allHints) {
+						if exportedFuncs == nil {
+							exportedFuncs = make([]bool, len(allHints))
+						}
+						exportedFuncs[li] = true
+					}
+				}
+			}
+		}
 		for _, e := range m.Elements {
 			if e.Kind.Kind != wasm.ElemFuncs {
 				nonFuncElems = true
@@ -192,7 +206,8 @@ func computeGlobalInitOnlyWriters(m *wasm.Module, nGlobals int, allHints []funcH
 	for g := 0; g < nGlobals; g++ {
 		w := writer[g]
 		if w >= 0 {
-			if hasImports || nonFuncElems || int(w) >= len(allHints) || allHints[w].inlineCallSites != 0 || (inTable != nil && inTable[w]) {
+			if hasImports || nonFuncElems || int(w) >= len(allHints) || allHints[w].inlineCallSites != 0 ||
+				(inTable != nil && inTable[w]) || (exportedFuncs != nil && exportedFuncs[w]) {
 				writer[g] = -2
 			} else {
 				anyUseful = true

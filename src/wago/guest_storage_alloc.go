@@ -89,6 +89,8 @@ func (h instanceHostModule) NewGCArrayResult(resultIndex int, length uint32, ini
 	if err := h.in.prepareGCCollectionRootsLocked(state); err != nil {
 		return 0, err
 	}
+	v6Held := h.in.gc.V6EnterRunning()
+	defer h.in.gc.V6LeaveRunning(v6Held)
 	ref, err := h.in.gc.NewArrayDefaultWithRoots(domainType, length, &state.frameRoots)
 	if err != nil {
 		return 0, fmt.Errorf("wago: allocate host GC array result: %w", err)

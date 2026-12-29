@@ -272,10 +272,7 @@ func evalNullExternConversionConstExpr(b []byte, want wasm.ValType) (constExprRe
 			}
 			got.vtype, inExtern = wasm.ExternRef, true
 		default:
-			if conversions == 0 {
-				return constExprResult{}, false, nil
-			}
-			return constExprResult{}, true, fmt.Errorf("GC conversion constant expression has trailing instructions")
+			return constExprResult{}, false, nil
 		}
 		conversions++
 	}
@@ -286,7 +283,10 @@ func evalNullExternConversionConstExpr(b []byte, want wasm.ValType) (constExprRe
 	if err != nil {
 		return constExprResult{}, true, fmt.Errorf("GC conversion constant expression missing end: %w", err)
 	}
-	if end != 0x0b || r.BytesLeft() != 0 {
+	if end != 0x0b {
+		return constExprResult{}, false, nil
+	}
+	if r.BytesLeft() != 0 {
 		return constExprResult{}, true, fmt.Errorf("GC conversion constant expression has trailing instructions")
 	}
 	if !constExprTypeMatches(got.vtype, want, nil) {

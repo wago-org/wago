@@ -100,15 +100,18 @@ func (r *LocalRefRecorder) BindStorage(storage []byte, capacity int) bool {
 // records. It mirrors BindRel32Tail so serial codegen can share its executable
 // arena with both bounded finalizer inventories without a heap allocation.
 func (a *Asm) BindLocalRefTail(r *LocalRefRecorder, capacity int) bool {
-	if capacity <= 0 {
+	elemSize := int(unsafe.Sizeof(LocalRefSite{}))
+	if capacity <= 0 || capacity > cap(a.B)/elemSize {
 		return false
 	}
-	bytes := capacity * int(unsafe.Sizeof(LocalRefSite{}))
-	start := (cap(a.B) - bytes) &^ 7
-	if start < len(a.B) || start < 0 {
-		return false
-	}
+	bytes := capacity * elemSize
 	full := a.B[:cap(a.B)]
+	end := len(full) - bytes
+	base := uintptr(unsafe.Pointer(&full[0]))
+	start := end - int((base+uintptr(end))&7)
+	if start < len(a.B) {
+		return false
+	}
 	records := unsafe.Slice((*LocalRefSite)(unsafe.Pointer(&full[start])), capacity)
 	a.B = a.B[:len(a.B):start]
 	r.Sites = records[:0]
@@ -346,15 +349,18 @@ func (a *Asm) BindRel32Storage(storage []byte, capacity int) bool {
 // function compile. The finalizer consumes the records before the code prefix is
 // committed or sealed.
 func (a *Asm) BindRel32Tail(capacity int) bool {
-	if capacity <= 0 {
+	elemSize := int(unsafe.Sizeof(Rel32Site{}))
+	if capacity <= 0 || capacity > cap(a.B)/elemSize {
 		return false
 	}
-	bytes := capacity * int(unsafe.Sizeof(Rel32Site{}))
-	start := (cap(a.B) - bytes) &^ 7
-	if start < len(a.B) || start < 0 {
-		return false
-	}
+	bytes := capacity * elemSize
 	full := a.B[:cap(a.B)]
+	end := len(full) - bytes
+	base := uintptr(unsafe.Pointer(&full[0]))
+	start := end - int((base+uintptr(end))&7)
+	if start < len(a.B) {
+		return false
+	}
 	storage := unsafe.Slice((*Rel32Site)(unsafe.Pointer(&full[start])), capacity)
 	a.B = a.B[:len(a.B):start]
 	a.Rel32Sites = storage[:0]

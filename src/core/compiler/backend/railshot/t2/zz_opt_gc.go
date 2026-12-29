@@ -574,12 +574,15 @@ func (f *zRareFunc) runV6LoopFreeCSE() {
 
 // elimGCV6BoundsChecks eliminates redundant OpGCV6BoundsCheck(idx, arrLen) nodes
 // dominated by a signed or unsigned range check proving 0 <= idx < arrLen.
-// Uses f.RAIdom / f.RARPOIdx already computed by runLICM.
+// Recomputes f.RARPOIdx / f.RAIdom from the current CFG so prior CFG mutations
+// (e.g. ifConvertDiamonds / mergeSinglePredBlocks / threadConstBranchEdges) never
+// leave stale dominators.
 //
 //go:noinline
 func (f *zRareFunc) elimGCV6BoundsChecks() {
 	nNodes := len(f.Nodes)
-	if nNodes == 0 || len(f.RAIdom) < len(f.Blocks) || len(f.RARPOIdx) < len(f.Blocks) {
+	nBlocks := len(f.Blocks)
+	if nNodes == 0 || nBlocks == 0 || len(f.RPO) == 0 {
 		return
 	}
 	hasCheck := false
@@ -593,8 +596,62 @@ func (f *zRareFunc) elimGCV6BoundsChecks() {
 		return
 	}
 
+	if cap(f.RARPOIdx) < nBlocks {
+		f.RARPOIdx = SlabMakeNoZero[int](f.Slab, nBlocks)
+	} else {
+		f.RARPOIdx = f.RARPOIdx[:nBlocks]
+	}
 	rpoIdx := f.RARPOIdx
+	for i := range rpoIdx {
+		rpoIdx[i] = -1
+	}
+	for i, bid := range f.RPO {
+		rpoIdx[bid] = i
+	}
+	if cap(f.RAIdom) < nBlocks {
+		f.RAIdom = SlabMakeNoZero[int](f.Slab, nBlocks)
+	} else {
+		f.RAIdom = f.RAIdom[:nBlocks]
+	}
 	idom := f.RAIdom
+	for i := range idom {
+		idom[i] = -1
+	}
+	idom[f.RPO[0]] = int(f.RPO[0])
+	intersect := func(b1, b2 int) int {
+		for b1 != b2 {
+			for rpoIdx[b1] > rpoIdx[b2] {
+				b1 = idom[b1]
+			}
+			for rpoIdx[b2] > rpoIdx[b1] {
+				b2 = idom[b2]
+			}
+		}
+		return b1
+	}
+	for {
+		changed := false
+		for ri := 1; ri < len(f.RPO); ri++ {
+			bid := f.RPO[ri]
+			newIDom := -1
+			for _, p := range f.Blocks[bid].Preds {
+				if rpoIdx[p] >= 0 && idom[p] >= 0 {
+					if newIDom < 0 {
+						newIDom = int(p)
+					} else {
+						newIDom = intersect(int(p), newIDom)
+					}
+				}
+			}
+			if newIDom >= 0 && idom[bid] != newIDom {
+				idom[bid] = newIDom
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 	dominates := func(a, b uint16) bool {
 		if a == b {
 			return true
@@ -1150,10 +1207,22 @@ func (f *zRareFunc) elimGCV6BoundsChecks() {
 //
 //go:noinline
 func (f *zRareFunc) promoteLoopStructFields() {
-	if len(f.Blocks) < 3 || len(f.RPO) < 3 || len(f.RARPOIdx) < len(f.Blocks) {
+	nBlocks := len(f.Blocks)
+	if nBlocks < 3 || len(f.RPO) < 3 {
 		return
 	}
+	if cap(f.RARPOIdx) < nBlocks {
+		f.RARPOIdx = SlabMakeNoZero[int](f.Slab, nBlocks)
+	} else {
+		f.RARPOIdx = f.RARPOIdx[:nBlocks]
+	}
 	rpoIdx := f.RARPOIdx
+	for i := range rpoIdx {
+		rpoIdx[i] = -1
+	}
+	for i, bid := range f.RPO {
+		rpoIdx[bid] = i
+	}
 
 	type fieldSpec struct {
 		off       uint32
@@ -1268,7 +1337,7 @@ func (f *zRareFunc) promoteLoopStructFields() {
 				continue
 			}
 			if nd.Arg0 != baseAddr {
-				if nd.Sub&MemConstBaseFlag == 0 {
+				if nd.Sub&MemConstBaseFlag == 0 || !f.isNonNullAddr(nd.Arg0) {
 					ok = false
 					break
 				}
@@ -1862,8 +1931,13 @@ func FuncCallsCanGCAlloc(m *wasm.Module, f *Func) bool {
 			}
 		case OpCallIndirect:
 			typeIdx := nd.Imm32
+			reqRef := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIdx}), false)
 			for fi := 0; fi < n; fi++ {
-				if m.FuncTypes[fi].Index == typeIdx && (canAlloc[fi] || hasIndirect[fi]) {
+				if fi >= len(m.FuncTypes) {
+					return true
+				}
+				actRef := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: m.FuncTypes[fi].Index}), false)
+				if m.ReferenceTypeSubtype(actRef, reqRef) && (canAlloc[fi] || hasIndirect[fi]) {
 					return true
 				}
 			}

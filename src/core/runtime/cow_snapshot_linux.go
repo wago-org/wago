@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && (amd64 || arm64 || (riscv64 && !wago_target_tinygo))
 
 package runtime
 
@@ -184,7 +184,7 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 	}
 
 	snapBytes := b.size
-	maxBytes := int(b.maxPages) * 65536
+	maxBytes := int(uint64(b.maxPages) << j.PageSizeLog2())
 	if maxBytes < snapBytes {
 		maxBytes = snapBytes
 	}
@@ -192,7 +192,10 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 	j.hostViewMu.Lock()
 	defer j.hostViewMu.Unlock()
 
-	oldUsed := roundUpPage(j.curBytes())
+	oldUsed := 0
+	if cur := j.curBytes(); cur > 0 {
+		oldUsed = roundUpPage(cur)
+	}
 	// Surgical dirty-page-only restore fast path: when j is already CoW-backed
 	// by this exact snapshot with hardware dirty tracking active and unchanged
 	// memory size, revert ONLY the pages actually dirtied (0 syscalls if read-only!).
@@ -239,13 +242,17 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 	j.clearDirtyTrackingLocked()
 	if j.reserveBase != 0 {
 		linBase := j.reserveBase + uintptr(j.linOff)
+		snapAligned := 0
+		if snapBytes > 0 {
+			snapAligned = roundUpPage(snapBytes)
+		}
 		oldExtent := oldUsed
 		if j.linLen > oldExtent {
-			oldExtent = j.linLen
+			oldExtent = roundUpPage(j.linLen)
 		}
-		if oldExtent > snapBytes {
-			tail := linBase + uintptr(snapBytes)
-			tailLen := uintptr(oldExtent - snapBytes)
+		if oldExtent > snapAligned {
+			tail := linBase + uintptr(snapAligned)
+			tailLen := uintptr(oldExtent - snapAligned)
 			if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, tail, tailLen, syscall.PROT_NONE); errno != 0 {
 				return fmt.Errorf("cow restore re-guard tail: %w", errno)
 			}
@@ -263,8 +270,8 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 				j.cowBacked = true
 				j.cowSource = b
 			} else {
-				if snapBytes > j.linLen {
-					if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase, uintptr(snapBytes), syscall.PROT_READ|syscall.PROT_WRITE); errno != 0 {
+				if snapAligned > j.linLen {
+					if _, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, linBase, uintptr(snapAligned), syscall.PROT_READ|syscall.PROT_WRITE); errno != 0 {
 						return fmt.Errorf("cow restore commit: %w", errno)
 					}
 				}
@@ -276,6 +283,9 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 				} else {
 					copy(dst, b.fallback)
 				}
+				if snapAligned > snapBytes {
+					clear(unsafe.Slice((*byte)(offHeapPointer(linBase+uintptr(snapBytes))), snapAligned-snapBytes))
+				}
 			}
 		}
 		j.mem = unsafe.Slice(&j.mem[0], j.linOff+snapBytes)
@@ -283,7 +293,7 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 		j.hostCommitted.Store(uint64(snapBytes))
 		j.putU32(offActualLinMemByteSize, uint32(snapBytes))
 		j.putU64(offActualLinMemByteSize64, uint64(snapBytes))
-		j.putU32(offLinMemWasmSize, uint32(snapBytes/65536))
+		j.putU32(offLinMemWasmSize, uint32(uint64(snapBytes)>>j.PageSizeLog2()))
 		j.putU32(offMaxLinMemPages, b.maxPages)
 		return nil
 	}
@@ -319,7 +329,7 @@ func (j *JobMemory) ApplyCoWBacking(b *CoWMemoryBacking) error {
 	}
 	j.putU32(offActualLinMemByteSize, uint32(snapBytes))
 	j.putU64(offActualLinMemByteSize64, uint64(snapBytes))
-	j.putU32(offLinMemWasmSize, uint32(snapBytes/65536))
+	j.putU32(offLinMemWasmSize, uint32(uint64(snapBytes)>>j.PageSizeLog2()))
 	j.putU32(offMaxLinMemPages, b.maxPages)
 	return nil
 }

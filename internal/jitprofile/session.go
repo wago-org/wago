@@ -206,6 +206,9 @@ func (s *Session) Register(im Image, code []byte) uint64 {
 	}
 	im.Code = nil
 	if !s.opts.SourceMaps {
+		im.Sources = nil
+		im.InlineFrames = nil
+		im.SourceCoverage = ""
 		im.CodeSites = nil
 		im.SiteCoverage = ""
 	}
@@ -221,7 +224,7 @@ func (s *Session) Register(im Image, code []byte) uint64 {
 		im.UnwindCoverage = ""
 	}
 	n := imageBytes(&im)
-	if len(s.events) >= s.opts.MaxEvents || n > s.opts.MaxBytes-s.bytes || ValidateRegions(im.Regions, im.Size) != nil || ValidateSources(im.Sources, im.Size) != nil || ValidateInlineSources(im.Sources, im.InlineFrames) != nil || ValidateUnwind(im.Unwind, im.Size) != nil || ValidateCodeSites(im.CodeSites, im.Size) != nil || ValidateCodeSiteRegions(im.CodeSites, im.Regions) != nil {
+	if len(s.events) >= s.opts.MaxEvents || n > s.opts.MaxBytes || s.bytes > s.opts.MaxBytes-n || ValidateRegions(im.Regions, im.Size) != nil || ValidateSources(im.Sources, im.Size) != nil || ValidateInlineSources(im.Sources, im.InlineFrames) != nil || ValidateUnwind(im.Unwind, im.Size) != nil || ValidateCodeSites(im.CodeSites, im.Size) != nil || ValidateCodeSiteRegions(im.CodeSites, im.Regions) != nil {
 		s.dropped++
 		return 0
 	}

@@ -635,14 +635,19 @@ func (in *Instance) stopCloseInterrupt() {
 // releaseResources performs the physical teardown after tryFinalize has claimed
 // it by setting resourcesClosed under lifeMu.
 func (in *Instance) releaseResources(cleanup *resourceCleanup) {
-	if in.clearLazyBacking() {
-		in.stopCloseInterrupt()
-		in.c.releaseCode()
-		if in.rt != nil {
-			in.rt.detachInstance(in)
+	if lb := in.loadLazyBacking(); lb != nil {
+		lb.mu.Lock()
+		cleared := in.clearLazyBacking()
+		lb.mu.Unlock()
+		if cleared {
+			in.stopCloseInterrupt()
+			in.c.releaseCode()
+			if in.rt != nil {
+				in.rt.detachInstance(in)
+			}
+			in.resultVals = nil
+			return
 		}
-		in.resultVals = nil
-		return
 	}
 	if codeProfileEnabled && in.lifecycleProfile() != nil {
 		span := in.beginProfileLifecycle("physical-release")

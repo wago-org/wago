@@ -184,13 +184,14 @@ func arm64ScanClobbersWithBL(code []byte, allowDirectBL bool) (gp, fp regMask) {
 			op1 := (w >> 28) & 0x3
 			op2 := (w >> 23) & 0x3
 			if op1 == 0 && (w>>24)&1 == 0 && (w>>22)&1 == 0 {
-				// Exclusives / atomics / LD1/ST1: conservatively mark Rt, Rt2, Rn.
+				// Exclusives / atomics / LD1/ST1: conservatively mark Rt, Rt2, Rs (STLXR/STXR status), Rn.
 				if isSIMD {
 					addFP(w & 31)
 					addFP((w >> 10) & 31)
 				} else {
 					addGP(w & 31)
 					addGP((w >> 10) & 31)
+					addGP((w >> 16) & 31)
 				}
 				if (w>>21)&1 != 0 {
 					addGP((w >> 5) & 31)
@@ -567,7 +568,7 @@ func (f *zT1Fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codeg
 	// and inline v6 shortcuts never touch X21/X22/X23/X25 or D8..D14, so v6 GC
 	// functions only need to save the callee-saved registers they actually use.
 	mayCallGo := hints.flags.has(hintCallsImport) ||
-		(hints.flags.has(hintHasNonDirectCall) && (f.m.ImportedFuncCount() > 0 || (!f.gcDisableLegacyHandleCast && len(gcTypeLayouts) > 0) || f.hasSharedMemory())) ||
+		hints.flags.has(hintHasNonDirectCall) ||
 		f.ehTryCap > 0 || (!f.gcDisableLegacyHandleCast && (f.gcStructHelpers || f.gcArrayHelpers || f.gcFrameRoots != nil))
 	if mayCallGo {
 		saveGP = f.calleeSavedGPMask

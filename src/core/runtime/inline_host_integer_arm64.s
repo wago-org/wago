@@ -23,6 +23,9 @@ TEXT ·inlineHostIntegerEnterForeign(SB), NOSPLIT|NOFRAME, $0-0
 	ADR nativeReturn, R11
 	MOVD R11, 80(R10)
 	MOVD R11, -32(R1)
+	MOVD R2, 104(R10)             // preserve caller trap cell across nested callbacks
+	MOVD -const_offStackFence(R1), R11
+	MOVD R11, 112(R10)            // preserve caller stack fence across nested callbacks
 	MOVD R10, RSP
 	MOVD ZR, R22
 	MOVD ZR, R29
@@ -44,6 +47,10 @@ TEXT ·inlineHostIntegerResumeForeign(SB), NOSPLIT|NOFRAME, $0-0
 	MOVD R9, -24(R12)
 	MOVD 80(R9), R13
 	MOVD R13, -32(R12)
+	MOVD 104(R9), R13
+	MOVD R13, -const_inlineHostTrapCellOffset(R12)
+	MOVD 112(R9), R13
+	MOVD R13, -const_offStackFence(R12)
 	MOVD const_hcSavedSP(R11), R12
 	MOVD R12, RSP
 	LDP const_hcSavedX19(R11), (R19, R20)

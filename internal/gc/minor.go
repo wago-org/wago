@@ -332,7 +332,6 @@ func (s *Store) resetNurseryLocked() {
 	if len(s.nurseryBlocks) > 0 || len(s.nurseryNoPtrBlocks) > 0 {
 		nowNano = time.Now().UnixNano()
 	}
-	pollActive := atomic.LoadUint32(&s.Ctx.Poll) != 0
 	if s.nurserySlabChunks > 0 {
 		for _, b := range s.nurseryBlocks {
 			s.returnBlockToWarmPool(b, nowNano)
@@ -344,7 +343,11 @@ func (s *Store) resetNurseryLocked() {
 			target := uint32(min(maxNurserySlabChunks, s.cfg.NurseryBlocks))
 			if target > s.nurserySlabChunks {
 				if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, target); err == nil {
-					s.Engine.Cage.FreeNurserySlab(s.nurserySlabChunk, s.nurserySlabChunks)
+					if s.cycleActive {
+						s.quarantineSlabs = append(s.quarantineSlabs, bumpSlab{chunk: s.nurserySlabChunk, chunks: s.nurserySlabChunks})
+					} else {
+						s.Engine.Cage.FreeNurserySlab(s.nurserySlabChunk, s.nurserySlabChunks)
+					}
 					s.nurserySlabStart = start
 					s.nurserySlabEnd = end
 					s.nurserySlabChunk = chunk
@@ -353,11 +356,7 @@ func (s *Store) resetNurseryLocked() {
 			}
 		}
 		s.Ctx.AllocPtr = s.nurserySlabStart
-		if pollActive {
-			atomic.StoreUintptr(&s.Ctx.AllocLimit, 0)
-		} else {
-			atomic.StoreUintptr(&s.Ctx.AllocLimit, s.nurserySlabEnd)
-		}
+		s.storeNurseryLimit(&s.Ctx.AllocLimit, s.nurserySlabEnd)
 	} else if len(s.nurseryBlocks) > 0 {
 		for _, b := range s.nurseryBlocks[1:] {
 			s.returnBlockToWarmPool(b, nowNano)
@@ -366,11 +365,7 @@ func (s *Store) resetNurseryLocked() {
 		s.nurseryBlocks = s.nurseryBlocks[:1]
 		s.curNursery = blk
 		s.Ctx.AllocPtr = cage.BlockPayloadStart(blk)
-		if pollActive {
-			atomic.StoreUintptr(&s.Ctx.AllocLimit, 0)
-		} else {
-			atomic.StoreUintptr(&s.Ctx.AllocLimit, cage.BlockEnd(blk))
-		}
+		s.storeNurseryLimit(&s.Ctx.AllocLimit, cage.BlockEnd(blk))
 	} else {
 		s.curNursery = nil
 		s.Ctx.AllocPtr = 0
@@ -387,7 +382,11 @@ func (s *Store) resetNurseryLocked() {
 			target := uint32(min(maxNurserySlabChunks, s.cfg.NurseryBlocks))
 			if target > s.nurseryNoPtrSlabChunks {
 				if start, end, chunk, err := s.Engine.Cage.AllocNurserySlab(s.currentCycle, target); err == nil {
-					s.Engine.Cage.FreeNurserySlab(s.nurseryNoPtrSlabChunk, s.nurseryNoPtrSlabChunks)
+					if s.cycleActive {
+						s.quarantineSlabs = append(s.quarantineSlabs, bumpSlab{chunk: s.nurseryNoPtrSlabChunk, chunks: s.nurseryNoPtrSlabChunks})
+					} else {
+						s.Engine.Cage.FreeNurserySlab(s.nurseryNoPtrSlabChunk, s.nurseryNoPtrSlabChunks)
+					}
 					s.nurseryNoPtrSlabStart = start
 					s.nurseryNoPtrSlabEnd = end
 					s.nurseryNoPtrSlabChunk = chunk
@@ -396,11 +395,7 @@ func (s *Store) resetNurseryLocked() {
 			}
 		}
 		s.Ctx.NoPtrAllocPtr = s.nurseryNoPtrSlabStart
-		if pollActive {
-			atomic.StoreUintptr(&s.Ctx.NoPtrLimit, 0)
-		} else {
-			atomic.StoreUintptr(&s.Ctx.NoPtrLimit, s.nurseryNoPtrSlabEnd)
-		}
+		s.storeNurseryLimit(&s.Ctx.NoPtrLimit, s.nurseryNoPtrSlabEnd)
 	} else if len(s.nurseryNoPtrBlocks) > 0 {
 		for _, b := range s.nurseryNoPtrBlocks[1:] {
 			s.returnBlockToWarmPool(b, nowNano)
@@ -409,11 +404,7 @@ func (s *Store) resetNurseryLocked() {
 		s.nurseryNoPtrBlocks = s.nurseryNoPtrBlocks[:1]
 		s.curNurseryNoPtr = blk
 		s.Ctx.NoPtrAllocPtr = cage.BlockPayloadStart(blk)
-		if pollActive {
-			atomic.StoreUintptr(&s.Ctx.NoPtrLimit, 0)
-		} else {
-			atomic.StoreUintptr(&s.Ctx.NoPtrLimit, cage.BlockEnd(blk))
-		}
+		s.storeNurseryLimit(&s.Ctx.NoPtrLimit, cage.BlockEnd(blk))
 	} else {
 		s.curNurseryNoPtr = nil
 		s.Ctx.NoPtrAllocPtr = 0

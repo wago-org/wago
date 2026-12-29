@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -584,6 +584,11 @@ func internalBlockType(r *wasm.Reader, typed bool, types internalReferenceTypes)
 // funcref for the abstract heap. Non-null results and all indexed annotations
 // additionally require the private typed profile.
 // Both lower through the existing internal full-width result class.
+func rootedAbstractRefByte(lead byte) bool {
+	h := wasm.AbsHeapType(lead)
+	return rootedAbstractObjectHeap(h) || h == wasm.HeapI31 || h == wasm.HeapFunc || h == wasm.HeapNoFunc || h == wasm.HeapExtern || h == wasm.HeapNoExtern
+}
+
 func internalReferenceBlockType(r *wasm.Reader, typed bool, types internalReferenceTypes) (int64, error) {
 	lead, ok := r.Peek()
 	if ok && types.publicReferences && lead == 0x6f {
@@ -598,7 +603,7 @@ func internalReferenceBlockType(r *wasm.Reader, typed bool, types internalRefere
 		}
 		return -16, nil
 	}
-	if ok && (types.gcRootedScalar && (rootedAbstractObjectHeap(wasm.AbsHeapType(lead)) || (lead == byte(wasm.HeapExtern) || lead == byte(wasm.HeapNoExtern))) || types.gcRefTestAbstract && (lead == 0x6a || lead == 0x6b || lead == 0x6c || lead == 0x6d || lead == 0x6e) || types.gcRefTestConcrete && lead == 0x6b || types.gcBrOnCastNullability && lead == 0x6e) {
+	if ok && (types.gcRootedScalar && rootedAbstractRefByte(lead) || types.gcRefTestAbstract && (lead == 0x6a || lead == 0x6b || lead == 0x6c || lead == 0x6d || lead == 0x6e) || types.gcRefTestConcrete && lead == 0x6b || types.gcBrOnCastNullability && lead == 0x6e) {
 		if _, err := r.S33(); err != nil {
 			return 0, err
 		}
@@ -644,7 +649,7 @@ func internalExplicitReferenceTypeMode(r *wasm.Reader, typed bool, types interna
 	declarationExtern := block && types.declarationExtern && lead == 0x64 && heap == -17
 	publicExtern := types.publicReferences && (lead == 0x63 || typed) && (heap == -17 || heap == -13 || heap == -14)
 	gcAbstract := block && (types.gcRefTestAbstract && (heap == -15 || heap == -18 || heap == -19 || heap == -20 || heap == -21 || heap == -22 || heap == 1 || heap == 2) || types.gcBrOnCastNullability && (heap == -18 || heap == 0))
-	rootedAbstract := types.gcRootedScalar && (rootedAbstractObjectHeapS33(heap) || heap == -20 || heap == -17 || heap == -14)
+	rootedAbstract := types.gcRootedScalar && (rootedAbstractObjectHeapS33(heap) || heap == -20 || heap == -17 || heap == -14 || heap == -13)
 	exceptionReference := types.exception && (heap == -23 || heap == -12 || heap == -16 || heap == -13 || heap == -17 || heap == -14)
 	runtimeSubtype := types.gcTypeSubtypingRuntimeCallCast && heap >= 0 && heap < 3 && (!types.gcTypeSubtypingFinalityCallCast || heap < 2)
 	refTestSubtype := types.gcTypeSubtypingRefTestSingle &&
@@ -672,6 +677,12 @@ func internalSelectType(r *wasm.Reader, typed bool, types internalReferenceTypes
 		return 0x70, nil
 	}
 	if lead, ok := r.Peek(); ok && types.exception && (lead == byte(wasm.HeapExn) || lead == byte(wasm.HeapNoExn) || lead == byte(wasm.HeapFunc) || lead == byte(wasm.HeapNoFunc) || lead == byte(wasm.HeapExtern) || lead == byte(wasm.HeapNoExtern)) {
+		if _, err := r.Byte(); err != nil {
+			return 0, err
+		}
+		return 0x70, nil
+	}
+	if lead, ok := r.Peek(); ok && types.gcRootedScalar && rootedAbstractRefByte(lead) {
 		if _, err := r.Byte(); err != nil {
 			return 0, err
 		}

@@ -134,10 +134,11 @@ type NativeInstanceView struct {
 	V6SuperDisplayLen uint32     // number of rows in V6SuperDisplay
 	_                 uint32
 
-	// keepTypes / keepV6Headers / keepV6SuperDisplay are outside the native ABI prefix so Go GC keeps them alive.
+	// keepTypes / keepV6Headers / keepV6SuperDisplay / owner are outside the native ABI prefix so Go GC keeps them alive.
 	keepTypes          []TypeID
 	keepV6Headers      []uint32
 	keepV6SuperDisplay [][16]uint32
+	owner              *Collector
 }
 
 const (
@@ -282,7 +283,20 @@ func ValidateNativeInstanceView(view *NativeInstanceView, collector *Collector, 
 		return fmt.Errorf("gc: native identity type-map marker %d does not match %d", view.IdentityTypes, identity)
 	}
 	collectorPointer := uintptr(unsafe.Pointer(collector.nativeView))
-	if view.Collector != collectorPointer {
+	if view.MutatorCtx != 0 {
+		if collector.v6 == nil || view.MutatorCtx != uintptr(unsafe.Pointer(collector.MutatorCtx())) {
+			return fmt.Errorf("gc: native v6 mutator context pointer does not match instance collector")
+		}
+		if view.Collector == 0 {
+			return fmt.Errorf("gc: native v6 collector view pointer is zero")
+		}
+		if uint32(len(view.keepV6Headers)) != localTypeCount || view.V6TypeHeaders != sliceData(view.keepV6Headers) {
+			return fmt.Errorf("gc: native v6 type header table does not match immutable backing")
+		}
+		if view.V6SuperDisplayLen != uint32(len(view.keepV6SuperDisplay)) || view.V6SuperDisplay != sliceData(view.keepV6SuperDisplay) {
+			return fmt.Errorf("gc: native v6 supertype display does not match immutable backing")
+		}
+	} else if view.Collector != collectorPointer {
 		return fmt.Errorf("gc: native collector view pointer does not match instance collector")
 	}
 	if collector.nativeView.Version != NativeABIVersion {
@@ -295,6 +309,20 @@ func ValidateNativeInstanceView(view *NativeInstanceView, collector *Collector, 
 		return fmt.Errorf("gc: native subtype interval view does not match immutable collector backing")
 	}
 	return nil
+}
+
+// Close detaches the instance view from its owning collector and clears its
+// backing references so closed views are never retained in collector lists.
+func (v *NativeInstanceView) Close() {
+	if v == nil {
+		return
+	}
+	owner := v.owner
+	v.owner = nil
+	if owner != nil {
+		owner.ReleaseV6NativeInstanceView(v)
+	}
+	*v = NativeInstanceView{}
 }
 
 func (c *Collector) initNativeView() {

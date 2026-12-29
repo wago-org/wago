@@ -296,6 +296,18 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 	}
 	v.prepareLocalLookup()
 	facts := v.analysisFacts()
+	if facts != nil {
+		for _, p := range ft.Params {
+			if p.Kind() == ValVec {
+				facts.Flags |= ValidatedFuncUsesSIMD
+			}
+		}
+		for _, res := range ft.Results {
+			if res.Kind() == ValVec {
+				facts.Flags |= ValidatedFuncUsesSIMD
+			}
+		}
+	}
 	for _, run := range body.locals.Runs {
 		if eff := scalarLocalEffect(run.Type); eff != effectNone {
 			if eff == effectV128 && facts != nil {
@@ -401,7 +413,7 @@ func (v *funcValidator) validateFuncDirect(body directCodeBody, ft *CompType, wi
 			if op.kind == directInstr {
 				v.observeValidatedInstruction(facts, &op.instr, segmentCounts)
 			} else {
-				facts.observeStructuredDirect(op)
+				v.observeStructuredDirect(facts, op)
 			}
 		}
 	}
@@ -778,7 +790,15 @@ func (v *funcValidator) stepDirectScalarImmediate(r *reader, opcode byte) (Instr
 		if e != nil {
 			return kind, e
 		}
-		return kind, v.step(&Instruction{Kind: kind, Index: index})
+		if err = v.step(&Instruction{Kind: kind, Index: index}); err != nil {
+			return kind, err
+		}
+		if facts := v.analysisFacts(); facts != nil {
+			if gt, _, ok := v.globalProperties(index); ok && gt.Kind() == ValVec {
+				facts.Flags |= ValidatedFuncUsesSIMD
+			}
+		}
+		return kind, nil
 	case 0x41, 0x42:
 		kind, typ = InstrI32Const, I32
 		width := uint32(32)

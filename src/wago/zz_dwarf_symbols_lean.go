@@ -18,3 +18,11 @@ func unregisterDWARFForCompiled(*Compiled) {}
 func (c *Compiled) LookupSourceLocation(wasmPC uint32) (file string, line int, column int, ok bool) {
 	return "", 0, 0, false
 }
+
+func (c *Compiled) lookupFuncSourceLocation(localFuncIdx int) (file string, line int, column int, ok bool) {
+	return "", 0, 0, false
+}
+
+func (c *Compiled) lookupTrapSourceLocation(funcIdx, bodyPC uint32) (file string, line, col int, ok bool) {
+	return "", 0, 0, false
+}

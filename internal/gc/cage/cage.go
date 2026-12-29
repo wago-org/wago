@@ -169,6 +169,9 @@ type BlockHeader struct {
 
 	// Warm-pool decay timestamp (UnixNano when returned to warm pool).
 	IdleSince int64
+
+	// Cycle number of the most recent sweepOneBlock completion on this block.
+	SweptCycle uint64
 }
 
 // LOSHeader sits at offset 0 of every LOSHead chunk (<= LOSObjectOffset = 128 bytes).
@@ -579,7 +582,7 @@ func (c *Cage) AllocLOS(storeID uint32, allocCycle uint64, objectBytes uint32, p
 		}
 	}
 	if !found {
-		if c.nextChunk+numChunks > HeapEndChunk {
+		if numChunks > HeapEndChunk || c.nextChunk > HeapEndChunk-numChunks {
 			c.mu.Unlock()
 			return nil, ErrCageExhausted
 		}
@@ -656,7 +659,7 @@ func (c *Cage) AllocNurserySlab(allocCycle uint64, numChunks uint32) (start, end
 		}
 	}
 	if !found {
-		if c.nextChunk+numChunks > HeapEndChunk {
+		if numChunks > HeapEndChunk || c.nextChunk > HeapEndChunk-numChunks {
 			c.mu.Unlock()
 			return 0, 0, 0, ErrCageExhausted
 		}

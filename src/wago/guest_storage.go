@@ -117,10 +117,11 @@ type GuestStorageHostModule interface {
 }
 
 type guestStorageView struct {
-	in     *Instance
-	exact  *DefinedTypeDescriptor
-	types  []DefinedTypeDescriptor
-	active atomic.Bool
+	in          *Instance
+	exact       *DefinedTypeDescriptor
+	types       []DefinedTypeDescriptor
+	active      atomic.Bool
+	stateLocked bool
 }
 
 func (v *guestStorageView) ensureActive() error {
@@ -155,9 +156,16 @@ func (h instanceHostModule) WithGuestStorage(fn func(GuestStorage) error) error 
 	defer state.guestStorageBorrow.Store(0)
 	nativeMu := h.in.acquireInstanceNativeStateForHostAccess()
 	defer nativeMu.Unlock()
+	stateLocked := false
 	if h.in.gc != nil {
 		lockedDomain := h.in.lockGCCollector()
 		defer unlockGCCollector(lockedDomain)
+		pubState := h.in.publicGCState()
+		pubState.mu.Lock()
+		defer pubState.mu.Unlock()
+		stateLocked = true
+		v6Held := h.in.gc.V6EnterRunning()
+		defer h.in.gc.V6LeaveRunning(v6Held)
 	}
 	var types []DefinedTypeDescriptor
 	if h.referenceCall != nil && h.referenceCall.exactTypes != nil {
@@ -165,7 +173,7 @@ func (h instanceHostModule) WithGuestStorage(fn func(GuestStorage) error) error 
 	} else if h.in.c != nil {
 		types = h.in.c.Types
 	}
-	view := &guestStorageView{in: h.in, exact: h.exact, types: types}
+	view := &guestStorageView{in: h.in, exact: h.exact, types: types, stateLocked: stateLocked}
 	view.active.Store(true)
 	defer view.active.Store(false)
 	return fn(view)
@@ -252,8 +260,10 @@ func (v *guestStorageView) GCRef(slot uint64) (GuestGCRef, error) {
 	if state == nil {
 		return GuestGCRef{}, fmt.Errorf("wago: GC reference token state is unavailable")
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
+	if !v.stateLocked {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+	}
 	v.in.refStore.mu.Lock()
 	entry, ok := v.in.refStore.objectTokensLocked()[slot]
 	_, registered := v.in.refStore.instances[v.in]

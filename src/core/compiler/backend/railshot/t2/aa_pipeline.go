@@ -182,7 +182,6 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 	f.MemMinBytes = memMinBytes
 
-	f.elimRedundantZeroExt()
 	f.runDCE()
 	if err := f.verifyStage(cfg); err != nil {
 		return false, err
@@ -386,6 +385,8 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			f.runDCE()
 		}
 	}
+	f.elimRedundantZeroExt()
+	f.runDCE()
 	if f.OpFlags&FlagDivRem != 0 {
 		(&zRareFunc{f}).markNonTrappingDivs()
 	}

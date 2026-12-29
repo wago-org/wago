@@ -141,7 +141,10 @@ func (c *console) readKey() key {
 			1,
 			uintptr(unsafe.Pointer(&count)),
 		)
-		if result == 0 || count == 0 || record.EventType != keyEvent || record.Key.Down == 0 {
+		if result == 0 {
+			return key{name: "escape"}
+		}
+		if count == 0 || record.EventType != keyEvent || record.Key.Down == 0 {
 			continue
 		}
 		switch record.Key.VirtualKey {

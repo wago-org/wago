@@ -115,24 +115,26 @@ func pruneReleases(root string, record Record) error {
 			lease, err = filelock.TryAcquireExisting(leasePath)
 			retiring = true
 		}
-		if err != nil {
+		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		if lease == nil {
+		if err == nil && lease == nil {
 			continue // A running payload still owns this pair.
 		}
 		retired := filepath.Join(directory, ".retired-"+name)
 		// Retire the lease name before releasing it. Windows cannot rename
 		// the containing directory while this child handle remains open.
-		if !retiring {
-			err = os.Rename(leasePath, filepath.Join(path, retiringLeaseFile))
-		}
-		closeErr := lease.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return closeErr
+		if lease != nil {
+			if !retiring {
+				err = os.Rename(leasePath, filepath.Join(path, retiringLeaseFile))
+			}
+			closeErr := lease.Close()
+			if err != nil {
+				return err
+			}
+			if closeErr != nil {
+				return closeErr
+			}
 		}
 		if err := renameRetiredDirectory(path, retired); err != nil {
 			return err

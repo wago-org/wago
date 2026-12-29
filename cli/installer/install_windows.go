@@ -13,9 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 func platformDirs(home, wagoRoot string, explicitHome bool) (data, config, cache string) {
@@ -37,18 +38,58 @@ func pathSetupItems(targets []pathTarget) []radioItem {
 
 func pathSetupSelectionQuestion(target pathTarget, home string) string { return pathSetupQuestion() }
 
+var (
+	readUserPath  = readUserRegistryPath
+	writeUserPath = writeUserRegistryPath
+)
+
+func readUserRegistryPath() (string, uint32, error) {
+	key, err := registry.OpenKey(registry.CURRENT_USER, `Environment`, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return "", registry.EXPAND_SZ, nil
+	}
+	if err != nil {
+		return "", 0, fmt.Errorf("read user PATH: %w", err)
+	}
+	defer key.Close()
+	value, valueType, err := key.GetStringValue("Path")
+	if errors.Is(err, registry.ErrNotExist) {
+		return "", registry.EXPAND_SZ, nil
+	}
+	if err != nil {
+		return "", 0, fmt.Errorf("read user PATH: %w", err)
+	}
+	if valueType != registry.SZ && valueType != registry.EXPAND_SZ {
+		valueType = registry.EXPAND_SZ
+	}
+	return value, valueType, nil
+}
+
+func writeUserRegistryPath(newPath string, valueType uint32) error {
+	key, _, err := registry.CreateKey(registry.CURRENT_USER, `Environment`, registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("update user PATH: %w", err)
+	}
+	defer key.Close()
+	if valueType == registry.SZ {
+		if err := key.SetStringValue("Path", newPath); err != nil {
+			return fmt.Errorf("update user PATH: %w", err)
+		}
+		return nil
+	}
+	if err := key.SetExpandStringValue("Path", newPath); err != nil {
+		return fmt.Errorf("update user PATH: %w", err)
+	}
+	return nil
+}
+
 func addPath(binDir, configFile, shellName string) (bool, error) {
-	userPath, pathType := os.Getenv("WAGO_TEST_USER_PATH"), "REG_EXPAND_SZ"
+	userPath, pathType := os.Getenv("WAGO_TEST_USER_PATH"), uint32(registry.EXPAND_SZ)
 	if userPath == "" {
-		output, err := exec.Command("reg.exe", "query", `HKCU\Environment`, "/v", "Path").CombinedOutput()
-		if err == nil {
-			fields := strings.Fields(string(output))
-			for index, field := range fields {
-				if strings.EqualFold(field, "Path") && index+2 < len(fields) {
-					pathType, userPath = fields[index+1], strings.Join(fields[index+2:], " ")
-					break
-				}
-			}
+		var err error
+		userPath, pathType, err = readUserPath()
+		if err != nil {
+			return false, err
 		}
 	}
 	for _, path := range filepath.SplitList(userPath) {
@@ -61,8 +102,8 @@ func addPath(binDir, configFile, shellName string) (bool, error) {
 		newPath += ";" + userPath
 	}
 	if os.Getenv("WAGO_TEST_USER_PATH") == "" {
-		if output, err := exec.Command("reg.exe", "add", `HKCU\Environment`, "/v", "Path", "/t", pathType, "/d", newPath, "/f").CombinedOutput(); err != nil {
-			return false, fmt.Errorf("update user PATH: %w: %s", err, output)
+		if err := writeUserPath(newPath, pathType); err != nil {
+			return false, err
 		}
 	}
 	_ = os.Setenv("PATH", binDir+";"+os.Getenv("PATH"))
@@ -89,9 +130,16 @@ func cleanPlatformInstall(mode, home, binDir, srcDir, dataDir, configDir, cacheD
 }
 
 func safeRemove(path, home string) error {
-	path = filepath.Clean(path)
+	raw := strings.TrimSpace(path)
+	if raw == "" || strings.HasPrefix(raw, `\\`) {
+		return fmt.Errorf("refusing to remove unsafe path %q", path)
+	}
+	path = filepath.Clean(raw)
 	volume := filepath.VolumeName(path)
-	if path == "." || strings.EqualFold(path, filepath.Clean(home)) || strings.EqualFold(path, volume+`\`) {
+	if path == "." || path == ".." || strings.HasPrefix(path, `..\`) || path == `\` ||
+		strings.HasPrefix(path, `\\`) ||
+		(home != "" && strings.EqualFold(path, filepath.Clean(home))) ||
+		(volume != "" && (strings.EqualFold(path, volume) || strings.EqualFold(path, volume+`\`))) {
 		return fmt.Errorf("refusing to remove unsafe path %q", path)
 	}
 	if err := os.RemoveAll(path); err != nil && !errors.Is(err, os.ErrNotExist) {

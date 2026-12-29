@@ -17,15 +17,19 @@ func (v *funcValidator) observeValidatedDynamicCall(f *ValidatedFuncFacts, typeI
 		return
 	}
 	for _, typ := range ft.Params {
-		if typ.Kind() == ValRef {
+		switch typ.Kind() {
+		case ValRef:
 			f.Flags |= ValidatedFuncDynamicReferenceCall
-			return
+		case ValVec:
+			f.Flags |= ValidatedFuncUsesSIMD
 		}
 	}
 	for _, typ := range ft.Results {
-		if typ.Kind() == ValRef {
+		switch typ.Kind() {
+		case ValRef:
 			f.Flags |= ValidatedFuncDynamicReferenceCall
-			return
+		case ValVec:
+			f.Flags |= ValidatedFuncUsesSIMD
 		}
 	}
 }
@@ -39,9 +43,21 @@ func (f *ValidatedFuncFacts) observeValType(typ ValType) {
 	}
 }
 
-func (f *ValidatedFuncFacts) observeStructuredDirect(op *directOp) {
+func (v *funcValidator) observeStructuredDirect(f *ValidatedFuncFacts, op *directOp) {
 	if op.blockType.Kind == BlockTypeIndex {
 		f.Flags |= ValidatedFuncUsesMultiValue
+		if ft := v.funcTypeFromTypeIdx(op.blockType.Type); ft != nil {
+			for _, typ := range ft.Params {
+				if typ.Kind() == ValVec {
+					f.Flags |= ValidatedFuncUsesSIMD
+				}
+			}
+			for _, typ := range ft.Results {
+				if typ.Kind() == ValVec {
+					f.Flags |= ValidatedFuncUsesSIMD
+				}
+			}
+		}
 	}
 	switch op.kind {
 	case directBlock:

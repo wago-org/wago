@@ -110,11 +110,7 @@ func (v *funcValidator) stepGC(in Instruction) error {
 			return v.verr(ErrTypeMismatch, "ref.cast expects a reference operand")
 		}
 		if !x.unknown() {
-			compatible := v.refTestCompatible(x.t.Ref(), target.Ref())
-			if in.Kind == InstrRefCastDescEq {
-				compatible = v.descriptorCompatible(x.t.Ref(), target.Ref())
-			}
-			if !compatible {
+			if !v.refTestCompatible(x.t.Ref(), target.Ref()) {
 				return v.verr(ErrTypeMismatch, "target does not match operand type")
 			}
 		}
@@ -145,7 +141,9 @@ func (v *funcValidator) stepGC(in Instruction) error {
 		if !x.unknown() && !v.refSubtype(x.t.Ref(), Ref(true, IndexedHeap(TypeIdx{Index: in.Index}), false)) {
 			return v.verr(ErrTypeMismatch, "ref.get_desc target")
 		}
-		v.push(RefVal(Ref(false, IndexedHeap(TypeIdx{Index: uint32(descriptorFlat)}), true)))
+		exact := x.unknown() || st.Final ||
+			(x.t.Ref().Exact() && v.heapTypeEquivalent(x.t.Ref().Heap(), IndexedHeap(TypeIdx{Index: in.Index})))
+		v.push(RefVal(Ref(false, IndexedHeap(TypeIdx{Index: uint32(descriptorFlat)}), exact)))
 		return nil
 	case InstrStructNew, InstrStructNewDefault, InstrStructNewDesc, InstrStructNewDefaultDesc:
 		return v.stepStructNew(in)
@@ -332,6 +330,20 @@ func (v *funcValidator) stepStructNew(in Instruction) error {
 	if (in.Kind == InstrStructNew || in.Kind == InstrStructNewDefault) && st.Metadata.Descriptor.Present() {
 		return v.verr(ErrTypeMismatch, "use struct.new_desc for descriptor-bearing struct")
 	}
+	if in.Kind == InstrStructNewDesc || in.Kind == InstrStructNewDefaultDesc {
+		descriptor, present := st.Metadata.Descriptor.Get()
+		if !present {
+			return v.verr(ErrTypeMismatch, "type without descriptor")
+		}
+		descriptorFlat, ok := v.flatTypeIdxInRecGroup(descriptor, recGroup)
+		if !ok {
+			return v.verr(ErrUnknownType, "invalid descriptor type")
+		}
+		want := RefVal(Ref(true, IndexedHeap(TypeIdx{Index: uint32(descriptorFlat)}), true))
+		if err := v.popExpect(want); err != nil {
+			return err
+		}
+	}
 	if in.Kind == InstrStructNewDefault || in.Kind == InstrStructNewDefaultDesc {
 		// Defaultability depends on nullability, not resolved heap indexes.
 		for _, f := range fields {
@@ -347,21 +359,7 @@ func (v *funcValidator) stepStructNew(in Instruction) error {
 			}
 		}
 	}
-	if in.Kind == InstrStructNewDesc || in.Kind == InstrStructNewDefaultDesc {
-		descriptor, present := st.Metadata.Descriptor.Get()
-		if !present {
-			return v.verr(ErrTypeMismatch, "type without descriptor")
-		}
-		descriptorFlat, ok := v.flatTypeIdxInRecGroup(descriptor, recGroup)
-		if !ok {
-			return v.verr(ErrUnknownType, "invalid descriptor type")
-		}
-		want := RefVal(Ref(false, IndexedHeap(TypeIdx{Index: uint32(descriptorFlat)}), true))
-		if err := v.popExpect(want); err != nil {
-			return err
-		}
-	}
-	v.push(RefVal(Ref(false, IndexedHeap(TypeIdx{Index: in.Index}), false)))
+	v.push(RefVal(Ref(false, IndexedHeap(TypeIdx{Index: in.Index}), true)))
 	return nil
 }
 
@@ -451,6 +449,12 @@ func (v *funcValidator) stepBrOnCast(in Instruction) error {
 	labelRef := lt[len(lt)-1]
 	if labelRef.Kind() != ValRef {
 		return v.verr(ErrTypeMismatch, "label must end with a reftype")
+	}
+	if err := v.validateHeapType(in.HeapType()); err != nil {
+		return err
+	}
+	if err := v.validateHeapType(in.HeapType2()); err != nil {
+		return err
 	}
 	rt1 := Ref(in.Cast.SourceNullable, in.HeapType(), false)
 	rt2 := Ref(in.Cast.TargetNullable, in.HeapType2(), false)

@@ -17,15 +17,20 @@ func ensureOptimizationBindings() *optimization.Bindings {
 }
 
 func resolveSelection(opts CompileOptions) (optimization.Selection, error) {
-	if opts.Selection == optimization.AllEnabledSelection() || (!opts.Selection.Valid() && len(opts.Optimizations) == 0 &&
-		opts.OptimizationSnapshot == (OptimizationSnapshot{}) &&
-		len(opts.OptimizationDeltas) == 0 &&
-		!optBindingsInitialized.Load() && !hasWagoEnv) {
-		return optimization.AllEnabledSelection(), nil
-	}
+	// Always initialize opt* globals via sync.Once before any caller can read
+	// them, eliminating concurrent read/write races with AllEnabledSelection.
 	bindings := ensureOptimizationBindings()
+	if opts.Selection == optimization.AllEnabledSelection() {
+		return opts.Selection, nil
+	}
 	if bindings.Owns(opts.Selection) {
 		return opts.Selection, nil
+	}
+	if !opts.Selection.Valid() && len(opts.Optimizations) == 0 &&
+		opts.OptimizationSnapshot == (OptimizationSnapshot{}) &&
+		len(opts.OptimizationDeltas) == 0 &&
+		!optBindingsMutated.Load() && !hasWagoEnv {
+		return optimization.AllEnabledSelection(), nil
 	}
 	return bindings.ResolveSnapshot(opts.Optimizations, opts.OptimizationSnapshot, opts.OptimizationDeltas)
 }

@@ -152,7 +152,7 @@ func replaceFile(destination string, options Options, write func(io.Writer) erro
 			if reservation.remove != nil {
 				cleanupErr = reservation.remove(reservation.handle)
 			} else {
-				cleanupErr = os.Remove(temporary)
+				cleanupErr = removeTempFile(temporary)
 			}
 		}
 		var closeReservationErr error
@@ -213,7 +213,7 @@ func CommitTempFile(temporary, destination string, options Options) error {
 	// ownership of the staged pathname even when publication is rejected.
 	defer func() {
 		if !committed {
-			_ = os.Remove(temporary)
+			_ = removeTempFile(temporary)
 		}
 	}()
 	if options.ApplyUmask {

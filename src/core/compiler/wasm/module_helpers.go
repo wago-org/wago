@@ -306,6 +306,10 @@ func (m *Module) resolveCompTypeRecIndexes(ct CompType, recGroup int) CompType {
 		}
 	case CompArray:
 		ct.Array = m.resolveFieldTypeRecIndexes(ct.Array, recGroup)
+	case CompCont:
+		idx := m.resolveTypeIdxRecIndex(ct.ContFuncTypeIdx(), recGroup)
+		ct.ContFunc = idx.Index
+		ct.ContFuncRec = idx.Rec
 	}
 	return ct
 }
@@ -485,11 +489,12 @@ func writeCanonicalValTypeKey(dst *strings.Builder, t ValType) {
 // where a table entry's home instance and the caller are different modules with
 // unrelated type sections; a per-module canonical id would not match.
 func (m *Module) StructuralTypeID(typeIdx uint32) uint32 {
-	ft, ok := m.TypeFunc(typeIdx)
-	if !ok {
+	sub, group, ok := m.subtypeByTypeIdxWithRecGroup(TypeIdx{Index: typeIdx})
+	if !ok || sub.Comp.Kind != CompFunc {
 		return typeIdx
 	}
-	if compTypeHasIndexedReferences(ft) || m.typeInNonSingletonRecGroup(typeIdx) {
+	ft := &sub.Comp
+	if compTypeHasIndexedReferences(ft) || len(m.Types[group].SubTypes) > 1 || !sub.Final || len(sub.Supers) != 0 || sub.Metadata.Describes.Present() || sub.Metadata.Descriptor.Present() {
 		if id, ok := m.structuralIndexedFuncTypeID(typeIdx); ok {
 			return id
 		}

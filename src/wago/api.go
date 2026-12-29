@@ -725,7 +725,13 @@ func MustCompile(wasmBytes []byte) *Compiled {
 }
 
 // ExportedFunctions returns the names of the module's exported functions, sorted.
-func (c *Compiled) ExportedFunctions() []string { return sortedKeys(c.executionView().Exports) }
+func (c *Compiled) ExportedFunctions() []string {
+	c = c.executionView()
+	if c == nil {
+		return nil
+	}
+	return sortedKeys(c.Exports)
+}
 
 // RequiredFeatures returns the Core specification features used by this
 // compiled module.
@@ -737,7 +743,13 @@ func (c *Compiled) RequiredFeatures() CoreFeatures {
 }
 
 // ExportedGlobals returns the names of the module's exported globals, sorted.
-func (c *Compiled) ExportedGlobals() []string { return sortedKeys(c.executionView().GlobalExports) }
+func (c *Compiled) ExportedGlobals() []string {
+	c = c.executionView()
+	if c == nil {
+		return nil
+	}
+	return sortedKeys(c.GlobalExports)
+}
 
 // MemoryImport returns the "module.name" key when the module imports exactly one
 // memory. Modules with zero or multiple memory imports return false; use
@@ -2189,7 +2201,7 @@ func (in *Instance) Invoke(export string, args ...uint64) ([]uint64, error) {
 		return in.invokeEntry(export, args, invocationContextSet{})
 	}
 	if hostFunctionImportsBuilt && in.syncMode {
-		if wasmGCBuilt && in.gc != nil && in.gc.V6Store() != nil && len(in.syncHosts) == 0 && !codeProfileEnabled {
+		if wasmGCBuilt && in.gc != nil && len(in.syncHosts) == 0 {
 			if out, err, ok := in.tryInvokeCachedV6GC(export, args); ok {
 				return out, err
 			}
@@ -2737,7 +2749,7 @@ func (in *Instance) invokeEntryLockedBody(export string, args []uint64, contexts
 		// the audited rebinding and topology-lease route.
 		executionFlags := in.executionFlags.Load()
 		const directBlocked = preparedFastBlocked
-		if (directIntegerForImage && ic.directIntFast || directFloatOrMixedForImage && ic.directFloatFast) && executionFlags&directBlocked == 0 && in.lockPreparedFastState() {
+		if (directIntegerForImage && ic.directIntFast || directFloatOrMixedForImage && ic.directFloatFast) && ic.li >= 0 && ic.li < len(in.c.InternalEntry) && executionFlags&directBlocked == 0 && in.lockPreparedFastState() {
 			defer in.unlockPreparedFastState()
 			if len(args) != int(ic.paramSlots) {
 				return nil, fmt.Errorf("%s expects %d arg slot(s), got %d", export, ic.paramSlots, len(args))
@@ -2795,7 +2807,7 @@ func (in *Instance) invokeCachedDirectNumeric(ic *invokeCache, entry uintptr, ar
 
 // reserved means the isolated gate and invocation lease are both held.
 func (in *Instance) invokeCachedNumericEntry(export string, ic *invokeCache, args []uint64, reserved, hostScalar bool) ([]uint64, error) {
-	if guardedGrowthForImage && guardedMemoryGrowEntry(in.c.InternalEntry[ic.li]) {
+	if guardedGrowthForImage && ic.li >= 0 && ic.li < len(in.c.InternalEntry) && guardedMemoryGrowEntry(in.c.InternalEntry[ic.li]) {
 		defer in.commitGuardedGrowth()
 	}
 	if len(args) != int(ic.paramSlots) || len(args) > len(in.serArgs)/8 || int(ic.resultSlots) > len(in.results)/8 {
@@ -3067,7 +3079,7 @@ func (in *Instance) invokeWithTokenAdmittedBody(export string, args []uint64, co
 		}
 		return in.invokeReexportedHost(export, importIdx, args, id, contexts.callback)
 	}
-	if guardedGrowthForImage && guardedMemoryGrowEntry(in.c.InternalEntry[li]) {
+	if guardedGrowthForImage && li >= 0 && li < len(in.c.InternalEntry) && guardedMemoryGrowEntry(in.c.InternalEntry[li]) {
 		defer in.commitGuardedGrowth()
 	}
 	if len(args) != int(ic.paramSlots) {
@@ -3254,7 +3266,7 @@ func (in *Instance) invokeAttachedLocalContextBody(li int, args []uint64, contex
 	if li < 0 || li >= len(in.c.Funcs) || li >= len(in.c.Entry) {
 		return nil, fmt.Errorf("invalid function index %d", li)
 	}
-	if guardedGrowthForImage && guardedMemoryGrowEntry(in.c.InternalEntry[li]) {
+	if guardedGrowthForImage && li < len(in.c.InternalEntry) && guardedMemoryGrowEntry(in.c.InternalEntry[li]) {
 		defer in.commitGuardedGrowth()
 	}
 	sig := in.c.Funcs[li]
@@ -3750,7 +3762,7 @@ func (in *Instance) fillInvokeCacheIndex(subject string, gfi int) (*invokeCache,
 		slotWide:  widths,
 		entryMode: entryMode,
 	}
-	if slot.directIntFast || slot.directFloatFast {
+	if (slot.directIntFast || slot.directFloatFast) && slot.li >= 0 && slot.li < len(in.c.InternalEntry) {
 		slot.directEntry = in.base + uintptr(internalEntryOffset(in.c.InternalEntry[slot.li]))
 	}
 	// The route records only immutable entry eligibility. Invoke still checks
@@ -4068,6 +4080,17 @@ func (in *Instance) marshalPublicReferenceArgs(subject string, values []uint64, 
 				if err := railshotStagePublicFuncrefArgument(in, argumentOwners, token, descriptor); err != nil {
 					return fmt.Errorf("%s: funcref argument %d owner: %w", subject, i, err)
 				}
+				if _, argOwner, ok := in.refStore.resolveFuncrefTokenOwner(token); ok && argOwner != nil {
+					if argOwner != in {
+						if !in.nativeControlIsShared() {
+							in.markNativeControlShared()
+						}
+						if !argOwner.nativeControlIsShared() {
+							argOwner.markNativeControlShared()
+						}
+					}
+					argOwner.releaseResourceRoot()
+				}
 				bits = descriptor
 			}
 		case ValExternRef:
@@ -4113,7 +4136,7 @@ func (in *Instance) marshalPublicReferenceArgs(subject string, values []uint64, 
 				if conversion == nil {
 					return fmt.Errorf("%s: anyref conversion state is unavailable for argument %d", subject, i)
 				}
-				internal, err := in.stageExternConversionAnyArgument(conversion, bits, uint32(slot))
+				internal, err := in.stageExternConversionAnyArgument(conversion, bits, required, uint32(slot))
 				if err != nil {
 					return fmt.Errorf("%s: invalid anyref token for argument %d: %w", subject, i, err)
 				}
@@ -4258,6 +4281,9 @@ func (in *Instance) translatePublicReferenceResultsMode(subject string, values [
 				if err != nil {
 					clear(values)
 					return fmt.Errorf("%s: invalid funcref result %d: %w", subject, i, err)
+				}
+				if !in.nativeControlIsShared() {
+					in.markNativeControlShared()
 				}
 				if fresh != nil {
 					issued[issuedCount] = publicResultToken{store: store, funcref: fresh}

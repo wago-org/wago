@@ -1124,15 +1124,6 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 	if in.rt != nil || len(in.syncHosts) != 0 || in.c == nil {
 		return nil, nil, false
 	}
-	hasV6GC := in.gc != nil && in.gc.V6Store() != nil
-	hasGCFrameRoots := hasV6GC && in.syncMode && in.c.genericGCFrameRoots() != nil && in.gc.CollectsOnAllocation()
-	if hasV6GC {
-		if !hasGCFrameRoots && len(in.c.v6LeafNoCalls) == 0 {
-			return nil, nil, false
-		}
-	} else if in.gc != nil || len(in.c.v6LeafNoCalls) == 0 {
-		return nil, nil, false
-	}
 	if (in.refStore != nil && !in.refStore.private) || in.needsAtomicWaitContext() || hasHostInvocationBindings() {
 		return nil, nil, false
 	}
@@ -1141,6 +1132,17 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 		return nil, nil, false
 	}
 	if !in.invocationState.word.CompareAndSwap(0, instanceFastAdmission) {
+		return nil, nil, false
+	}
+	hasV6GC := in.gc != nil && in.gc.V6Store() != nil
+	hasGCFrameRoots := hasV6GC && in.syncMode && in.c.genericGCFrameRoots() != nil && in.gc.CollectsOnAllocation()
+	if hasV6GC {
+		if !hasGCFrameRoots && len(in.c.v6LeafNoCalls) == 0 {
+			in.endFastInvocation(state)
+			return nil, nil, false
+		}
+	} else if in.gc != nil || len(in.c.v6LeafNoCalls) == 0 {
+		in.endFastInvocation(state)
 		return nil, nil, false
 	}
 	if state.guestStorageBorrow.Load() != 0 || !in.usesIndependentExecution() || !in.preparedFastStateValid() || in.memoryDir != nil || in.threadedMemoryZero {
@@ -1166,7 +1168,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 		}
 		sig := in.c.Funcs[ic.li]
 		if (referenceSignaturesBuilt && (hasReferenceValType(sig.Params) || hasReferenceValType(sig.Results))) ||
-			(guardedGrowthForImage && guardedMemoryGrowEntry(in.c.InternalEntry[ic.li])) ||
+			(guardedGrowthForImage && ic.li < len(in.c.InternalEntry) && guardedMemoryGrowEntry(in.c.InternalEntry[ic.li])) ||
 			len(in.serArgs) < int(ic.paramSlots)*8 || len(in.results) < int(ic.resultSlots)*8 ||
 			(hasV6GC && len(in.ctrl) < runtime.HostCtrlFrameBytes) || len(in.trap) < 4 {
 			ic.v6FastState = 2
@@ -1271,7 +1273,7 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 			bounded := (leafKind == 4 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 4096))) ||
 				(leafKind == 7 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 128))) ||
 				(leafKind == 8 && (len(args) == 0 || (int32(args[0]) >= 0 && int32(args[0]) <= 32)))
-			err = in.callV6HostLoopPrepared(entry, bounded)
+			err = in.callV6HostLoopPrepared(entry, bounded, state)
 		}
 		st.LeaveNativeCleanBoundary()
 	} else {
@@ -1304,17 +1306,29 @@ func (in *Instance) tryInvokeCachedV6GC(export string, args []uint64) ([]uint64,
 // completion with recoverNativeSyncPanicCompletion so GC helper traps
 // (gcStructHelperTrap) convert to ordinary Wasm trap errors and never bypass
 // LeaveNativeCleanBoundary or invocation admission cleanup.
-func (in *Instance) callV6HostLoopPrepared(entry uintptr, bounded bool) error {
+func (in *Instance) callV6HostLoopPrepared(entry uintptr, bounded bool, state *instancePluginState) error {
 	if ok, err := in.eng.CallWithHostBasePreparedFast(entry, in.serArgs, in.jm.LinMemBase(), in.trap, in.results, bounded); ok {
 		return err
 	}
-	return in.finishV6HostLoopPrepared(bounded)
+	return in.finishV6HostLoopPrepared(bounded, state)
 }
 
-func (in *Instance) finishV6HostLoopPrepared(bounded bool) (err error) {
+func (in *Instance) finishV6HostLoopPrepared(bounded bool, state *instancePluginState) (err error) {
+	completed := false
+	defer func() {
+		if !completed {
+			if in.gc != nil {
+				if st := in.gc.V6Store(); st != nil {
+					st.LeaveNative()
+				}
+			}
+			in.endFastInvocation(state)
+		}
+	}()
 	returned := false
 	defer recoverNativeSyncPanicCompletion(&err, &returned)
 	err = in.eng.FinishHostBasePrepared(in.serArgs, in.jm.LinMemBase(), in.trap, in.results, in.ctrl, in.v6Dispatch, bounded)
 	returned = true
+	completed = true
 	return err
 }

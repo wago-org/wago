@@ -621,7 +621,10 @@ func (f *zT1Body) materialize(e *elem) Reg {
 	case stFPSpill:
 		f.stats.addReload()
 		vr := e.st.reg
+		savedFPinned := f.fpinned
+		f.fpinned = f.fpinned.add(vr)
 		r := f.allocReg(0)
+		f.fpinned = savedFPinned
 		before := f.a.Len()
 		f.a.FmovToGpr(r, vr, e.st.typ == mtI64)
 		f.stats.addGCSpillReloadBytes(f.a.Len() - before)
@@ -633,7 +636,12 @@ func (f *zT1Body) materialize(e *elem) Reg {
 		return r
 	case stSlot:
 		f.stats.addReload()
+		oldFloor := f.spillFloor
+		if end := e.st.slotIndex() + e.st.typ.stackSlots(); end > f.spillFloor {
+			f.spillFloor = end
+		}
 		r := f.allocReg(0)
+		f.spillFloor = oldFloor
 		before := f.a.Len()
 		f.ld64(r, SP, f.spillOff(e.st.slotIndex()))
 		f.stats.addGCSpillReloadBytes(f.a.Len() - before)
@@ -1047,10 +1055,15 @@ func (f *zT1Body) spillLocalsForClobbersAtWithDeadRef(gpClobbers, fpClobbers reg
 	}
 }
 
-// reloadLocalsForCall restores every pinned local after a call — only for the
-// non-STACK_REG model (usesCalls false); STACK_REG reloads lazily on read.
+// reloadLocalsForCall restores every pinned local clobbered by a call — only
+// for the non-STACK_REG model (usesCalls false); STACK_REG reloads lazily on read.
 func (f *zT1Body) reloadLocalsForCall() {
-	f.reloadLocalsForClobbers(^regMask(0), ^regMask(0))
+	gpClobbers, fpClobbers := ^regMask(0), ^regMask(0)
+	if f.calleeSavedABI {
+		gpClobbers &^= f.calleeSavedGPMask
+		fpClobbers &^= f.calleeSavedFPMask
+	}
+	f.reloadLocalsForClobbers(gpClobbers, fpClobbers)
 }
 
 func (f *zT1Body) reloadLocalsForClobbers(gpClobbers, fpClobbers regMask) {
@@ -1110,10 +1123,14 @@ func (f *zT1Body) restoreLocalStates(snapshot packedLocStates) {
 // value (the address register is reused when owned; a borrowed pinned-local
 // address loads into a fresh register). The caller releases the result.
 func (f *zT1Body) memRefValue(e *elem) Reg {
+	return f.memRefValueAvoid(e, 0)
+}
+
+func (f *zT1Body) memRefValueAvoid(e *elem, avoid regMask) Reg {
 	st := e.st
 	dst := st.reg
 	if st.memBorrow() >= 0 {
-		dst = f.allocReg(maskOf(st.reg))
+		dst = f.allocReg(avoid.add(st.reg))
 	}
 	f.loadMemRef(dst, e)
 	return dst
@@ -1380,10 +1397,11 @@ func (f *zT1Body) materializeZeroLocal(x int, needSlot bool) {
 		return
 	}
 	if needSlot {
-		r := f.allocReg(0)
-		f.a.MovImm64(r, 0)
-		f.st64(a64.SP, f.localOff(x), r)
-		f.release(r)
+		off := f.localOff(x)
+		f.st64(a64.SP, off, a64.ZR)
+		if f.localType[x] == mtV128 {
+			f.st64(a64.SP, off+8, a64.ZR)
+		}
 		f.locals[x].state = lsMem
 	}
 }

@@ -386,7 +386,7 @@ func (e *zColdEmitter) tryEmitNeonScalarFallbackPreLoop(bid uint16) int {
 		idxPhi := phis[bound.idxPhiIdx]
 		ptrPhi := phis[ptrIdx]
 		isHostPtr := flags == irMemHostBaseFlag
-		var bailPatches [10]int
+		var bailPatches [16]int
 		nBail := 0
 		addBail := func(br int) {
 			bailPatches[nBail] = br
@@ -648,7 +648,7 @@ func (e *zColdEmitter) tryEmitNeonScalarFallbackPreLoop(bid uint16) int {
 		dstPhi := phis[dstIdx]
 		srcHost := ldFlags == irMemHostBaseFlag
 		dstHost := stFlags == irMemHostBaseFlag
-		var bailPatches [10]int
+		var bailPatches [16]int
 		nBail := 0
 		addBail := func(br int) {
 			bailPatches[nBail] = br
@@ -714,6 +714,25 @@ func (e *zColdEmitter) tryEmitNeonScalarFallbackPreLoop(bid uint16) int {
 			addBail(a.Bcond(a64.CondNE))
 			a.LslImm(X1, X1, 3, true)
 		}
+
+		// Exact Wasm memory bounds check (guarantees zero OOB traps before advancing Phis).
+		e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+		a.Subs64(X17, X17, X1)
+		addBail(a.Bcond(a64.CondCC))
+		if !srcHost {
+			a.MovReg32(X16, srcPhi.reg)
+		} else {
+			a.Sub64(X16, srcPhi.reg, linMemReg)
+		}
+		a.CmpReg64(X16, X17)
+		addBail(a.Bcond(a64.CondHI))
+		if !dstHost {
+			a.MovReg32(X16, dstPhi.reg)
+		} else {
+			a.Sub64(X16, dstPhi.reg, linMemReg)
+		}
+		a.CmpReg64(X16, X17)
+		addBail(a.Bcond(a64.CondHI))
 
 		// Non-wrap checks for 32-bit Wasm pointers.
 		if !srcHost {
@@ -865,7 +884,7 @@ func (e *zColdEmitter) tryEmitNeonScalarFallbackPreLoop(bid uint16) int {
 		idxPhi := phis[bound.idxPhiIdx]
 		dstPhi := phis[dstIdx]
 		dstHost := stFlags == irMemHostBaseFlag
-		var bailPatches [10]int
+		var bailPatches [16]int
 		nBail := 0
 		addBail := func(br int) {
 			bailPatches[nBail] = br
@@ -928,6 +947,18 @@ func (e *zColdEmitter) tryEmitNeonScalarFallbackPreLoop(bid uint16) int {
 			addBail(a.Bcond(a64.CondNE))
 			a.LslImm(X1, X1, shift, true)
 		}
+
+		// Exact Wasm memory bounds check (guarantees zero OOB traps before advancing Phis).
+		e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+		a.Subs64(X17, X17, X1)
+		addBail(a.Bcond(a64.CondCC))
+		if !dstHost {
+			a.MovReg32(X16, dstPhi.reg)
+		} else {
+			a.Sub64(X16, dstPhi.reg, linMemReg)
+		}
+		a.CmpReg64(X16, X17)
+		addBail(a.Bcond(a64.CondHI))
 
 		if !dstHost {
 			a.Adds32(X16, dstPhi.reg, X1)
@@ -1176,7 +1207,7 @@ func (e *zColdEmitter) tryEmitNeonScalarFallbackPreLoop(bid uint16) int {
 		srcPhi := phis[srcIdx]
 		dstPhi := phis[dstIdx]
 		dstHost := stFlags == irMemHostBaseFlag
-		var bailPatches [10]int
+		var bailPatches [16]int
 		nBail := 0
 		addBail := func(br int) {
 			bailPatches[nBail] = br
@@ -1240,6 +1271,27 @@ func (e *zColdEmitter) tryEmitNeonScalarFallbackPreLoop(bid uint16) int {
 			}
 			addBail(a.Bcond(a64.CondNE))
 			a.LslImm(X1, X1, 3, true)
+		}
+
+		// Exact Wasm memory bounds check (guarantees zero OOB traps before advancing Phis).
+		e.f.ld64(X17, linMemReg, -int32(bdCurBytes))
+		a.Subs64(X17, X17, X1)
+		addBail(a.Bcond(a64.CondCC))
+		if !dstHost {
+			a.MovReg32(X16, dstPhi.reg)
+		} else {
+			a.Sub64(X16, dstPhi.reg, linMemReg)
+		}
+		a.CmpReg64(X16, X17)
+		addBail(a.Bcond(a64.CondHI))
+		if srcIdx != dstIdx {
+			if !srcHost {
+				a.MovReg32(X16, srcPhi.reg)
+			} else {
+				a.Sub64(X16, srcPhi.reg, linMemReg)
+			}
+			a.CmpReg64(X16, X17)
+			addBail(a.Bcond(a64.CondHI))
 		}
 
 		if !dstHost {
@@ -1539,21 +1591,13 @@ func (e *zColdEmitter) tryEmitNeonMultiWordCopyPreLoop(hdrID uint16) int {
 		}
 		switch nd.Op {
 		case irLoad:
-			if nLoads >= 4 || (nd.Sub&^irMemFlagMask) != irMemI32 {
-				return -1
-			}
-			flags := nd.Sub & irMemFlagMask
-			if flags != 0 && flags != irMemConstBaseFlag {
+			if nLoads >= 4 || (nd.Sub&^irMemFlagMask) != irMemI32 || (nd.Sub&irMemFlagMask) != 0 {
 				return -1
 			}
 			loadsBuf[nLoads] = nid
 			nLoads++
 		case irStore:
-			if nStores >= 4 || (nd.Sub&^irMemFlagMask) != irMemI32 {
-				return -1
-			}
-			flags := nd.Sub & irMemFlagMask
-			if flags != 0 && flags != irMemConstBaseFlag {
+			if nStores >= 4 || (nd.Sub&^irMemFlagMask) != irMemI32 || (nd.Sub&irMemFlagMask) != 0 {
 				return -1
 			}
 			storesBuf[nStores] = nid

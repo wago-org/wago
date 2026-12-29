@@ -183,6 +183,7 @@ type irEmitter struct {
 	xmm1Val           uint16
 	xmm1Mask          uint64 // cached f32/f64 abs/neg bitmask currently in XMM1 (0 = unknown)
 	skipSpillStore    bool
+	skippedSpillGP    uint16 // SSA node whose [RSP+homeSlot] spill store was skipped (lives only in RAX)
 }
 
 func (e *irEmitter) modGlobalRegOf(g uint32) (Reg, bool) {
@@ -629,11 +630,13 @@ func (e *irEmitter) commitGP(nd *irNode, r Reg) {
 		if nd.HomeSlot >= 0 {
 			if e.skipSpillStore && r == RAX {
 				e.raxVal = e.curEmitNode
+				e.skippedSpillGP = e.curEmitNode
 				return
 			}
 			e.f.a.StoreRsp64(e.spillOff(nd.HomeSlot), r)
 			if r == RAX {
 				e.raxVal = e.curEmitNode
+				e.skippedSpillGP = railIRNoVal
 			}
 		}
 	}
@@ -789,16 +792,27 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 	var constsBuf [8]irParMove
 	pending := pendingBuf[:0]
 	consts := constsBuf[:0]
+	var hi32DstMask regMask
+	if !isFloat {
+		for _, m := range moves {
+			if !m.dst.equal(m.src) && m.dst.kind == irLocAltFP && m.dst.alt.Kind == irAltHi32 {
+				hi32DstMask = hi32DstMask.add(Reg(m.dst.alt.Reg))
+			}
+		}
+	}
 	for _, m := range moves {
 		if m.dst.equal(m.src) {
 			continue
 		}
-		if m.src.kind == irLocConst {
+		// Keep const -> R in pending whenever another move writes Hi32(R), so the
+		// 32/64-bit immediate write runs BEFORE Hi32(R) instead of zeroing it.
+		if m.src.kind == irLocConst && (isFloat || m.dst.kind != irLocReg || !hi32DstMask.has(m.dst.reg)) {
 			consts = append(consts, m)
 		} else {
 			pending = append(pending, m)
 		}
 	}
+	var zeroExtMask regMask
 	for len(pending) > 0 {
 		ready := -1
 		for i := range pending {
@@ -808,8 +822,9 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 					continue
 				}
 				if pending[i].dst.equal(pending[j].src) ||
-					(pending[i].dst.kind == irLocReg && pending[j].src.kind == irLocAltFP && pending[j].src.alt.Kind == irAltHi32 && pending[i].dst.reg == Reg(pending[j].src.alt.Reg)) ||
-					(pending[i].dst.kind == irLocAltFP && pending[i].dst.alt.Kind == irAltHi32 && pending[j].dst.kind == irLocReg && Reg(pending[i].dst.alt.Reg) == pending[j].dst.reg) {
+					(!isFloat && pending[i].dst.kind == irLocReg && pending[j].src.kind == irLocAltFP && pending[j].src.alt.Kind == irAltHi32 && pending[i].dst.reg == Reg(pending[j].src.alt.Reg)) ||
+					(!isFloat && pending[i].dst.kind == irLocAltFP && pending[i].dst.alt.Kind == irAltHi32 && pending[j].src.kind == irLocReg && Reg(pending[i].dst.alt.Reg) == pending[j].src.reg) ||
+					(!isFloat && pending[i].dst.kind == irLocAltFP && pending[i].dst.alt.Kind == irAltHi32 && pending[j].dst.kind == irLocReg && Reg(pending[i].dst.alt.Reg) == pending[j].dst.reg) {
 					clobbers = true
 					break
 				}
@@ -826,56 +841,163 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 			pending = pending[:len(pending)-1]
 			continue
 		}
-		// Pure cycle: break using scratch tmpReg (or XCHG for GP reg-reg).
-		m := pending[0]
-		if m.dst.kind == irLocReg && m.src.kind == irLocReg {
-			if !isFloat {
-				e.f.a.Xchg64(m.dst.reg, m.src.reg)
-			} else {
-				// Prefer a free scratch XMM register (XMM0/XMM1) to break FP
-				// cycles purely in the FP/VEX domain (zero stack traffic, zero
-				// GP<->XMM cross-domain stalls). On all CFG edges XMM0 and XMM1
-				// are never allocated, so tmpReg (XMM0) is always free.
-				tmpUsed := false
-				xmm1Used := false
-				for k := range moves {
-					if moves[k].dst.kind == irLocReg {
-						if moves[k].dst.reg == tmpReg {
-							tmpUsed = true
-						}
-						if moves[k].dst.reg == 1 {
-							xmm1Used = true
-						}
-					}
-					if moves[k].src.kind == irLocReg {
-						if moves[k].src.reg == tmpReg {
-							tmpUsed = true
-						}
-						if moves[k].src.reg == 1 {
-							xmm1Used = true
-						}
-					}
-				}
-				if !tmpUsed {
-					// Fall through to the k-cycle breaker using tmpReg (k+1 moves).
-					goto breakWithTmp
-				}
-				if !xmm1Used {
-					e.emitFMov(1, m.dst.reg, true)
-					e.emitFMov(m.dst.reg, m.src.reg, true)
-					e.emitFMov(m.src.reg, 1, true)
-				} else {
-					// Preserve RAX around FP cycle swaps so live incoming GP params
-					// (intArgRegs[0] == RAX) or live GP values are never clobbered.
-					e.f.a.Push(RAX)
-					e.f.a.MovXmmToGpr(RAX, m.dst.reg, true)
-					e.emitFMov(m.dst.reg, m.src.reg, true)
-					e.f.a.MovGprToXmm(m.src.reg, RAX, true)
-					e.f.a.Pop(RAX)
+		// Pure cycle: break using XCHG for GP reg/Hi32 cycles (when src reg is also a
+		// pending GP reg dst so live-through regs are never clobbered), or scratch tmpReg.
+		hasPendingRegDst := func(r Reg) bool {
+			for k := range pending {
+				if pending[k].dst.kind == irLocReg && pending[k].dst.reg == r {
+					return true
 				}
 			}
+			return false
+		}
+		hasPendingHi32Dst := func(r Reg) bool {
+			for k := range pending {
+				if pending[k].dst.kind == irLocAltFP && pending[k].dst.alt.Kind == irAltHi32 && Reg(pending[k].dst.alt.Reg) == r {
+					return true
+				}
+			}
+			return false
+		}
+		if !isFloat {
+			swapIdx := -1
+			for i := range pending {
+				if pending[i].dst.kind == irLocReg && pending[i].src.kind == irLocReg && hasPendingRegDst(pending[i].src.reg) {
+					swapIdx = i
+					break
+				}
+			}
+			if swapIdx >= 0 {
+				m := pending[swapIdx]
+				e.f.a.Xchg64(m.dst.reg, m.src.reg)
+				if m.dst.typ == mtI32 && len(e.ir.AltHomes) > 0 {
+					zeroExtMask = zeroExtMask.add(m.dst.reg)
+				}
+				oldDst, oldSrc := m.dst, m.src
+				pending[swapIdx] = pending[len(pending)-1]
+				pending = pending[:len(pending)-1]
+				for j := range pending {
+					if pending[j].src.equal(oldDst) {
+						pending[j].src = oldSrc
+					} else if pending[j].src.equal(oldSrc) {
+						pending[j].src = oldDst
+					} else if pending[j].src.kind == irLocAltFP && pending[j].src.alt.Kind == irAltHi32 {
+						if Reg(pending[j].src.alt.Reg) == oldDst.reg {
+							pending[j].src.alt.Reg = t2.Reg(oldSrc.reg)
+						} else if Reg(pending[j].src.alt.Reg) == oldSrc.reg {
+							pending[j].src.alt.Reg = t2.Reg(oldDst.reg)
+						}
+					}
+				}
+				continue
+			}
+			// Break GP reg <- Hi32(S) cycles via XCHG64(D, S) without touching tmpReg/RAX
+			// (critical for call arg staging where RAX already holds Arg 0!).
+			hiSwapIdx := -1
+			for i := range pending {
+				if pending[i].dst.kind == irLocReg &&
+					pending[i].src.kind == irLocAltFP && pending[i].src.alt.Kind == irAltHi32 &&
+					pending[i].dst.reg != Reg(pending[i].src.alt.Reg) &&
+					hasPendingRegDst(Reg(pending[i].src.alt.Reg)) &&
+					!hasPendingHi32Dst(pending[i].dst.reg) && !hasPendingHi32Dst(Reg(pending[i].src.alt.Reg)) {
+					hiSwapIdx = i
+					break
+				}
+			}
+			if hiSwapIdx >= 0 {
+				rD := pending[hiSwapIdx].dst.reg
+				rS := Reg(pending[hiSwapIdx].src.alt.Reg)
+				e.f.a.Xchg64(rD, rS)
+				for j := range pending {
+					if pending[j].src.kind == irLocReg {
+						if pending[j].src.reg == rD {
+							pending[j].src.reg = rS
+							if pending[j].dst.equal(pending[j].src) && pending[j].dst.typ == mtI32 && len(e.ir.AltHomes) > 0 {
+								zeroExtMask = zeroExtMask.add(pending[j].dst.reg)
+							}
+						} else if pending[j].src.reg == rS {
+							pending[j].src.reg = rD
+							if pending[j].dst.equal(pending[j].src) && pending[j].dst.typ == mtI32 && len(e.ir.AltHomes) > 0 {
+								zeroExtMask = zeroExtMask.add(pending[j].dst.reg)
+							}
+						}
+					} else if pending[j].src.kind == irLocAltFP && pending[j].src.alt.Kind == irAltHi32 {
+						if Reg(pending[j].src.alt.Reg) == rD {
+							pending[j].src.alt.Reg = t2.Reg(rS)
+						} else if Reg(pending[j].src.alt.Reg) == rS {
+							pending[j].src.alt.Reg = t2.Reg(rD)
+						}
+					}
+				}
+				continue
+			}
+		}
+		pickIdx := 0
+		if !isFloat {
+			for i := range pending {
+				if pending[i].dst.kind == irLocAltFP && pending[i].dst.alt.Kind == irAltHi32 {
+					hr := Reg(pending[i].dst.alt.Reg)
+					blocked := false
+					for k := range pending {
+						if k != i && ((pending[k].dst.kind == irLocReg && pending[k].dst.reg == hr) ||
+							(pending[k].src.kind == irLocReg && pending[k].src.reg == hr)) {
+							blocked = true
+							break
+						}
+					}
+					if blocked {
+						continue
+					}
+				}
+				pickIdx = i
+				break
+			}
+		}
+		m := pending[pickIdx]
+		if isFloat && m.dst.kind == irLocReg && m.src.kind == irLocReg {
+			// Prefer a free scratch XMM register (XMM0/XMM1) to break FP
+			// cycles purely in the FP/VEX domain (zero stack traffic, zero
+			// GP<->XMM cross-domain stalls). On all CFG edges XMM0 and XMM1
+			// are never allocated, so tmpReg (XMM0) is always free.
+			tmpUsed := false
+			xmm1Used := false
+			for k := range moves {
+				if moves[k].dst.kind == irLocReg {
+					if moves[k].dst.reg == tmpReg {
+						tmpUsed = true
+					}
+					if moves[k].dst.reg == 1 {
+						xmm1Used = true
+					}
+				}
+				if moves[k].src.kind == irLocReg {
+					if moves[k].src.reg == tmpReg {
+						tmpUsed = true
+					}
+					if moves[k].src.reg == 1 {
+						xmm1Used = true
+					}
+				}
+			}
+			if !tmpUsed {
+				// Fall through to the k-cycle breaker using tmpReg (k+1 moves).
+				goto breakWithTmp
+			}
+			if !xmm1Used {
+				e.emitFMov(1, m.dst.reg, true)
+				e.emitFMov(m.dst.reg, m.src.reg, true)
+				e.emitFMov(m.src.reg, 1, true)
+			} else {
+				// Preserve RAX around FP cycle swaps so live incoming GP params
+				// (intArgRegs[0] == RAX) or live GP values are never clobbered.
+				e.f.a.Push(RAX)
+				e.f.a.MovXmmToGpr(RAX, m.dst.reg, true)
+				e.emitFMov(m.dst.reg, m.src.reg, true)
+				e.f.a.MovGprToXmm(m.src.reg, RAX, true)
+				e.f.a.Pop(RAX)
+			}
 			oldDst, oldSrc := m.dst, m.src
-			pending[0] = pending[len(pending)-1]
+			pending[pickIdx] = pending[len(pending)-1]
 			pending = pending[:len(pending)-1]
 			for j := range pending {
 				if pending[j].src.equal(oldDst) {
@@ -893,22 +1015,68 @@ func (e *irEmitter) emitParallelMoves(moves []irParMove, isFloat bool, tmpReg Re
 			continue
 		}
 	breakWithTmp:
+		useTmp := tmpReg
+		if !isFloat {
+			regUsedInMoves := func(r Reg) bool {
+				for k := range moves {
+					if moves[k].dst.kind == irLocReg && moves[k].dst.reg == r {
+						return true
+					}
+					if moves[k].src.kind == irLocReg && moves[k].src.reg == r {
+						return true
+					}
+					if moves[k].dst.kind == irLocAltFP && moves[k].dst.alt.Kind == irAltHi32 && Reg(moves[k].dst.alt.Reg) == r {
+						return true
+					}
+					if moves[k].src.kind == irLocAltFP && moves[k].src.alt.Kind == irAltHi32 && Reg(moves[k].src.alt.Reg) == r {
+						return true
+					}
+				}
+				return false
+			}
+			if regUsedInMoves(useTmp) {
+				for _, cand := range [...]Reg{RCX, RAX, RDX} {
+					if cand == RDX {
+						rdxBusy := false
+						for k := range pending {
+							if pending[k].dst.kind == irLocSlot || pending[k].dst.kind == irLocAltFP {
+								rdxBusy = true
+								break
+							}
+						}
+						if rdxBusy {
+							continue
+						}
+					}
+					if !regUsedInMoves(cand) {
+						useTmp = cand
+						break
+					}
+				}
+			}
+		}
 		tmpTyp := mtI64
 		if isFloat {
 			tmpTyp = mtF64
 		}
-		tmpLoc := irMoveLoc{kind: irLocReg, reg: tmpReg, typ: tmpTyp}
+		tmpLoc := irMoveLoc{kind: irLocReg, reg: useTmp, typ: tmpTyp}
 		e.emitSingleMove(tmpLoc, m.dst, isFloat)
 		e.emitSingleMove(m.dst, m.src, isFloat)
 		oldDst := m.dst
-		pending[0] = pending[len(pending)-1]
+		pending[pickIdx] = pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
 		for j := range pending {
 			if pending[j].src.equal(oldDst) {
-				pending[j].src = irMoveLoc{kind: irLocReg, reg: tmpReg, typ: pending[j].src.typ}
+				pending[j].src = irMoveLoc{kind: irLocReg, reg: useTmp, typ: pending[j].src.typ}
 			} else if !isFloat && oldDst.kind == irLocReg && pending[j].src.kind == irLocAltFP && pending[j].src.alt.Kind == irAltHi32 && Reg(pending[j].src.alt.Reg) == oldDst.reg {
-				pending[j].src.alt.Reg = t2.Reg(tmpReg)
+				pending[j].src.alt.Reg = t2.Reg(useTmp)
 			}
+		}
+	}
+	if !isFloat {
+		for z := zeroExtMask &^ hi32DstMask; z != 0; z &= z - 1 {
+			r := Reg(bits.TrailingZeros64(uint64(z)))
+			e.f.a.MovRegReg32(r, r)
 		}
 	}
 	for _, m := range consts {
@@ -960,8 +1128,244 @@ func (e *irEmitter) hasEdgeMoves(pred, succ uint16) bool {
 
 func (e *irEmitter) emitEdgeMoves(pred, succ uint16) {
 	gp, fp := e.collectEdgeMoves(pred, succ)
+	if len(gp) > 0 && len(fp) > 0 {
+		var gpXmmWrite, gpXmmRead, fpXmmWrite, fpXmmRead regMask
+		for _, m := range gp {
+			if m.dst.kind == irLocAltFP && m.dst.alt.Kind != irAltNone && m.dst.alt.Kind != irAltHi32 {
+				gpXmmWrite = gpXmmWrite.add(Reg(m.dst.alt.Reg))
+			}
+			if m.src.kind == irLocAltFP && m.src.alt.Kind != irAltNone && m.src.alt.Kind != irAltHi32 {
+				gpXmmRead = gpXmmRead.add(Reg(m.src.alt.Reg))
+			}
+		}
+		if gpXmmWrite != 0 || gpXmmRead != 0 {
+			for _, m := range fp {
+				if m.dst.kind == irLocReg {
+					fpXmmWrite = fpXmmWrite.add(m.dst.reg)
+				}
+				if m.src.kind == irLocReg {
+					fpXmmRead = fpXmmRead.add(m.src.reg)
+				}
+			}
+			if (gpXmmWrite & (fpXmmRead | fpXmmWrite)) != 0 {
+				if (gpXmmRead & fpXmmWrite) == 0 {
+					e.emitParallelMoves(fp, true, 0)
+					e.emitParallelMoves(gp, false, RAX)
+					return
+				}
+				e.emitMixedEdgeMoves(gp, fp)
+				return
+			}
+		}
+	}
 	e.emitParallelMoves(gp, false, RAX)
 	e.emitParallelMoves(fp, true, 0)
+}
+
+func (e *irEmitter) emitMixedEdgeMoves(gp, fp []irParMove) {
+	e.raxVal = railIRNoVal
+	e.rdxVal = railIRNoVal
+	e.xmm0Val = railIRNoVal
+	e.xmm1Val = railIRNoVal
+	e.xmm1Mask = 0
+	type mixedMove struct {
+		dst     irMoveLoc
+		src     irMoveLoc
+		isFloat bool
+	}
+	xmmAltReg := func(loc irMoveLoc) (Reg, bool) {
+		if loc.kind == irLocAltFP && loc.alt.Kind != irAltNone && loc.alt.Kind != irAltHi32 {
+			return Reg(loc.alt.Reg), true
+		}
+		return regNone, false
+	}
+	var hi32DstMask, fpXmmDstMask regMask
+	for _, m := range gp {
+		if !m.dst.equal(m.src) && m.dst.kind == irLocAltFP && m.dst.alt.Kind == irAltHi32 {
+			hi32DstMask = hi32DstMask.add(Reg(m.dst.alt.Reg))
+		}
+	}
+	for _, m := range fp {
+		if !m.dst.equal(m.src) && m.dst.kind == irLocReg {
+			fpXmmDstMask = fpXmmDstMask.add(m.dst.reg)
+		}
+	}
+	pending := make([]mixedMove, 0, len(gp)+len(fp))
+	consts := make([]mixedMove, 0, 4)
+	for _, m := range gp {
+		if m.dst.equal(m.src) {
+			continue
+		}
+		mm := mixedMove{dst: m.dst, src: m.src, isFloat: false}
+		if m.src.kind == irLocConst && (m.dst.kind != irLocReg || !hi32DstMask.has(m.dst.reg)) {
+			consts = append(consts, mm)
+		} else {
+			pending = append(pending, mm)
+		}
+	}
+	for _, m := range fp {
+		if m.dst.equal(m.src) {
+			continue
+		}
+		mm := mixedMove{dst: m.dst, src: m.src, isFloat: true}
+		if m.src.kind == irLocConst && (m.dst.kind != irLocReg || !fpXmmDstMask.has(m.dst.reg)) {
+			consts = append(consts, mm)
+		} else {
+			pending = append(pending, mm)
+		}
+	}
+	clobbersMove := func(a, b mixedMove) bool {
+		if a.isFloat == b.isFloat {
+			if a.dst.equal(b.src) {
+				return true
+			}
+			if !a.isFloat {
+				if a.dst.kind == irLocReg && b.src.kind == irLocAltFP && b.src.alt.Kind == irAltHi32 && a.dst.reg == Reg(b.src.alt.Reg) {
+					return true
+				}
+				if a.dst.kind == irLocAltFP && a.dst.alt.Kind == irAltHi32 && b.src.kind == irLocReg && Reg(a.dst.alt.Reg) == b.src.reg {
+					return true
+				}
+				if a.dst.kind == irLocAltFP && a.dst.alt.Kind == irAltHi32 && b.dst.kind == irLocReg && Reg(a.dst.alt.Reg) == b.dst.reg {
+					return true
+				}
+				// Scalar XMM write zeroes upper lanes; ensure it runs after any lane read on the same XMM.
+				if a.dst.kind == irLocAltFP && a.dst.alt.Kind == irAltFPScalar {
+					if r, ok := xmmAltReg(b.src); ok && r == Reg(a.dst.alt.Reg) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if !a.isFloat && b.isFloat {
+			if r, ok := xmmAltReg(a.dst); ok {
+				if (b.src.kind == irLocReg && b.src.reg == r) || (b.dst.kind == irLocReg && b.dst.reg == r) {
+					return true
+				}
+			}
+			return false
+		}
+		// a.isFloat && !b.isFloat
+		if a.dst.kind == irLocReg {
+			if r, ok := xmmAltReg(b.src); ok && a.dst.reg == r {
+				return true
+			}
+		}
+		return false
+	}
+	for len(pending) > 0 {
+		ready := -1
+		for i := range pending {
+			clob := false
+			for j := range pending {
+				if i != j && clobbersMove(pending[i], pending[j]) {
+					clob = true
+					break
+				}
+			}
+			if !clob {
+				ready = i
+				break
+			}
+		}
+		if ready >= 0 {
+			m := pending[ready]
+			e.emitSingleMove(m.dst, m.src, m.isFloat)
+			pending[ready] = pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			continue
+		}
+		// Cycle breaker using CFG-edge-free scratch RAX (GP) and XMM0 (full 128-bit FP).
+		pickIdx := -1
+		for i := range pending {
+			if pending[i].isFloat && pending[i].dst.kind == irLocReg {
+				pickIdx = i
+				break
+			}
+		}
+		if pickIdx < 0 {
+			for i := range pending {
+				if !pending[i].isFloat {
+					if r, ok := xmmAltReg(pending[i].dst); ok {
+						usedByFP := false
+						for k := range pending {
+							if k != i && pending[k].isFloat && ((pending[k].src.kind == irLocReg && pending[k].src.reg == r) || (pending[k].dst.kind == irLocReg && pending[k].dst.reg == r)) {
+								usedByFP = true
+								break
+							}
+						}
+						if usedByFP {
+							continue
+						}
+					}
+					if pending[i].dst.kind == irLocAltFP && pending[i].dst.alt.Kind == irAltHi32 {
+						hr := Reg(pending[i].dst.alt.Reg)
+						blocked := false
+						for k := range pending {
+							if k != i && !pending[k].isFloat && ((pending[k].dst.kind == irLocReg && pending[k].dst.reg == hr) || (pending[k].src.kind == irLocReg && pending[k].src.reg == hr)) {
+								blocked = true
+								break
+							}
+						}
+						if blocked {
+							continue
+						}
+					}
+				}
+				pickIdx = i
+				break
+			}
+		}
+		if pickIdx < 0 {
+			pickIdx = 0
+		}
+		m := pending[pickIdx]
+		if m.isFloat {
+			if m.dst.kind == irLocReg {
+				if e.f.cpuHas(shared.AMD64AVX) {
+					e.f.a.VMovaps(0, m.dst.reg)
+				} else {
+					e.f.a.SseRR(0x66, 0x6F, 0, m.dst.reg, false) // MOVDQA XMM0, dst
+				}
+			} else {
+				e.emitSingleMove(irMoveLoc{kind: irLocReg, reg: 0, typ: mtF64}, m.dst, true)
+			}
+			e.emitSingleMove(m.dst, m.src, true)
+			oldDst := m.dst
+			pending[pickIdx] = pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			for j := range pending {
+				if pending[j].isFloat {
+					if pending[j].src.equal(oldDst) {
+						pending[j].src = irMoveLoc{kind: irLocReg, reg: 0, typ: pending[j].src.typ}
+					}
+				} else if oldDst.kind == irLocReg {
+					if r, ok := xmmAltReg(pending[j].src); ok && r == oldDst.reg {
+						pending[j].src.alt.Reg = 0
+					}
+				}
+			}
+		} else {
+			e.emitSingleMove(irMoveLoc{kind: irLocReg, reg: RAX, typ: mtI64}, m.dst, false)
+			e.emitSingleMove(m.dst, m.src, false)
+			oldDst := m.dst
+			pending[pickIdx] = pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			for j := range pending {
+				if !pending[j].isFloat {
+					if pending[j].src.equal(oldDst) {
+						pending[j].src = irMoveLoc{kind: irLocReg, reg: RAX, typ: pending[j].src.typ}
+					} else if oldDst.kind == irLocReg && pending[j].src.kind == irLocAltFP && pending[j].src.alt.Kind == irAltHi32 && Reg(pending[j].src.alt.Reg) == oldDst.reg {
+						pending[j].src.alt.Reg = t2.Reg(RAX)
+					}
+				}
+			}
+		}
+	}
+	for _, m := range consts {
+		e.emitSingleMove(m.dst, m.src, m.isFloat)
+	}
 }
 
 func (e *irEmitter) computeUsesAndFusions() {
@@ -1174,30 +1578,59 @@ func (e *irEmitter) computeUsesAndFusions() {
 		return false
 	}
 
+	valUsesReg := func(v uint16, r Reg) bool {
+		var checkArg func(u uint16, depth int) bool
+		checkArg = func(u uint16, depth int) bool {
+			if depth > 4 || u == railIRNoVal || int(u) >= n {
+				return false
+			}
+			un := &e.ir.Nodes[u]
+			if Reg(un.PhysReg) == r {
+				return true
+			}
+			if un.PhysReg == t2.RegNone && int(u) < len(e.ir.AltHomes) && e.ir.AltHomes[u].Kind == irAltHi32 && Reg(e.ir.AltHomes[u].Reg) == r {
+				return true
+			}
+			if un.Remat {
+				if un.Op == irGlobalGet {
+					if reg, ok := e.modGlobalRegOf(un.Imm32); ok && reg == r {
+						return true
+					}
+					return false
+				}
+				if un.Op != irLoad && un.Arg0 != railIRNoVal {
+					return checkArg(un.Arg0, depth+1)
+				}
+				return false
+			}
+			if e.fused[u] && un.Op == irLoad {
+				if checkArg(un.Arg0, depth+1) {
+					return true
+				}
+				if (un.Sub&irMemConstBaseFlag) != 0 && checkArg(un.Arg2, depth+1) {
+					return true
+				}
+				return false
+			}
+			if e.fused[u] && (un.Op == irI32And || un.Op == irI64And) {
+				return checkArg(un.Arg0, depth+1) || checkArg(un.Arg1, depth+1)
+			}
+			return false
+		}
+		return checkArg(v, 0)
+	}
 	cmpUsesReg := func(c uint16, r Reg) bool {
 		cn := &e.ir.Nodes[c]
-		checkArg := func(v uint16) bool {
-			if v == railIRNoVal || int(v) >= n {
-				return false
-			}
-			if e.fused[v] && e.ir.Nodes[v].Op == irLoad {
-				ln := &e.ir.Nodes[v]
-				if ln.Arg0 != railIRNoVal && int(ln.Arg0) < n && Reg(e.ir.Nodes[ln.Arg0].PhysReg) == r {
-					return true
-				}
-				if (ln.Sub&irMemConstBaseFlag) != 0 && ln.Arg2 != railIRNoVal && int(ln.Arg2) < n && Reg(e.ir.Nodes[ln.Arg2].PhysReg) == r {
-					return true
-				}
-				return false
-			}
-			return Reg(e.ir.Nodes[v].PhysReg) == r
-		}
-		return checkArg(cn.Arg0) || checkArg(cn.Arg1)
+		return valUsesReg(cn.Arg0, r) || valUsesReg(cn.Arg1, r)
 	}
 
 	cmpMayClobberRDX := func(c uint16) bool {
 		cn := &e.ir.Nodes[c]
 		if cn.Op == irI32Eqz || cn.Op == irI64Eqz {
+			if cn.Arg0 != railIRNoVal && int(cn.Arg0) < n && e.fused[cn.Arg0] {
+				ln := &e.ir.Nodes[cn.Arg0]
+				return ln.Op != irLoad || !e.ir.Nodes[ln.Arg0].Op.IsConst()
+			}
 			return false
 		}
 		if cn.Arg0 != railIRNoVal && int(cn.Arg0) < n && e.fused[cn.Arg0] {
@@ -1323,7 +1756,16 @@ func (e *irEmitter) computeUsesAndFusions() {
 					e.ir.Nodes[pn.Arg0].Op == irConstI32 && e.ir.Nodes[pn.Arg1].Op == irConstI32 {
 					cT := int32(e.ir.Nodes[pn.Arg0].Imm64)
 					cF := int32(e.ir.Nodes[pn.Arg1].Imm64)
-					if (cT == 0) != (cF == 0) {
+					isCompoundCond := false
+					if pn.Arg2 != railIRNoVal && int(pn.Arg2) < n && e.fused[pn.Arg2] {
+						cn := &e.ir.Nodes[pn.Arg2]
+						if cn.Op == irI32Or || (cn.Op == irI32And &&
+							((cn.Arg0 != railIRNoVal && int(cn.Arg0) < n && e.fused[cn.Arg0]) ||
+								(cn.Arg1 != railIRNoVal && int(cn.Arg1) < n && e.fused[cn.Arg1]))) {
+							isCompoundCond = true
+						}
+					}
+					if !isCompoundCond && (cT == 0) != (cF == 0) {
 						e.fused[prevEmit] = true
 					}
 				} else if pn.Op == irI32Shl && pn.Arg1 != railIRNoVal {
@@ -1364,6 +1806,10 @@ func (e *irEmitter) computeUsesAndFusions() {
 					d := nd.PhysReg
 					needRDXSafe := (pn.Op == irI32And && d == e.ir.Nodes[nd.Arg1].PhysReg) ||
 						(pn.Op == irI32Or && d == e.ir.Nodes[nd.Arg0].PhysReg)
+					otherVal := nd.Arg1
+					if pn.Op == irI32Or {
+						otherVal = nd.Arg0
+					}
 					okCompound := false
 					if needRDXSafe {
 						if !cmpMayClobberRDX(pn.Arg1) {
@@ -1372,7 +1818,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 							pn.Arg0, pn.Arg1 = pn.Arg1, pn.Arg0
 							okCompound = true
 						}
-					} else {
+					} else if !valUsesReg(otherVal, Reg(d)) {
 						if !cmpUsesReg(pn.Arg1, Reg(d)) {
 							okCompound = true
 						} else if !cmpUsesReg(pn.Arg0, Reg(d)) {
@@ -1682,7 +2128,7 @@ func (e *irEmitter) tryEmitSpillRMW(nd *irNode, digit, mrOp byte, comm, w bool) 
 	}
 	lhsID, rhsID := nd.Arg0, nd.Arg1
 	matchSlot := func(id uint16) bool {
-		if id == railIRNoVal || int(id) >= len(e.ir.Nodes) {
+		if id == railIRNoVal || int(id) >= len(e.ir.Nodes) || id == e.skippedSpillGP {
 			return false
 		}
 		ln := &e.ir.Nodes[id]
@@ -3123,7 +3569,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadGP(nd.Arg0, RAX)
 		d := e.destGP(nd, RAX)
 		srcOp := e.ir.Nodes[nd.Arg0].Op
-		if d != r0 || srcOp == irParam || srcOp == irPhi || srcOp == irGlobalGet || srcOp == irCall || srcOp == irCallIndirect || srcOp == irI32Smulh {
+		if d != r0 || srcOp == irParam || srcOp == irPhi || srcOp == irGlobalGet || srcOp == irCall || srcOp == irCallIndirect || srcOp == irCopy || srcOp == irI32Smulh {
 			a.MovRegReg32(d, r0)
 		}
 		e.commitGP(nd, d)
@@ -3246,8 +3692,20 @@ func (e *irEmitter) emitNode(nid uint16) {
 				}
 				a.FMemDisp(sseOp, d, RSP, e.spillOff(aNd.HomeSlot), f64)
 			} else {
-				r0 := e.loadFP(nd.Arg0, 0)
-				r1 := e.loadFP(nd.Arg1, 1)
+				var r0, r1 Reg
+				if nd.Arg0 == nd.Arg1 {
+					r0 = e.loadFP(nd.Arg0, 0)
+					r1 = r0
+				} else if bNd.PhysReg == t2.RegNone && e.xmm0Val == nd.Arg1 {
+					a.FMov(1, 0, f64)
+					e.xmm1Val = nd.Arg1
+					e.xmm1Mask = 0
+					r1 = 1
+					r0 = e.loadFP(nd.Arg0, 0)
+				} else {
+					r0 = e.loadFP(nd.Arg0, 0)
+					r1 = e.loadFP(nd.Arg1, 1)
+				}
 				if comm && d == r1 && d != r0 {
 					r0, r1 = r1, r0
 				} else if d == r1 && d != r0 {
@@ -3818,6 +4276,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 						loadIntoNoFlags(nd.Arg0, RDX)
 						a.Cmovcc(invertCond(cc0), RDX, Reg(d), w)
 						e.rdxVal = railIRNoVal
+						e.raxVal = railIRNoVal
 						cc1 := e.emitIntCompareToFlags(c1)
 						a.Cmovcc(cc1, Reg(d), RDX, w)
 					} else {
@@ -3836,6 +4295,7 @@ func (e *irEmitter) emitNode(nid uint16) {
 						loadIntoNoFlags(nd.Arg1, RDX)
 						a.Cmovcc(cc0, RDX, Reg(d), w)
 						e.rdxVal = railIRNoVal
+						e.raxVal = railIRNoVal
 						cc1 := e.emitIntCompareToFlags(c1)
 						a.Cmovcc(invertCond(cc1), Reg(d), RDX, w)
 					} else {
@@ -5064,6 +5524,11 @@ func (e *irEmitter) emitStore(nd *irNode) {
 				a.Push(RCX)
 				if rNd.Op.IsConst() {
 					e.loadImmGP(RCX, rNd.Imm64, rNd.Typ == t2.MtI64)
+				} else if rNd.Remat {
+					e.rdxGlobalsValid = false
+					e.emitRematAddGP(RCX, rNd)
+				} else if ah := e.nodeAltHome(rNd); ah.Kind != irAltNone {
+					e.emitLoadAltFP(RCX, ah, rNd.Typ == t2.MtI64)
 				} else {
 					a.Load64(RCX, RSP, e.spillOff(rNd.HomeSlot)+8)
 				}
@@ -5103,6 +5568,11 @@ func (e *irEmitter) emitStore(nd *irNode) {
 			a.Push(RCX)
 			if vNd.Op.IsConst() {
 				e.loadImmGP(RCX, vNd.Imm64, vNd.Typ == t2.MtI64)
+			} else if vNd.Remat {
+				e.rdxGlobalsValid = false
+				e.emitRematAddGP(RCX, vNd)
+			} else if ah := e.nodeAltHome(vNd); ah.Kind != irAltNone {
+				e.emitLoadAltFP(RCX, ah, vNd.Typ == t2.MtI64)
 			} else {
 				a.Load64(RCX, RSP, e.spillOff(vNd.HomeSlot)+8)
 			}
@@ -6858,6 +7328,7 @@ func (e *irEmitter) emitBlockNodes(ri int, bid uint16, b *irBlock, lastEmittedBi
 	e.zfVal, e.zfSignValid = railIRNoVal, false
 	e.cmpFlagVal = railIRNoVal
 	e.rdxGlobalsValid = false
+	e.skippedSpillGP = railIRNoVal
 	for ni := 0; ni < len(b.Nodes); ni++ {
 		nid := b.Nodes[ni]
 		nd := &ir.Nodes[nid]
@@ -6937,6 +7408,9 @@ func (e *irEmitter) emitBlockNodes(ri int, bid uint16, b *irBlock, lastEmittedBi
 		}
 		e.emitNode(nid)
 		e.skipSpillStore = false
+		if e.raxVal != e.skippedSpillGP {
+			e.skippedSpillGP = railIRNoVal
+		}
 		switch nd.Op {
 		case irI32Add, irI64Add, irI32Sub, irI64Sub, irI32Mul, irI64Mul,
 			irI32And, irI64And, irI32Or, irI64Or, irI32Xor, irI64Xor,
@@ -7470,15 +7944,16 @@ func tryCompileRailIR(
 	emMark := ir.TmpSlab.Mark()
 	defer ir.TmpSlab.Rewind(emMark)
 	em := irEmitter{
-		f:             f,
-		ir:            ir,
-		wrapperABI:    !regABI,
-		modGlobals:    modGlobals,
-		branchPatches: irArenaCap[irBranchPatch](ir.TmpSlab, max(64, len(ir.RPO)*2)),
-		tablePatches:  irArenaCap[irTablePatch](ir.TmpSlab, max(64, len(ir.TableTargets))),
-		coldStubs:     irArenaCap[irColdEdgeStub](ir.TmpSlab, max(32, len(ir.RPO))),
-		gpMoves0:      irArenaCap[irParMove](ir.TmpSlab, 16),
-		fpMoves0:      irArenaCap[irParMove](ir.TmpSlab, 16),
+		f:              f,
+		ir:             ir,
+		wrapperABI:     !regABI,
+		modGlobals:     modGlobals,
+		branchPatches:  irArenaCap[irBranchPatch](ir.TmpSlab, max(64, len(ir.RPO)*2)),
+		tablePatches:   irArenaCap[irTablePatch](ir.TmpSlab, max(64, len(ir.TableTargets))),
+		coldStubs:      irArenaCap[irColdEdgeStub](ir.TmpSlab, max(32, len(ir.RPO))),
+		gpMoves0:       irArenaCap[irParMove](ir.TmpSlab, 16),
+		fpMoves0:       irArenaCap[irParMove](ir.TmpSlab, 16),
+		skippedSpillGP: railIRNoVal,
 	}
 	internalOff, err := em.emitFunction(hostAdapter)
 	if err != nil {

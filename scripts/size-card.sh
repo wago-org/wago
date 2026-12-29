@@ -122,6 +122,10 @@ if [[ -n "$baseline_ref" ]] && git rev-parse --verify -q "$baseline_ref^{commit}
     if [[ -f "$baseline_cache/identity" ]] && cmp -s "$baseline_cache/identity" <(printf '%s\n' "$baseline_identity"); then
       baseline_cache_valid=true
     else
+      rm -f "$baseline_cache/identity" "$baseline_cache/.identity.tmp"
+      while IFS='|' read -r cache_name _ _ _; do
+        rm -f "$baseline_cache/$cache_name" "$baseline_cache/$cache_name.sha256" "$baseline_cache/$cache_name.sha256.tmp"
+      done < <(profile_specs)
       printf '%s\n' "$baseline_identity" >"$baseline_cache/.identity.tmp"
       mv "$baseline_cache/.identity.tmp" "$baseline_cache/identity"
     fi

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build darwin && ((arm64 && ((!tinygo && !wago_target_tinygo) || (tinygo && wago_guardpage))) || (amd64 && wago_guardpage))
+//go:build darwin && ((arm64 && ((!tinygo && !wago_target_tinygo && !wago_no_guardpage) || (tinygo && wago_guardpage))) || (amd64 && wago_guardpage && !tinygo && !wago_target_tinygo))
 
 package runtime
 
@@ -147,7 +147,15 @@ func releaseGuardedJobMemory(j *JobMemory) bool {
 }
 
 func (j *JobMemory) decommitGuarded() error {
-	used := uintptr(roundUpPage(j.curBytes()))
+	if j.dirtyTracked > 0 {
+		if err := j.DisableDirtyTracking(); err != nil {
+			return err
+		}
+	}
+	var used uintptr
+	if cur := j.curBytes(); cur > 0 {
+		used = uintptr(roundUpPage(cur))
+	}
 	initial := uintptr(j.linLen)
 	extent := used
 	if initial > extent {
@@ -207,6 +215,8 @@ func (j *JobMemory) rearmGuarded(linBytes, maxBytes int) error {
 	}
 	j.mem = j.mem[:j.linOff+linBytes]
 	j.linLen = linBytes
+	j.dirtyTracked = 0
+	j.dirtyBitmap = j.dirtyBitmap[:0]
 	clear(j.mem[j.linOff-basedataSize : j.linOff])
 	j.SetGuardOwner(j.reserveBase + uintptr(j.linOff))
 	j.putGuardedSizeCaches(linBytes, maxBytes)

@@ -69,10 +69,12 @@ func ComputeStartGlobalConstsWithBodies(m *wasm.Module, globalInitOnlyWriter []i
 	consts := make([]StartGlobalConst, len(globalInitOnlyWriter))
 	writeCount := make([]uint8, len(globalInitOnlyWriter))
 	var startDirectCallees []int
+	var startRefFuncs []int
 	depth := 0
 	aborted := false
 	sawCall := false
 	sawIndirect := false
+	sawHostCall := false
 	var prevOp byte
 	var prevBits uint64
 
@@ -83,11 +85,18 @@ func ComputeStartGlobalConstsWithBodies(m *wasm.Module, globalInitOnlyWriter []i
 			break
 		}
 		switch op {
-		case 0x02, 0x03, 0x04, 0x06, 0x1f: // block, loop, if, try, try_table
+		case 0x02, 0x03, 0x04, 0x06: // block, loop, if, try
 			if err := cl.SkipImmediate(r, op); err != nil {
 				return nil, nil, -1
 			}
 			depth++
+			prevOp = 0
+		case 0x1f: // try_table: catch clauses can exit start early
+			if err := cl.SkipImmediate(r, op); err != nil {
+				return nil, nil, -1
+			}
+			depth++
+			aborted = true
 			prevOp = 0
 		case 0x05: // else
 			prevOp = 0
@@ -96,16 +105,67 @@ func ComputeStartGlobalConstsWithBodies(m *wasm.Module, globalInitOnlyWriter []i
 				depth--
 			}
 			prevOp = 0
-		case 0x0c, 0x0d, 0x0e, 0x0f, 0x08, 0x09, 0x0a, 0x12, 0x13, 0x14, 0x15:
+		case 0x0c, 0x0d, 0xd5, 0xd6: // br, br_if, br_on_null, br_on_non_null
+			lbl, err := r.U32()
+			if err != nil {
+				return nil, nil, -1
+			}
+			if lbl >= uint32(depth) {
+				aborted = true
+			}
+			prevOp = 0
+		case 0x0e: // br_table
+			cnt, err := r.U32()
+			if err != nil {
+				return nil, nil, -1
+			}
+			for i := uint64(0); i <= uint64(cnt); i++ {
+				lbl, err := r.U32()
+				if err != nil {
+					return nil, nil, -1
+				}
+				if lbl >= uint32(depth) {
+					aborted = true
+				}
+			}
+			prevOp = 0
+		case 0x0f: // return (exits start regardless of block depth)
+			aborted = true
+			prevOp = 0
+		case 0x12: // return_call
+			idx, err := r.U32()
+			if err != nil {
+				return nil, nil, -1
+			}
+			aborted = true
+			sawCall = true
+			if li := int(idx) - impF; li >= 0 && li < numFuncs {
+				startDirectCallees = append(startDirectCallees, li)
+			} else {
+				sawHostCall = true
+			}
+			prevOp = 0
+		case 0x13, 0x15: // return_call_indirect, return_call_ref
+			if err := cl.SkipImmediate(r, op); err != nil {
+				return nil, nil, -1
+			}
+			aborted = true
+			sawCall = true
+			sawIndirect = true
+			prevOp = 0
+		case 0x14: // call_ref
+			if err := cl.SkipImmediate(r, op); err != nil {
+				return nil, nil, -1
+			}
+			sawCall = true
+			sawIndirect = true
+			prevOp = 0
+		case 0x00, 0x08, 0x09, 0x0a: // unreachable, throw, rethrow, throw_ref
 			if err := cl.SkipImmediate(r, op); err != nil {
 				return nil, nil, -1
 			}
 			if depth == 0 {
 				aborted = true
-			}
-			if op == 0x12 || op == 0x13 || op == 0x14 || op == 0x15 {
-				sawCall = true
-				sawIndirect = true
 			}
 			prevOp = 0
 		case 0x10: // call
@@ -116,6 +176,8 @@ func ComputeStartGlobalConstsWithBodies(m *wasm.Module, globalInitOnlyWriter []i
 			sawCall = true
 			if li := int(idx) - impF; li >= 0 && li < numFuncs {
 				startDirectCallees = append(startDirectCallees, li)
+			} else {
+				sawHostCall = true
 			}
 			prevOp = 0
 		case 0x11: // call_indirect
@@ -124,6 +186,39 @@ func ComputeStartGlobalConstsWithBodies(m *wasm.Module, globalInitOnlyWriter []i
 			}
 			sawCall = true
 			sawIndirect = true
+			prevOp = 0
+		case 0xd2: // ref.func
+			idx, err := r.U32()
+			if err != nil {
+				return nil, nil, -1
+			}
+			if li := int(idx) - impF; li >= 0 && li < numFuncs {
+				startRefFuncs = append(startRefFuncs, li)
+			} else {
+				sawHostCall = true
+			}
+			prevOp = 0
+		case 0xfb: // GC prefix (check br_on_cast / br_on_cast_fail)
+			peek := *r
+			sub, err := peek.U32()
+			if err != nil {
+				return nil, nil, -1
+			}
+			if sub == 24 || sub == 25 {
+				if _, err := peek.Byte(); err != nil {
+					return nil, nil, -1
+				}
+				lbl, err := peek.U32()
+				if err != nil {
+					return nil, nil, -1
+				}
+				if lbl >= uint32(depth) {
+					aborted = true
+				}
+			}
+			if err := cl.SkipImmediate(r, op); err != nil {
+				return nil, nil, -1
+			}
 			prevOp = 0
 		case 0x41: // i32.const
 			v, err := r.I32()
@@ -197,8 +292,27 @@ func ComputeStartGlobalConstsWithBodies(m *wasm.Module, globalInitOnlyWriter []i
 		return nil, nil, -1
 	}
 
+	invalidateAfterCall := func() ([]StartGlobalConst, []bool, int) {
+		kept := false
+		for i := range consts {
+			if consts[i].Valid && !consts[i].BeforeFirstCall {
+				consts[i].Valid = false
+			}
+			if consts[i].Valid {
+				kept = true
+			}
+		}
+		if !kept {
+			return nil, nil, -1
+		}
+		return consts, nil, startLocal
+	}
+
 	var startReachable []bool
 	if anyAfterCall {
+		if sawHostCall {
+			return invalidateAfterCall()
+		}
 		nF := numFuncs
 		startReachable = make([]bool, nF)
 		startReachable[startLocal] = true
@@ -212,20 +326,44 @@ func ComputeStartGlobalConstsWithBodies(m *wasm.Module, globalInitOnlyWriter []i
 		for _, li := range startDirectCallees {
 			enqueue(li)
 		}
+		refFuncs := startRefFuncs
 		tableEnqueued := false
-		enqueueTableFuncs := func() {
+		enqueueTableFuncs := func() bool {
 			if tableEnqueued {
-				return
+				return true
 			}
 			tableEnqueued = true
+			// Imported tables/globals or ref-typed globals can supply arbitrary
+			// funcrefs or host callbacks, and expression-based element segments
+			// may embed ref.func inside constant expressions; bail out on
+			// post-call constants rather than mis-propagating stale globals.
+			if m.ImportedTableCount() > 0 || m.ImportedGlobalCount() > 0 {
+				return false
+			}
+			for _, g := range m.Globals {
+				if g.Type.Type.Kind() == wasm.ValRef {
+					return false
+				}
+			}
 			for _, e := range m.Elements {
+				if len(e.Kind.Exprs) > 0 {
+					return false
+				}
 				for _, fidx := range e.Kind.Funcs {
+					if int(fidx) < impF {
+						return false
+					}
 					enqueue(int(fidx) - impF)
 				}
 			}
+			for _, li := range refFuncs {
+				enqueue(li)
+			}
+			refFuncs = nil
+			return true
 		}
-		if sawIndirect {
-			enqueueTableFuncs()
+		if sawIndirect && !enqueueTableFuncs() {
+			return invalidateAfterCall()
 		}
 		for len(queue) > 0 {
 			u := queue[0]
@@ -242,12 +380,31 @@ func ComputeStartGlobalConstsWithBodies(m *wasm.Module, globalInitOnlyWriter []i
 					if err != nil {
 						return nil, nil, -1
 					}
+					if int(idx) < impF {
+						return invalidateAfterCall()
+					}
 					enqueue(int(idx) - impF)
 				case 0x11, 0x13, 0x14, 0x15: // call_indirect, return_call_indirect, call_ref, return_call_ref
 					if err := cl.SkipImmediate(rr, op); err != nil {
 						return nil, nil, -1
 					}
-					enqueueTableFuncs()
+					if !enqueueTableFuncs() {
+						return invalidateAfterCall()
+					}
+				case 0xd2: // ref.func
+					idx, err := rr.U32()
+					if err != nil {
+						return nil, nil, -1
+					}
+					if int(idx) < impF {
+						return invalidateAfterCall()
+					}
+					li := int(idx) - impF
+					if tableEnqueued {
+						enqueue(li)
+					} else {
+						refFuncs = append(refFuncs, li)
+					}
 				default:
 					if err := cl.SkipImmediate(rr, op); err != nil {
 						return nil, nil, -1

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -118,7 +118,7 @@ func (f *integerEmitter) dynamicReferenceTailCall(typeIndex uint32, sig *wasm.Co
 	// Maximum numeric transport can put this full-width home beyond the
 	// instruction's signed 12-bit offset. Use the bounded frame address helper.
 	f.Load(14, int32(p.referenceBase), true)
-	f.trap(trapIndirectBounds, f.a.BranchLong(enc.EQ, enc.X14, enc.Zero))
+	f.trap(trapNullReference, f.a.BranchLong(enc.EQ, enc.X14, enc.Zero))
 	if buildfeatures.RISCV64CollectorFrameRoots {
 		f.guardCollectorTailContext(sig)
 	}

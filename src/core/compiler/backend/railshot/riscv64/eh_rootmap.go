@@ -5,12 +5,13 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -104,6 +105,11 @@ func BuildExceptionRootMapsOwned(m *wasm.Module, owned bool) ([]nativeabi.Functi
 	}
 	maps := make([]nativeabi.FunctionRootMap, 0, len(m.Code))
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
+	moduleSWAR, err := moduleUsesSWAR(m)
+	if err != nil {
+		return nil, err
+	}
+	hybridSWAR := buildfeatures.RISCV64CollectorFrameRoots && (owned || admitRV64GCRootedScalarModule(m))
 	var catchAllKinds [shared.EHPayloadLanes]nativeabi.RootKind
 	var catchAllRoots [shared.EHPayloadLanes]bool
 	catchAllReady := false
@@ -116,9 +122,12 @@ func BuildExceptionRootMapsOwned(m *wasm.Module, owned bool) ([]nativeabi.Functi
 		for _, run := range m.Code[function].Locals.Runs {
 			nLocals += int(run.Count)
 		}
-		vector, err := functionUsesSWAR(m, function)
-		if err != nil {
-			return nil, err
+		vector := moduleSWAR
+		if moduleSWAR && hybridSWAR {
+			vector, err = functionUsesSWAR(m, function)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if vector {
 			nLocals *= 2
@@ -211,6 +220,7 @@ func BuildExceptionRootMapsOwned(m *wasm.Module, owned bool) ([]nativeabi.Functi
 			}
 		}
 		if len(slots) != 0 {
+			sort.Slice(slots, func(i, j int) bool { return slots[i].Offset < slots[j].Offset })
 			maps = append(maps, nativeabi.FunctionRootMap{LocalFunction: uint32(function), FrameBytes: uint32(frameBytes), Slots: slots})
 		}
 	}

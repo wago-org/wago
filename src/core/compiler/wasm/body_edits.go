@@ -114,7 +114,7 @@ func ApplyValidatedBodyEdits(source *Module, analysis *ValidatedModuleAnalysis, 
 	if source == nil || analysis == nil || !analysis.ValidFor(source) {
 		return nil, ValidatedModuleAnalysis{}, ErrInvalidBodyEdit
 	}
-	return applyValidatedBodyEdits(source, *analysis, features, normalizedValidationLimits(limits), edits, features, workers, limits, false)
+	return applyValidatedBodyEdits(source, *analysis, analysis.features, analysis.limits, edits, features, workers, limits, false)
 }
 
 func applyValidatedBodyEdits(source *Module, sourceAnalysis ValidatedModuleAnalysis, sourceFeatures ValidationFeatures, sourceLimits ValidationLimits, edits []BodyEdit, features ValidationFeatures, workers int, limits ValidationLimits, cloneEditedStorage bool) (*Module, ValidatedModuleAnalysis, error) {
@@ -185,7 +185,13 @@ func applyValidatedBodyEdits(source *Module, sourceAnalysis ValidatedModuleAnaly
 		}
 		return &m, a, nil
 	}
-	if len(order) == 0 || !sourceAnalysis.ValidFor(source) || features != sourceFeatures || normalizedValidationLimits(limits) != sourceLimits {
+	normalized := normalizedValidationLimits(limits)
+	if len(order) == 0 ||
+		normalized.MaxFunctionLocals > MaximumFunctionLocals ||
+		normalized.MaxMemoriesPerModule > MaximumMemoriesPerModule ||
+		!sourceAnalysis.ValidatedWithConfig(source, features, limits) ||
+		features != sourceFeatures ||
+		normalized != sourceLimits {
 		return full()
 	}
 	a := ValidatedModuleAnalysis{module: &m, funcs: cloneBodySlice(sourceAnalysis.funcs)}
@@ -273,6 +279,7 @@ func cloneBodyEditModule(m *Module) *Module {
 		}
 	}
 	out.Imports = cloneBodySlice(m.Imports)
+	out.emptyCompactImportTypes = cloneBodySlice(m.emptyCompactImportTypes)
 	out.FuncTypes = cloneBodySlice(m.FuncTypes)
 	out.Memories = cloneBodySlice(m.Memories)
 	out.Tags = cloneBodySlice(m.Tags)

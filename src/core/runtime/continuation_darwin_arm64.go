@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build darwin && arm64 && !tinygo && !wago_target_tinygo && !wago_standalone_no_plugins
+//go:build darwin && arm64 && !tinygo && !wago_target_tinygo && !wago_standalone_no_plugins && !wago_no_guardpage
 
 package runtime
 
@@ -274,7 +274,7 @@ func (e *Engine) registerNativeActivation() {
 	act := (*nativeActivation)(offHeapPointer(e.stackTop))
 	act.stackBase = slicePtr(e.stack)
 	act.foreignTop = e.stackTop
-	act.state = actStateIdle
+	atomic.StoreUint32(&act.state, actStateIdle)
 	act.yieldCount = 0
 	act.slotIdx = int32(publishActiveNative(act))
 }
@@ -323,14 +323,14 @@ func (e *Engine) callResumableSyscall(act *nativeActivation, code, serArgs, linM
 	engAct.linMem = linMem
 	engAct.trapPtr = trap
 	engAct.yieldCount = 0
-	engAct.state = actStateNative
+	atomic.StoreUint32(&engAct.state, actStateNative)
 
 	enterNative(code, serArgs, linMem, trap, results, e.stackTop)
-	for engAct.state == actStateYielded {
+	for atomic.LoadUint32(&engAct.state) == actStateYielded {
 		goruntime.Gosched()
 		resumeNativeFullSyscall(engAct, e.stackTop, linMem)
 	}
-	engAct.state = actStateIdle
+	atomic.StoreUint32(&engAct.state, actStateIdle)
 	act.yieldCount = engAct.yieldCount
 	goruntime.KeepAlive(e)
 	return nil
@@ -346,13 +346,13 @@ func (e *Engine) callResumableP(act *nativeActivation, code, serArgs, linMem, tr
 	engAct.linMem = linMem
 	engAct.trapPtr = trap
 	engAct.yieldCount = 0
-	engAct.state = actStateNative
+	atomic.StoreUint32(&engAct.state, actStateNative)
 
 	enterNativeRaw(code, serArgs, linMem, trap, results, e.stackTop)
-	if engAct.state == actStateYielded {
+	if atomic.LoadUint32(&engAct.state) == actStateYielded {
 		e.finishYieldLoop(engAct, e.stackTop, linMem, trap)
 	}
-	engAct.state = actStateIdle
+	atomic.StoreUint32(&engAct.state, actStateIdle)
 	act.yieldCount = engAct.yieldCount
 	goruntime.KeepAlive(e)
 	return nil
@@ -365,17 +365,17 @@ func (e *Engine) enterNative(code, serArgs, linMem, trap, results uintptr) {
 	}
 	act := (*nativeActivation)(offHeapPointer(e.stackTop))
 	act.linMem = linMem
-	act.state = actStateNative
+	atomic.StoreUint32(&act.state, actStateNative)
 	enterNativeRaw(code, serArgs, linMem, trap, results, e.stackTop)
-	if act.state == actStateYielded {
+	if atomic.LoadUint32(&act.state) == actStateYielded {
 		e.finishYieldLoop(act, e.stackTop, linMem, trap)
 	}
-	act.state = actStateIdle
+	atomic.StoreUint32(&act.state, actStateIdle)
 }
 
 //go:noinline
 func (e *Engine) finishYieldLoop(act *nativeActivation, stackTop, linMem, trap uintptr) {
-	for act.state == actStateYielded {
+	for atomic.LoadUint32(&act.state) == actStateYielded {
 		if trap != 0 && TrapCode(atomic.LoadUint32((*uint32)(offHeapPointer(trap)))) != TrapNone {
 			return
 		}
@@ -399,13 +399,13 @@ func (e *Engine) resumeNative(ctrl, stackTop uintptr) {
 	}
 	act := (*nativeActivation)(offHeapPointer(stackTop))
 	act.linMem = linMem
-	act.state = actStateNative
+	atomic.StoreUint32(&act.state, actStateNative)
 	resumeNativeRaw(ctrl, stackTop)
-	if act.state == actStateYielded {
+	if atomic.LoadUint32(&act.state) == actStateYielded {
 		trapPtr := *(*uintptr)(offHeapPointer(linMem - abi.TrapCellPtrOffset))
 		e.finishYieldLoop(act, stackTop, linMem, trapPtr)
 	}
-	act.state = actStateIdle
+	atomic.StoreUint32(&act.state, actStateIdle)
 }
 
 func (e *Engine) enterNativeInt(code, linMem, a0, a1, a2, a3 uintptr) uintptr {
@@ -414,13 +414,13 @@ func (e *Engine) enterNativeInt(code, linMem, a0, a1, a2, a3 uintptr) uintptr {
 	}
 	act := (*nativeActivation)(offHeapPointer(e.stackTop))
 	act.linMem = linMem
-	act.state = actStateNative
+	atomic.StoreUint32(&act.state, actStateNative)
 	res := enterNativeIntRaw(code, linMem, a0, a1, a2, a3, e.stackTop)
-	if act.state == actStateYielded {
+	if atomic.LoadUint32(&act.state) == actStateYielded {
 		trapPtr := *(*uintptr)(offHeapPointer(linMem - abi.TrapCellPtrOffset))
 		res = e.finishIntYieldLoop(act, e.stackTop, linMem, trapPtr, false)
 	}
-	act.state = actStateIdle
+	atomic.StoreUint32(&act.state, actStateIdle)
 	return res
 }
 
@@ -430,20 +430,20 @@ func (e *Engine) enterNativeIntLight(code, linMem, a0, a1, a2, a3 uintptr) uintp
 	}
 	act := (*nativeActivation)(offHeapPointer(e.stackTop))
 	act.linMem = linMem
-	act.state = actStateNative
+	atomic.StoreUint32(&act.state, actStateNative)
 	res := enterNativeIntLightRaw(code, linMem, a0, a1, a2, a3, e.stackTop)
-	if act.state == actStateYielded {
+	if atomic.LoadUint32(&act.state) == actStateYielded {
 		trapPtr := *(*uintptr)(offHeapPointer(linMem - abi.TrapCellPtrOffset))
 		res = e.finishIntYieldLoop(act, e.stackTop, linMem, trapPtr, true)
 	}
-	act.state = actStateIdle
+	atomic.StoreUint32(&act.state, actStateIdle)
 	return res
 }
 
 //go:noinline
 func (e *Engine) finishIntYieldLoop(act *nativeActivation, stackTop, linMem, trapPtr uintptr, light bool) uintptr {
 	var res uintptr
-	for act.state == actStateYielded {
+	for atomic.LoadUint32(&act.state) == actStateYielded {
 		if trapPtr != 0 && TrapCode(atomic.LoadUint32((*uint32)(offHeapPointer(trapPtr)))) != TrapNone {
 			return 0
 		}

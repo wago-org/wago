@@ -308,7 +308,7 @@ func (f *zT1Fn) computeCalleeSaveArea(hints *funcHintView, gcTypeLayouts []codeg
 	// Any function that may enter Go or catch an unwound exception preserves
 	// the full internal callee-saved GP and FP sets for its caller.
 	mayCallGo := (hints.flags.has(hintHasCall) && f.m.ImportedFuncCount() > 0) ||
-		(hints.hasNonDirectCall() && (f.m.ImportedFuncCount() > 0 || len(gcTypeLayouts) > 0 || f.hasSharedMemory())) ||
+		hints.hasNonDirectCall() ||
 		f.ehTryCap > 0 || f.gcStructHelpers || f.gcArrayHelpers || f.gcFrameRoots != nil || f.memSizeRegionalLease ||
 		f.scalarSummary.Eligible
 	if mayCallGo {
@@ -360,6 +360,45 @@ func (f *zT1Fn) emitCalleeRestoreEpilogue() {
 		off += 8
 	}
 	for m := f.calleeSaveFP; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		f.a.FLoadDisp(r, RSP, off, true)
+		off += 8
+	}
+}
+
+func (f *zT1Fn) tailTrampolineCalleeSaveBytes() int {
+	if !f.calleeSavedABI {
+		return 0
+	}
+	return (f.calleeSavedGPMask.count() + f.calleeSavedFPMask.count()) * 8
+}
+
+func (f *zT1Fn) emitTailTrampolineCalleeSave(off int32) {
+	if !f.calleeSavedABI {
+		return
+	}
+	for m := f.calleeSavedGPMask; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		f.a.Store64(RSP, off, r)
+		off += 8
+	}
+	for m := f.calleeSavedFPMask; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		f.a.FStoreDisp(RSP, off, r, true)
+		off += 8
+	}
+}
+
+func (f *zT1Fn) emitTailTrampolineCalleeRestore(off int32) {
+	if !f.calleeSavedABI {
+		return
+	}
+	for m := f.calleeSavedGPMask; m != 0; m &= m - 1 {
+		r := Reg(bits.TrailingZeros32(uint32(m)))
+		f.a.Load64(r, RSP, off)
+		off += 8
+	}
+	for m := f.calleeSavedFPMask; m != 0; m &= m - 1 {
 		r := Reg(bits.TrailingZeros32(uint32(m)))
 		f.a.FLoadDisp(r, RSP, off, true)
 		off += 8

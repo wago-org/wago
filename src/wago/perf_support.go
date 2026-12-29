@@ -20,16 +20,17 @@ func (c *Compiled) perfSymbols() ([]wruntime.PerfSymbol, error) {
 		return nil, fmt.Errorf("wago: nil compiled module")
 	}
 	view := c.executionView()
-	base, err := view.materializeCodeRef()
+	base, err := view.acquireCode()
 	if err != nil {
 		return nil, fmt.Errorf("wago: materialize code for perf symbols: %w", err)
 	}
 	defer view.releaseCode()
 
 	type fnRange struct {
-		funcIdx uint32
-		off     int
-		name    string
+		localIdx int
+		funcIdx  uint32
+		off      int
+		name     string
 	}
 	var ranges []fnRange
 	for li, off := range view.Entry {
@@ -42,9 +43,10 @@ func (c *Compiled) perfSymbols() ([]wruntime.PerfSymbol, error) {
 			name = fmt.Sprintf("func[%d]", fidx)
 		}
 		ranges = append(ranges, fnRange{
-			funcIdx: fidx,
-			off:     off,
-			name:    "wasm::" + name,
+			localIdx: li,
+			funcIdx:  fidx,
+			off:      off,
+			name:     "wasm::" + name,
 		})
 	}
 	sort.Slice(ranges, func(i, j int) bool { return ranges[i].off < ranges[j].off })
@@ -70,7 +72,7 @@ func (c *Compiled) perfSymbols() ([]wruntime.PerfSymbol, error) {
 			Name: r.name,
 			Code: codeBytes,
 		}
-		if file, line, _, ok := view.LookupSourceLocation(uint32(r.funcIdx)); ok {
+		if file, line, _, ok := view.lookupFuncSourceLocation(r.localIdx); ok {
 			sym.DebugLines = []wruntime.PerfDebugLine{{
 				Addr: sym.Addr,
 				Line: line,

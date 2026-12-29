@@ -429,7 +429,9 @@ func (f *zT1Fn) allocFReg(avoid regMask) Reg {
 	if r := f.freeFReg(avoid); r != regNone {
 		return r
 	}
-	block := avoid.union(f.fpinned).union(f.fpinnedLocalMask).union(f.fconstMask()).union(f.v128ConstMask())
+	// Exclude f.fpinnedLocalMask: a stack value sitting in a relinquished
+	// pinned-local XMM register has f.fregUser[r] == e and is spillable.
+	block := avoid.union(f.fpinned).union(f.fconstMask()).union(f.v128ConstMask())
 	for e := f.s.firstUnspilled(); e != f.s.head; e = f.s.next(e) {
 		if e.isValue() && e.st.kind == stReg && e.st.typ.isXMM() && !block.has(e.st.reg) && f.fregUser[e.st.reg] == e {
 			r := e.st.reg
@@ -849,9 +851,9 @@ func (f *zT1Body) fbin(memOp byte, f64 bool) {
 	case o2:
 		dst = s2
 	default:
-		// Both operands are borrowed pinned locals (blocked from allocation via the
-		// pinned-local mask); s1 is also fpinned here, so a fresh dst avoids both.
-		dst = f.allocFReg(0)
+		// Both operands are borrowed pinned locals (or relinquished/cached
+		// read-only sources); s1 is fpinned here, so avoid s2 explicitly too.
+		dst = f.allocFReg(maskOf(s2))
 	}
 	f.fpinned = f.fpinned.remove(s1)
 	if regallocCheckEnabled {
@@ -947,10 +949,20 @@ func (f *zT1Body) fbinMemRightInto(dst Reg, a, b *elem, memOp byte, f64 bool) {
 // temporary XMM. Frame locals and spill slots are canonical nontrapping homes.
 func (f *zT1Body) emitFloatMemSource(dst, src Reg, st storage, memOp byte, f64, useVEX bool) {
 	if st.kind == stMemRef {
+		addr := st.reg
+		ownedAddr := false
+		if borrow := st.memBorrow(); borrow >= 0 && f.locals[borrow].state == lsMem {
+			addr = f.allocReg(0)
+			f.loadFrameInt(addr, f.localAddr(borrow), f.localType[borrow])
+			ownedAddr = true
+		}
 		if useVEX {
-			f.a.VFMemIdx(memOp, dst, src, RBX, st.reg, st.memDisp(), f64)
+			f.a.VFMemIdx(memOp, dst, src, RBX, addr, st.memDisp(), f64)
 		} else {
-			f.a.SseIdx(scalarFloatPrefix(f64), memOp, dst, RBX, st.reg, st.memDisp())
+			f.a.SseIdx(scalarFloatPrefix(f64), memOp, dst, RBX, addr, st.memDisp())
+		}
+		if ownedAddr {
+			f.release(addr)
 		}
 		f.releaseMemRef(st)
 		return
@@ -1630,7 +1642,17 @@ func (f *zT1Fn) loadFMemRef(dst Reg, e *elem) {
 		defer f.switchProfileOrigin(previous)
 	}
 	st := e.st
-	f.a.FLoadIdx(dst, RBX, st.reg, st.memDisp(), st.typ == mtF64)
+	addr := st.reg
+	ownedAddr := false
+	if borrow := st.memBorrow(); borrow >= 0 && f.locals[borrow].state == lsMem {
+		addr = f.allocReg(0)
+		f.loadFrameInt(addr, f.localAddr(borrow), f.localType[borrow])
+		ownedAddr = true
+	}
+	f.a.FLoadIdx(dst, RBX, addr, st.memDisp(), st.typ == mtF64)
+	if ownedAddr {
+		f.release(addr)
+	}
 }
 
 func fsize(f64 bool) int {

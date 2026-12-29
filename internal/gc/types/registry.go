@@ -231,7 +231,7 @@ const (
 	descChunkShift = 10 // 1024 TypeDescs per chunk
 	descChunkSize  = 1 << descChunkShift
 	descChunkMask  = descChunkSize - 1
-	maxDescChunks  = (int(MaxTypeID) + 1) / descChunkSize
+	maxDescChunks  = (int(MaxTypeID) >> descChunkShift) + 1
 )
 
 // Registry is the Engine-scoped canonical TypeRegistry with lock-free O(1)

@@ -73,12 +73,15 @@ func TestProjectSchemaIsGeneratedFromRegistrations(t *testing.T) {
 func TestManifestValidationCoversEveryLocalSetting(t *testing.T) {
 	features := map[string]any{}
 	optimizations := map[string]any{}
+	cpu := map[string]any{}
 	for _, setting := range allKnownBoolean() {
 		switch {
 		case len(setting.Key) > len("features.") && setting.Key[:len("features.")] == "features.":
 			features[setting.Key[len("features."):]] = true
 		case len(setting.Key) > len("optimizations.") && setting.Key[:len("optimizations.")] == "optimizations.":
 			optimizations[setting.Key[len("optimizations."):]] = true
+		case len(setting.Key) > len("cpu.") && setting.Key[:len("cpu.")] == "cpu.":
+			cpu[setting.Key[len("cpu."):]] = true
 		}
 	}
 	manifest := map[string]any{
@@ -87,6 +90,7 @@ func TestManifestValidationCoversEveryLocalSetting(t *testing.T) {
 		"settings": map[string]any{
 			"features":      features,
 			"optimizations": optimizations,
+			"cpu":           cpu,
 		},
 	}
 	if err := project.ValidateManifest(manifest); err != nil {

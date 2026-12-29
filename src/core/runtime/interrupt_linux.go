@@ -381,6 +381,7 @@ func RequestInterrupt(trap []byte) {
 		return
 	}
 	requestInterruptPointer(slicePtr(trap))
+	goruntime.KeepAlive(trap)
 }
 
 func requestInterruptPointer(trapPtr uintptr) bool {
@@ -422,41 +423,47 @@ func acquireInterruptRequest(trapPtr uintptr) *interruptRequest {
 	interruptRequestMu.Lock()
 	defer interruptRequestMu.Unlock()
 	start := int((trapPtr >> 4) & (maxInterruptRequests - 1))
+	firstEmpty := -1
 	for probe := 0; probe < maxInterruptRequests; probe++ {
-		request := &interruptRequests[(start+probe)&(maxInterruptRequests-1)]
+		idx := (start + probe) & (maxInterruptRequests - 1)
+		request := &interruptRequests[idx]
 		owner := atomic.LoadUintptr(&request.trap)
-		if owner == trapPtr || owner == 0 {
-			if owner == 0 {
-				if interruptSequence == ^uint32(0) {
-					for i := range interruptRequests {
-						if atomic.LoadUintptr(&interruptRequests[i].trap) != 0 {
-							return nil
-						}
-					}
-					if err := renewInterruptCookie(); err != nil {
-						return nil
-					}
-					interruptSequence = 0
-				} else if atomic.LoadUint32(&interruptCookie) == 0 {
-					// Mapping code does not create any authenticated requests.
-					// Draw the cookie before publishing the first token.
-					if err := renewInterruptCookie(); err != nil {
-						return nil
-					}
-				}
-				interruptSequence++
-				atomic.StoreUint64(&request.token, uint64(atomic.LoadUint32(&interruptCookie))<<32|uint64(interruptSequence))
-			}
+		if owner == trapPtr {
 			atomic.AddUint32(&request.refs, 1)
-			// Writers hold interruptRequestMu. Publish only after the token is
-			// ready for the asynchronous handler, including when a slot is reused.
-			if owner == 0 {
-				atomic.StoreUintptr(&request.trap, trapPtr)
-			}
 			return request
 		}
+		if owner == 0 && firstEmpty < 0 {
+			firstEmpty = idx
+		}
 	}
-	return nil
+	if firstEmpty < 0 {
+		return nil
+	}
+	request := &interruptRequests[firstEmpty]
+	if interruptSequence == ^uint32(0) {
+		for i := range interruptRequests {
+			if atomic.LoadUintptr(&interruptRequests[i].trap) != 0 {
+				return nil
+			}
+		}
+		if err := renewInterruptCookie(); err != nil {
+			return nil
+		}
+		interruptSequence = 0
+	} else if atomic.LoadUint32(&interruptCookie) == 0 {
+		// Mapping code does not create any authenticated requests.
+		// Draw the cookie before publishing the first token.
+		if err := renewInterruptCookie(); err != nil {
+			return nil
+		}
+	}
+	interruptSequence++
+	atomic.StoreUint64(&request.token, uint64(atomic.LoadUint32(&interruptCookie))<<32|uint64(interruptSequence))
+	atomic.AddUint32(&request.refs, 1)
+	// Writers hold interruptRequestMu. Publish only after the token is
+	// ready for the asynchronous handler, including when a slot is reused.
+	atomic.StoreUintptr(&request.trap, trapPtr)
+	return request
 }
 
 func releaseInterruptRequest(request *interruptRequest, trapPtr uintptr) {
@@ -513,6 +520,7 @@ func RequestInterruptAsync(trap []byte) func() {
 			if request != nil {
 				releaseInterruptRequest(request, trapPtr)
 			}
+			goruntime.KeepAlive(trap)
 		}()
 		retry := time.NewTicker(50 * time.Microsecond)
 		defer retry.Stop()
@@ -582,9 +590,15 @@ func SetInterruptDeadline(trap []byte, deadline time.Time) (func(), error) {
 		goruntime.UnlockOSThread()
 		return nil, &ResourceLimitError{Resource: "native deadline requests", Scope: "process", Used: maxInterruptRequests, Requested: 1, Limit: maxInterruptRequests, Suggestion: "reduce concurrent deadline calls"}
 	}
+	sig := atomic.LoadUint32(&interruptSignal)
+	if sig == 0 {
+		releaseInterruptRequest(request, trapPtr)
+		goruntime.UnlockOSThread()
+		return func() {}, nil
+	}
 	event := interruptSigevent{
 		value:  request.token,
-		signo:  int32(atomic.LoadUint32(&interruptSignal)),
+		signo:  int32(sig),
 		notify: 4, // SIGEV_THREAD_ID
 		tid:    int32(syscall.Gettid()),
 	}
@@ -622,6 +636,7 @@ func SetInterruptDeadline(trap []byte, deadline time.Time) (func(), error) {
 		deleteInterruptTimer(timerID)
 		releaseInterruptRequest(request, trapPtr)
 		goruntime.UnlockOSThread()
+		goruntime.KeepAlive(trap)
 	}, nil
 }
 

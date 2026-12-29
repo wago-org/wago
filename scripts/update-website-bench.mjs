@@ -217,9 +217,25 @@ if (!process.env.WAGO_SITE_NOBUILD && (await exists(join(websiteDir, "package.js
 }
 
 async function loadBenchmarkSets() {
+  if (process.env.WAGO_BENCH_JSON && !process.env.WAGO_BENCH_JSON_AMD64 && !process.env.WAGO_BENCH_JSON_ARM64) {
+    return [await loadRunMetrics(benchJSON)];
+  }
+  if (process.env.WAGO_BENCH_IN && !process.env.WAGO_BENCH_JSON && !process.env.WAGO_BENCH_JSON_AMD64 && !process.env.WAGO_BENCH_JSON_ARM64) {
+    const benchText = await readFile(benchFile, "utf8");
+    const arch = /^goarch:\s+(\S+)/m.exec(benchText)?.[1] || "";
+    return [{ metrics: parseBench(benchText), source: benchFile, arch }];
+  }
   const amd64 = resolve(process.env.WAGO_BENCH_JSON_AMD64 || join(root, "bench", "out", "amd64", "bench.json"));
   const arm64 = resolve(process.env.WAGO_BENCH_JSON_ARM64 || join(root, "bench", "out", "arm64", "bench.json"));
-  if ((await exists(amd64)) && (await exists(arm64))) {
+  const hasAMD64 = await exists(amd64);
+  const hasARM64 = await exists(arm64);
+  if (requestedUpdateArch === "amd64" && hasAMD64) {
+    return [await loadRunMetrics(amd64, "amd64")];
+  }
+  if (requestedUpdateArch === "arm64" && hasARM64) {
+    return [await loadRunMetrics(arm64, "arm64")];
+  }
+  if (hasAMD64 && hasARM64) {
     return [await loadRunMetrics(amd64, "amd64"), await loadRunMetrics(arm64, "arm64")];
   }
   if (await exists(benchJSON)) {
@@ -237,12 +253,15 @@ async function loadRunMetrics(path, fallbackArch = "") {
     metrics.set(key, { ns: Number(m.ns ?? 0), bytes: Number(m.bytes ?? 0), allocs: Number(m.allocs ?? 0), codeBytes: Number(m.codeBytes ?? 0) });
   }
   const arch = run.goarch || fallbackArch;
-  const generalPath = resolve(
+  const generalPath =
     arch === "amd64"
-      ? process.env.WAGO_GENERAL_JSON_AMD64 || join(root, "bench", "out", "amd64", "general.json")
-      : process.env.WAGO_GENERAL_JSON_ARM64 || join(root, "bench", "out", "arm64", "general.json"),
-  );
-  const generalRaw = (await exists(generalPath)) ? JSON.parse(await readFile(generalPath, "utf8")) : null;
+      ? resolve(process.env.WAGO_GENERAL_JSON_AMD64 || join(root, "bench", "out", "amd64", "general.json"))
+      : arch === "arm64"
+        ? resolve(process.env.WAGO_GENERAL_JSON_ARM64 || join(root, "bench", "out", "arm64", "general.json"))
+        : arch
+          ? resolve(join(root, "bench", "out", arch, "general.json"))
+          : "";
+  const generalRaw = generalPath && (await exists(generalPath)) ? JSON.parse(await readFile(generalPath, "utf8")) : null;
   if (generalRaw?.goarch && generalRaw.goarch !== arch) {
     throw new Error(`general benchmark architecture ${generalRaw.goarch} does not match ${arch}`);
   }
@@ -393,13 +412,47 @@ function geomean(values) {
 }
 
 function parseBench(text) {
-  const out = new Map();
-  const re = /^Benchmark(\S+?)-\d+\s+\d+\s+([0-9.]+)\s+ns\/op(?:\s+([0-9]+)\s+B\/op)?(?:\s+([0-9]+)\s+allocs\/op)?/gm;
+  const samples = new Map();
+  const re = /^Benchmark(\S+?)(?:-\d+)?\s+\d+\s+(.+)$/gm;
   for (const m of text.matchAll(re)) {
-    out.set(m[1], {
-      ns: Number(m[2]),
-      bytes: m[3] === undefined ? 0 : Number(m[3]),
-      allocs: m[4] === undefined ? 0 : Number(m[4]),
+    const name = m[1];
+    const fields = m[2].trim().split(/\s+/);
+    let gotNs = false;
+    let ns = 0;
+    let bytes = 0;
+    let allocs = 0;
+    let codeBytes = 0;
+    for (let i = 0; i + 1 < fields.length; i++) {
+      const v = Number(fields[i]);
+      if (!Number.isFinite(v)) continue;
+      switch (fields[i + 1]) {
+        case "ns/op":
+          ns = v;
+          gotNs = true;
+          break;
+        case "B/op":
+          bytes = Math.trunc(v);
+          break;
+        case "allocs/op":
+          allocs = Math.trunc(v);
+          break;
+        case "code-B":
+          codeBytes = Math.trunc(v);
+          break;
+      }
+    }
+    if (!gotNs) continue;
+    const list = samples.get(name) ?? [];
+    list.push({ ns, bytes, allocs, codeBytes });
+    samples.set(name, list);
+  }
+  const out = new Map();
+  for (const [name, list] of samples) {
+    out.set(name, {
+      ns: median(list.map((s) => s.ns)),
+      bytes: Math.trunc(median(list.map((s) => s.bytes))),
+      allocs: Math.trunc(median(list.map((s) => s.allocs))),
+      codeBytes: Math.trunc(median(list.map((s) => s.codeBytes))),
     });
   }
   return out;

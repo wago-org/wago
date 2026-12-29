@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build darwin && arm64 && !tinygo && !wago_target_tinygo
+//go:build darwin && arm64 && !tinygo && !wago_target_tinygo && !wago_no_guardpage
 
 #include "textflag.h"
 
@@ -52,13 +52,14 @@ scan:
 
 	MOVD	16(R10), R9             // region.linMem (fault-address base)
 	MOVD	48(R2), R14             // ucontext.uc_mcontext
-	MOVD	224(R14), R26           // saved X26 (primary linMem)
+	MOVD	224(R14), R17           // saved X26 (primary linMem) — use caller-saved R17 to preserve callee-saved X26
+	CBZ	R17, next
 	MOVD	24(R10), R12            // region.ownerLinMem
-	CMP	R12, R26
+	CBZ	R12, next
+	CMP	R12, R17
 	BEQ	matched
 	CMN	$1, R12                 // GuardSharedOwner (^uintptr(0))?
 	BNE	next
-	CBZ	R26, next
 	MOVD	232(R14), R12           // saved X27 (cached shared memory base)
 	CMP	R12, R9
 	BNE	next
@@ -80,8 +81,8 @@ matched:
 	MOVD	-248(R9), R13           // dirtyTrackedBytes
 	CMP	R13, R12
 	BHS	lazyCommit64K
-	MOVD	-256(R9), R14           // dirtyPageShift (e.g. 14 for 16 KiB)
-	LSR	R14, R12, R13           // pageIdx = off >> pageShift
+	MOVD	-256(R9), R7            // dirtyPageShift (e.g. 14 for 16 KiB); keep R14 = uc_mcontext intact
+	LSR	R7, R12, R13            // pageIdx = off >> pageShift
 	LSR	$6, R13, R15            // wordIdx = pageIdx >> 6
 	LSL	$3, R15, R15
 	ADD	R15, R10, R10           // &bitmap[wordIdx]
@@ -94,10 +95,10 @@ dirtyBitLoop:
 	STLXR	R15, (R10), R11
 	CBNZ	R11, dirtyBitLoop
 	// Upgrade single host page to PROT_READ|PROT_WRITE.
-	LSL	R14, R13, R0            // pageOff = pageIdx << pageShift
+	LSL	R7, R13, R0             // pageOff = pageIdx << pageShift
 	ADD	R9, R0                  // pageAddr = region.linMem + pageOff
 	MOVD	$1, R1
-	LSL	R14, R1, R1             // pageSize = 1 << pageShift
+	LSL	R7, R1, R1              // pageSize = 1 << pageShift
 	MOVD	$3, R2                  // PROT_READ|PROT_WRITE
 	MOVD	$74, R16                // SYS_mprotect
 	SVC	$0x80
@@ -125,10 +126,10 @@ resume:
 outofbounds:
 	MOVW	$3, R13                 // TrapLinMemOutOfBounds
 settrap:
-	MOVD	-104(R26), R12          // basedata trap-cell pointer
+	MOVD	-104(R17), R12          // basedata trap-cell pointer
 	CBZ	R12, chain               // no active guarded call: not ours
 	MOVW	R13, (R12)
-	MOVD	R26, 88(R14)            // saved X9 = linMem for the landing pad
+	MOVD	R17, 88(R14)            // saved X9 = linMem for the landing pad
 	MOVD	·guardTrapExitHandlerJumpPC(SB), R9
 	MOVD	R9, 272(R14)            // saved PC = native trap-exit landing pad
 	MOVWU	284(R14), R9
@@ -162,8 +163,8 @@ gcscan:
 	MOVD	168(R14), R13           // saved X19 (gcCageBaseReg: 16 + 19*8)
 	CMP	R9, R13
 	BNE	gcnext                  // not Wasm JIT executing against this cage
-	MOVD	224(R14), R26           // saved X26 (primary linMem)
-	CBZ	R26, chain
+	MOVD	224(R14), R17           // saved X26 (primary linMem)
+	CBZ	R17, chain
 	MOVW	$16, R13                // TrapNullReference
 	B	settrap
 gcnext:

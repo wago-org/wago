@@ -646,53 +646,50 @@ func (zc *zRareFunc) splitOuterLoopGaps() {
 	for i, bid := range f.RPO {
 		rpoIdx[bid] = i
 	}
-	if len(f.RAIdom) != nBlocks {
-		if cap(f.RAIdom) < nBlocks {
-			f.RAIdom = SlabMakeNoZero[int](f.Slab, nBlocks)
-		} else {
-			f.RAIdom = f.RAIdom[:nBlocks]
-		}
-		idom := f.RAIdom
-		for i := range idom {
-			idom[i] = -1
-		}
-		idom[f.RPO[0]] = int(f.RPO[0])
-		intersect := func(b1, b2 int) int {
-			for b1 != b2 {
-				for rpoIdx[b1] > rpoIdx[b2] {
-					b1 = idom[b1]
-				}
-				for rpoIdx[b2] > rpoIdx[b1] {
-					b2 = idom[b2]
-				}
-			}
-			return b1
-		}
-		for {
-			changed := false
-			for ri := 1; ri < len(f.RPO); ri++ {
-				bid := f.RPO[ri]
-				newIDom := -1
-				for _, p := range f.Blocks[bid].Preds {
-					if rpoIdx[p] >= 0 && idom[p] >= 0 {
-						if newIDom < 0 {
-							newIDom = int(p)
-						} else {
-							newIDom = intersect(int(p), newIDom)
-						}
-					}
-				}
-				if newIDom >= 0 && idom[bid] != newIDom {
-					idom[bid] = newIDom
-					changed = true
-				}
-			}
-			if !changed {
-				break
-			}
-		}
+	if cap(f.RAIdom) < nBlocks {
+		f.RAIdom = SlabMakeNoZero[int](f.Slab, nBlocks)
+	} else {
+		f.RAIdom = f.RAIdom[:nBlocks]
 	}
 	idom := f.RAIdom
+	for i := range idom {
+		idom[i] = -1
+	}
+	idom[f.RPO[0]] = int(f.RPO[0])
+	intersect := func(b1, b2 int) int {
+		for b1 != b2 {
+			for rpoIdx[b1] > rpoIdx[b2] {
+				b1 = idom[b1]
+			}
+			for rpoIdx[b2] > rpoIdx[b1] {
+				b2 = idom[b2]
+			}
+		}
+		return b1
+	}
+	for {
+		changed := false
+		for ri := 1; ri < len(f.RPO); ri++ {
+			bid := f.RPO[ri]
+			newIDom := -1
+			for _, p := range f.Blocks[bid].Preds {
+				if rpoIdx[p] >= 0 && idom[p] >= 0 {
+					if newIDom < 0 {
+						newIDom = int(p)
+					} else {
+						newIDom = intersect(int(p), newIDom)
+					}
+				}
+			}
+			if newIDom >= 0 && idom[bid] != newIDom {
+				idom[bid] = newIDom
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 	domIn, domOut := f.buildDomTimes(idom)
 	dominates := func(a, b uint16) bool {
 		ia := domIn[a]
@@ -4892,9 +4889,16 @@ nextLiveIv:
 			clear(f.RAFinalEnd)
 		}
 		finalEnd := f.RAFinalEnd
+		ivIdx := SlabMakeNoZero[int32](f.TmpSlab, nNodes)
+		for i := range ivIdx {
+			ivIdx[i] = -1
+		}
 		for idx := range f.Intervals {
 			iv := &f.Intervals[idx]
-			finalEnd[iv.Val] = iv.End
+			if iv.End >= finalEnd[iv.Val] {
+				finalEnd[iv.Val] = iv.End
+				ivIdx[iv.Val] = int32(idx)
+			}
 		}
 		w := 0
 		for i, v := range gpSpillVals {
@@ -4979,6 +4983,20 @@ nextLiveIv:
 			if canRemat {
 				nd.Remat = true
 				nd.HomeSlot = NoSlot
+				// Extend bNd's interval to cover the remat's full lifetime so
+				// post-RA passes know bNd.PhysReg remains live through every remat site.
+				if nd.Op != OpLoad && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
+					needEnd := finalEnd[v]
+					if maxUsePos[v] > needEnd {
+						needEnd = maxUsePos[v]
+					}
+					if needEnd > finalEnd[nd.Arg0] {
+						finalEnd[nd.Arg0] = needEnd
+						if bi := ivIdx[nd.Arg0]; bi >= 0 && f.Intervals[bi].End < needEnd {
+							f.Intervals[bi].End = needEnd
+						}
+					}
+				}
 				continue
 			}
 			gpSpills[w] = gpSpills[i]
@@ -7091,9 +7109,13 @@ func (zc *zColdFunc) fillBlockHoleRegisters(
 				!isLiveOut(bid, nid) && succPhiEpoch[nid] != blkEpoch {
 				candEpoch[nid] = blkEpoch
 				candIdxArr[nid] = int32(len(cands))
+				startPos := nd.Pos
+				if nd.Op == OpParam {
+					startPos = 0
+				}
 				cands = append(cands, localCand{
 					v:        nid,
-					startPos: nd.Pos,
+					startPos: startPos,
 					endPos:   nd.Pos,
 					isFloat:  (nd.Typ).IsFPBank(),
 				})
@@ -7168,13 +7190,17 @@ func (zc *zColdFunc) fillBlockHoleRegisters(
 			if r == RegNone || int(r) >= 32 {
 				continue
 			}
+			startPos := nd.Pos
+			if nd.Op == OpParam {
+				startPos = 0
+			}
 			if (nd.Typ).IsFPBank() {
 				if !boundFP.Has(r) {
-					fpSpans[r] = append(fpSpans[r], regSpan{start: nd.Pos, end: endPos})
+					fpSpans[r] = append(fpSpans[r], regSpan{start: startPos, end: endPos})
 				}
 			} else {
 				if !boundGP.Has(r) {
-					gpSpans[r] = append(gpSpans[r], regSpan{start: nd.Pos, end: endPos})
+					gpSpans[r] = append(gpSpans[r], regSpan{start: startPos, end: endPos})
 				}
 			}
 		}
@@ -7413,7 +7439,17 @@ func (zc *zColdFunc) lendLoopRegisters(
 			}
 			sb := &f.Blocks[s]
 			if sb.Term == TermTrap {
-				return
+				hasLiveNode := false
+				for _, nid := range sb.Nodes {
+					nd := &f.Nodes[nid]
+					if !nd.Dead && !nd.Op.IsConst() && nd.Op != OpNop && nd.Op != OpUnreachable {
+						hasLiveNode = true
+						break
+					}
+				}
+				if !hasLiveNode {
+					return
+				}
 			}
 			if len(sb.Preds) != 1 {
 				allIn := len(sb.Preds) > 0

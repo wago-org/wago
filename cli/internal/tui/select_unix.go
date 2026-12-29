@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/wago-org/wago/cli/internal/automation"
+	"golang.org/x/sys/unix"
 )
 
 // runSelector drives the selector in raw terminal mode, repainting on each
@@ -75,8 +76,12 @@ func StdinIsTTY() bool {
 	if automation.NoInput() {
 		return false
 	}
-	fi, err := os.Stdin.Stat()
-	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+	return isTerminalFD(os.Stdin.Fd())
+}
+
+func isTerminalFD(fd uintptr) bool {
+	_, err := unix.IoctlGetTermios(int(fd), ioctlReadTermios)
+	return err == nil
 }
 
 // makeRaw switches the terminal to raw, no-echo mode and returns a restore func

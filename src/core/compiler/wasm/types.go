@@ -354,12 +354,18 @@ const (
 )
 
 type CompType struct {
-	Kind     CompTypeKind
-	ContFunc uint32
-	Array    FieldType
-	Fields   []FieldType
-	Params   []ValType
-	Results  []ValType
+	Kind        CompTypeKind
+	ContFuncRec bool
+	ContFunc    uint32
+	Array       FieldType
+	Fields      []FieldType
+	Params      []ValType
+	Results     []ValType
+}
+
+// ContFuncTypeIdx returns the function type index referenced by a CompCont type.
+func (ct CompType) ContFuncTypeIdx() TypeIdx {
+	return TypeIdx{Index: ct.ContFunc, Rec: ct.ContFuncRec}
 }
 
 type OnClauseKind byte
@@ -763,7 +769,8 @@ type Module struct {
 	compactData       []compactDataRecord
 	compactDataBytes  []byte
 
-	UsesCompactImports bool
+	UsesCompactImports      bool
+	emptyCompactImportTypes []ExternType
 
 	// BranchHints is the validated metadata.code.branch_hint custom section.
 	// Nil means that the module did not contain the section.

@@ -239,14 +239,14 @@ func (s *PreparedSession) invokeFixed(count int, a0, a1, a2, a3 uint64) (result 
 	}
 	state := s.state
 	fn := state.fn
-	if guardedGrowthForImage && fn.guardedMemoryGrow {
-		defer state.commitGuardedGrowth()
-	}
 	if count != fn.paramSlots {
 		return nil, fmt.Errorf("%s expects %d arg slot(s), got %d", fn.export, fn.paramSlots, count)
 	}
 
 	if state.fast {
+		if guardedGrowthForImage && fn.guardedMemoryGrow {
+			defer state.commitGuardedGrowth()
+		}
 		if directWideArityForImage && fn.directIntFast && fn.resultSlots > 2 {
 			args := [4]uint64{a0, a1, a2, a3}
 			return fn.invokeDirectIntWideSession(args[:count])
@@ -274,6 +274,9 @@ func (s *PreparedSession) invokeFixed(count int, a0, a1, a2, a3 uint64) (result 
 		}
 	})
 	if owned {
+		if guardedGrowthForImage && fn.guardedMemoryGrow {
+			cleanup.run(state.commitGuardedGrowth)
+		}
 		cleanup.run(func() { state.endCall(&gcLease) })
 	}
 	cleanup.finish()
@@ -328,19 +331,19 @@ func (s *PreparedSession) invokeArgs(args []uint64) (result []uint64, resultErr 
 	}
 	state := s.state
 	fn := state.fn
-	if guardedGrowthForImage && fn.guardedMemoryGrow {
-		defer state.commitGuardedGrowth()
-	}
 	if len(args) != fn.paramSlots {
 		return nil, fmt.Errorf("%s expects %d arg slot(s), got %d", fn.export, fn.paramSlots, len(args))
 	}
-	if directWideArityForImage && state.fast && fn.directIntFast && (len(args) > 4 || fn.resultSlots > 2) {
-		return fn.invokeDirectIntWideSession(args)
-	}
-	if directFloatForImage && state.fast && fn.directFloatFast {
-		return fn.invokeDirectFloatSession(args)
-	}
 	if state.fast {
+		if guardedGrowthForImage && fn.guardedMemoryGrow {
+			defer state.commitGuardedGrowth()
+		}
+		if directWideArityForImage && fn.directIntFast && (len(args) > 4 || fn.resultSlots > 2) {
+			return fn.invokeDirectIntWideSession(args)
+		}
+		if directFloatForImage && fn.directFloatFast {
+			return fn.invokeDirectFloatSession(args)
+		}
 		return fn.invokeScalarAdmitted(args)
 	}
 	var gcLease gcInvocationLease
@@ -352,6 +355,9 @@ func (s *PreparedSession) invokeArgs(args []uint64) (result []uint64, resultErr 
 		}
 	})
 	if owned {
+		if guardedGrowthForImage && fn.guardedMemoryGrow {
+			cleanup.run(state.commitGuardedGrowth)
+		}
 		cleanup.run(func() { state.endCall(&gcLease) })
 	}
 	cleanup.finish()

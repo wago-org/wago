@@ -79,7 +79,29 @@ type artifact struct {
 	} `json:"workflow_run"`
 }
 
-var downloadWithGitHubCLI = githubCLIDownload
+var (
+	downloadWithGitHubCLI = githubCLIDownload
+	defaultAPIClient      = httpclient.New(httpclient.Config{Timeout: 30 * time.Second})
+	defaultDownloadClient = httpclient.New(httpclient.Config{Timeout: 30 * time.Minute, ResponseHeaderTimeout: 30 * time.Second})
+)
+
+func apiClient(config Config) *httpclient.Client {
+	if config.HTTPClient != nil {
+		return httpclient.New(httpclient.Config{HTTPClient: config.HTTPClient, Timeout: 30 * time.Second})
+	}
+	return defaultAPIClient
+}
+
+func downloadClient(config Config) *httpclient.Client {
+	if config.HTTPClient != nil {
+		return httpclient.New(httpclient.Config{
+			HTTPClient:            config.HTTPClient,
+			Timeout:               30 * time.Minute,
+			ResponseHeaderTimeout: 30 * time.Second,
+		})
+	}
+	return defaultDownloadClient
+}
 
 // TokenFromEnvironment returns the conventional GitHub API token, when one is
 // available. GitHub Actions archive downloads return 401 without one even for
@@ -253,7 +275,7 @@ func fetchJSON(ctx context.Context, config Config, address, operation string, de
 	if err != nil {
 		return err
 	}
-	client := httpclient.New(httpclient.Config{HTTPClient: config.HTTPClient, Timeout: 30 * time.Second})
+	client := apiClient(config)
 	response, err := client.Bytes(ctx, request, metadataLimit)
 	if err != nil {
 		return fmt.Errorf("%s: %w", operation, err)
@@ -365,7 +387,7 @@ func list(ctx context.Context, config Config, name string) ([]artifact, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := httpclient.New(httpclient.Config{HTTPClient: config.HTTPClient, Timeout: 30 * time.Second})
+	client := apiClient(config)
 	response, err := client.Bytes(ctx, request, metadataLimit)
 	if err != nil {
 		return nil, fmt.Errorf("fetch Actions artifact catalog: %w", err)
@@ -394,11 +416,7 @@ func download(ctx context.Context, config Config, item artifact, asset, destinat
 	if err != nil {
 		return err
 	}
-	client := httpclient.New(httpclient.Config{
-		HTTPClient:            config.HTTPClient,
-		Timeout:               30 * time.Minute,
-		ResponseHeaderTimeout: 30 * time.Second,
-	})
+	client := downloadClient(config)
 	response, err := client.Open(ctx, request)
 	if err != nil {
 		return fmt.Errorf("download Actions artifact: %w", err)

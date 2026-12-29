@@ -429,6 +429,9 @@ func (zs zColdSIMD) matchSIMDCopyLoop(f *irFunc, hdrID uint16) (simdCopyPlan, bo
 				return railIRNoVal, railIRNoVal, 0, 0, false
 			}
 			if hb.Op == irHostConstBase {
+				if nd.Imm32 != 0 {
+					return railIRNoVal, railIRNoVal, 0, 0, false
+				}
 				return railIRNoVal, railIRNoVal, 0, hb.Imm32, true
 			}
 			return railIRNoVal, nd.Arg2, 0, nd.Imm32, true
@@ -1006,6 +1009,24 @@ func (e *zColdVecEmit) tryEmitSIMDCopyPreLoop(hdrID uint16) int {
 		a.MovRegReg32(RAX, Reg(condReg))
 		if !plan.twoBlock && !canSkipTail {
 			a.AluRI(5, RAX, 1, false) // sub eax, 1
+			addBail(a.JccPlaceholder(condB))
+		}
+	} else if plan.step < 0 {
+		// 3-Phi countdown to non-zero limit (`cnt != lim`, `cnt--`): remaining iters = cnt - lim.
+		a.MovRegReg32(RAX, Reg(condReg))
+		if limIsConst {
+			if limConst != 0 {
+				a.AluRI(5, RAX, int32(limConst), false)
+			}
+		} else if limSpillOff >= 0 {
+			a.AluRM(0x2B, RAX, RSP, limSpillOff+8, false)
+		} else {
+			a.AluRR(0x29, RAX, limReg, false)
+		}
+		a.TestSelf(RAX, false)
+		addBail(a.JccPlaceholder(condE))
+		if !plan.twoBlock && !canSkipTail {
+			a.AluRI(5, RAX, 1, false)
 			addBail(a.JccPlaceholder(condB))
 		}
 	} else {

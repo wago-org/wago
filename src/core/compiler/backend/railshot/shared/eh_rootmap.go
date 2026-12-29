@@ -9,7 +9,9 @@ package shared
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
+	"slices"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -195,12 +197,18 @@ func BuildExceptionRootMaps(m *wasm.Module, cfg EHRootMapConfig) ([]nativeabi.Fu
 					if !m.ResolveTypeFunc(tagType.Type.Index, &tagFunc) || len(tagFunc.Params) > cfg.EHMaxPayload {
 						return nil, fmt.Errorf("exception root map function %d tag %d payload is unsupported", function, tag)
 					}
+					startSlot := len(slots)
 					for payload, typ := range tagFunc.Params {
 						rootKind, isReference := EHPayloadRootKind(m, typ)
 						if isReference {
 							lane := EHPayloadLane(m, typ, payload)
 							slots = append(slots, nativeabi.RootSlot{Offset: uint32(rootOff + 8 + lane*8), Kind: rootKind})
 						}
+					}
+					if len(slots)-startSlot > 1 {
+						slices.SortFunc(slots[startSlot:], func(a, b nativeabi.RootSlot) int {
+							return cmp.Compare(a.Offset, b.Offset)
+						})
 					}
 				} else {
 					if !catchAllReady {
@@ -220,6 +228,9 @@ func BuildExceptionRootMaps(m *wasm.Module, cfg EHRootMapConfig) ([]nativeabi.Fu
 			}
 		}
 		if len(slots) != 0 {
+			slices.SortFunc(slots, func(a, b nativeabi.RootSlot) int {
+				return cmp.Compare(a.Offset, b.Offset)
+			})
 			maps = append(maps, nativeabi.FunctionRootMap{LocalFunction: uint32(function), FrameBytes: uint32(frameBytes), Slots: slots})
 		}
 	}

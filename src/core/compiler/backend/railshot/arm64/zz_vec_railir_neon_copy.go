@@ -30,9 +30,11 @@ type neonIndexedCopyPlan struct {
 	cmpOp       irOp   // normalized continue condition: irI32Ne, irI32LtU, irI32LtS
 	limNode     uint16 // limit node or railIRNoVal (for != 0)
 	srcInvNode  uint16 // loop-invariant src base node (railIRNoVal if static)
-	srcConstOff int64
+	srcConstOff int64  // 32-bit wrapping add/sub offset
+	srcMemOff   uint32 // non-wrapping memarg.offset
 	dstInvNode  uint16 // loop-invariant dst base node (railIRNoVal if static)
-	dstConstOff int64
+	dstConstOff int64  // 32-bit wrapping add/sub offset
+	dstMemOff   uint32 // non-wrapping memarg.offset
 }
 
 func (zColdNeon) isNeonIndexedCopyLoop(f *irFunc, hdrID uint16) bool {
@@ -328,39 +330,41 @@ func (zColdNeon) matchNeonIndexedCopyLoop(f *irFunc, hdrID uint16) (neonIndexedC
 		return railIRNoVal, 0, false
 	}
 
-	decomposeMem := func(nd *irNode) (inv uint16, off int64, ok bool) {
+	decomposeMem := func(nd *irNode) (inv uint16, addOff int64, memOff uint32, ok bool) {
 		if nd.Sub&irMemScaledIdxFlag != 0 {
-			return railIRNoVal, 0, false
+			return railIRNoVal, 0, 0, false
 		}
-		extra := int64(nd.Imm32)
+		extra := nd.Imm32
 		if nd.Sub&irMemConstBaseFlag != 0 {
 			if nd.Arg2 == railIRNoVal || int(nd.Arg2) >= len(f.Nodes) || f.Nodes[nd.Arg2].Op != irHostConstBase {
-				return railIRNoVal, 0, false
+				return railIRNoVal, 0, 0, false
 			}
-			extra = int64(f.Nodes[nd.Arg2].Imm32)
+			extra = f.Nodes[nd.Arg2].Imm32
 		}
 		inv, o, okA := matchAddr(nd.Arg0, 0)
 		if !okA {
-			return railIRNoVal, 0, false
+			return railIRNoVal, 0, 0, false
 		}
-		if o != 0 && extra != 0 {
-			return railIRNoVal, 0, false
-		}
-		return inv, o + extra, true
+		return inv, o, extra, true
 	}
 
 	// Collect all stores and verify each directly copies a matching-width load
 	// covering [0, step) contiguously (even if unrolled stores arrive out of order,
 	// e.g. clang 4x-unrolled 16B struct copy writing offsets 8,0,24,16,40,32,48,56).
 	type cpPair struct {
-		sOff int64
-		dOff int64
+		sAdd int64
+		sMem uint32
+		dAdd int64
+		dMem uint32
 		sz   uint32
 	}
 	var pairs [16]cpPair
 	var elemSz uint32
 	var srcInv, dstInv uint16 = railIRNoVal, railIRNoVal
-	var minSOff, minDOff int64
+	var minSAdd, minDAdd int64
+	var minSMem, minDMem uint32
+	sSameAdd, sSameMem := true, true
+	dSameAdd, dSameMem := true, true
 	firstPair := true
 	nLoads := 0
 	nStores := 0
@@ -429,30 +433,49 @@ func (zColdNeon) matchNeonIndexedCopyLoop(f *irFunc, hdrID uint16) (neonIndexedC
 		if ldSz != sz {
 			return plan, false
 		}
-		sInv, sOff, okS := decomposeMem(ld)
-		dInv, dOff, okD := decomposeMem(nd)
+		sInv, sAdd, sMem, okS := decomposeMem(ld)
+		dInv, dAdd, dMem, okD := decomposeMem(nd)
 		if !okS || !okD {
 			return plan, false
 		}
 		if firstPair {
 			srcInv, dstInv = sInv, dInv
-			minSOff, minDOff = sOff, dOff
+			minSAdd, minSMem = sAdd, sMem
+			minDAdd, minDMem = dAdd, dMem
 			firstPair = false
 		} else {
 			if sInv != srcInv || dInv != dstInv {
 				return plan, false
 			}
-			if sOff < minSOff {
-				minSOff = sOff
+			if sAdd != pairs[0].sAdd {
+				sSameAdd = false
 			}
-			if dOff < minDOff {
-				minDOff = dOff
+			if sMem != pairs[0].sMem {
+				sSameMem = false
+			}
+			if dAdd != pairs[0].dAdd {
+				dSameAdd = false
+			}
+			if dMem != pairs[0].dMem {
+				dSameMem = false
+			}
+			if sAdd < minSAdd {
+				minSAdd = sAdd
+			}
+			if sMem < minSMem {
+				minSMem = sMem
+			}
+			if dAdd < minDAdd {
+				minDAdd = dAdd
+			}
+			if dMem < minDMem {
+				minDMem = dMem
 			}
 		}
-		pairs[nStores] = cpPair{sOff: sOff, dOff: dOff, sz: sz}
+		pairs[nStores] = cpPair{sAdd: sAdd, sMem: sMem, dAdd: dAdd, dMem: dMem, sz: sz}
 		nStores++
 	}
-	if firstPair || nStores == 0 || nLoads != nStores {
+	if firstPair || nStores == 0 || nLoads != nStores || (!sSameAdd && !sSameMem) || (!dSameAdd && !dSameMem) {
 		return plan, false
 	}
 	var mask uint64
@@ -460,10 +483,12 @@ func (zColdNeon) matchNeonIndexedCopyLoop(f *irFunc, hdrID uint16) (neonIndexedC
 	prevRel := int64(-1)
 	for i := 0; i < nStores; i++ {
 		p := pairs[i]
-		rel := p.sOff - minSOff
-		if (p.dOff-minDOff) != rel || rel < 0 || uint32(rel)+p.sz > step {
+		relS := (p.sAdd - minSAdd) + int64(p.sMem-minSMem)
+		relD := (p.dAdd - minDAdd) + int64(p.dMem-minDMem)
+		if relD != relS || relS < 0 || uint32(relS)+p.sz > step {
 			return plan, false
 		}
+		rel := relS
 		if rel < prevRel {
 			outOfOrder = true
 		}
@@ -483,8 +508,7 @@ func (zColdNeon) matchNeonIndexedCopyLoop(f *irFunc, hdrID uint16) (neonIndexedC
 	if mask != wantMask {
 		return plan, false
 	}
-	srcBaseOff, dstBaseOff := minSOff, minDOff
-	if (stepNode != railIRNoVal || isConstBwd) && (nStores != 1 || elemSz != 1 || plan.cmpOp != irI32Ne || (stepNode != railIRNoVal && (srcBaseOff != 0 || dstBaseOff != 0))) {
+	if (stepNode != railIRNoVal || isConstBwd) && (nStores != 1 || elemSz != 1 || plan.cmpOp != irI32Ne || (stepNode != railIRNoVal && (minSAdd != 0 || minSMem != 0 || minDAdd != 0 || minDMem != 0))) {
 		return plan, false
 	}
 
@@ -498,9 +522,11 @@ func (zColdNeon) matchNeonIndexedCopyLoop(f *irFunc, hdrID uint16) (neonIndexedC
 	plan.isConstBwd = isConstBwd
 	plan.outOfOrder = outOfOrder
 	plan.srcInvNode = srcInv
-	plan.srcConstOff = srcBaseOff
+	plan.srcConstOff = minSAdd
+	plan.srcMemOff = minSMem
 	plan.dstInvNode = dstInv
-	plan.dstConstOff = dstBaseOff
+	plan.dstConstOff = minDAdd
+	plan.dstMemOff = minDMem
 	return plan, true
 }
 
@@ -666,7 +692,7 @@ func (e *zColdVecEmit) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.Store64(dstPtrReg, SP, 0)
 		spDelta = 16
 	}
-	var bailPatches [48]int
+	var bailPatches [64]int
 	nBail := 0
 	addBail := func(at int) {
 		bailPatches[nBail] = at
@@ -795,7 +821,8 @@ func (e *zColdVecEmit) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 	computeAddr32(X1, srcInvReg, srcInvSpill, plan.srcConstOff)
 	computeAddr32(dstPtrReg, dstInvReg, dstInvSpill, plan.dstConstOff)
 
-	// 3. Guard against 32-bit wraparound for both src and dst across vCnt*32 bytes.
+	// 3. Guard against 32-bit wraparound for both src and dst across vCnt*32 bytes,
+	//    then apply non-wrapping memarg.offset in 64-bit and verify Wasm memory bounds.
 	a.LslImm64(X16, X17, 5) // totalBytes = vCnt * 32
 	a.Add64(X16, X1, X16)
 	a.LsrImm(X16, X16, 32, false)
@@ -804,6 +831,25 @@ func (e *zColdVecEmit) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 	a.Add64(X16, dstPtrReg, X16)
 	a.LsrImm(X16, X16, 32, false)
 	addBail(a.Cbnz64(X16))
+	if plan.srcMemOff != 0 {
+		a.MovImm32(X16, int32(plan.srcMemOff))
+		a.Add64(X1, X1, X16)
+	}
+	if plan.dstMemOff != 0 {
+		a.MovImm32(X16, int32(plan.dstMemOff))
+		a.Add64(dstPtrReg, dstPtrReg, X16)
+	}
+	a.LslImm64(X16, X17, 5)
+	a.Add64(X1, X1, X16)
+	a.Add64(dstPtrReg, dstPtrReg, X16)
+	e.f.ld64(X16, linMemReg, -int32(bdCurBytes))
+	a.CmpReg64(X1, X16)
+	addBail(a.Bcond(a64.CondHI))
+	a.CmpReg64(dstPtrReg, X16)
+	addBail(a.Bcond(a64.CondHI))
+	a.LslImm64(X16, X17, 5)
+	a.Sub64(X1, X1, X16)
+	a.Sub64(dstPtrReg, dstPtrReg, X16)
 
 	// 4. Overlap guard:
 	//    - For out-of-order multi-store or step > 32B copies, require full disjointness
@@ -872,6 +918,23 @@ func (e *zColdVecEmit) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.Add64(X16, dstPtrReg, X17)
 		a.LsrImm(X16, X16, 32, false)
 		addBail(a.Cbnz64(X16))
+		if plan.srcMemOff != 0 {
+			a.MovImm32(X16, int32(plan.srcMemOff))
+			a.Add64(X1, X1, X16)
+		}
+		if plan.dstMemOff != 0 {
+			a.MovImm32(X16, int32(plan.dstMemOff))
+			a.Add64(dstPtrReg, dstPtrReg, X16)
+		}
+		a.Add64(X1, X1, X17)
+		a.Add64(dstPtrReg, dstPtrReg, X17)
+		e.f.ld64(X16, linMemReg, -int32(bdCurBytes))
+		a.CmpReg64(X1, X16)
+		addBail(a.Bcond(a64.CondHI))
+		a.CmpReg64(dstPtrReg, X16)
+		addBail(a.Bcond(a64.CondHI))
+		a.Sub64(X1, X1, X17)
+		a.Sub64(dstPtrReg, dstPtrReg, X17)
 		// Forward-copy overlap guard: byte-by-byte forward copy with 0 < dst - src < k
 		// repeats written bytes (e.g. LZ4 RLE match copy); bail to scalar.
 		a.Sub32(X16, dstPtrReg, X1)
@@ -961,6 +1024,25 @@ func (e *zColdVecEmit) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.Add64(X16, dstPtrReg, X16)
 		a.LsrImm(X16, X16, 32, false)
 		addBail(a.Cbnz64(X16))
+		if plan.srcMemOff != 0 {
+			a.MovImm32(X16, int32(plan.srcMemOff))
+			a.Add64(X1, X1, X16)
+		}
+		if plan.dstMemOff != 0 {
+			a.MovImm32(X16, int32(plan.dstMemOff))
+			a.Add64(dstPtrReg, dstPtrReg, X16)
+		}
+		a.LslImm64(X16, X17, 5)
+		a.Add64(X1, X1, X16)
+		a.Add64(dstPtrReg, dstPtrReg, X16)
+		e.f.ld64(X16, linMemReg, -int32(bdCurBytes))
+		a.CmpReg64(X1, X16)
+		addBail(a.Bcond(a64.CondHI))
+		a.CmpReg64(dstPtrReg, X16)
+		addBail(a.Bcond(a64.CondHI))
+		a.LslImm64(X16, X17, 5)
+		a.Sub64(X1, X1, X16)
+		a.Sub64(dstPtrReg, dstPtrReg, X16)
 
 		// Backward overlap guard: unsafe ONLY if 0 < (srcLow32 - dstLow32) < 32.
 		a.Sub32(X16, X1, dstPtrReg)
@@ -1022,6 +1104,23 @@ func (e *zColdVecEmit) tryEmitNeonIndexedCopyPreLoop(bid uint16) int {
 		a.Add64(X16, dstPtrReg, X17)
 		a.LsrImm(X16, X16, 32, false)
 		addBail(a.Cbnz64(X16))
+		if plan.srcMemOff != 0 {
+			a.MovImm32(X16, int32(plan.srcMemOff))
+			a.Add64(X1, X1, X16)
+		}
+		if plan.dstMemOff != 0 {
+			a.MovImm32(X16, int32(plan.dstMemOff))
+			a.Add64(dstPtrReg, dstPtrReg, X16)
+		}
+		a.Add64(X1, X1, X17)
+		a.Add64(dstPtrReg, dstPtrReg, X17)
+		e.f.ld64(X16, linMemReg, -int32(bdCurBytes))
+		a.CmpReg64(X1, X16)
+		addBail(a.Bcond(a64.CondHI))
+		a.CmpReg64(dstPtrReg, X16)
+		addBail(a.Bcond(a64.CondHI))
+		a.Sub64(X1, X1, X17)
+		a.Sub64(dstPtrReg, dstPtrReg, X17)
 		// Backward-copy overlap guard: bail to scalar if 0 < srcLow - dstLow < 32.
 		a.Sub32(X16, X1, dstPtrReg)
 		a.SubImm32(X16, X16, 1)
@@ -1070,8 +1169,10 @@ type neonPtrCopyPlan struct {
 	cmpOp       irOp   // irI32Ne, irI32LtU, irI32LtS
 	limNode     uint16 // railIRNoVal if != 0
 	elemSz      uint32 // 1, 2, 4, or 8
-	srcConstOff int64
-	dstConstOff int64
+	srcConstOff int64  // 32-bit wrapping add/sub offset
+	srcMemOff   uint32 // non-wrapping memarg.offset
+	dstConstOff int64  // 32-bit wrapping add/sub offset
+	dstMemOff   uint32 // non-wrapping memarg.offset
 }
 
 func (zColdNeon) matchNeonPtrCopyLoop(f *irFunc, hdrID uint16) (neonPtrCopyPlan, bool) {
@@ -1228,14 +1329,14 @@ func (zColdNeon) matchNeonPtrCopyLoop(f *irFunc, hdrID uint16) (neonPtrCopyPlan,
 		return plan, false
 	}
 
-	// Match load/store addresses: phi + constOff.
-	matchPtrAddr := func(addr uint16, imm32 uint32) (uint16, int64, bool) {
-		off := int64(imm32)
+	// Match load/store addresses: phi + addOff (32-bit wrapping) and imm32 (non-wrapping memarg.offset).
+	matchPtrAddr := func(addr uint16, imm32 uint32) (uint16, int64, uint32, bool) {
+		var off int64
 		cur := addr
 		for hops := 0; hops < 4 && cur != railIRNoVal && int(cur) < len(f.Nodes); hops++ {
 			cn := &f.Nodes[cur]
 			if cn.Dead {
-				return railIRNoVal, 0, false
+				return railIRNoVal, 0, 0, false
 			}
 			if cn.Op == irCopy {
 				cur = cn.Arg0
@@ -1259,10 +1360,10 @@ func (zColdNeon) matchNeonPtrCopyLoop(f *irFunc, hdrID uint16) (neonPtrCopyPlan,
 			}
 			break
 		}
-		return cur, off, true
+		return cur, off, imm32, true
 	}
-	srcPhi, srcOff, okS := matchPtrAddr(ldNode.Arg0, ldNode.Imm32)
-	dstPhi, dstOff, okD := matchPtrAddr(stNode.Arg0, stNode.Imm32)
+	srcPhi, srcOff, srcMemOff, okS := matchPtrAddr(ldNode.Arg0, ldNode.Imm32)
+	dstPhi, dstOff, dstMemOff, okD := matchPtrAddr(stNode.Arg0, stNode.Imm32)
 	if !okS || !okD || srcPhi == dstPhi {
 		return plan, false
 	}
@@ -1447,7 +1548,9 @@ func (zColdNeon) matchNeonPtrCopyLoop(f *irFunc, hdrID uint16) (neonPtrCopyPlan,
 		limNode:     limNode,
 		elemSz:      elemSz,
 		srcConstOff: srcOff,
+		srcMemOff:   srcMemOff,
 		dstConstOff: dstOff,
+		dstMemOff:   dstMemOff,
 	}
 	return plan, true
 }
@@ -1563,7 +1666,7 @@ func (e *zColdEmitter) tryEmitNeonPtrCopyPreLoop(bid uint16) int {
 		a.SubImm64(SP, SP, 16)
 		a.Store64(dstPtrReg, SP, 0)
 	}
-	var bailPatches [12]int
+	var bailPatches [24]int
 	nBail := 0
 	addBail := func(at int) {
 		bailPatches[nBail] = at
@@ -1640,7 +1743,8 @@ func (e *zColdEmitter) tryEmitNeonPtrCopyPreLoop(bid uint16) int {
 		a.Add32(dstPtrReg, dstPtrReg, X16)
 	}
 
-	// 3. Guard against 32-bit wraparound for both src and dst across vCnt*32 bytes.
+	// 3. Guard against 32-bit wraparound for both src and dst across vCnt*32 bytes,
+	//    then apply non-wrapping memarg.offset in 64-bit and verify Wasm memory bounds.
 	a.LslImm64(X16, X17, 5)
 	a.Add64(X16, X1, X16)
 	a.LsrImm(X16, X16, 32, false)
@@ -1649,6 +1753,25 @@ func (e *zColdEmitter) tryEmitNeonPtrCopyPreLoop(bid uint16) int {
 	a.Add64(X16, dstPtrReg, X16)
 	a.LsrImm(X16, X16, 32, false)
 	addBail(a.Cbnz64(X16))
+	if plan.srcMemOff != 0 {
+		a.MovImm32(X16, int32(plan.srcMemOff))
+		a.Add64(X1, X1, X16)
+	}
+	if plan.dstMemOff != 0 {
+		a.MovImm32(X16, int32(plan.dstMemOff))
+		a.Add64(dstPtrReg, dstPtrReg, X16)
+	}
+	a.LslImm64(X16, X17, 5)
+	a.Add64(X1, X1, X16)
+	a.Add64(dstPtrReg, dstPtrReg, X16)
+	e.f.ld64(X16, linMemReg, -int32(bdCurBytes))
+	a.CmpReg64(X1, X16)
+	addBail(a.Bcond(a64.CondHI))
+	a.CmpReg64(dstPtrReg, X16)
+	addBail(a.Bcond(a64.CondHI))
+	a.LslImm64(X16, X17, 5)
+	a.Sub64(X1, X1, X16)
+	a.Sub64(dstPtrReg, dstPtrReg, X16)
 
 	// 4. Forward-copy overlap guard: unsafe ONLY if 0 < (dst32 - src32) < 32.
 	a.Sub32(X16, dstPtrReg, X1)

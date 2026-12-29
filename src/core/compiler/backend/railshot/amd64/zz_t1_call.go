@@ -827,11 +827,7 @@ func (f *zT1Body) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) 
 	f.copyInstanceContext(R11, R10)
 	f.a.MovReg64(RDI, R11)
 	f.a.LeaDisp(RDI, RDI, -int32(abi.TailArgsOffset))
-	for i := range ft.Params {
-		f.a.Load64(RAX, RSP, f.spillOff(srcSlot))
-		f.a.Store64(RDI, int32(i*8), RAX)
-		srcSlot += mtOf(ft.Params[i]).stackSlots()
-	}
+	f.storeTailBankArgs(ft, srcSlot)
 	f.a.Load64(R9, R8, disp+runtime.ImportDispatchCodePtrOffset)
 	f.a.Load64(R8, R8, disp+runtime.ImportDispatchCallerContextOffset)
 	f.a.AluRI(4, R8, -int32(runtime.ImportDispatchCallerTagMask)-1, true) // strip binding tags before using the context
@@ -869,12 +865,14 @@ func (f *zT1Body) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) 
 	if resSlots < 2 {
 		resSlots = 2
 	}
-	frameBytes := int32((24 + resSlots*8 + 15) &^ 15)
+	csOff := 24 + resSlots*8
+	frameBytes := int32((csOff + f.tailTrampolineCalleeSaveBytes() + 15) &^ 15)
 	f.a.SubRsp(frameBytes)
 	trampolineSite := f.a.LeaRipPlaceholder(RAX)
 	f.a.Store64(RSP, 0, RAX)
 	f.a.Store64(RSP, 8, RBX)
 	f.a.Store64(RSP, 16, R8)
+	f.emitTailTrampolineCalleeSave(int32(csOff))
 	f.a.LeaDisp(RCX, RSP, 24)
 	copyControl()
 	f.a.MovReg64(RSI, R11)
@@ -891,6 +889,7 @@ func (f *zT1Body) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) 
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
 	f.emitTailTrampolineLoadResults(ft, 16)
+	f.emitTailTrampolineCalleeRestore(int32(csOff - 8))
 	f.a.AddRsp(frameBytes - 8)
 	f.a.Ret()
 }
@@ -954,11 +953,13 @@ func (f *zT1Body) emitTailCrossDirectJump(ft *wasm.CompType, b ImportBinding) {
 	if resSlots < 2 {
 		resSlots = 2
 	}
-	frameBytes := int32((16 + resSlots*8 + 15) &^ 15)
+	csOff := 16 + resSlots*8
+	frameBytes := int32((csOff + f.tailTrampolineCalleeSaveBytes() + 15) &^ 15)
 	f.a.SubRsp(frameBytes)
 	trampolineSite := f.a.LeaRipPlaceholder(RAX)
 	f.a.Store64(RSP, 0, RAX)
 	f.a.Store64(RSP, 8, RBX)
+	f.emitTailTrampolineCalleeSave(int32(csOff))
 	f.a.LeaDisp(RCX, RSP, 16)
 	copyControl()
 	f.a.MovImm64(RAX, b.CalleeEntry)
@@ -974,6 +975,7 @@ func (f *zT1Body) emitTailCrossDirectJump(ft *wasm.CompType, b ImportBinding) {
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
 	f.emitTailTrampolineLoadResults(ft, 8)
+	f.emitTailTrampolineCalleeRestore(int32(csOff - 8))
 	f.a.AddRsp(frameBytes - 8)
 	f.a.Ret()
 }
@@ -1632,7 +1634,7 @@ func (f *zT1Body) callHostSync(importIdx int, ft *wasm.CompType) error {
 	if atomicDone >= 0 {
 		f.a.PatchRel32(atomicDone, f.a.Len())
 	}
-	f.reloadLocalsForCall() // old model: restore caller-saved R9..R11 local pins
+	f.reloadAllLocalsForCall() // old model: restore caller-saved and callee-saved local pins
 
 	if !internalGC {
 		f.deriveModuleGlobals() // arbitrary host code may have written global cells
@@ -2301,9 +2303,9 @@ func (f *zT1Body) emitCrossInstanceCall(b ImportBinding, ft *wasm.CompType) erro
 		f.a.PatchRel32(done, f.a.Len())
 	}
 
-	f.reloadLocalsForCall() // non-STACK_REG model only
-	f.deriveModuleGlobals() // cross-instance callee may have written shared global cells
-	f.derivePinnedGlobals() // reload value-pinned globals from B's cells
+	f.reloadAllLocalsForCall() // non-STACK_REG model only
+	f.deriveModuleGlobals()    // cross-instance callee may have written shared global cells
+	f.derivePinnedGlobals()    // reload value-pinned globals from B's cells
 
 	// Pop the args and publish results without imposing a physical-register
 	// arity limit on legal multi-value signatures.
@@ -3463,6 +3465,9 @@ func (f *zT1Body) emitTailWrapperCallerDescriptorJump(ft *wasm.CompType) {
 	f.a.Load64(R8, RBX, -int32(offFuncRefDescPtr))
 	f.a.Load64(R8, R8, runtime.FuncRefContextOffset) // caller context + tail scratch
 	f.a.Load64(R11, R8, runtime.InstanceContextTailHomeOffset)
+	if f.calleeSavedABI {
+		f.a.MovReg64(R9, R11)
+	}
 	f.stripDescriptorHomeTags(R11)
 	f.a.MovReg64(RDI, R11)
 	f.a.LeaDisp(RDI, RDI, -int32(abi.TailArgsOffset))
@@ -3472,10 +3477,39 @@ func (f *zT1Body) emitTailWrapperCallerDescriptorJump(ft *wasm.CompType) {
 
 	f.a.Cmp64(R11, RBX)
 	foreign := f.a.JccPlaceholder(condNE)
+	hostTramp := -1
+	if f.calleeSavedABI {
+		f.a.ShiftImm(5, R9, abi.FuncRefEntryTagShift, true)
+		f.a.TestSelf(R9, true)
+		hostTramp = f.a.JccPlaceholder(condE)
+	}
 	f.a.MovReg64(RSI, RBX)
 	f.a.Load64(RDX, RBX, -int32(abi.TrapCellPtrOffset))
 	f.a.Load64(RAX, R8, runtime.InstanceContextTailCodeOffset)
 	f.a.JmpReg(RAX)
+
+	if hostTramp >= 0 {
+		f.a.PatchRel32(hostTramp, f.a.Len())
+		hostFrameBytes := int32((16 + f.tailTrampolineCalleeSaveBytes() + 15) &^ 15)
+		f.a.SubRsp(hostFrameBytes)
+		hostSite := f.a.LeaRipPlaceholder(R9)
+		f.a.Store64(RSP, 0, R9)
+		f.a.Store64(RSP, 8, RBX)
+		f.emitTailTrampolineCalleeSave(16)
+		f.a.MovReg64(RSI, RBX)
+		f.a.Load64(RDX, RBX, -int32(abi.TrapCellPtrOffset))
+		f.a.Load64(RAX, R8, runtime.InstanceContextTailCodeOffset)
+		f.a.JmpReg(RAX)
+
+		hostRet := f.a.Len()
+		f.a.PatchRel32(hostSite, hostRet)
+		f.a.Load64(RBX, RSP, 0)
+		f.refreshCachedMemoryBoundAfterExternalCall()
+		f.deriveModuleGlobals()
+		f.emitTailTrampolineCalleeRestore(8)
+		f.a.AddRsp(hostFrameBytes - 8)
+		f.a.Ret()
+	}
 
 	f.a.PatchRel32(foreign, f.a.Len())
 	f.a.Load64(R10, R8, runtime.InstanceContextTailTargetCtxOffset)
@@ -3487,12 +3521,14 @@ func (f *zT1Body) emitTailWrapperCallerDescriptorJump(ft *wasm.CompType) {
 	f.a.Load64(RDX, RBX, -offTrapCellPtr)
 	f.a.Store64(R11, -offTrapCellPtr, RDX)
 	// RSP is congruent to 8 mod 16 after the frame release, as at any function
-	// entry; the 32-byte record keeps the wrapper entry's alignment of a call.
-	f.a.SubRsp(32)
+	// entry; the record keeps the wrapper entry's alignment of a call.
+	foreignFrameBytes := int32((24 + f.tailTrampolineCalleeSaveBytes() + 15) &^ 15)
+	f.a.SubRsp(foreignFrameBytes)
 	trampolineSite := f.a.LeaRipPlaceholder(R9)
 	f.a.Store64(RSP, 0, R9)
 	f.a.Store64(RSP, 8, RBX)
 	f.a.Store64(RSP, 16, R8)
+	f.emitTailTrampolineCalleeSave(24)
 	f.a.MovReg64(RSI, R11)
 	f.a.Load64(RAX, R8, runtime.InstanceContextTailCodeOffset) // copyInstanceContext clobbers RAX
 	f.a.JmpReg(RAX)
@@ -3501,14 +3537,15 @@ func (f *zT1Body) emitTailWrapperCallerDescriptorJump(ft *wasm.CompType) {
 	f.a.PatchRel32(trampolineSite, trampoline)
 	// The foreign wrapper's RET popped the trampoline slot.
 	if f.gcFrameRoots != nil {
-		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), 24)
+		f.gcFrameRoots.RecordSyntheticFrameCallsite(uint32(trampoline), uint32(foreignFrameBytes-8))
 	}
 	f.a.Load64(RBX, RSP, 0)
 	f.a.Load64(R10, RSP, 8)
 	f.copyInstanceContext(RBX, R10)
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
-	f.a.AddRsp(24)
+	f.emitTailTrampolineCalleeRestore(16)
+	f.a.AddRsp(foreignFrameBytes - 8)
 	f.a.Ret()
 }
 
@@ -3526,11 +3563,7 @@ func (f *zT1Body) emitTailHostWrapperJump(ft *wasm.CompType) {
 
 	f.a.MovReg64(RDI, RBX)
 	f.a.LeaDisp(RDI, RDI, -int32(abi.TailArgsOffset))
-	for i := range ft.Params {
-		f.a.Load64(RAX, RSP, f.spillOff(srcSlot))
-		f.a.Store64(RDI, int32(i*8), RAX)
-		srcSlot += mtOf(ft.Params[i]).stackSlots()
-	}
+	f.storeTailBankArgs(ft, srcSlot)
 	f.a.MovReg64(RSI, RBX)
 	f.a.Load64(R11, RBX, -int32(offFuncRefDescPtr))
 	f.a.Load64(R11, R11, runtime.FuncRefContextOffset)
@@ -3557,11 +3590,13 @@ func (f *zT1Body) emitTailHostWrapperJump(ft *wasm.CompType) {
 	if resSlots < 2 {
 		resSlots = 2
 	}
-	frameBytes := int32((16 + resSlots*8 + 15) &^ 15)
+	csOff := 16 + resSlots*8
+	frameBytes := int32((csOff + f.tailTrampolineCalleeSaveBytes() + 15) &^ 15)
 	f.a.SubRsp(frameBytes)
 	trampolineSite := f.a.LeaRipPlaceholder(RAX)
 	f.a.Store64(RSP, 0, RAX)
 	f.a.Store64(RSP, 8, RBX)
+	f.emitTailTrampolineCalleeSave(int32(csOff))
 	f.a.LeaDisp(RCX, RSP, 16)
 	f.a.JmpReg(R11)
 
@@ -3574,6 +3609,7 @@ func (f *zT1Body) emitTailHostWrapperJump(ft *wasm.CompType) {
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
 	f.emitTailTrampolineLoadResults(ft, 8)
+	f.emitTailTrampolineCalleeRestore(int32(csOff - 8))
 	f.a.AddRsp(frameBytes - 8)
 	f.a.Ret()
 }
@@ -3644,12 +3680,14 @@ func (f *zT1Body) emitTailCrossWrapperJump(ft *wasm.CompType) {
 	if resSlots < 2 {
 		resSlots = 2
 	}
-	frameBytes := int32((24 + resSlots*8 + 15) &^ 15)
+	csOff := 24 + resSlots*8
+	frameBytes := int32((csOff + f.tailTrampolineCalleeSaveBytes() + 15) &^ 15)
 	f.a.SubRsp(frameBytes)
 	trampolineSite := f.a.LeaRipPlaceholder(RAX)
 	f.a.Store64(RSP, 0, RAX)
 	f.a.Store64(RSP, 8, RBX)
 	f.a.Store64(RSP, 16, R8)
+	f.emitTailTrampolineCalleeSave(int32(csOff))
 	f.a.LeaDisp(RCX, RSP, 24)
 	copyControl()
 	f.a.Load64(RAX, R8, runtime.InstanceContextTailCodeOffset)
@@ -3669,6 +3707,7 @@ func (f *zT1Body) emitTailCrossWrapperJump(ft *wasm.CompType) {
 	f.refreshCachedMemoryBoundAfterExternalCall()
 	f.deriveModuleGlobals()
 	f.emitTailTrampolineLoadResults(ft, 16)
+	f.emitTailTrampolineCalleeRestore(int32(csOff - 8))
 	f.a.AddRsp(frameBytes - 8)
 	f.a.Ret()
 }
@@ -4152,7 +4191,7 @@ func (f *zT1Body) emitIndirectCallHomeAware(ft *wasm.CompType, homeReg, targetCo
 	f.deriveModuleGlobals() // cross-instance callee may have written shared global cells
 	f.a.PatchRel32(jdone, f.a.Len())
 
-	f.reloadLocalsForCall()
+	f.reloadAllLocalsForCall()
 	f.derivePinnedGlobals()
 
 	// Pop the args and publish results without imposing a physical-register
@@ -4224,8 +4263,8 @@ func (f *zT1Body) emitWrapperCall(ft *wasm.CompType, emitCall func()) {
 	// No post-call trap check: a callee trap unwinds the whole native call tree
 	// in one jump (emitTrap's handler-jump back to enterNative), so control never
 	// returns here with *trap set.
-	f.reloadLocalsForCall() // non-STACK_REG model only
-	f.derivePinnedGlobals() // reload value-pinned globals: the callee may have changed the shared cell
+	f.reloadAllLocalsForCall() // non-STACK_REG model only
+	f.derivePinnedGlobals()    // reload value-pinned globals: the callee may have changed the shared cell
 
 	// Pop the args and publish results without imposing a physical-register
 	// arity limit on legal multi-value signatures.
@@ -5233,7 +5272,7 @@ func (f *zT1Body) tableSet(r *wasm.Reader) error {
 		return err
 	}
 	f.materializePendingTraps()
-	if f.gcStructHelpers && (f.tableIsGCObjectRef(tableIdx) || (f.m.TableCount() == 3 && tableIdx == 2 && f.tableIsExternref(tableIdx) && !f.tableIsCompactNonGCRef(tableIdx))) {
+	if f.gcStructHelpers && f.tableIsGCObjectRef(tableIdx) {
 		tt, ok := f.m.TableType(tableIdx)
 		if !ok {
 			return fmt.Errorf("amd64: GC table.set table %d type is unavailable", tableIdx)

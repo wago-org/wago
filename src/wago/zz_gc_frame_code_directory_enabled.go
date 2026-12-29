@@ -121,20 +121,17 @@ func (s *referenceStore) unregisterGCFrameCodeRangeLocked(in *Instance) {
 		topology.singleCodeOwner = nil
 		return
 	}
-	if topology.codeRanges == nil || in.gc == nil || in.c == nil || in.base == 0 {
-		return
-	}
-	collector := topology.codeRanges.byCollector[in.gc]
-	if collector == nil {
-		return
-	}
-	key := gcFrameCodeRangeKey{collector: in.gc, compiled: in.c, base: in.base}
-	image := collector.byImage[key]
-	if image == nil {
+	if topology.codeRanges == nil {
 		return
 	}
 	link := topology.codeRanges.byInstance[in]
-	if s.instances[in] == nil || link == nil || link.image != image {
+	if s.instances[in] == nil || link == nil || link.image == nil {
+		return
+	}
+	image := link.image
+	key := image.key
+	collector := topology.codeRanges.byCollector[key.collector]
+	if collector == nil || collector.byImage[key] != image {
 		return
 	}
 	if link.prev == nil {
@@ -152,7 +149,7 @@ func (s *referenceStore) unregisterGCFrameCodeRangeLocked(in *Instance) {
 		return
 	}
 	delete(collector.byImage, key)
-	firstPage, lastPage := in.base>>gcFrameCodeRangePageShift, (in.base+image.bytes-1)>>gcFrameCodeRangePageShift
+	firstPage, lastPage := key.base>>gcFrameCodeRangePageShift, (key.base+image.bytes-1)>>gcFrameCodeRangePageShift
 	for page := firstPage; ; page++ {
 		images := collector.byPage[page]
 		for i, candidate := range images {

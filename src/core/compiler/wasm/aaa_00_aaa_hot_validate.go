@@ -262,6 +262,11 @@ func (v *moduleValidator) validateModule() error {
 			return err
 		}
 	}
+	for _, et := range v.m.emptyCompactImportTypes {
+		if err := v.validateExternType(et); err != nil {
+			return err
+		}
+	}
 	for _, ti := range v.m.FuncTypes {
 		if v.funcTypeFromTypeIdx(ti) == nil {
 			return v.err(ErrUnknownType, "function section")
@@ -519,10 +524,11 @@ func (v *moduleValidator) validateCompTypeInRecGroup(ct CompType, recGroup int) 
 		if buildfeatures.StackSwitching == 0 || !v.features.StackSwitching {
 			return v.err(ErrUnsupportedFeature, "stack-switching is disabled")
 		}
-		if !v.validTypeIdxInRecGroup(TypeIdx{Index: ct.ContFunc}, recGroup) {
+		st, ok := v.subtypeByTypeIdxInRecGroup(ct.ContFuncTypeIdx(), recGroup)
+		if !ok {
 			return v.err(ErrUnknownType, "continuation function type")
 		}
-		if ft := v.funcTypeFromTypeIdx(TypeIdx{Index: ct.ContFunc}); ft == nil {
+		if st.Comp.Kind != CompFunc {
 			return v.err(ErrTypeMismatch, "continuation target must be a function type")
 		}
 		return nil

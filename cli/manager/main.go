@@ -22,6 +22,7 @@ import (
 	"github.com/wago-org/wago/cli/internal/automation"
 	"github.com/wago-org/wago/cli/internal/command"
 	"github.com/wago-org/wago/cli/internal/handoff"
+	internalparallel "github.com/wago-org/wago/cli/internal/parallel"
 	"github.com/wago-org/wago/cli/internal/profiling"
 	"github.com/wago-org/wago/cli/internal/ui"
 	"github.com/wago-org/wago/cli/internal/watchsupervisor"
@@ -306,6 +307,14 @@ func commandFromSpec(spec command.CommandSpec) *command.Cmd {
 			}
 		case "dry-run":
 			result.Automation |= command.DryRun
+		}
+	}
+	for _, flag := range result.Flags {
+		if flag.Name == "parallel" {
+			result.Normalize = func(args []string) ([]string, error) {
+				return internalparallel.NormalizeArgs(args, result.AllFlags(), false)
+			}
+			break
 		}
 	}
 	return result

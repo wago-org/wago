@@ -136,6 +136,10 @@ func (catalog HTTPCatalog) Candidates(ctx context.Context, id string, constraint
 		readLimit := catalogResponseLimit
 		resolutionBudget := catalogByteBudgetFromContext(ctx)
 		if resolutionBudget != nil {
+			if resolutionBudget.remaining <= 0 {
+				_ = response.Body.Close()
+				return nil, fmt.Errorf("resolve %s: %w (%d MiB resolution bound)", id, errCatalogByteBudget, maxResolverCatalogBytes>>20)
+			}
 			readLimit = min(readLimit, resolutionBudget.remaining)
 		}
 		data, readErr := io.ReadAll(io.LimitReader(response.Body, readLimit+1))
@@ -147,8 +151,9 @@ func (catalog HTTPCatalog) Candidates(ctx context.Context, id string, constraint
 			return nil, closeErr
 		}
 		pageBytes := int64(len(data))
-		if pageBytes > readLimit && readLimit < catalogResponseLimit {
-			return nil, fmt.Errorf("resolve %s: catalog metadata exceeds %d MiB resolution bound", id, maxResolverCatalogBytes>>20)
+		if resolutionBudget != nil && pageBytes > resolutionBudget.remaining {
+			resolutionBudget.remaining = 0
+			return nil, fmt.Errorf("resolve %s: %w (%d MiB resolution bound)", id, errCatalogByteBudget, maxResolverCatalogBytes>>20)
 		}
 		if pageBytes > catalogResponseLimit {
 			return nil, errors.New("plugin catalog response exceeds 4 MiB")
@@ -427,6 +432,7 @@ const (
 )
 
 var errCatalogQueryBudget = errors.New("plugin dependency resolution exceeded the catalog query budget")
+var errCatalogByteBudget = errors.New("catalog metadata exceeds resolution bound")
 
 // ResolveCatalogGraph performs a deterministic, bounded global solve. Candidate
 // releases are tried newest-first, but a later transitive constraint can unwind
@@ -512,6 +518,9 @@ func (solver *catalogSolver) solve(selected map[string]CatalogRelease, constrain
 	if solver.queries >= maxResolverCatalogQueries {
 		return ResolutionPlan{}, fmt.Errorf("%w of %d requests", errCatalogQueryBudget, maxResolverCatalogQueries)
 	}
+	if budget := catalogByteBudgetFromContext(solver.ctx); budget != nil && budget.remaining <= 0 {
+		return ResolutionPlan{}, fmt.Errorf("resolve %s: %w (%d MiB resolution bound)", id, errCatalogByteBudget, maxResolverCatalogBytes>>20)
+	}
 	solver.queries++
 	candidates, err := solver.catalog.Candidates(solver.ctx, id, ranges)
 	solver.cache[queryKey] = catalogQueryResult{candidates: candidates, err: err}
@@ -560,7 +569,7 @@ func (solver *catalogSolver) tryCandidates(id string, candidates []CatalogReleas
 		if err == nil {
 			return plan, nil
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errCatalogQueryBudget) || solver.steps > maxResolverSteps {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errCatalogQueryBudget) || errors.Is(err, errCatalogByteBudget) || solver.steps > maxResolverSteps {
 			return ResolutionPlan{}, err
 		}
 	}

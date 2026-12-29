@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -23,9 +23,9 @@ import (
 const TrapMemoryBounds = 5
 
 type globalSpec struct {
-	wide, mutable, reference bool
-	value                    uint64
-	typ                      wasm.ValType
+	wide, mutable, reference, functionRef bool
+	value                                 uint64
+	typ                                   wasm.ValType
 }
 type functionSpec struct {
 	params, results []bool
@@ -280,7 +280,7 @@ func admitStatePolicyCore(m *wasm.Module, production, hostImports, publicExports
 		s.mutableFuncrefGlobalLocalExport = admitMutableFunctionGlobalLocalExport(m)
 		s.mutableFuncrefGlobalLocalObserve = admitMutableFunctionGlobalLocalObserve(m)
 		s.mutableFuncrefGlobalLocalCall = admitMutableFunctionGlobalLocalCall(m)
-		s.publicReferenceStores = buildfeatures.ReferenceSignatures && s.publicReferences && (admitPublicPrimitiveReferenceModule(m, false) || admitPublicPrimitiveReferenceModule(m, true))
+		s.publicReferenceStores = buildfeatures.ReferenceSignatures && s.publicReferences && (gcRootedScalar || admitPublicPrimitiveReferenceModule(m, false) || admitPublicPrimitiveReferenceModule(m, true))
 	}
 	s.importReferences = production && (importedTables || gcRootedScalar)
 	if production && gcRootedScalar {
@@ -314,7 +314,7 @@ func admitStatePolicyCore(m *wasm.Module, production, hostImports, publicExports
 			t, _ := m.TableType(uint32(index))
 			s.tableAddr64[index] = t.Limits.Addr64
 			elem := wasm.RefVal(t.Ref)
-			s.tableCompactRef[index] = wasm.EqualValType(elem, wasm.ExternRef) || gcRootedScalar && rootedScalarTableReference(elem, m) || (legacyGC.refTestTable || legacyGC.refTestConcrete) && wasm.EqualValType(elem, wasm.RefVal(wasm.Ref(true, wasm.AbsHeap(wasm.HeapStruct), false))) || legacyI31 && (immediateCollectorType(elem) || wasm.EqualValType(elem, wasm.I31Ref) || isI31CoreRef(elem) || wasm.EqualValType(elem, wasm.AnyRef) || i31RefEq && wasm.EqualValType(elem, wasm.EqRef))
+			s.tableCompactRef[index] = wasm.ExternReferenceType(elem) || exceptionReferenceType(elem) || gcRootedScalar && rootedScalarTableReference(elem, m) || (legacyGC.refTestTable || legacyGC.refTestConcrete) && wasm.EqualValType(elem, wasm.RefVal(wasm.Ref(true, wasm.AbsHeap(wasm.HeapStruct), false))) || legacyI31 && (immediateCollectorType(elem) || wasm.EqualValType(elem, wasm.I31Ref) || isI31CoreRef(elem) || wasm.EqualValType(elem, wasm.AnyRef) || i31RefEq && wasm.EqualValType(elem, wasm.EqRef))
 			if index == 0 {
 				// The frontend reserves max(1024,2*min) for observable no-max growth.
 				s.table64 = t.Limits.Addr64
@@ -403,16 +403,16 @@ func admitStatePolicyCore(m *wasm.Module, production, hostImports, publicExports
 			s.globals = append(s.globals, globalSpec{wide: true, reference: true, mutable: g.Type.Mutable, typ: g.Type.Type})
 			continue
 		}
-		if s.publicReferenceStores && g.Type.Type.Kind() == wasm.ValRef && !wasm.EqualValType(g.Type.Type, wasm.FuncRef) && !wasm.EqualValType(g.Type.Type, wasm.ExternRef) {
-			if !admitPrimitiveReferenceGlobalInitializer(g, m, importedGlobals+i) {
-				return s, unsupported("typed reference global requires a compatible initializer")
+		if gcRootedScalar && g.Type.Type.Kind() == wasm.ValRef {
+			if !admitPrimitiveReferenceGlobalInitializer(g, m, importedGlobals+i) && !rootedScalarReferenceGlobalInitializer(g, aggregateParser, importedGlobals+i) {
+				return s, unsupported("generic rooted reference global initializer")
 			}
 			s.globals = append(s.globals, globalSpec{wide: true, reference: true, mutable: g.Type.Mutable, typ: g.Type.Type})
 			continue
 		}
-		if gcRootedScalar && g.Type.Type.Kind() == wasm.ValRef {
-			if !admitPrimitiveReferenceGlobalInitializer(g, m, importedGlobals+i) && !rootedScalarReferenceGlobalInitializer(g, aggregateParser, importedGlobals+i) {
-				return s, unsupported("generic rooted reference global initializer")
+		if s.publicReferenceStores && g.Type.Type.Kind() == wasm.ValRef && !wasm.EqualValType(g.Type.Type, wasm.FuncRef) && !wasm.EqualValType(g.Type.Type, wasm.ExternRef) {
+			if !admitPrimitiveReferenceGlobalInitializer(g, m, importedGlobals+i) {
+				return s, unsupported("typed reference global requires a compatible initializer")
 			}
 			s.globals = append(s.globals, globalSpec{wide: true, reference: true, mutable: g.Type.Mutable, typ: g.Type.Type})
 			continue
@@ -481,6 +481,9 @@ func admitStatePolicyCore(m *wasm.Module, production, hostImports, publicExports
 			return s, err
 		}
 		s.globals = append(s.globals, globalSpec{wide: w, mutable: g.Type.Mutable, value: v, typ: g.Type.Type})
+	}
+	for i := range s.globals {
+		s.globals[i].functionRef = wasm.FunctionReferenceType(m, s.globals[i].typ)
 	}
 	for _, d := range m.Data {
 		if d.Mode.Kind == wasm.DataPassive {

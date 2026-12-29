@@ -221,6 +221,9 @@ func (f *zT1Body) flushBelow(node *elem) int {
 	f.stats.addFlushBelow()
 	f.invalidateGlobalsCache() // a following call would clobber the cached cell-ptr register
 	f.invalidateBoundsCert()   // bounds facts are valid only within a straight-line region
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	base := f.s.baseOfValentBlock(node)
 	below := f.tmpBelow[:0]
 	belowSlots := 0
@@ -405,20 +408,26 @@ func (f *zT1Body) condenseToFlags(node *elem) Cond {
 	case stReg:
 		f.cmpRR(L, right.st.reg, w)
 		f.release(right.st.reg)
-	case stLocalReg, stGlobReg:
+	case stLocalReg:
+		if f.locals[right.st.index()].state == lsMem {
+			f.a.AluRM(cmpRMcode, L, RSP, f.localAddr(right.st.index()), w)
+		} else {
+			f.cmpRR(L, right.st.reg, w)
+		}
+	case stGlobReg:
 		f.cmpRR(L, right.st.reg, w)
 	case stSlot:
 		f.a.AluRM(cmpRMcode, L, RSP, f.spillOff(right.st.slotIndex()), w)
 	case stLocalRef:
 		f.a.AluRM(cmpRMcode, L, RSP, f.localAddr(right.st.index()), w)
 	case stMemRef:
-		if memRefFoldable(right.st, w) {
+		if memRefFoldable(right.st, w) && !f.memRefBorrowInMem(right.st) {
 			if regallocCheckEnabled {
 				f.checkConsumeMemRef(right)
 			}
 			f.a.AluIdx(cmpRMcode, L, RBX, right.st.reg, right.st.memDisp(), w)
 		} else {
-			r := f.memRefValue(right)
+			r := f.memRefValue(right, maskOf(L))
 			f.cmpRR(L, r, w)
 			f.release(r)
 		}

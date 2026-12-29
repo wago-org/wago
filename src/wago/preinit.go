@@ -15,6 +15,7 @@ import (
 	"math"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
+	wruntime "github.com/wago-org/wago/src/core/runtime"
 )
 
 // Preinit performs Wizer-style build-time pre-initialization of a WebAssembly
@@ -82,7 +83,7 @@ func parseRawWasmSections(data []byte) ([]rawWasmSection, error) {
 			return nil, err
 		}
 		pos += n
-		if pos+int(size) > len(data) {
+		if uint64(size) > uint64(len(data)-pos) {
 			return nil, fmt.Errorf("section %d truncated", id)
 		}
 		secs = append(secs, rawWasmSection{id: id, payload: data[pos : pos+int(size)]})
@@ -97,16 +98,27 @@ func rewritePreinitWasm(orig []byte, compiled *Compiled, snap *InstanceSnapshot)
 		return nil, fmt.Errorf("wago: preinit parse sections: %w", err)
 	}
 
-	// Build replacement memory section if memories exist.
+	// Build replacement memory section for local (non-imported) memories only,
+	// preserving custom page sizes, shared, and memory64 limit flags.
 	var newMemPayload []byte
-	if len(snap.memories) > 0 {
+	memImportCount := compiled.memoryImportCount()
+	localMemCount := len(snap.memories) - memImportCount
+	if localMemCount > 0 {
 		var buf bytes.Buffer
-		appendULEB32(&buf, uint32(len(snap.memories)))
-		for i, sm := range snap.memories {
+		appendULEB32(&buf, uint32(localMemCount))
+		for i := memImportCount; i < len(snap.memories); i++ {
+			sm := snap.memories[i]
 			def := compiled.memoryDef(i)
-			curPages := uint32(sm.curBytes / 65536)
+			pageBytes := def.pageBytes()
+			if pageBytes == 0 {
+				pageBytes = 65536
+			}
+			curPages := uint64(sm.curBytes) / pageBytes
 			hasMax := def.HasMax
-			maxPages := sm.maxPages
+			maxPages := def.Max
+			if !hasMax {
+				maxPages = uint64(sm.maxPages)
+			}
 			if hasMax && maxPages < curPages {
 				maxPages = curPages
 			}
@@ -114,10 +126,29 @@ func rewritePreinitWasm(orig []byte, compiled *Compiled, snap *InstanceSnapshot)
 			if hasMax {
 				flags |= 0x01
 			}
+			if def.Shared {
+				flags |= 0x02
+			}
+			if def.Addr64 {
+				flags |= 0x04
+			}
+			if def.HasPageSize {
+				flags |= 0x08
+			}
 			buf.WriteByte(flags)
-			appendULEB32(&buf, curPages)
-			if hasMax {
-				appendULEB32(&buf, maxPages)
+			if def.Addr64 {
+				appendULEB64(&buf, curPages)
+				if hasMax {
+					appendULEB64(&buf, maxPages)
+				}
+			} else {
+				appendULEB32(&buf, uint32(curPages))
+				if hasMax {
+					appendULEB32(&buf, uint32(maxPages))
+				}
+			}
+			if def.HasPageSize {
+				appendULEB32(&buf, uint32(def.PageSizeLog2))
 			}
 		}
 		newMemPayload = buf.Bytes()
@@ -167,10 +198,34 @@ func rewritePreinitWasm(orig []byte, compiled *Compiled, snap *InstanceSnapshot)
 		newGlobalPayload = buf.Bytes()
 	}
 
-	// Build replacement data section with minimal non-zero runs of post-init memory.
+	// Build replacement data section with minimal non-zero runs of post-init memory,
+	// preserving original passive segments and empty placeholders for original active
+	// slots when DataCount / bulk-memory passive segments exist so segment indices
+	// referenced by memory.init and data.drop stay valid.
+	var hasDataCount bool
+	var origDataCount uint32
+	for _, sec := range secs {
+		if sec.id == 12 {
+			cnt, _, err := readULEB32(sec.payload, 0)
+			if err != nil {
+				return nil, fmt.Errorf("wago: preinit parse datacount: %w", err)
+			}
+			hasDataCount = true
+			origDataCount = cnt
+			break
+		}
+	}
+	origSlots := uint32(0)
+	if hasDataCount {
+		origSlots = origDataCount
+	}
+	if uint32(len(compiled.PassiveData)) > origSlots {
+		origSlots = uint32(len(compiled.PassiveData))
+	}
+
 	type dataChunk struct {
 		memIdx uint32
-		offset uint32
+		offset uint64
 		bytes  []byte
 	}
 	var chunks []dataChunk
@@ -206,17 +261,34 @@ func rewritePreinitWasm(orig []byte, compiled *Compiled, snap *InstanceSnapshot)
 			if end > start {
 				chunks = append(chunks, dataChunk{
 					memIdx: uint32(i),
-					offset: uint32(start),
+					offset: uint64(start),
 					bytes:  raw[start:end],
 				})
 			}
 		}
 	}
 
+	totalDataSegs := origSlots + uint32(len(chunks))
 	var newDataPayload []byte
-	if len(chunks) > 0 {
+	if totalDataSegs > 0 {
 		var buf bytes.Buffer
-		appendULEB32(&buf, uint32(len(chunks)))
+		appendULEB32(&buf, totalDataSegs)
+		for i := uint32(0); i < origSlots; i++ {
+			var segBytes []byte
+			if int(i) < len(compiled.PassiveData) && len(compiled.PassiveData[i].Bytes) > 0 {
+				dropped := false
+				off := int(i) * wruntime.PassiveDataDescBytes
+				if off+12 <= len(snap.passiveData) && binary.LittleEndian.Uint32(snap.passiveData[off+8:off+12]) == 0 {
+					dropped = true
+				}
+				if !dropped {
+					segBytes = compiled.PassiveData[i].Bytes
+				}
+			}
+			buf.WriteByte(0x01) // passive (empty placeholder for original active or dropped segment)
+			appendULEB32(&buf, uint32(len(segBytes)))
+			buf.Write(segBytes)
+		}
 		for _, ch := range chunks {
 			if ch.memIdx == 0 {
 				buf.WriteByte(0x00) // active, mem 0
@@ -224,8 +296,13 @@ func rewritePreinitWasm(orig []byte, compiled *Compiled, snap *InstanceSnapshot)
 				buf.WriteByte(0x02) // active, explicit memIdx
 				appendULEB32(&buf, ch.memIdx)
 			}
-			buf.WriteByte(0x41) // i32.const offset
-			appendSLEB32(&buf, int32(ch.offset))
+			if compiled.memoryDef(int(ch.memIdx)).Addr64 {
+				buf.WriteByte(0x42) // i64.const offset
+				appendSLEB64(&buf, int64(ch.offset))
+			} else {
+				buf.WriteByte(0x41) // i32.const offset
+				appendSLEB32(&buf, int32(ch.offset))
+			}
 			buf.WriteByte(0x0b) // end
 			appendULEB32(&buf, uint32(len(ch.bytes)))
 			buf.Write(ch.bytes)
@@ -234,8 +311,7 @@ func rewritePreinitWasm(orig []byte, compiled *Compiled, snap *InstanceSnapshot)
 	}
 
 	// Reassemble Wasm binary in canonical section order:
-	// omit section 8 (start) and section 12 (datacount, since we have no passive segments
-	// unless original had passive segments — keep section 12 only if no rewrite needed).
+	// omit section 8 (start) and update section 12 (datacount) to match totalDataSegs.
 	var out bytes.Buffer
 	out.Write([]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00})
 	wroteData := false
@@ -253,10 +329,10 @@ func rewritePreinitWasm(orig []byte, compiled *Compiled, snap *InstanceSnapshot)
 			}
 		case 8: // start — removed!
 			continue
-		case 12: // datacount — update if data section rewritten
-			if len(chunks) > 0 {
+		case 12: // datacount — update to match preserved passive + new active segments
+			if hasDataCount {
 				var dc bytes.Buffer
-				appendULEB32(&dc, uint32(len(chunks)))
+				appendULEB32(&dc, totalDataSegs)
 				writeRawWasmSection(&out, 12, dc.Bytes())
 				continue
 			}
@@ -319,6 +395,20 @@ func readULEB32(data []byte, pos int) (uint32, int, error) {
 }
 
 func appendULEB32(buf *bytes.Buffer, v uint32) {
+	for {
+		b := byte(v & 0x7f)
+		v >>= 7
+		if v != 0 {
+			b |= 0x80
+		}
+		buf.WriteByte(b)
+		if v == 0 {
+			break
+		}
+	}
+}
+
+func appendULEB64(buf *bytes.Buffer, v uint64) {
 	for {
 		b := byte(v & 0x7f)
 		v >>= 7

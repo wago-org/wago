@@ -2594,18 +2594,22 @@ func (f *zT1Body) memoryGrow(r *wasm.Reader) error {
 	delta := f.materialize(f.popValue())
 	f.pinned = f.pinned.add(delta)
 	memory64 := f.memoryAddr64(memoryIndex)
-	failDelta := -1
-	if memory64 {
-		high := f.allocReg(maskOf(delta))
-		f.a.LsrImm(high, delta, 32, false)
-		failDelta = f.zeroBranch(high, true, false)
-		f.release(high)
-	}
+	// Hoist all register allocations before any conditional branch so any spill
+	// emitted by allocReg executes unconditionally on every path.
 	res := f.allocReg(maskOf(delta))
 	base := linMemReg
 	entry := int32(memoryIndex) * abi.MemoryDirEntryBytes
 	if memoryIndex != 0 {
 		base = f.allocReg(maskOf(delta, res))
+	}
+	nw := f.allocReg(maskOf(delta, res, base))
+	f.pinned = f.pinned.remove(delta)
+	failDelta := -1
+	if memory64 {
+		f.a.LsrImm(nw, delta, 32, false)
+		failDelta = f.zeroBranch(nw, true, false)
+	}
+	if memoryIndex != 0 {
 		f.ld64(base, linMemReg, -int32(offMemoryDirPtr))
 		entry = f.memoryDirectoryEntry(base, memoryIndex)
 		f.ld64(base, base, entry)
@@ -2615,15 +2619,13 @@ func (f *zT1Body) memoryGrow(r *wasm.Reader) error {
 	// size. Bypass maximum checks and cache publication; this operation is used
 	// as a cheap size query by generated runtimes.
 	zeroDelta := f.zeroBranch(delta, false, true)
-	nw := f.allocReg(maskOf(delta, res, base))
 	f.a.MovReg32(nw, res)
 	f.a.Adds32(nw, nw, delta)
 	failOverflow := f.a.Bcond(a64.CondCS)
-	// Delta is dead after the addition. Reuse its register budget for the
-	// limit, directory, and cache address to stay within the four-GP floor.
-	f.pinned = f.pinned.remove(delta)
-	f.release(delta)
-	tmp := f.allocReg(maskOf(res, base, nw))
+	// Delta is dead after the addition. Reuse its register as tmp for the limit,
+	// directory, and cache address to stay within the four-GP floor without
+	// allocating after conditional branches.
+	tmp := delta
 	f.ld32(tmp, base, -int32(bdMaxPages))
 	f.cmpRR(nw, tmp, false)
 	failMax := f.a.Bcond(condA)
@@ -2963,7 +2965,14 @@ func (f *zT1Body) staticallyInBounds(off uint64, size int) bool {
 		return false
 	}
 	memory, ok := f.m.MemoryType(0)
-	return ok && !memory.Limits.Addr64 && bound+off+uint64(size) <= memory.Limits.Min<<16
+	if !ok || memory.Limits.Addr64 {
+		return false
+	}
+	pageShift := memory.EffectivePageSizeLog2()
+	if pageShift > 32 || memory.Limits.Min > (^uint64(0))>>pageShift {
+		return false
+	}
+	return bound+off+uint64(size) <= memory.Limits.Min<<pageShift
 }
 
 type memLoadCacheEntry struct {
@@ -3672,8 +3681,9 @@ func (f *zT1Body) straightLineLoadExtent(r *wasm.Reader, kind uint8, idx uint32,
 			if err != nil {
 				return extent
 			}
-			nextKind, nextIdx = 1, x
-			if floatLoadSpanEnabled && !crossedSelect && kind == 1 && x == idx {
+			lx := x + uint32(f.localBase)
+			nextKind, nextIdx = 1, lx
+			if floatLoadSpanEnabled && !crossedSelect && kind == 1 && lx == idx {
 				if d, ok := f.peekPositiveLoadOffset(&scan); ok {
 					nextBias = d
 					extended = true
@@ -3695,7 +3705,7 @@ func (f *zT1Body) straightLineLoadExtent(r *wasm.Reader, kind uint8, idx uint32,
 			}
 		case op == 0x21 || op == 0x22:
 			x, err := scan.U32()
-			if err != nil || kind == 1 && x == idx {
+			if err != nil || kind == 1 && x+uint32(f.localBase) == idx {
 				return extent
 			}
 		case op >= 0x28 && op <= 0x35:

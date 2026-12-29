@@ -105,8 +105,9 @@ func (f *zT1Body) emitGCArray(sub uint32, r *wasm.Reader) error {
 		}
 		if fuseFill {
 			fill.finish(f, r)
+		} else {
+			f.skipProvedGCAllocationCast(r, typeIndex)
 		}
-		f.skipProvedGCAllocationCast(r, typeIndex)
 		return nil
 	case 10: // array.new_elem typeidx elemidx
 		typeIndex, err := r.U32()
@@ -282,7 +283,7 @@ func (f *zT1Body) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if !f.gcV6ABI && f.emitDirectGCArrayGet(typeIndex, helper, 0, 0, false) {
 			return nil
 		}
-		if !f.gcV6ABI && sub == 11 && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
+		if !f.gcV6ABI && sub == 11 && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefTypeInType(f.m, typeIndex, field.Storage().Val()) {
 			if target, ok := f.stagedGCType(typeIndex); ok && target.Final {
 				return f.emitNativeFinalArrayRefGet(typeIndex)
 			}
@@ -314,7 +315,7 @@ func (f *zT1Body) emitGCArray(sub uint32, r *wasm.Reader) error {
 			return nil
 		}
 		if !f.gcV6ABI {
-			if target, found := f.stagedGCType(typeIndex); found && target.Final && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
+			if target, found := f.stagedGCType(typeIndex); found && target.Final && field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefTypeInType(f.m, typeIndex, field.Storage().Val()) {
 				f.gcOpcodeBarrier = true
 				f.stats.peep("gc-barrier-slow")
 				return f.emitNativeCardSafeArrayRefSet(typeIndex, valueType)
@@ -361,7 +362,7 @@ func (f *zT1Body) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if !f.gcV6ABI && (f.emitDirectGCArrayFill(typeIndex) || f.emitDynamicGCArrayFill(typeIndex)) {
 			return nil
 		}
-		if field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, field.Storage().Val()) {
+		if field.Storage().Val().Kind() == wasm.ValRef && gcFrameRefTypeInType(f.m, typeIndex, field.Storage().Val()) {
 			f.stats.peep("gc-barrier-slow")
 			f.gcOpcodeBarrier = true
 		} else {
@@ -400,7 +401,7 @@ func (f *zT1Body) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if !ok || field.Mut() != wasm.Var || field.Storage().Val().Kind() != wasm.ValRef {
 			return fmt.Errorf("amd64: array.init_elem type %d is unavailable", typeIndex)
 		}
-		if gcFrameRefType(f.m, field.Storage().Val()) {
+		if gcFrameRefTypeInType(f.m, typeIndex, field.Storage().Val()) {
 			f.gcOpcodeBarrier = true
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(typeIndex)})
@@ -429,7 +430,7 @@ func (f *zT1Body) emitGCArray(sub uint32, r *wasm.Reader) error {
 		if !f.gcV6ABI && (f.emitDirectGCArrayCopy(dstType, srcType) || f.emitDynamicGCArrayCopy(dstType, srcType)) {
 			return nil
 		}
-		if dstField.Storage().Val().Kind() == wasm.ValRef && gcFrameRefType(f.m, dstField.Storage().Val()) {
+		if dstField.Storage().Val().Kind() == wasm.ValRef && gcFrameRefTypeInType(f.m, dstType, dstField.Storage().Val()) {
 			f.gcOpcodeBarrier = true
 		}
 		f.pushValue(storage{kind: stConst, typ: mtI32, cval: int64(dstType)})
@@ -913,7 +914,7 @@ func (f *zT1Body) tryForwardGCFreshArray16Get(typeIndex uint32) bool {
 	}
 	f.dropValue() // bounded, nontrapping index mask
 	f.dropValue() // unchanged fresh object local
-	f.pushValue(fact.value)
+	f.pushGCForwardedValue(fact.value)
 	f.invalidateGCFreshStructFact()
 	f.stats.peep("gc-fresh-array-get-forward")
 	return true
@@ -1422,7 +1423,7 @@ func nativeGCArrayLayoutForMode(enabled bool, m *wasm.Module, typeIndex uint32, 
 	if field.Storage().Val().Kind() == wasm.ValRef {
 		heap := field.Storage().Val().Ref().Heap()
 		abstract := heap.Kind() == wasm.HeapAbs && (heap.Abs() == wasm.HeapAny || heap.Abs() == wasm.HeapEq)
-		if field.Storage().Packed() || size != 4 || (!abstract && (!typedDefault || !gcFrameRefType(m, field.Storage().Val()))) {
+		if field.Storage().Packed() || size != 4 || (!abstract && (!typedDefault || !gcFrameRefTypeInType(m, typeIndex, field.Storage().Val()))) {
 			return nativeGCArrayAllocLayout{}, false
 		}
 		layout.ref = true
@@ -1794,18 +1795,16 @@ func emitModuleGCResolveObjectStub(a *x64.Asm, subtype, bounded, arrayOperand bo
 	a.Push(R11)
 	a.MovRegReg32(RDI, RCX) // required object extent
 
-	a.TestSelf(RAX, false)
+	a.TestSelf(RAX, true)
 	nullFailure := a.JccPlaceholder(condE)
+	a.MovReg64(R10, RAX)
+	a.ShiftImm(5, R10, 32, true)
+	a.TestSelf(R10, true)
+	castFailures := []int{a.JccPlaceholder(condNE)}
 	a.MovRegReg32(R10, RAX)
 	a.AluRI(4, R10, 1, false)
 	a.TestSelf(R10, false)
-	castFailures := []int{a.JccPlaceholder(condNE)}
-	if arrayOperand {
-		a.MovReg64(R10, RAX)
-		a.ShiftImm(5, R10, 32, true)
-		a.TestSelf(R10, true)
-		castFailures = append(castFailures, a.JccPlaceholder(condNE))
-	}
+	castFailures = append(castFailures, a.JccPlaceholder(condNE))
 
 	// Immutable view/type-map shape was proved at artifact load + instantiation.
 	a.Load64(R8, RBX, -int32(abi.GCNativeViewPtrOffset))
@@ -2331,7 +2330,7 @@ func (f *zT1Body) emitSharedCheckedGCObjectPinnedTrap(object *elem, localType, r
 func (f *zT1Body) emitCheckedGCObject(object *elem, localType, requiredBytes uint32) (obj Reg, done func()) {
 	ref := f.materialize(object)
 	f.pinned = f.pinned.add(ref)
-	f.a.TestSelf(ref, false)
+	f.a.TestSelf(ref, true)
 	f.trapIf(condE, trapNullReference)
 
 	view := f.allocReg(maskOf(ref))
@@ -2339,7 +2338,11 @@ func (f *zT1Body) emitCheckedGCObject(object *elem, localType, requiredBytes uin
 	tmp := f.allocReg(maskOf(ref, view))
 	f.pinned = f.pinned.add(tmp)
 
-	// Reject i31 immediates and malformed handles before indexing metadata.
+	// Reject foreign 64-bit anyref words, i31 immediates, and malformed handles.
+	f.a.MovReg64(tmp, ref)
+	f.a.ShiftImm(5, tmp, 32, true)
+	f.a.TestSelf(tmp, true)
+	f.trapIf(condNE, trapCastFailure)
 	f.a.MovRegReg32(tmp, ref)
 	f.a.AluRI(4, tmp, 1, false)
 	f.a.TestSelf(tmp, false)
@@ -2413,8 +2416,8 @@ func (f *zT1Body) emitCheckedGCObject(object *elem, localType, requiredBytes uin
 }
 
 func (f *zT1Body) emitNativeFinalCastArrayLen(typeIndex uint32, nullable bool) error {
+	f.flush()
 	object := f.popValue()
-	f.flush() // preserve only values below the consumed reference across the stub
 	ref := f.materialize(object)
 	if ref != RAX {
 		f.a.MovReg64(RAX, ref)
@@ -2437,9 +2440,10 @@ func (f *zT1Body) emitNativeFinalCastArrayLen(typeIndex uint32, nullable bool) e
 }
 
 func (f *zT1Body) emitNativeDefinedCast(typeIndex uint32, nullable, exact, trustStored bool) error {
-	object := f.popValue()
-	trusted := gcSharedStubsEnabled && trustStored && f.opt(optValueFacts) && object.isValue() && object.st.valueFacts().has(factGCStoredRef)
+	top := f.s.back()
+	trusted := gcSharedStubsEnabled && trustStored && f.opt(optValueFacts) && top != nil && top.isValue() && top.st.valueFacts().has(factGCStoredRef)
 	f.flush()
+	object := f.popValue()
 	ref := f.materialize(object)
 	if ref != RAX {
 		f.a.MovReg64(RAX, ref)
@@ -2518,8 +2522,8 @@ func (f *zT1Body) emitNativeDefinedCast(typeIndex uint32, nullable, exact, trust
 }
 
 func (f *zT1Body) emitNativeDefinedTest(typeIndex uint32, nullable bool) error {
-	object := f.popValue()
 	f.flush()
+	object := f.popValue()
 	ref := f.materialize(object)
 	if ref != RAX {
 		f.a.MovReg64(RAX, ref)
@@ -2560,8 +2564,8 @@ func (f *zT1Body) emitNativeDefinedTest(typeIndex uint32, nullable bool) error {
 }
 
 func (f *zT1Body) emitNativeFinalCastStructFieldAddress(typeIndex, required uint32, nullable bool) error {
-	object := f.popValue()
 	f.flush()
+	object := f.popValue()
 	ref := f.materialize(object)
 	if ref != RAX {
 		f.a.MovReg64(RAX, ref)
@@ -3272,7 +3276,11 @@ func (f *zT1Body) emitNativeArrayAllocStub(site gcArrayAllocStubSite) {
 	addFallback(a.JccPlaceholder(condE))
 
 	emitValidateRef := func(slot uint32) {
-		a.Load32(RAX, controlReg, hcArgs+int32(slot*8))
+		a.Load64(RAX, controlReg, hcArgs+int32(slot*8))
+		a.MovReg64(RDX, RAX)
+		a.ShiftImm(5, RDX, 32, true)
+		a.TestSelf(RDX, true)
+		addFallback(a.JccPlaceholder(condNE))
 		a.TestSelf(RAX, false)
 		nullOK := -1
 		if layout.nullable {
@@ -3671,7 +3679,11 @@ func (f *zT1Body) emitNativeStructAlloc(typeIndex uint32, dead, inline bool, arg
 			continue
 		}
 		typed := typedTargets != nil && st.Comp.Fields[i].Storage().Val().Ref().Heap().Kind() == wasm.HeapTypeIndex
-		loadArg32(RAX, field.Slot)
+		loadArg64(RAX, field.Slot)
+		a.MovReg64(RDX, RAX)
+		a.ShiftImm(5, RDX, 32, true)
+		a.TestSelf(RDX, true)
+		addFallback(a.JccPlaceholder(condNE))
 		a.TestSelf(RAX, false)
 		nullOK := -1
 		if field.Nullable {
@@ -4534,11 +4546,21 @@ func (f *zT1Body) emitNativeBarrierSafeStructRefSetStub() {
 			a.Push(R9 + Reg(i))
 		}
 	}
-	a.MovRegReg32(RDI, RSI) // compact child
-	a.MovRegReg32(RSI, RCX) // required parent extent
-	var fallback [24]int
+	var fallback [32]int
 	nfallback := 0
 	addFallback := func(site int) { fallback[nfallback], nfallback = site, nfallback+1 }
+
+	a.MovReg64(R10, RAX)
+	a.ShiftImm(5, R10, 32, true)
+	a.TestSelf(R10, true)
+	addFallback(a.JccPlaceholder(condNE))
+	a.MovReg64(R10, RSI)
+	a.ShiftImm(5, R10, 32, true)
+	a.TestSelf(R10, true)
+	addFallback(a.JccPlaceholder(condNE))
+
+	a.MovRegReg32(RDI, RSI) // compact child
+	a.MovRegReg32(RSI, RCX) // required parent extent
 
 	a.TestSelf(RAX, false)
 	addFallback(a.JccPlaceholder(condE))
@@ -4710,12 +4732,22 @@ func (f *zT1Body) emitNativeCardSafeArrayRefSetStub() {
 			a.Push(R9 + Reg(i))
 		}
 	}
-	a.Push(RAX)             // compact parent for object-card identity validation
-	a.MovRegReg32(RDI, RSI) // compact child
-	a.MovRegReg32(RSI, RCX) // array index
-	var fallback [24]int
+	a.Push(RAX) // compact parent for object-card identity validation
+	var fallback [32]int
 	nfallback := 0
 	addFallback := func(site int) { fallback[nfallback], nfallback = site, nfallback+1 }
+
+	a.MovReg64(R10, RAX)
+	a.ShiftImm(5, R10, 32, true)
+	a.TestSelf(R10, true)
+	addFallback(a.JccPlaceholder(condNE))
+	a.MovReg64(R10, RSI)
+	a.ShiftImm(5, R10, 32, true)
+	a.TestSelf(R10, true)
+	addFallback(a.JccPlaceholder(condNE))
+
+	a.MovRegReg32(RDI, RSI) // compact child
+	a.MovRegReg32(RSI, RCX) // array index
 
 	a.TestSelf(RAX, false)
 	addFallback(a.JccPlaceholder(condE))
@@ -4891,7 +4923,6 @@ func (f *zT1Body) emitDirectGCStructGet(reader *wasm.Reader, typeIndex, fieldInd
 	if f.gcResolved.valid {
 		f.gcResolved.inputTop = false
 	}
-	oldFloor := f.spillFloor
 	spillCache := hasLocal && f.cacheGCCastStructAddress(reader, local, typeIndex)
 	required := gc.PayloadOffset + off + uint32(scalar.size)
 	if spillCache {
@@ -4917,6 +4948,8 @@ func (f *zT1Body) emitDirectGCStructGet(reader *wasm.Reader, typeIndex, fieldInd
 	}
 	var obj Reg
 	var done func()
+	oldFloor := f.spillFloor
+	raisedFloor := false
 	if gcResolveReuseEnabled && hasLocal && f.gcResolved.valid &&
 		f.gcResolved.local == local && f.gcResolved.typeIndex == typeIndex && required <= f.gcResolved.requiredBytes {
 		// The unchanged local and complete extent are already checked. No call
@@ -4927,11 +4960,17 @@ func (f *zT1Body) emitDirectGCStructGet(reader *wasm.Reader, typeIndex, fieldInd
 		f.stats.peep("gc-resolve-reuse")
 		f.stats.peep("gc-resolve-reuse-no-flush")
 	} else {
+		retain := f.retainGCResolvedAddress(reader, local, hasLocal)
+		if !retain && f.gcResolved.valid {
+			f.invalidateGCResolvedObject()
+		}
 		f.flush()
+		oldFloor = f.spillFloor
 		f.spillFloor = f.curSpillSlot()
+		raisedFloor = true
 		object := f.popValue()
 		obj, done = f.emitDirectGCObjectWithSubtypeCache(object, typeIndex, required, local, hasLocal, !final,
-			f.retainGCResolvedAddress(reader, local, hasLocal), spillCache, oldFloor)
+			retain, spillCache, oldFloor)
 	}
 	disp := int32(gc.PayloadOffset + off)
 	if scalar.typ.isFloat() {
@@ -4941,7 +4980,7 @@ func (f *zT1Body) emitDirectGCStructGet(reader *wasm.Reader, typeIndex, fieldInd
 		if f.gcResolved.valid && f.gcResolved.spill && !spillCache {
 			f.invalidateGCResolvedObject()
 		}
-		if !f.gcResolved.valid || !f.gcResolved.spill {
+		if raisedFloor && (!f.gcResolved.valid || !f.gcResolved.spill) {
 			f.spillFloor = oldFloor
 		}
 		f.pushFReg(x, scalar.typ)
@@ -4954,7 +4993,7 @@ func (f *zT1Body) emitDirectGCStructGet(reader *wasm.Reader, typeIndex, fieldInd
 	if f.gcResolved.valid && f.gcResolved.spill && !spillCache {
 		f.invalidateGCResolvedObject()
 	}
-	if !f.gcResolved.valid || !f.gcResolved.spill {
+	if raisedFloor && (!f.gcResolved.valid || !f.gcResolved.spill) {
 		f.spillFloor = oldFloor
 	}
 	f.pushReg(result, scalar.typ)
@@ -4973,6 +5012,9 @@ func (f *zT1Body) emitDirectGCStructSet(typeIndex, fieldIndex uint32) bool {
 	}
 	valueRoot := f.s.back()
 	local, hasLocal := gcLocalProvenance(f.s.prev(f.s.baseOfValentBlock(valueRoot)))
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()
@@ -5011,6 +5053,9 @@ func (f *zT1Body) emitDirectGCArrayLen(typeIndex uint32) bool {
 		kind = gcSharedStubResolveSubtypeObject
 	}
 	local, hasLocal := gcLocalProvenance(f.s.back())
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()
@@ -5031,6 +5076,9 @@ func (f *zT1Body) emitDirectGCArrayGet(typeIndex uint32, helper uint32, knownInd
 	}
 	indexRoot := f.s.back()
 	local, hasLocal := gcLocalProvenance(f.s.prev(f.s.baseOfValentBlock(indexRoot)))
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()
@@ -5142,6 +5190,9 @@ func (f *zT1Body) emitDirectGCArraySet(typeIndex, knownIndex, knownLength uint32
 	valueRoot := f.s.back()
 	indexRoot := f.s.prev(f.s.baseOfValentBlock(valueRoot))
 	local, hasLocal := gcLocalProvenance(f.s.prev(f.s.baseOfValentBlock(indexRoot)))
+	if f.gcResolved.valid && f.gcResolved.spill {
+		f.invalidateGCResolvedObject()
+	}
 	f.flush()
 	oldFloor := f.spillFloor
 	f.spillFloor = f.curSpillSlot()
@@ -5830,7 +5881,7 @@ func (f *zT1Body) setPendingGCCastReference(sub uint32, target int64, exact bool
 // for large, adversarial bodies. Inline readers and custom instruction semantics
 // are deliberately excluded.
 func (f *zT1Body) prepareGCPureIf(reader *wasm.Reader, op byte, minCtrl int) {
-	if op != 0x04 || !f.gcResolved.valid || f.unreachable || minCtrl != 0 ||
+	if op != 0x04 || !f.gcResolved.valid || f.gcResolved.spill || f.unreachable || minCtrl != 0 ||
 		f.moduleEH || len(f.customInstructions) != 0 || f.gcPureIfSites >= 16 {
 		return
 	}
@@ -6957,16 +7008,18 @@ func (f *zT1Body) emitGCI31Test(sub uint32, r *wasm.Reader) error {
 			f.pushValue(storage{kind: stConst, typ: mtI32, cval: matched})
 			return nil
 		}
-		if _, targetIsFunc := f.m.TypeFunc(uint32(heap)); targetIsFunc && top != nil && top.isValue() && top.st.kind == stFuncRef && top.st.aux >= uint32(f.m.ImportedFuncCount()) && top.st.aux < uint32(len(f.m.FuncTypes)) {
-			f.popValue()
-			actual := wasm.Ref(false, wasm.IndexedHeap(f.m.FuncTypes[top.st.index()]), false)
-			required := wasm.Ref(nullable, wasm.IndexedHeap(wasm.TypeIdx{Index: uint32(heap)}), false)
-			matched := int64(0)
-			if f.m.ReferenceTypeSubtype(actual, required) {
-				matched = 1
+		if _, targetIsFunc := f.m.TypeFunc(uint32(heap)); targetIsFunc && top != nil && top.isValue() && top.st.kind == stFuncRef && top.st.aux >= uint32(f.m.ImportedFuncCount()) {
+			if sourceType, ok := f.m.FuncTypeIndex(top.st.aux); ok {
+				f.popValue()
+				actual := wasm.Ref(false, wasm.IndexedHeap(sourceType), false)
+				required := wasm.Ref(nullable, wasm.IndexedHeap(wasm.TypeIdx{Index: uint32(heap)}), false)
+				matched := int64(0)
+				if f.m.ReferenceTypeSubtype(actual, required) {
+					matched = 1
+				}
+				f.pushValue(storage{kind: stConst, typ: mtI32, cval: matched})
+				return nil
 			}
-			f.pushValue(storage{kind: stConst, typ: mtI32, cval: matched})
-			return nil
 		}
 	}
 	_, targetIsFunc := f.m.TypeFunc(uint32(heap))
@@ -7214,6 +7267,7 @@ func (f *zT1Body) emitGCI31Cast(sub uint32, r *wasm.Reader) error {
 		return fmt.Errorf("amd64: staged ref.cast heap %d is not i31", heap)
 	}
 	value := f.materialize(f.popValue())
+	tag := f.allocReg(maskOf(value))
 	var nullableDone int
 	if sub == 23 {
 		f.a.TestSelf(value, true)
@@ -7222,15 +7276,14 @@ func (f *zT1Body) emitGCI31Cast(sub uint32, r *wasm.Reader) error {
 		f.a.TestSelf(value, true)
 		f.trapIf(condE, trapCastFailure)
 	}
-	tag := f.allocReg(maskOf(value))
 	f.a.MovRegReg32(tag, value)
 	f.a.AluRI(4, tag, 1, false)
 	f.a.TestSelf(tag, false)
 	f.trapIf(condE, trapCastFailure)
-	f.release(tag)
 	if sub == 23 {
 		f.a.PatchRel32(nullableDone, f.a.Len())
 	}
+	f.release(tag)
 	f.pushReg(value, mtI64)
 	return nil
 }
@@ -7465,13 +7518,13 @@ func (f *zT1Body) emitDynamicFunctionSubtypeTest(targetType uint32, nullable boo
 
 func (f *zT1Body) emitLocalFunctionSubtypeIdentityCheck(value Reg, targetType uint32, nullable, exactTarget bool, trapCode uint32) {
 	success := make([]int, 0, f.m.ImportedFuncCount()+len(f.m.FuncTypes)+1)
+	base := f.allocReg(maskOf(value))
+	candidate := f.allocReg(maskOf(value, base))
 	if nullable {
 		f.a.TestSelf(value, true)
 		success = append(success, f.a.JccPlaceholder(condE))
 	}
-	base := f.allocReg(maskOf(value))
 	f.a.Load64(base, RBX, -int32(offFuncRefDescPtr))
-	candidate := f.allocReg(maskOf(value, base))
 	required := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: targetType}), exactTarget)
 	total := f.m.ImportedFuncCount() + len(f.m.FuncTypes)
 	for functionIndex := 0; functionIndex < total; functionIndex++ {
@@ -7489,12 +7542,25 @@ func (f *zT1Body) emitLocalFunctionSubtypeIdentityCheck(value Reg, targetType ui
 			success = append(success, f.a.JccPlaceholder(condE))
 		}
 	}
-	f.release(candidate)
-	f.release(base)
 	f.trapAlways(trapCode)
 	done := f.a.Len()
 	for _, site := range success {
 		f.a.PatchRel32(site, done)
+	}
+	f.release(candidate)
+	f.release(base)
+}
+
+func gcAnyHierarchyHeap(m *wasm.Module, heap int64) bool {
+	if heap >= 0 {
+		sub, ok := nativeGCFlatType(m, uint32(heap))
+		return ok && (sub.Comp.Kind == wasm.CompStruct || sub.Comp.Kind == wasm.CompArray)
+	}
+	switch heap {
+	case -18, -19, -20, -21, -22, -15: // any, eq, i31, struct, array, none
+		return true
+	default:
+		return false
 	}
 }
 
@@ -7520,14 +7586,43 @@ func (f *zT1Body) emitGCBranchCast(sub uint32, r *wasm.Reader) error {
 	if err != nil {
 		return err
 	}
+	isGCAny := gcAnyHierarchyHeap(f.m, target)
 	f.materializePendingTraps()
 	value := f.materialize(f.popValue())
 	copyReg := f.allocReg(maskOf(value))
 	f.a.MovReg64(copyReg, value)
-	original := f.pushReg(value, mtI64) // original identity for either selected edge
-	f.markGCReference(original)
+	original := f.pushReg(value, mtI64)    // original identity for either selected edge
 	copyValue := f.pushReg(copyReg, mtI64) // copied helper operand
-	f.markGCReference(copyValue)
+	if isGCAny {
+		f.markGCReference(original)
+		f.markGCReference(copyValue)
+	}
+	if target >= 0 {
+		if _, targetIsFunc := f.m.TypeFunc(uint32(target)); targetIsFunc {
+			if err := f.emitDynamicFunctionSubtypeTest(uint32(target), flags&2 != 0); err != nil {
+				return err
+			}
+			return f.brOnCastResult(depth, sub == 24)
+		}
+	}
+	if target == -16 || target == -17 || target == -23 || target == -13 || target == -14 || target == -12 {
+		ref := f.materialize(f.popValue())
+		if target == -16 || target == -17 || target == -23 {
+			if flags&2 != 0 {
+				f.a.MovImm32(ref, 1)
+			} else {
+				f.a.TestSelf(ref, true)
+				f.a.SetccReg(condNE, ref)
+			}
+		} else if flags&2 != 0 {
+			f.a.TestSelf(ref, true)
+			f.a.SetccReg(condE, ref)
+		} else {
+			f.a.AluRR(aluTable[opXor].rr, ref, ref, false)
+		}
+		f.pushReg(ref, mtI32)
+		return f.brOnCastResult(depth, sub == 24)
+	}
 	if f.gcV6ABI && !exactTarget && f.gcStructHelpers && f.emitV6DirectRefTest(target, flags&2 != 0) {
 		return f.brOnCastResult(depth, sub == 24)
 	}
@@ -7756,6 +7851,9 @@ func gcFrameRefType(m *wasm.Module, t wasm.ValType) bool {
 		}
 		return kind == wasm.CompStruct || kind == wasm.CompArray
 	case wasm.HeapTypeIndex:
+		if heap.Type().Rec {
+			return true
+		}
 		index := heap.Type().Index
 		for _, group := range m.Types {
 			if index < uint32(len(group.SubTypes)) {
@@ -7768,6 +7866,25 @@ func gcFrameRefType(m *wasm.Module, t wasm.ValType) bool {
 	default:
 		return true
 	}
+}
+
+func gcFrameRefTypeInType(m *wasm.Module, ownerTypeIndex uint32, t wasm.ValType) bool {
+	if t.Kind() != wasm.ValRef {
+		return false
+	}
+	heap := t.Ref().Heap()
+	if heap.Kind() == wasm.HeapTypeIndex && heap.Type().Rec {
+		base, _, found := nativeGCRecGroup(m, ownerTypeIndex)
+		if !found {
+			return true
+		}
+		sub, ok := nativeGCFlatType(m, base+heap.Type().Index)
+		if !ok {
+			return true
+		}
+		return sub.Comp.Kind == wasm.CompStruct || sub.Comp.Kind == wasm.CompArray
+	}
+	return gcFrameRefType(m, t)
 }
 
 func (f *zT1Body) gcFrameLocal(index int) bool {

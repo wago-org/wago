@@ -82,7 +82,8 @@ func TestClosePreparationOrdersTerminalHooks(t *testing.T) {
 func TestCloseTerminalWaitsForConstruction(t *testing.T) {
 	var after atomic.Int32
 	_, in := closeCompletionInstance(t, &hookRegistry{afterClose: []func(InstanceCloseEvent){func(InstanceCloseEvent) { after.Add(1) }}})
-	in.beginConstruction(nil)
+	var noReservation pluginReservation
+	in.beginConstruction(noReservation)
 	if err := in.Close(); err != nil {
 		t.Fatal(err)
 	}

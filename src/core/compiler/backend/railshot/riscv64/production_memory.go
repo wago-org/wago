@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -128,7 +128,11 @@ func (f *integerEmitter) productionMemorySizeGrowTypedAt(index uint32, grow, add
 			f.a.Lwu(enc.X5, enc.X13, 0)
 			f.patchBulk(done)
 		} else {
-			f.productionMemorySizeAt(index, enc.X5)
+			// Shared memory.size requires acquire ordering so subsequent accesses
+			// observe any growth published by another agent.
+			f.productionMemoryBaseAt(index, enc.X28)
+			f.a.Addi(enc.X28, enc.X28, -abi.ActualLinMemByteSize64Offset)
+			f.a.LrD(enc.X5, enc.X28, enc.AtomicAcquire)
 			if pageLog != 0 {
 				f.a.Srli(enc.X5, enc.X5, pageLog)
 			}

@@ -12,6 +12,7 @@ import (
 	"runtime"
 
 	"github.com/wago-org/wago/cli/internal/command"
+	internalparallel "github.com/wago-org/wago/cli/internal/parallel"
 	"github.com/wago-org/wago/cli/internal/settings"
 )
 
@@ -36,14 +37,22 @@ func RuntimeCommands() []*command.Cmd {
 		parallel,
 	)
 	runFlags = append(runFlags, profileFlags...)
+	runCmd := &command.Cmd{Name: "run", Summary: "compile and execute a WebAssembly module (default)", Args: "<file> [args...]", Flags: runFlags, Knobs: cloneFlags(knobs), PassThrough: true}
+	runCmd.Normalize = func(args []string) ([]string, error) {
+		return internalparallel.NormalizeArgs(args, runCmd.AllFlags(), false)
+	}
+	validateCmd := &command.Cmd{Name: "validate", Aliases: []string{"check"}, Summary: "decode and validate a module", Args: "<file>", Flags: []command.Flag{parallel}, Automation: command.JSONOutput}
+	validateCmd.Normalize = func(args []string) ([]string, error) {
+		return internalparallel.NormalizeArgs(args, validateCmd.AllFlags(), false)
+	}
 	return []*command.Cmd{
-		{Name: "run", Summary: "compile and execute a WebAssembly module (default)", Args: "<file> [args...]", Flags: runFlags, Knobs: cloneFlags(knobs), PassThrough: true},
+		runCmd,
 		{Name: "module", Aliases: []string{"mod"}, Summary: "inspect a module's imports, exports, and required capabilities", Children: []*command.Cmd{
 			{Name: "imports", Summary: "list a module's imports", Args: "<file>", Automation: command.JSONOutput},
 			{Name: "exports", Summary: "list a module's exports and types", Args: "<file>", Automation: command.JSONOutput},
 			{Name: "capabilities", Aliases: []string{"caps"}, Summary: "list required capabilities", Args: "<file>", Automation: command.JSONOutput},
 		}},
-		{Name: "validate", Aliases: []string{"check"}, Summary: "decode and validate a module", Args: "<file>", Flags: []command.Flag{parallel}, Automation: command.JSONOutput},
+		validateCmd,
 	}
 }
 

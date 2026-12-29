@@ -66,6 +66,8 @@ func (fn *WasmFunc) callGCPrepared() (err error) {
 			defer st.LeaveNative()
 		}
 	}
+	v6Imported := in.enterV6NativeImportedDomains()
+	defer v6Imported.leave()
 	if hasHostInvocationBindings() {
 		restore := bindHostInvocationParent(in, nil)
 		defer restore.restore()

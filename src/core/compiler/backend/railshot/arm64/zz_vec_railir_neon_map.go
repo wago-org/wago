@@ -924,13 +924,20 @@ func (zColdNeon) matchNeonMapLoop(f *irFunc, hdrID uint16) (neonMapPlan, bool) {
 	// Collect stores and verify no calls/traps/other side effects in loop.
 	var storeNodes [4]uint16
 	nStores := 0
+	var nodeSeq map[uint16]int
+	seqCur := 0
 	for bi := 0; bi < nLoopBlks; bi++ {
 		for _, nid := range f.Blocks[loopBlks[bi]].Nodes {
 			nd := &f.Nodes[nid]
 			if nd.Dead {
 				continue
 			}
+			seqCur++
 			if nd.Op == irStore {
+				if nodeSeq == nil {
+					nodeSeq = make(map[uint16]int, 16)
+				}
+				nodeSeq[nid] = seqCur
 				if nStores >= len(storeNodes) {
 					return plan, false
 				}
@@ -969,6 +976,10 @@ func (zColdNeon) matchNeonMapLoop(f *irFunc, hdrID uint16) (neonMapPlan, bool) {
 				continue
 			}
 			if nd.Op == irLoad {
+				if nodeSeq == nil {
+					nodeSeq = make(map[uint16]int, 16)
+				}
+				nodeSeq[nid] = seqCur
 				continue
 			}
 			if !nd.Op.IsPure() {
@@ -2138,6 +2149,19 @@ func (zColdNeon) matchNeonMapLoop(f *irFunc, hdrID uint16) (neonMapPlan, bool) {
 		}
 		plan.nBases--
 	}
+	// Reject post-store same-address loads (RAW dependence: store(a[i]) followed by
+	// load(a[i])) BEFORE preUnroll compaction, because NEON emits all loads before stores.
+	for si := 0; si < plan.nStores; si++ {
+		st := plan.stores[si]
+		stSeq := nodeSeq[st.nodeID]
+		for _, op := range plan.ops {
+			if op.kind == nmOpLoad && op.baseIdx == st.baseIdx && op.off == st.off {
+				if nodeSeq[op.nodeID] > stSeq {
+					return plan, false
+				}
+			}
+		}
+	}
 	if plan.preUnroll > 1 {
 		// Sort stores by ascending offset and verify all preUnroll lanes have
 		// consecutive offsets and structurally identical expression DAGs shifted by si*elemSz.
@@ -2269,7 +2293,7 @@ func (zColdNeon) matchNeonMapLoop(f *irFunc, hdrID uint16) (neonMapPlan, bool) {
 		return plan, false
 	}
 
-	minChunkBytes := int64(plan.lanes * plan.elemSz)
+	minChunkBytes := int64(2 * plan.lanes * plan.elemSz)
 	for si := 0; si < plan.nStores; si++ {
 		st := plan.stores[si]
 		for sj := si + 1; sj < plan.nStores; sj++ {
@@ -2318,20 +2342,30 @@ func (e *zColdEmitter) liveRegsAtLoopEntry(bid uint16) (usedGP, usedFP regMask) 
 	for _, mg := range e.modGlobals {
 		usedGP |= 1 << mg.reg
 	}
-	// For GP registers, mark EVERY GP reg assigned to any live node outside bid
-	// (or Phi of bid) as used — 100% immune to outer-loop or remat liveness
-	// subtleties. When multi-base loops need extra GP pointer regs, savedGPs
-	// below safely borrows and saves/restores them around the NEON body.
+	// For GP registers (and alt-home GP/FP registers), mark EVERY reg assigned
+	// to any live node outside bid (or Phi of bid) as used — 100% immune to
+	// outer-loop, remat, or alt-home liveness subtleties. When multi-base loops
+	// need extra GP pointer regs, savedGPs below safely borrows and saves/restores
+	// them around the NEON body.
 	for i := range e.ir.Nodes {
 		nd := &e.ir.Nodes[i]
-		if nd.Dead || nd.PhysReg == t2.RegNone || irIsFPBank(nd.Typ) {
+		if nd.Dead {
 			continue
 		}
 		if nd.Block != bid || nd.Op == irPhi {
-			usedGP |= 1 << nd.PhysReg
+			if nd.PhysReg != t2.RegNone && !irIsFPBank(nd.Typ) {
+				usedGP |= 1 << nd.PhysReg
+			}
+			if ah := e.ir.AltHomeOf(uint16(i)); ah.Kind != irAltNone {
+				if ah.Kind == irAltHi32 {
+					usedGP |= 1 << ah.Reg
+				} else {
+					usedFP |= 1 << ah.Reg
+				}
+			}
 		}
 	}
-	// Mark any live node's reg (and remat base reg) cleanly.
+	// Mark any live node's reg (and remat base reg / alt-home) cleanly.
 	var markVal func(v uint16, depth int)
 	markVal = func(v uint16, depth int) {
 		if depth > 4 || v == railIRNoVal || int(v) >= len(e.ir.Nodes) {
@@ -2346,6 +2380,12 @@ func (e *zColdEmitter) liveRegsAtLoopEntry(bid uint16) (usedGP, usedFP regMask) 
 				usedFP |= 1 << nd.PhysReg
 			} else {
 				usedGP |= 1 << nd.PhysReg
+			}
+		} else if ah := e.ir.AltHomeOf(v); ah.Kind != irAltNone {
+			if ah.Kind == irAltHi32 {
+				usedGP |= 1 << ah.Reg
+			} else {
+				usedFP |= 1 << ah.Reg
 			}
 		} else if nd.Remat && nd.Arg0 != railIRNoVal {
 			markVal(nd.Arg0, depth+1)
@@ -2924,7 +2964,7 @@ func (e *zColdVecEmit) tryEmitNeonMapPreLoop(bid uint16) int {
 
 	a := e.f.a
 	e.clobberX16()
-	var bailPatches [48]int
+	var bailPatches [64]int
 	nBail := 0
 	addBail := func(at int) {
 		bailPatches[nBail] = at
@@ -3207,18 +3247,13 @@ func (e *zColdVecEmit) tryEmitNeonMapPreLoop(bid uint16) int {
 				a.MovImm64(X1, spanOff)
 				a.Add64(X16, X16, X1)
 			}
-			if !e.f.guardMode {
-				if e.f.memSizeReg != regNone {
-					a.CmpReg64(X16, e.f.memSizeReg)
-				} else {
-					e.f.ld64(X1, linMemReg, -int32(bdCurBytes))
-					a.CmpReg64(X16, X1)
-				}
-				addBail(a.Bcond(a64.CondHI))
+			if e.f.memSizeReg != regNone {
+				a.CmpReg64(X16, e.f.memSizeReg)
 			} else {
-				a.LsrImm(X16, X16, 32, false)
-				addBail(a.Cbnz64(X16))
+				e.f.ld64(X1, linMemReg, -int32(bdCurBytes))
+				a.CmpReg64(X16, X1)
 			}
+			addBail(a.Bcond(a64.CondHI))
 		}
 	}
 
@@ -3276,7 +3311,12 @@ func (e *zColdVecEmit) tryEmitNeonMapPreLoop(bid uint16) int {
 				if tg.boundNode == railIRNoVal {
 					a.MovImm32(X16, int32(tg.addOff))
 				} else {
-					a.MovReg32(X16, Reg(e.ir.Nodes[tg.boundNode].PhysReg))
+					bn := &e.ir.Nodes[tg.boundNode]
+					if bn.Op.IsConst() {
+						a.MovImm32(X16, int32(uint32(bn.Imm64)))
+					} else {
+						a.MovReg32(X16, Reg(bn.PhysReg))
+					}
 					if tg.addOff != 0 {
 						if tg.addOff <= 4095 {
 							a.AddImm32(X16, X16, tg.addOff)
@@ -3290,7 +3330,10 @@ func (e *zColdVecEmit) tryEmitNeonMapPreLoop(bid uint16) int {
 					a.MovImm64(X1, uint64(tg.memOff))
 					a.Add64(X16, X16, X1)
 				}
-				a.MovImm64(X1, 0xFFFF_FFFC)
+				// Verify [X16, X16+4) is in bounds of current Wasm memory before loading.
+				e.f.ld64(X1, linMemReg, -int32(bdCurBytes))
+				a.SubsImm64(X1, X1, 4)
+				addBail(a.Bcond(a64.CondCC))
 				a.CmpReg64(X16, X1)
 				addBail(a.Bcond(a64.CondHI))
 				// Check [X16, X16+4) is disjoint from every store stream [storeStart, storeStart + (X17<<shB)).
@@ -3300,7 +3343,7 @@ func (e *zColdVecEmit) tryEmitNeonMapPreLoop(bid uint16) int {
 					if st.off != 0 {
 						if st.off > 0 && st.off <= 4095 {
 							a.AddImm32(X1, X1, uint32(st.off))
-						} else if st.off < 0 && -st.off <= 4095 {
+						} else if st.off < 0 && st.off >= -4095 {
 							a.SubImm32(X1, X1, uint32(-st.off))
 						} else {
 							// Store off > 4095: load into X1 without clobbering X16 by using Add64? Need X1 intact.
@@ -3334,7 +3377,7 @@ func (e *zColdVecEmit) tryEmitNeonMapPreLoop(bid uint16) int {
 				if tg.subConst != 0 {
 					if tg.subConst > 0 && tg.subConst <= 4095 {
 						a.SubImm32(X1, X1, uint32(tg.subConst))
-					} else if tg.subConst < 0 && -tg.subConst <= 4095 {
+					} else if tg.subConst < 0 && tg.subConst >= -4095 {
 						a.AddImm32(X1, X1, uint32(-tg.subConst))
 					} else {
 						a.MovImm32(X16, tg.subConst)
@@ -3355,7 +3398,7 @@ func (e *zColdVecEmit) tryEmitNeonMapPreLoop(bid uint16) int {
 				a.MovReg32(X16, ivReg)
 			} else if tg.ivAdd > 0 && tg.ivAdd <= 4095 {
 				a.AddImm32(X16, ivReg, uint32(tg.ivAdd))
-			} else if tg.ivAdd < 0 && -tg.ivAdd <= 4095 {
+			} else if tg.ivAdd < 0 && tg.ivAdd >= -4095 {
 				a.SubImm32(X16, ivReg, uint32(-tg.ivAdd))
 			} else {
 				a.MovImm32(X16, tg.ivAdd)
@@ -3862,6 +3905,18 @@ func (e *zColdVecEmit) tryEmitNeonMapPreLoop(bid uint16) int {
 	}
 
 	for ai := 0; ai < plan.nAccs; ai++ {
+		dOp := plan.accPhis[ai].deltaOp
+		d0 := regs0[dOp]
+		if d0 == regNone {
+			emitSplat(plan.ops[dOp], vRemat0)
+			d0 = vRemat0
+		}
+		d1 := d0
+		if unroll == 2 {
+			if r1 := regs1[dOp]; r1 != regNone {
+				d1 = r1
+			}
+		}
 		if plan.accPhis[ai].typ.isFloat() {
 			accR := plan.accPhis[ai].reg
 			is64 := plan.elemTyp == mtF64
@@ -3890,30 +3945,37 @@ func (e *zColdVecEmit) tryEmitNeonMapPreLoop(bid uint16) int {
 					}
 				}
 			}
-			emitFPAcc(regs0[plan.accPhis[ai].deltaOp])
+			emitFPAcc(d0)
 			if unroll == 2 {
-				emitFPAcc(regs1[plan.accPhis[ai].deltaOp])
+				emitFPAcc(d1)
 			}
 			continue
 		}
 		if plan.accPhis[ai].typ == mtI64 {
-			a.NeonAddD(accRegs[ai], accRegs[ai], regs0[plan.accPhis[ai].deltaOp])
+			a.NeonAddD(accRegs[ai], accRegs[ai], d0)
 			if unroll == 2 {
-				a.NeonAddD(accRegs[ai], accRegs[ai], regs1[plan.accPhis[ai].deltaOp])
+				a.NeonAddD(accRegs[ai], accRegs[ai], d1)
 			}
 		} else {
-			a.NeonAddS(accRegs[ai], accRegs[ai], regs0[plan.accPhis[ai].deltaOp])
+			a.NeonAddS(accRegs[ai], accRegs[ai], d0)
 			if unroll == 2 {
-				a.NeonAddS(accRegs[ai], accRegs[ai], regs1[plan.accPhis[ai].deltaOp])
+				a.NeonAddS(accRegs[ai], accRegs[ai], d1)
 			}
 		}
 	}
 	for di := 0; di < plan.nDelays; di++ {
+		sOp := plan.delayPhis[di].srcOp
+		var sr Reg
 		if unroll == 2 {
-			a.NeonMov16b(delayRegs[di], regs1[plan.delayPhis[di].srcOp])
+			sr = regs1[sOp]
 		} else {
-			a.NeonMov16b(delayRegs[di], regs0[plan.delayPhis[di].srcOp])
+			sr = regs0[sOp]
 		}
+		if sr == regNone {
+			emitSplat(plan.ops[sOp], vRemat0)
+			sr = vRemat0
+		}
+		a.NeonMov16b(delayRegs[di], sr)
 	}
 
 	for bi := 0; bi < plan.nBases; bi++ {

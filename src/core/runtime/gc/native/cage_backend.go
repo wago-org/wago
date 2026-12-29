@@ -98,6 +98,7 @@ func newV6Collector(config Config, types []TypeDesc) (*Collector, error) {
 	}
 	st, err := eng.NewStore(v6cfg)
 	if err != nil {
+		wruntime.UnregisterGCGuardCage(eng.Cage.Base())
 		_ = eng.Close()
 		return nil, err
 	}
@@ -159,6 +160,7 @@ func newV6Collector(config Config, types []TypeDesc) (*Collector, error) {
 		c.v6Close()
 		return nil, err
 	}
+	c.initNativeView()
 	return c, nil
 }
 
@@ -241,19 +243,37 @@ func (c *Collector) v6AddTypes(added []TypeDesc) error {
 	}
 	if len(c.v6.views) > 0 {
 		superDisplay := c.buildV6SuperDisplay()
+		kept := c.v6.views[:0]
 		for _, v := range c.v6.views {
+			if v == nil || v.Version == 0 {
+				continue
+			}
 			v.V6SuperDisplay = sliceData(superDisplay)
 			v.V6SuperDisplayLen = uint32(len(superDisplay))
 			v.keepV6SuperDisplay = superDisplay
+			kept = append(kept, v)
 		}
+		clear(c.v6.views[len(kept):])
+		c.v6.views = kept
 	}
-	return c.initSubtypeIntervals()
+	if err := c.initSubtypeIntervals(); err != nil {
+		return err
+	}
+	c.refreshNativeView()
+	return nil
 }
 
 func (c *Collector) v6Close() {
 	if c.v6 == nil {
 		return
 	}
+	for _, v := range c.v6.views {
+		if v != nil {
+			v.owner = nil
+		}
+	}
+	clear(c.v6.views)
+	c.v6.views = nil
 	wruntime.UnregisterGCGuardCage(c.v6.engine.Cage.Base())
 	c.v6.store.Close()
 	_ = c.v6.engine.Close()
@@ -382,19 +402,30 @@ func (c *Collector) buildV6SuperDisplay() [][16]uint32 {
 // with MutatorCtx, precomputed per-local-type 4-byte HeaderWords, and the flat
 // V6SuperDisplay table for inline non-final subtype checks.
 func BuildV6NativeInstanceView(c *Collector, zeroCollector *NativeCollectorView, localToDomain []TypeID) *NativeInstanceView {
-	headers := make([]uint32, len(localToDomain))
-	for i, did := range localToDomain {
+	localTypes := append([]TypeID(nil), localToDomain...)
+	headers := make([]uint32, len(localTypes))
+	for i, did := range localTypes {
 		headers[i] = c.V6TypeHeaderWord(did)
 	}
 	superDisplay := c.buildV6SuperDisplay()
+	collectorPtr := uintptr(unsafe.Pointer(zeroCollector))
+	if collectorPtr == 0 && c != nil && c.nativeView != nil {
+		collectorPtr = uintptr(unsafe.Pointer(c.nativeView))
+	}
 	view := &NativeInstanceView{
-		Collector:          uintptr(unsafe.Pointer(zeroCollector)),
+		Version:            NativeABIVersion,
+		Collector:          collectorPtr,
+		LocalTypes:         sliceData(localTypes),
+		LocalTypeCount:     uint32(len(localTypes)),
+		IdentityTypes:      nativeTypeMapIdentity(localTypes),
 		MutatorCtx:         uintptr(unsafe.Pointer(c.MutatorCtx())),
 		V6TypeHeaders:      sliceData(headers),
 		V6SuperDisplay:     sliceData(superDisplay),
 		V6SuperDisplayLen:  uint32(len(superDisplay)),
+		keepTypes:          localTypes,
 		keepV6Headers:      headers,
 		keepV6SuperDisplay: superDisplay,
+		owner:              c,
 	}
 	copy(view.V6InlineHeaders[:], headers)
 	if ctx := c.MutatorCtx(); ctx != nil {
@@ -405,13 +436,42 @@ func BuildV6NativeInstanceView(c *Collector, zeroCollector *NativeCollectorView,
 		}
 		c.v6.viewCount++
 	}
-	if c != nil && c.v6 != nil {
-		c.v6.views = append(c.v6.views, view)
+	if c != nil && !c.closed && c.v6 != nil {
+		kept := c.v6.views[:0]
+		for _, v := range c.v6.views {
+			if v != nil && v.Version != 0 {
+				kept = append(kept, v)
+			}
+		}
+		clear(c.v6.views[len(kept):])
+		c.v6.views = append(kept, view)
 	}
 	return view
 }
 
+// ReleaseV6NativeInstanceView removes view from the collector's tracked view
+// list so closed instances do not leak NativeInstanceViews.
+func (c *Collector) ReleaseV6NativeInstanceView(view *NativeInstanceView) {
+	if c == nil || c.v6 == nil || view == nil {
+		return
+	}
+	views := c.v6.views
+	for i, v := range views {
+		if v == view {
+			last := len(views) - 1
+			views[i] = views[last]
+			views[last] = nil
+			c.v6.views = views[:last]
+			break
+		}
+	}
+	if view.owner == c {
+		view.owner = nil
+	}
+}
+
 func (c *Collector) v6Stats() Stats {
+	defer c.v6LeaveDredge(c.v6EnterDredge())
 	st := c.v6.store.Stats
 	return Stats{
 		Allocations:      c.v6.allocCount,
@@ -422,7 +482,7 @@ func (c *Collector) v6Stats() Stats {
 }
 
 func (c *Collector) v6EnterDredge() bool {
-	if c != nil && c.v6 != nil && c.v6.store.Mode() == v6gc.ModeDredge && !c.v6.store.IsNativeHeld() {
+	if c != nil && !c.closed && c.v6 != nil && c.v6.store.Mode() == v6gc.ModeDredge && !c.v6.store.IsNativeHeld() {
 		c.v6.store.EnterRunning()
 		return true
 	}
@@ -476,15 +536,38 @@ func (c *Collector) v6WithRoots(roots RootSet, fn func()) {
 }
 
 func (c *Collector) v6LookupDesc(r Ref) (*TypeDesc, *v6types.TypeDesc, uintptr, error) {
-	if c.closed {
+	if c.closed || c.v6 == nil {
 		return nil, nil, 0, errCollectorClosed
 	}
 	wr := v6types.WasmRef(r)
 	if !v6types.IsHeapRef(wr) {
 		return nil, nil, 0, errors.New("gc: ref is not object")
 	}
-	addr := c.v6.engine.Cage.RefToAddr(wr)
-	if cage.EntryKind(c.v6.engine.Cage.LookupAddr(addr)) == cage.ChunkFree {
+	cg := c.v6.engine.Cage
+	addr := cg.RefToAddr(wr)
+	if (addr & (cage.GranuleSize - 1)) != 0 {
+		return nil, nil, 0, errors.New("gc: invalid object ref")
+	}
+	e := cg.LookupAddr(addr)
+	switch cage.EntryKind(e) {
+	case cage.ChunkFree, cage.ChunkLOSTail:
+		return nil, nil, 0, errors.New("gc: invalid object ref")
+	case cage.ChunkTenured, cage.ChunkTenuredNoPtr:
+		blk := cg.BlockAt(cg.AddrToChunk(addr))
+		off := addr - uintptr(unsafe.Pointer(blk))
+		if off < cage.BlockHeaderSize || off >= cage.ChunkSize || !blk.HasAllocBit(off) {
+			return nil, nil, 0, errors.New("gc: invalid object ref")
+		}
+	case cage.ChunkLOSHead:
+		los := cg.LookupLOSHead(addr)
+		if los == nil || addr != cage.LOSObjectAddr(los) {
+			return nil, nil, 0, errors.New("gc: invalid object ref")
+		}
+	case cage.ChunkNursery:
+		if !c.v6.store.IsInActiveNursery(addr) {
+			return nil, nil, 0, errors.New("gc: invalid object ref")
+		}
+	default:
 		return nil, nil, 0, errors.New("gc: invalid object ref")
 	}
 	hdr := *(*uint32)(cage.Ptr(addr))
@@ -699,6 +782,17 @@ func (c *Collector) v6NewStruct(typeID TypeID, fields []Value, checkDef bool, ro
 	}
 	if fields != nil && len(fields) != len(d.Fields) {
 		return Null(), fmt.Errorf("gc: struct field count %d != %d", len(fields), len(d.Fields))
+	}
+	if fields != nil {
+		for i, f := range d.Fields {
+			fv := fields[i]
+			if err := checkFieldValue(f.Kind, fv); err != nil {
+				return Null(), err
+			}
+			if f.Kind == StorageRef && fv.Ref.IsNull() {
+				return Null(), errors.New("gc: cannot store null in non-null ref slot")
+			}
+		}
 	}
 	// If fields contains refs, root them across allocation in case Minor GC moves them!
 	var fieldRefs []Ref
@@ -1100,6 +1194,9 @@ func (c *Collector) v6ArrayCopy(dst Ref, dstStart uint32, src Ref, srcStart uint
 	if dstD.Kind != KindArray || srcD.Kind != KindArray {
 		return errors.New("gc: array.copy requires array refs")
 	}
+	if dstD.Elem != srcD.Elem && !referenceStorageCompatible(dstD.Elem, srcD.Elem) {
+		return errors.New("gc: array.copy incompatible element storage")
+	}
 	dstLen := *(*uint32)(cage.Ptr(dstAddr + v6types.ArrayLengthOffset))
 	srcLen := *(*uint32)(cage.Ptr(srcAddr + v6types.ArrayLengthOffset))
 	if uint64(dstStart)+uint64(length) > uint64(dstLen) || uint64(srcStart)+uint64(length) > uint64(srcLen) {
@@ -1157,8 +1254,31 @@ func (c *Collector) v6ArrayInitWords(dst Ref, dstStart uint32, words []uint64) e
 		return errors.New("gc: ref is not array")
 	}
 	arrLen := *(*uint32)(cage.Ptr(addr + v6types.ArrayLengthOffset))
+	if d.Elem == StorageV128 {
+		if len(words)%2 != 0 {
+			return errors.New("gc: v128 array.init requires even word count")
+		}
+		elemCount := uint64(len(words) / 2)
+		if uint64(dstStart)+elemCount > uint64(arrLen) {
+			return errors.New("gc: index out of range")
+		}
+		for i := uint32(0); uint64(i) < elemCount; i++ {
+			v := Value{Kind: StorageV128, Bits: words[2*i], BitsHi: words[2*i+1]}
+			if err := c.v6WriteElem(addr, d.Elem, v6Desc.ElemSize, dstStart+i, v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if uint64(dstStart)+uint64(len(words)) > uint64(arrLen) {
 		return errors.New("gc: index out of range")
+	}
+	if d.Elem == StorageRef {
+		for _, w := range words {
+			if Ref(uint32(w)).IsNull() {
+				return errors.New("gc: cannot store null in non-null ref slot")
+			}
+		}
 	}
 	for i, w := range words {
 		var v Value
@@ -1240,6 +1360,9 @@ func (c *Collector) v6NewArrayDataWithRoots(typeID TypeID, length uint32, data [
 }
 
 func (c *Collector) v6NewStructWords(typeID TypeID, words []uint64, roots RootSet) (Ref, error) {
+	if err := c.errIfClosed(); err != nil {
+		return Null(), err
+	}
 	if int(typeID) >= len(c.types) {
 		return Null(), fmt.Errorf("gc: unknown type id %d", typeID)
 	}
@@ -1332,6 +1455,9 @@ func (c *Collector) v6NewStructWords(typeID TypeID, words []uint64, roots RootSe
 				return Null(), errors.New("gc: insufficient struct words")
 			}
 			r := Ref(uint32(words[cursor]))
+			if f.Kind == StorageRef && r.IsNull() {
+				return Null(), errors.New("gc: cannot store null in non-null ref slot")
+			}
 			if overflowRefs == nil && nRefs < len(c.v6.tempRefBuf) {
 				c.v6.tempRefBuf[nRefs] = r
 				nRefs++

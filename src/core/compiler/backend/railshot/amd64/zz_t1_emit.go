@@ -455,6 +455,7 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 		// then consume that value directly into the destination. This is the same
 		// native order as swapping the operands, but it avoids routing the common
 		// self-update case through the generic RHS relocation and LHS sink logic.
+		savedPinned := f.pinned
 		f.pinned = f.pinned.add(dest)
 		if left.isDeferred() {
 			f.condense(left, regNone)
@@ -470,7 +471,7 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 				checkNativeSourceALUAfter(f.zT1Fn)
 			}
 		}
-		f.pinned = f.pinned.remove(dest)
+		f.pinned = savedPinned
 		f.stats.peep("commute-self-update")
 		if fixedDest {
 			f.stats.peep("commute-fixed-self-update")
@@ -484,8 +485,8 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 	// Materialize the RHS into a safe, foldable operand BEFORE the LHS overwrites
 	// dest: condense a deferred RHS to a fresh register, and copy a register RHS
 	// out if it aliases dest.
+	savedPinned := f.pinned
 	rightReleaseAfter := regNone
-	pinnedRight := regNone
 	if right.isDeferred() {
 		rr := f.condense(right, regNone)
 		// Computing the LHS next can clobber the just-condensed RHS register: it
@@ -506,7 +507,6 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 				f.release(rr)
 				rr = safe
 				f.pinned = f.pinned.add(rr)
-				pinnedRight = rr
 				// Keep the relocated value owned by its existing operand-stack node.
 				// The register is pinned until the LHS has been condensed, so normal
 				// allocation cannot spill it; tracking the owner still makes any
@@ -568,13 +568,14 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 		//    preceding copy for).
 		//  - in-place: reuse an owned-register left as the destination, so the op
 		//    accumulates in place with no preceding mov.
-		if node.deferredOp() == opAdd && left.isValue() && (left.st.kind == stLocalReg || left.st.kind == stGlobReg) && leaRightOK(right) {
+		if node.deferredOp() == opAdd && left.isValue() && ((left.st.kind == stLocalReg && f.locals[left.st.index()].state != lsMem) || left.st.kind == stGlobReg) && leaRightOK(right) && !(right.st.kind == stLocalReg && f.locals[right.st.index()].state == lsMem) {
 			avoid := maskOf(left.st.reg)
 			if right.st.kind == stReg || right.st.kind == stLocalReg || right.st.kind == stGlobReg {
 				avoid = avoid.add(right.st.reg)
 			}
 			if leaDest := f.allocRegOrNone(avoid); leaDest != regNone {
 				f.emitLeaAdd(leaDest, left.st.reg, right, w)
+				f.pinned = savedPinned
 				f.release(rightReleaseAfter)
 				f.consumeBlockBelow(node)
 				f.occupy(node, leaDest)
@@ -601,10 +602,7 @@ func (f *zT1Body) condenseBinary(node *elem, dest Reg) Reg {
 			checkNativeSourceALUAfter(f.zT1Fn)
 		}
 	}
-	f.pinned = f.pinned.remove(dest)
-	if pinnedRight != regNone {
-		f.pinned = f.pinned.remove(pinnedRight)
-	}
+	f.pinned = savedPinned
 	f.release(rightReleaseAfter)
 
 	f.consumeBlockBelow(node)
@@ -876,6 +874,7 @@ func (f *zT1Body) condenseShift(node *elem, dest Reg) Reg {
 	digit := shiftDigit(node.deferredOp())
 	left := f.s.child0(node)
 	right := f.s.child1(node)
+	savedPinned := f.pinned
 
 	if right.isValue() && right.st.kind == stConst {
 		if f.bmi2Rorx && (node.deferredOp() == opRotr || node.deferredOp() == opRotl) {
@@ -894,13 +893,13 @@ func (f *zT1Body) condenseShift(node *elem, dest Reg) Reg {
 			if dest == regNone {
 				f.pinned = f.pinned.add(src)
 				dest = f.allocReg(maskOf(src))
-				f.pinned = f.pinned.remove(src)
+				f.pinned = savedPinned
 			}
 			f.a.Rorx(dest, src, byte(count), w)
 			if owned && src != dest {
 				f.release(src)
 			}
-			f.pinned = f.pinned.remove(dest)
+			f.pinned = savedPinned
 			f.consumeBlockBelow(node)
 			f.occupy(node, dest)
 			node.setDeferredOp(opNone)
@@ -919,7 +918,7 @@ func (f *zT1Body) condenseShift(node *elem, dest Reg) Reg {
 			} else {
 				f.pinned = f.pinned.add(src)
 				dest = f.allocReg(maskOf(src))
-				f.pinned = f.pinned.remove(src)
+				f.pinned = savedPinned
 			}
 		}
 		f.pinned = f.pinned.add(dest)
@@ -929,7 +928,7 @@ func (f *zT1Body) condenseShift(node *elem, dest Reg) Reg {
 			mask = 63
 		}
 		f.a.ShiftImm(digit, dest, byte(right.st.cval&mask), w)
-		f.pinned = f.pinned.remove(dest)
+		f.pinned = savedPinned
 		f.consumeBlockBelow(node)
 		f.occupy(node, dest)
 		node.setDeferredOp(opNone)
@@ -947,7 +946,7 @@ func (f *zT1Body) condenseShift(node *elem, dest Reg) Reg {
 	f.pinned = f.pinned.add(RCX)
 	val := f.materialize(left)
 	f.a.ShiftCL(digit, val, w)
-	f.pinned = f.pinned.remove(RCX)
+	f.pinned = savedPinned
 	f.release(RCX)
 	result := val
 	if dest != regNone && dest != val {
@@ -1033,8 +1032,14 @@ func (f *zT1Body) condenseCompare(node *elem, dest Reg) Reg {
 		case stReg:
 			f.cmpRR(L, right.st.reg, w)
 			f.release(right.st.reg)
-		case stLocalReg, stGlobReg:
-			f.cmpRR(L, right.st.reg, w) // pinned local/global; never release
+		case stLocalReg:
+			if f.locals[right.st.index()].state == lsMem {
+				f.a.AluRM(cmpRMcode, L, RSP, f.localAddr(right.st.index()), w)
+			} else {
+				f.cmpRR(L, right.st.reg, w) // pinned local; never release
+			}
+		case stGlobReg:
+			f.cmpRR(L, right.st.reg, w) // pinned global; never release
 		case stSlot:
 			if regallocCheckEnabled {
 				f.checkFoldedUse(right)
@@ -1046,7 +1051,7 @@ func (f *zT1Body) condenseCompare(node *elem, dest Reg) Reg {
 			}
 			f.a.AluRM(cmpRMcode, L, RSP, f.localAddr(right.st.index()), w)
 		case stMemRef:
-			if memRefFoldable(right.st, w) {
+			if memRefFoldable(right.st, w) && !f.memRefBorrowInMem(right.st) {
 				if regallocCheckEnabled {
 					f.checkConsumeMemRef(right)
 				}
@@ -1054,7 +1059,7 @@ func (f *zT1Body) condenseCompare(node *elem, dest Reg) Reg {
 			} else {
 				// A narrow/wide mismatch needs a register value. Preserve a pinned
 				// local whose register is only borrowed as the load address.
-				r := f.memRefValue(right)
+				r := f.memRefValue(right, maskOf(L))
 				f.cmpRR(L, r, w)
 				f.release(r)
 			}
@@ -1098,7 +1103,7 @@ func (f *zT1Body) condenseUnary(node *elem, dest Reg) Reg {
 	arg := f.s.child0(node)
 	var src Reg
 	srcOwned := true
-	if arg.isValue() && (arg.st.kind == stLocalReg || arg.st.kind == stGlobReg) {
+	if arg.isValue() && ((arg.st.kind == stLocalReg && f.locals[arg.st.index()].state != lsMem) || arg.st.kind == stGlobReg) {
 		src, srcOwned = arg.st.reg, false // pinned local/global: read directly, never release
 	} else {
 		src = f.materialize(arg)
@@ -1377,9 +1382,15 @@ func (f *zT1Body) condenseInto(e *elem, dest Reg) {
 		}
 	case stLocalRef:
 		f.loadFrameInt(dest, f.localAddr(e.st.index()), e.st.typ)
-	case stLocalReg, stGlobReg:
+	case stLocalReg:
+		if f.locals[e.st.index()].state == lsMem {
+			f.loadFrameInt(dest, f.localAddr(e.st.index()), e.st.typ)
+		} else if e.st.reg != dest {
+			f.moveInt(dest, e.st.reg, e.st.typ) // copy from the pinned local; never release it
+		}
+	case stGlobReg:
 		if e.st.reg != dest {
-			f.moveInt(dest, e.st.reg, e.st.typ) // copy from the pinned local/global; never release it
+			f.moveInt(dest, e.st.reg, e.st.typ) // copy from the pinned global; never release it
 		}
 	case stMemRef:
 		f.loadMemRef(dest, e) // emit the deferred load into dest
@@ -1430,8 +1441,14 @@ func (f *zT1Body) applyALU(enc aluEnc, dest Reg, right *elem, w bool) {
 	case stReg:
 		f.a.AluRR(enc.rr, dest, right.st.reg, w)
 		f.release(right.st.reg)
-	case stLocalReg, stGlobReg:
-		f.a.AluRR(enc.rr, dest, right.st.reg, w) // pinned local/global; never release
+	case stLocalReg:
+		if f.locals[right.st.index()].state == lsMem {
+			f.a.AluRM(enc.rm, dest, RSP, f.localAddr(right.st.index()), w)
+		} else {
+			f.a.AluRR(enc.rr, dest, right.st.reg, w) // pinned local; never release
+		}
+	case stGlobReg:
+		f.a.AluRR(enc.rr, dest, right.st.reg, w) // pinned global; never release
 	case stSlot:
 		if regallocCheckEnabled {
 			f.checkFoldedUse(right)
@@ -1443,14 +1460,14 @@ func (f *zT1Body) applyALU(enc aluEnc, dest Reg, right *elem, w bool) {
 		}
 		f.a.AluRM(enc.rm, dest, RSP, f.localAddr(right.st.index()), w)
 	case stMemRef:
-		if memRefFoldable(right.st, w) {
+		if memRefFoldable(right.st, w) && !f.memRefBorrowInMem(right.st) {
 			if regallocCheckEnabled {
 				f.checkConsumeMemRef(right)
 			}
 			f.a.AluIdx(enc.rm, dest, RBX, right.st.reg, right.st.memDisp(), w) // op dest, [mem]
 			f.releaseMemRef(right.st)
 		} else {
-			r := f.memRefValue(right)
+			r := f.memRefValue(right, maskOf(dest))
 			f.a.AluRR(enc.rr, dest, r, w)
 			f.release(r)
 			f.releaseMemRef(right.st)
@@ -1474,7 +1491,7 @@ func (f *zT1Body) tryMulConstThreeOp(node, left, right *elem, dest Reg, w bool) 
 	if !mul3opEnabled {
 		return regNone
 	}
-	if !(left.isValue() && (left.st.kind == stLocalReg || left.st.kind == stGlobReg)) {
+	if !(left.isValue() && ((left.st.kind == stLocalReg && f.locals[left.st.index()].state != lsMem) || left.st.kind == stGlobReg)) {
 		return regNone
 	}
 	if !(right.isValue() && right.st.kind == stConst) || !fitsImm32(right.st.cval) {
@@ -1518,8 +1535,14 @@ func (f *zT1Body) applyMul(dest Reg, right *elem, w bool) {
 	case stReg:
 		f.a.IMul(dest, right.st.reg, w)
 		f.release(right.st.reg)
-	case stLocalReg, stGlobReg:
-		f.a.IMul(dest, right.st.reg, w) // pinned local/global; never release
+	case stLocalReg:
+		if f.locals[right.st.index()].state == lsMem {
+			f.a.ImulRM(dest, RSP, f.localAddr(right.st.index()), w)
+		} else {
+			f.a.IMul(dest, right.st.reg, w) // pinned local; never release
+		}
+	case stGlobReg:
+		f.a.IMul(dest, right.st.reg, w) // pinned global; never release
 	case stSlot:
 		if regallocCheckEnabled {
 			f.checkFoldedUse(right)
@@ -1531,14 +1554,14 @@ func (f *zT1Body) applyMul(dest Reg, right *elem, w bool) {
 		}
 		f.a.ImulRM(dest, RSP, f.localAddr(right.st.index()), w)
 	case stMemRef:
-		if memRefFoldable(right.st, w) {
+		if memRefFoldable(right.st, w) && !f.memRefBorrowInMem(right.st) {
 			if regallocCheckEnabled {
 				f.checkConsumeMemRef(right)
 			}
 			f.a.ImulIdx(dest, RBX, right.st.reg, right.st.memDisp(), w)
 			f.releaseMemRef(right.st)
 		} else {
-			r := f.memRefValue(right)
+			r := f.memRefValue(right, maskOf(dest))
 			f.a.IMul(dest, r, w)
 			f.release(r)
 			f.releaseMemRef(right.st)

@@ -80,6 +80,9 @@ func run(ctx *command.Ctx, in io.Reader, out io.Writer, interactive bool) (resul
 		if err != nil {
 			return result{}, err
 		}
+		if _, err := buildPluginCatalog(fields["package"].(map[string]any)); err != nil {
+			return result{}, err
+		}
 	}
 
 	created, err := project.InitializeWith(".", fields)

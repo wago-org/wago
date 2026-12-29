@@ -1297,12 +1297,29 @@ func (e *zColdEmitter) recordGCCallsite(blk uint16, pos int32, saveGP regMask) {
 	e.f.gcFrameRoots.RecordCallsite(uint32(e.f.a.Len()), 0, roots)
 }
 
+func (e *irEmitter) coldSaveUsesFullQ() bool {
+	if e.ir.HasV128 {
+		return true
+	}
+	for _, ah := range e.ir.AltHomes {
+		if ah.Kind == irAltFPLane32 || ah.Kind == irAltFPLane64 {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *zColdEmitter) emitV6StructAllocStubs() error {
 	if len(e.structAllocStubs) == 0 {
 		return nil
 	}
 	a := e.f.a
 	e.clobberX16()
+	fullQ := e.coldSaveUsesFullQ()
+	lrSaveOff := e.coldSaveBase + 360
+	if fullQ {
+		lrSaveOff = e.coldSaveBase + 688
+	}
 	var coldRegMap [32]int32
 	for i := range coldRegMap {
 		coldRegMap[i] = -1
@@ -1318,18 +1335,24 @@ func (e *zColdEmitter) emitV6StructAllocStubs() error {
 		// untouched so GC safepoint unwinding sees the exact function frame),
 		// shrinking each struct.new cold stub from ~120 instructions to 6!
 		helperOff := a.Len()
-		e.f.st64(SP, e.coldSaveBase+360, LR)
+		e.f.st64(SP, lrSaveOff, LR)
 		for r := X0; r <= X15; r++ {
 			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(r), r)
 		}
 		for r := X21; r <= X25; r++ {
 			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(r), r)
 		}
-		for vr := Reg(0); vr < 8; vr++ {
-			a.FStoreDisp(SP, e.coldSaveBase+168+int32(vr)*8, vr, true)
-		}
-		for vr := Reg(16); vr < 32; vr++ {
-			a.FStoreDisp(SP, e.coldSaveBase+232+int32(vr-16)*8, vr, true)
+		if fullQ {
+			for vr := Reg(0); vr < 32; vr++ {
+				a.StrQ(SP, e.coldSaveBase+176+int32(vr)*16, vr)
+			}
+		} else {
+			for vr := Reg(0); vr < 8; vr++ {
+				a.FStoreDisp(SP, e.coldSaveBase+168+int32(vr)*8, vr, true)
+			}
+			for vr := Reg(16); vr < 32; vr++ {
+				a.FStoreDisp(SP, e.coldSaveBase+232+int32(vr-16)*8, vr, true)
+			}
 		}
 		e.f.ld64(X11, linMemReg, -int32(offCustomCtx))
 		e.f.st64(X11, hcArgs, X16)
@@ -1341,11 +1364,17 @@ func (e *zColdEmitter) emitV6StructAllocStubs() error {
 		e.f.ld64(X11, linMemReg, -int32(offCustomCtx))
 		e.f.ld64(X17, X11, hcResults)
 		a.AddShifted(X16, gcCageBaseReg, X17, 2, false)
-		for vr := Reg(0); vr < 8; vr++ {
-			a.FLoadDisp(vr, SP, e.coldSaveBase+168+int32(vr)*8, true)
-		}
-		for vr := Reg(16); vr < 32; vr++ {
-			a.FLoadDisp(vr, SP, e.coldSaveBase+232+int32(vr-16)*8, true)
+		if fullQ {
+			for vr := Reg(0); vr < 32; vr++ {
+				a.LdrQ(vr, SP, e.coldSaveBase+176+int32(vr)*16)
+			}
+		} else {
+			for vr := Reg(0); vr < 8; vr++ {
+				a.FLoadDisp(vr, SP, e.coldSaveBase+168+int32(vr)*8, true)
+			}
+			for vr := Reg(16); vr < 32; vr++ {
+				a.FLoadDisp(vr, SP, e.coldSaveBase+232+int32(vr-16)*8, true)
+			}
 		}
 		for r := X21; r <= X25; r++ {
 			e.f.ld64(r, SP, e.coldSaveBase+coldGPRegOff(r))
@@ -1353,7 +1382,7 @@ func (e *zColdEmitter) emitV6StructAllocStubs() error {
 		for r := X0; r <= X15; r++ {
 			e.f.ld64(r, SP, e.coldSaveBase+coldGPRegOff(r))
 		}
-		e.f.ld64(LR, SP, e.coldSaveBase+360)
+		e.f.ld64(LR, SP, lrSaveOff)
 		a.Ret()
 
 		for i := range e.structAllocStubs {
@@ -1404,18 +1433,24 @@ func (e *zColdEmitter) emitV6StructAllocStubs() error {
 		if !a.PatchBranch19(st.brLimit, stubStart) || !a.PatchBranch19(st.brHdr, stubStart) {
 			return errRailIRFallback
 		}
-		// Save all live GP (X0..X15, X21..X25) and caller-saved FP (V0..V7, V16..V31) into coldSaveBase.
+		// Save all live GP (X0..X15, X21..X25) and FP/SIMD regs into coldSaveBase.
 		for r := X0; r <= X15; r++ {
 			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(r), r)
 		}
 		for r := X21; r <= X25; r++ {
 			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(r), r)
 		}
-		for vr := Reg(0); vr < 8; vr++ {
-			a.FStoreDisp(SP, e.coldSaveBase+168+int32(vr)*8, vr, true)
-		}
-		for vr := Reg(16); vr < 32; vr++ {
-			a.FStoreDisp(SP, e.coldSaveBase+232+int32(vr-16)*8, vr, true)
+		if fullQ {
+			for vr := Reg(0); vr < 32; vr++ {
+				a.StrQ(SP, e.coldSaveBase+176+int32(vr)*16, vr)
+			}
+		} else {
+			for vr := Reg(0); vr < 8; vr++ {
+				a.FStoreDisp(SP, e.coldSaveBase+168+int32(vr)*8, vr, true)
+			}
+			for vr := Reg(16); vr < 32; vr++ {
+				a.FStoreDisp(SP, e.coldSaveBase+232+int32(vr-16)*8, vr, true)
+			}
 		}
 		// Call gcStructAllocDefault (struct.new_default) or gcStructReserveDead
 		// (struct.new, which skips defaultability checks and initializes all
@@ -1459,11 +1494,17 @@ func (e *zColdEmitter) emitV6StructAllocStubs() error {
 		// and populate X16 with Decode(newRef) so an immediately following
 		// irGCV6Decode can reuse X16 on both fast and cold paths.
 		a.AddShifted(X16, gcCageBaseReg, X0, 2, false)
-		for vr := Reg(0); vr < 8; vr++ {
-			a.FLoadDisp(vr, SP, e.coldSaveBase+168+int32(vr)*8, true)
-		}
-		for vr := Reg(16); vr < 32; vr++ {
-			a.FLoadDisp(vr, SP, e.coldSaveBase+232+int32(vr-16)*8, true)
+		if fullQ {
+			for vr := Reg(0); vr < 32; vr++ {
+				a.LdrQ(vr, SP, e.coldSaveBase+176+int32(vr)*16)
+			}
+		} else {
+			for vr := Reg(0); vr < 8; vr++ {
+				a.FLoadDisp(vr, SP, e.coldSaveBase+168+int32(vr)*8, true)
+			}
+			for vr := Reg(16); vr < 32; vr++ {
+				a.FLoadDisp(vr, SP, e.coldSaveBase+232+int32(vr-16)*8, true)
+			}
 		}
 		for r := X21; r <= X25; r++ {
 			e.f.ld64(r, SP, e.coldSaveBase+coldGPRegOff(r))
@@ -1485,6 +1526,7 @@ func (e *zColdEmitter) emitV6ArrayAllocStubs() error {
 	}
 	a := e.f.a
 	e.clobberX16()
+	fullQ := e.coldSaveUsesFullQ()
 	var coldRegMap [32]int32
 	for i := range coldRegMap {
 		coldRegMap[i] = -1
@@ -1516,11 +1558,17 @@ func (e *zColdEmitter) emitV6ArrayAllocStubs() error {
 		for r := X21; r <= X25; r++ {
 			e.f.st64(SP, e.coldSaveBase+coldGPRegOff(r), r)
 		}
-		for vr := Reg(0); vr < 8; vr++ {
-			a.FStoreDisp(SP, e.coldSaveBase+168+int32(vr)*8, vr, true)
-		}
-		for vr := Reg(16); vr < 32; vr++ {
-			a.FStoreDisp(SP, e.coldSaveBase+232+int32(vr-16)*8, vr, true)
+		if fullQ {
+			for vr := Reg(0); vr < 32; vr++ {
+				a.StrQ(SP, e.coldSaveBase+176+int32(vr)*16, vr)
+			}
+		} else {
+			for vr := Reg(0); vr < 8; vr++ {
+				a.FStoreDisp(SP, e.coldSaveBase+168+int32(vr)*8, vr, true)
+			}
+			for vr := Reg(16); vr < 32; vr++ {
+				a.FStoreDisp(SP, e.coldSaveBase+232+int32(vr-16)*8, vr, true)
+			}
 		}
 		safepoint := uint32(0)
 		if e.f.gcFrameRoots != nil && e.f.gcFrameRoots.Candidate {
@@ -1547,10 +1595,14 @@ func (e *zColdEmitter) emitV6ArrayAllocStubs() error {
 				a.MovImm64(X16, st.initConst)
 			} else if st.initIsFloat {
 				if st.initReg != regNone {
-					if st.initReg >= 8 {
-						return errRailIRFallback
+					if fullQ {
+						e.f.ld64(X16, SP, e.coldSaveBase+176+int32(st.initReg)*16)
+					} else {
+						if st.initReg >= 8 {
+							return errRailIRFallback
+						}
+						e.f.ld64(X16, SP, e.coldSaveBase+168+int32(st.initReg)*8)
 					}
-					e.f.ld64(X16, SP, e.coldSaveBase+168+int32(st.initReg)*8)
 				} else if st.initSlot != railIRNoSlot {
 					e.f.ld64(X16, SP, e.spillOff(st.initSlot))
 				} else {
@@ -1597,11 +1649,17 @@ func (e *zColdEmitter) emitV6ArrayAllocStubs() error {
 			e.f.st64(SP, e.spillOff(st.dstSlot), X0)
 		}
 		a.AddShifted(X16, gcCageBaseReg, X0, 2, false)
-		for vr := Reg(0); vr < 8; vr++ {
-			a.FLoadDisp(vr, SP, e.coldSaveBase+168+int32(vr)*8, true)
-		}
-		for vr := Reg(16); vr < 32; vr++ {
-			a.FLoadDisp(vr, SP, e.coldSaveBase+232+int32(vr-16)*8, true)
+		if fullQ {
+			for vr := Reg(0); vr < 32; vr++ {
+				a.LdrQ(vr, SP, e.coldSaveBase+176+int32(vr)*16)
+			}
+		} else {
+			for vr := Reg(0); vr < 8; vr++ {
+				a.FLoadDisp(vr, SP, e.coldSaveBase+168+int32(vr)*8, true)
+			}
+			for vr := Reg(16); vr < 32; vr++ {
+				a.FLoadDisp(vr, SP, e.coldSaveBase+232+int32(vr-16)*8, true)
+			}
 		}
 		for r := X21; r <= X25; r++ {
 			e.f.ld64(r, SP, e.coldSaveBase+coldGPRegOff(r))
@@ -1626,12 +1684,17 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() error {
 	}
 	a := e.f.a
 	e.clobberX16()
+	fullQ := e.coldSaveUsesFullQ()
 
 	// Emit shared satbFlushStub first so every cold stub can BL to it.
-	// Preserves all live RailIR GP (X0..X15, X29, X30) and caller-saved FP (V0..V7, V16..V31) regs;
-	// hcTrampoline preserves ARM64 callee-saved regs (X19..X28).
+	// Preserves all live RailIR GP (X0..X15, X29, X30) and FP/SIMD regs;
+	// hcTrampoline preserves ARM64 callee-saved GP regs (X19..X28).
 	flushStubOff := a.Len()
-	a.SubImm64(SP, SP, 336)
+	flushFrame := uint32(336)
+	if fullQ {
+		flushFrame = 656 // 144 + 32*16
+	}
+	a.SubImm64(SP, SP, flushFrame)
 	a.StpOffset(X0, X1, SP, 0)
 	a.StpOffset(X2, X3, SP, 16)
 	a.StpOffset(X4, X5, SP, 32)
@@ -1641,11 +1704,17 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() error {
 	a.StpOffset(X12, X13, SP, 96)
 	a.StpOffset(X14, X15, SP, 112)
 	a.StpOffset(a64.FP, a64.LR, SP, 128)
-	for vr := Reg(0); vr < 8; vr++ {
-		a.FStoreDisp(SP, 144+int32(vr)*8, vr, true)
-	}
-	for vr := Reg(16); vr < 32; vr++ {
-		a.FStoreDisp(SP, 208+int32(vr-16)*8, vr, true)
+	if fullQ {
+		for vr := Reg(0); vr < 32; vr++ {
+			a.StrQ(SP, 144+int32(vr)*16, vr)
+		}
+	} else {
+		for vr := Reg(0); vr < 8; vr++ {
+			a.FStoreDisp(SP, 144+int32(vr)*8, vr, true)
+		}
+		for vr := Reg(16); vr < 32; vr++ {
+			a.FStoreDisp(SP, 208+int32(vr-16)*8, vr, true)
+		}
 	}
 	e.f.ld64(X11, linMemReg, -int32(offCustomCtx))
 	a.MovImm64(X16, uint64(gcStructDispatchBit|gcSATBFlush))
@@ -1653,11 +1722,17 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() error {
 	e.f.st32(X11, hcNArgs, a64.XZR)
 	e.f.ld64(X16, X11, hcTrampoline)
 	a.Blr(X16)
-	for vr := Reg(0); vr < 8; vr++ {
-		a.FLoadDisp(vr, SP, 144+int32(vr)*8, true)
-	}
-	for vr := Reg(16); vr < 32; vr++ {
-		a.FLoadDisp(vr, SP, 208+int32(vr-16)*8, true)
+	if fullQ {
+		for vr := Reg(0); vr < 32; vr++ {
+			a.LdrQ(vr, SP, 144+int32(vr)*16)
+		}
+	} else {
+		for vr := Reg(0); vr < 8; vr++ {
+			a.FLoadDisp(vr, SP, 144+int32(vr)*8, true)
+		}
+		for vr := Reg(16); vr < 32; vr++ {
+			a.FLoadDisp(vr, SP, 208+int32(vr-16)*8, true)
+		}
 	}
 	a.LdpOffset(X0, X1, SP, 0)
 	a.LdpOffset(X2, X3, SP, 16)
@@ -1668,7 +1743,7 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() error {
 	a.LdpOffset(X12, X13, SP, 96)
 	a.LdpOffset(X14, X15, SP, 112)
 	a.LdpOffset(a64.FP, a64.LR, SP, 128)
-	a.AddImm64(SP, SP, 336)
+	a.AddImm64(SP, SP, flushFrame)
 	a.Ret()
 
 	for i := range e.refBarrierStubs {
@@ -1809,6 +1884,7 @@ func (e *zColdEmitter) emitMemCopy(nd *irNode) {
 	e.clobberFlags()
 	e.clobberScratchGP()
 	e.clobberScratchFP()
+	defer e.clobberX16()
 	defer e.clobberScratchGP()
 	defer e.clobberScratchFP()
 	a := e.f.a
@@ -2313,6 +2389,7 @@ func (e *zColdEmitter) emitMemFill(nd *irNode) {
 	e.clobberFlags()
 	e.clobberScratchGP()
 	e.clobberScratchFP()
+	defer e.clobberX16()
 	defer e.clobberScratchGP()
 	defer e.clobberScratchFP()
 	a := e.f.a

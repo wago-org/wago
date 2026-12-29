@@ -113,7 +113,7 @@ func InstallGape(verbose bool) (string, error) {
 	cmd := exec.Command("go", "install", GapeInstallPackage)
 	automation.ConfigureCommand(cmd)
 	if verbose {
-		cmd.Stdout = os.Stdout
+		cmd.Stdout = os.Stderr
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
 			return "", fmt.Errorf("go install %s: %w", GapeInstallPackage, err)
@@ -272,17 +272,6 @@ func compileStandaloneTargets(
 
 	for _, arch := range archOrder {
 		archTargets := targetsByArch[arch]
-		archDir := filepath.Join(buildDir, "arch-"+arch)
-		if err := os.MkdirAll(archDir, 0o755); err != nil {
-			return compiledTargets{}, err
-		}
-		if _, err := managerplugin.PrepareStandalone(archDir, request.Verbose); err != nil {
-			return compiledTargets{}, fmt.Errorf("prepare plugins for %s: %w", arch, err)
-		}
-		if err := os.WriteFile(filepath.Join(archDir, "module.wasm"), source, 0o644); err != nil {
-			return compiledTargets{}, err
-		}
-
 		archReq := request
 		if hasPrunedFeatures {
 			archReq.Core = 0
@@ -293,14 +282,27 @@ func compileStandaloneTargets(
 		archReq.CPUFeatures = targetCPUFeaturesFor(request, arch)
 		archBaseTags := mergeUniqueTags(targetTagsFor(request, arch), prunedTags)
 
-		// Attempt AOT standalone codegen (omits compiler completely -> ~4-6x smaller).
-		if plan, ok := tryPrepareAPEAOTArch(archDir, arch, archTargets, inputs.Build.ProviderImports, selections, archReq, archBaseTags, baseEnv, hasPlugins, prunedFeatures); ok {
+		// Attempt AOT standalone codegen in an isolated directory (omits compiler
+		// completely -> ~4-6x smaller). Failed attempts clean up the AOT directory
+		// so the embedded fallback never sees partial AOT files or edited go.mod.
+		aotDir := filepath.Join(buildDir, "arch-"+arch+"-aot")
+		if plan, ok := tryPrepareAPEAOTArch(aotDir, arch, archTargets, source, inputs.Build.ProviderImports, selections, archReq, archBaseTags, baseEnv, hasPlugins, prunedFeatures); ok {
 			archPlans[arch] = plan
 			aotArches++
 			continue
 		}
 
 		// Fallback: embedded module.wasm with pruned Wago runtime/compiler.
+		archDir := filepath.Join(buildDir, "arch-"+arch)
+		if err := os.MkdirAll(archDir, 0o755); err != nil {
+			return compiledTargets{}, err
+		}
+		if _, err := managerplugin.PrepareStandalone(archDir, request.Verbose); err != nil {
+			return compiledTargets{}, fmt.Errorf("prepare plugins for %s: %w", arch, err)
+		}
+		if err := os.WriteFile(filepath.Join(archDir, "module.wasm"), source, 0o644); err != nil {
+			return compiledTargets{}, err
+		}
 		for _, target := range archTargets {
 			fileName := fmt.Sprintf("main_%s_%s.go", target.OS, target.Arch)
 			body := apeMainSource(inputs.Build.ProviderImports, selections, archReq, target)
@@ -354,8 +356,9 @@ func compileStandaloneTargets(
 				cmd := exec.Command("tinygo", args...)
 				cmd.Dir = plan.dir
 				cmd.Env = tEnv
+				automation.ConfigureCommand(cmd)
 				if request.Verbose {
-					cmd.Stdout = os.Stdout
+					cmd.Stdout = os.Stderr
 					cmd.Stderr = os.Stderr
 					if err := cmd.Run(); err != nil {
 						buildErrs[i] = fmt.Errorf("tinygo build %s: %w", t, err)
@@ -617,8 +620,9 @@ func buildAPE(request Request, source []byte) (Result, error) {
 
 	packCmd := exec.Command(gapeBin, packArgs...)
 	packCmd.Env = envWithOverrides(os.Environ(), "GOWORK=off")
+	automation.ConfigureCommand(packCmd)
 	if request.Verbose {
-		packCmd.Stdout = os.Stdout
+		packCmd.Stdout = os.Stderr
 		packCmd.Stderr = os.Stderr
 		if err := packCmd.Run(); err != nil {
 			return Result{}, fmt.Errorf("gape pack: %w", err)
@@ -646,8 +650,9 @@ func buildAPE(request Request, source []byte) (Result, error) {
 // false if the current build host cannot execute the generator for arch or if
 // the module requires OS-specific Core 3 features unavailable on the generator host.
 func tryPrepareAPEAOTArch(
-	archDir, arch string,
+	aotDir, arch string,
 	archTargets []Target,
+	source []byte,
 	providerImports []string,
 	selections []byte,
 	archReq Request,
@@ -669,6 +674,22 @@ func tryPrepareAPEAOTArch(
 		}
 	}
 
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = os.RemoveAll(aotDir)
+		}
+	}()
+	if err := os.MkdirAll(aotDir, 0o755); err != nil {
+		return apeArchPlan{}, false
+	}
+	if _, err := managerplugin.PrepareStandalone(aotDir, archReq.Verbose); err != nil {
+		return apeArchPlan{}, false
+	}
+	if err := os.WriteFile(filepath.Join(aotDir, "module.wasm"), source, 0o644); err != nil {
+		return apeArchPlan{}, false
+	}
+
 	// APE AOT machine code must run on every CPU of this architecture unless the
 	// caller explicitly configured per-CPU overrides.
 	genReq := archReq
@@ -685,7 +706,7 @@ func tryPrepareAPEAOTArch(
 		}
 	}
 
-	mainPath := filepath.Join(archDir, "main.go")
+	mainPath := filepath.Join(aotDir, "main.go")
 	if err := os.WriteFile(mainPath, mainSource(providerImports, selections, genReq, generateModule), 0o644); err != nil {
 		return apeArchPlan{}, false
 	}
@@ -694,10 +715,10 @@ func tryPrepareAPEAOTArch(
 		"GOOS=" + genHost.OS,
 		"GOARCH=" + genHost.Arch,
 	}, baseEnv...)...)
-	if err := runGo(archDir, genEnv, archReq.Verbose, "mod", "tidy"); err != nil {
+	if err := runGo(aotDir, genEnv, archReq.Verbose, "mod", "tidy"); err != nil {
 		return apeArchPlan{}, false
 	}
-	nativeRuntime, err := prepareNativeRuntime(archDir, genEnv)
+	nativeRuntime, err := prepareNativeRuntime(aotDir, genEnv)
 	if err != nil {
 		return apeArchPlan{}, false
 	}
@@ -706,10 +727,10 @@ func tryPrepareAPEAOTArch(
 		runTags = append(runTags, "wago_target_tinygo")
 	}
 	runTags = mergeUniqueTags(runTags, genTags)
-	if err := runGo(archDir, genEnv, archReq.Verbose, "run", "-trimpath", "-tags="+strings.Join(runTags, ","), "."); err != nil {
+	if err := runGo(aotDir, genEnv, archReq.Verbose, "run", "-trimpath", "-tags="+strings.Join(runTags, ","), "."); err != nil {
 		return apeArchPlan{}, false
 	}
-	tagsForRuntime, err := linkStandaloneLauncher(archDir, nativeRuntime, mainPath, providerImports, selections, genReq)
+	tagsForRuntime, err := linkStandaloneLauncher(aotDir, nativeRuntime, mainPath, providerImports, selections, genReq)
 	if err != nil {
 		return apeArchPlan{}, false
 	}
@@ -724,7 +745,7 @@ func tryPrepareAPEAOTArch(
 			fileName := fmt.Sprintf("main_%s_%s.go", target.OS, target.Arch)
 			body := append([]byte(fmt.Sprintf("//go:build %s && %s\n\n", target.OS, target.Arch)),
 				mainSource(providerImports, selections, tReq, launchCompiled)...)
-			if err := os.WriteFile(filepath.Join(archDir, fileName), body, 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(aotDir, fileName), body, 0o644); err != nil {
 				return apeArchPlan{}, false
 			}
 		}
@@ -742,8 +763,9 @@ func tryPrepareAPEAOTArch(
 		}
 	}
 
+	succeeded = true
 	return apeArchPlan{
-		dir:  archDir,
+		dir:  aotDir,
 		tags: finalTags,
 		aot:  true,
 	}, true
@@ -761,10 +783,13 @@ func targetHasGuardPageBuilt(t Target, tags []string) bool {
 	if hasTag("wago_guardpage") {
 		return true
 	}
+	if hasTag("wago_no_guardpage") {
+		return false
+	}
 	if t.OS == "darwin" && t.Arch == "arm64" {
 		return true
 	}
-	if t.OS == "linux" && t.Arch == "amd64" && !hasTag("wago_no_guardpage") {
+	if t.OS == "linux" && t.Arch == "amd64" {
 		return true
 	}
 	return false

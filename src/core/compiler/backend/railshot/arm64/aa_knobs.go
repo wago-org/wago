@@ -203,7 +203,7 @@ func CurrentOptKnobSnapshot() OptimizationSnapshot {
 var (
 	optimizationBindingsOnce sync.Once
 	optimizationBindings     *optimization.Bindings
-	optBindingsInitialized   atomic.Bool
+	optBindingsMutated       atomic.Bool
 	hasWagoEnv               = detectWagoEnv()
 	// Retired L1 loop-superoptimizer catalog knobs retained as no-ops for API compatibility.
 	dotLoopEnabled    = true
@@ -347,7 +347,6 @@ var (
 )
 
 func initOptimizationBindings() {
-	optBindingsInitialized.Store(true)
 	b := newOptimizationBindings()
 	optimizationBindings = b
 	optMemoryMinimumBounds = b.Option("memory-min-bounds")
@@ -471,6 +470,7 @@ func SetOptKnob(name string, on bool) bool {
 	if b == nil {
 		return false
 	}
+	optBindingsMutated.Store(true)
 	return b.Set(name, on)
 }
 

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 // RecordSamply preserves Samply's raw profile. Its samples may include off-CPU
@@ -31,6 +32,14 @@ func RecordSamply(o Options, args []string) error {
 		return err
 	}
 	defer os.RemoveAll(dir)
+	mapPathRecord := filepath.Join(dir, "perf-map.path")
+	defer func() {
+		if raw, readErr := os.ReadFile(mapPathRecord); readErr == nil {
+			if mapPath := strings.TrimSpace(string(raw)); mapPath != "" {
+				_ = os.Remove(mapPath)
+			}
+		}
+	}()
 	path := filepath.Join(dir, "samply.json.gz")
 	flags := []string{"record", "--save-only", "--rate", fmt.Sprint(o.Rate), "--output", path, "--", exe}
 	flags = append(flags, o.CommandPrefix...)
@@ -39,6 +48,7 @@ func RecordSamply(o Options, args []string) error {
 	ctx, cancel := timedContext(o.collectionTimeout())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, o.Samply, flags...)
+	cmd.Env = append(os.Environ(), "WAGO_PROF_MAP_PATH_FILE="+mapPathRecord)
 	boundProcess(cmd)
 	cmd.Stdout = os.Stdout
 	log, err := os.Create(filepath.Join(dir, "collector.log"))

@@ -134,7 +134,7 @@ func releaseInstanceExceptionTags(in *Instance) {
 		return
 	}
 	if ownedExceptionReferencesForImage {
-		directory := unsafe.Slice((*byte)(unsafe.Pointer(state.tagIdentityBase)), len(in.c.memoryDir.exceptionTags())*8)
+		directory := unsafe.Slice((*byte)(offHeapPtr(state.tagIdentityBase)), len(in.c.memoryDir.exceptionTags())*8)
 		releaseNativeExceptionTags(in.c, directory)
 	}
 	state.tagIdentityBase = 0
@@ -164,8 +164,17 @@ type ownedExceptionCollector struct {
 	typeID    gc.TypeID
 	words     [26]uint64 // collector-domain serialized constructor scratch
 	nextID    uint64
-	records   map[gc.Ref]ownedExceptionRecord
+	records   map[uint64]ownedExceptionRecord
+	refToID   map[gc.Ref]uint64
 	reclaimed []ownedExceptionRecord
+}
+
+func ownedExceptionRecordID(collector *gc.Collector, ref gc.Ref, actual gc.TypeID) (uint64, []byte, bool) {
+	payload, err := collector.StructPayloadReadOnly(ref, actual)
+	if err != nil || len(payload) < ownedExceptionPayloadBytes+8 {
+		return 0, nil, false
+	}
+	return binary.LittleEndian.Uint64(payload[ownedExceptionPayloadBytes:]), payload, true
 }
 
 var ownedExceptionCollectors sync.Map // *gc.Collector -> *ownedExceptionCollector
@@ -191,20 +200,35 @@ func (in *Instance) ownedExceptionCollector(domain *gcStoreDomain) *ownedExcepti
 		domain.typeReps = append(domain.typeReps, gcDomainTypeRepresentative{})
 		in.refStore.mu.Unlock()
 	}
-	state := &ownedExceptionCollector{typeID: id, records: make(map[gc.Ref]ownedExceptionRecord)}
+	state := &ownedExceptionCollector{
+		typeID:  id,
+		records: make(map[uint64]ownedExceptionRecord),
+		refToID: make(map[gc.Ref]uint64),
+	}
 	ownedExceptionCollectors.Store(in.gc, state)
 	ownedExceptionCollectorCount.Add(1)
 	collector := in.gc
 	collector.SetReclaimObserver(func(ref gc.Ref) {
 		state.mu.Lock()
 		if ref.IsNull() {
-			for ref, record := range state.records {
+			for id, record := range state.records {
 				state.reclaimed = append(state.reclaimed, record)
-				delete(state.records, ref)
+				delete(state.records, id)
 			}
-		} else if record := state.records[ref]; record.tag != nil {
-			delete(state.records, ref)
-			state.reclaimed = append(state.reclaimed, record)
+			clear(state.refToID)
+		} else {
+			id, ok := state.refToID[ref]
+			if ok {
+				delete(state.refToID, ref)
+			} else if actual, err := collector.ObjectType(ref); err == nil && (actual == state.typeID || managedExceptionPayloadType(collector, actual)) {
+				id, _, ok = ownedExceptionRecordID(collector, ref, actual)
+			}
+			if ok {
+				if record := state.records[id]; record.tag != nil {
+					delete(state.records, id)
+					state.reclaimed = append(state.reclaimed, record)
+				}
+			}
 		}
 		pending := len(state.reclaimed) != 0
 		state.mu.Unlock()
@@ -263,19 +287,25 @@ func (in *Instance) dispatchGCExceptionHelper(ctrl uintptr, helper, safepoint ui
 	owned := in.ownedExceptionCollector(domain)
 	if exceptionPayloadHelperForImage && helper == gcExceptionPayload {
 		ref := gc.Ref(uint32(args[0]))
-		owned.mu.Lock()
-		record := owned.records[ref]
-		owned.mu.Unlock()
-		if args[0] != uint64(ref) || record.tag == nil {
+		if args[0] != uint64(ref) {
 			panic(gcHelperFailuref("invalid owned exception reference"))
 		}
 		actual, err := in.gc.ObjectType(ref)
 		if err != nil || actual != owned.typeID && !managedExceptionPayloadType(in.gc, actual) {
 			panic(gcHelperFailuref("invalid owned exception payload type"))
 		}
-		payload, err := in.gc.StructPayloadReadOnly(ref, actual)
-		if err != nil {
-			panic(gcHelperFailure(err))
+		id, payload, ok := ownedExceptionRecordID(in.gc, ref, actual)
+		if !ok {
+			panic(gcHelperFailuref("invalid owned exception payload"))
+		}
+		owned.mu.Lock()
+		record := owned.records[id]
+		if record.tag != nil {
+			owned.refToID[ref] = id
+		}
+		owned.mu.Unlock()
+		if record.tag == nil {
+			panic(gcHelperFailuref("invalid owned exception reference"))
 		}
 		results[0] = uint64(uintptr(unsafe.Pointer(&payload[0])))
 		return
@@ -290,7 +320,7 @@ func (in *Instance) dispatchGCExceptionHelper(ctrl uintptr, helper, safepoint ui
 		defer public.frameRoots.clearPhysicalStack()
 	}
 	roots := in.gcHelperRoots(ctrl, public, safepoint, stack)
-	packet := unsafe.Slice((*byte)(unsafe.Pointer(uintptr(args[0]))), ownedExceptionPayloadBytes)
+	packet := unsafe.Slice((*byte)(offHeapPtr(uintptr(args[0]))), ownedExceptionPayloadBytes)
 	tag := retainExceptionTag(binary.LittleEndian.Uint64(packet))
 	if tag == nil {
 		panic(gcHelperFailuref("owned exception tag identity %#x is unavailable", binary.LittleEndian.Uint64(packet)))
@@ -403,11 +433,24 @@ func (in *Instance) dispatchGCExceptionHelper(ctrl uintptr, helper, safepoint ui
 			lane++
 		}
 	}
+	// Reload collector lanes from packet after allocating environment/extern
+	// helpers above, in case a moving collection relocated GC refs on the frame.
+	for i := 0; i < 8; i++ {
+		word := binary.LittleEndian.Uint64(packet[72+i*8:])
+		if word != 0 && tag.gcPayloadMask&(1<<i) == 0 {
+			panic(gcHelperFailuref("owned exception unused collector lane is not zero"))
+		}
+		if word != uint64(uint32(word)) {
+			panic(gcHelperFailuref("owned exception collector lane is not compact"))
+		}
+		owned.words[9+i*2] = word
+	}
 	owned.nextID++
 	if owned.nextID == 0 {
 		panic(gcHelperFailuref("owned exception identity exhausted"))
 	}
-	owned.words[25] = owned.nextID
+	id := owned.nextID
+	owned.words[25] = id
 	typeID, words := owned.typeID, owned.words[:]
 	if constructor != nil {
 		typeID = in.managedExceptionType(functions, domain, constructor.count)
@@ -423,7 +466,8 @@ func (in *Instance) dispatchGCExceptionHelper(ctrl uintptr, helper, safepoint ui
 		panic(gcHelperFailure(err))
 	}
 	owned.mu.Lock()
-	owned.records[ref] = record
+	owned.records[id] = record
+	owned.refToID[ref] = id
 	owned.mu.Unlock()
 	published = true
 	results[0] = uint64(ref)
@@ -451,8 +495,12 @@ func ownedExceptionExactValueType(collector *gc.Collector, ref gc.Ref, typeID gc
 	if typeID != state.typeID && !managedExceptionPayloadType(collector, typeID) {
 		return ValueTypeDescriptor{}, false
 	}
+	id, _, ok := ownedExceptionRecordID(collector, ref, typeID)
+	if !ok {
+		return ValueTypeDescriptor{}, false
+	}
 	state.mu.Lock()
-	live := state.records[ref].tag != nil
+	live := state.records[id].tag != nil
 	state.mu.Unlock()
 	return ValueTypeDescriptor{Kind: ValueTypeReference, Ref: ReferenceTypeDescriptor{Heap: HeapTypeDescriptor{Abstract: AbstractHeapExn}}}, live
 }

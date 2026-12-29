@@ -67,7 +67,8 @@ func DeleteRequirement(manifest map[string]any, id string) (bool, error) {
 	if manifest == nil {
 		return false, fmt.Errorf("manifest must be an object")
 	}
-	if err := ValidatePluginID(strings.TrimSpace(id)); err != nil {
+	id = strings.TrimSpace(id)
+	if err := ValidatePluginID(id); err != nil {
 		return false, err
 	}
 	raw, ok := manifest["plugins"]

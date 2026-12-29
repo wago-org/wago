@@ -34,6 +34,9 @@ func run(c *command.Ctx) {
 		if automation.NoInput() {
 			ui.Usage("plugin inspect: --no-input requires [plugin-id]")
 		}
+		if automation.JSON() {
+			ui.Usage("plugin inspect: --json requires [plugin-id]")
+		}
 		id = selectPlugin()
 		if id == "" {
 			return

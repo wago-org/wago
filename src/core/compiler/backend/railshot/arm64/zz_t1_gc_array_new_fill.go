@@ -117,7 +117,11 @@ func (p *gcArrayNewFillPlan) replaceInitializer(f *zT1Body) {
 		switch p.forward.kind {
 		case stConst:
 		case stLocalRef, stLocalReg:
-			p.forward.kind, p.forward.reg = stLocalRef, regNone
+			if f.localDeadAtCallStore(int(p.forward.aux)) {
+				p.forwardRead = false
+			} else {
+				p.forward.kind, p.forward.reg = stLocalRef, regNone
+			}
 		default:
 			p.forwardRead = false
 		}
@@ -161,7 +165,7 @@ func (p gcArrayNewFillPlan) finish(f *zT1Body, r *wasm.Reader) {
 	}
 	*r = p.afterFill
 	if p.forwardRead {
-		f.pushValue(p.forward)
+		f.pushForwardedStorage(p.forward)
 		*r = p.afterRead
 		f.stats.peep("gc-fresh-array-get-forward")
 	}

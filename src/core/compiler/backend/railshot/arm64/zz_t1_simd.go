@@ -122,7 +122,12 @@ func (f *zT1Body) materializeV128(e *elem) Reg {
 			return x
 		}
 	case stSlot:
+		oldFloor := f.spillFloor
+		if end := e.st.slotIndex() + 2; end > f.spillFloor {
+			f.spillFloor = end
+		}
 		x := f.allocFReg(0)
+		f.spillFloor = oldFloor
 		before := f.a.Len()
 		f.a.LdrQ(x, SP, f.spillOff(e.st.slotIndex()))
 		if profileEnabled {
@@ -2261,6 +2266,14 @@ func (f *zT1Body) emitFD(r *wasm.Reader) error {
 	if err != nil {
 		return err
 	}
+	if sub >= 256 && buildfeatures.RelaxedSIMD == 0 {
+		return fmt.Errorf("relaxed-simd is disabled in this build")
+	}
+	oldFloor := f.spillFloor
+	if cur := f.curSpillSlot(); cur > f.spillFloor {
+		f.spillFloor = cur
+	}
+	defer func() { f.spillFloor = oldFloor }()
 	if sub < uint32(len(simdRecipes)) {
 		if recipe := simdRecipes[sub]; recipe != 0 {
 			return f.emitSIMDRecipe(r, recipe)

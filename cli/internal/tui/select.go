@@ -202,31 +202,24 @@ func (m *MultiSelect) apply(k selectKey) (done, cancelled bool) {
 			}
 		}
 	case keyAll:
-		allSelected, selectable := true, false
-		for _, item := range m.Items {
-			if item.Disabled || item.Fixed || item.Action || item.Cancel || item.Reject {
-				continue
-			}
-			selectable = true
-			if !item.On {
-				allSelected = false
-				break
-			}
-		}
-		allSelected = allSelected && selectable
+		allSelected, _ := allSelectableOn(m.Items)
 		for i := range m.Items {
-			if !m.Items[i].Disabled && !m.Items[i].Fixed && !m.Items[i].Action && !m.Items[i].Cancel && !m.Items[i].Reject {
-				m.Items[i].On = !allSelected
-			} else if m.Items[i].Reject {
+			if m.Items[i].Reject {
 				m.Items[i].On = false
+			} else {
+				setSelectItem(&m.Items[i], !allSelected)
 			}
 		}
+		m.syncTreeState()
 	case keyClear:
 		for i := range m.Items {
-			if !m.Items[i].Disabled && !m.Items[i].Fixed && !m.Items[i].Action && !m.Items[i].Cancel {
+			if m.Items[i].Reject {
 				m.Items[i].On = false
+			} else {
+				setSelectItem(&m.Items[i], false)
 			}
 		}
+		m.syncTreeState()
 	case keyReject: // clear all, then submit — a deliberate "grant nothing"
 		if m.DisableRejectShortcut {
 			return false, false
@@ -323,10 +316,56 @@ func toggleSelectItem(item *SelectItem) {
 	}
 }
 
-func (m *MultiSelect) rejectAll() {
-	for i := range m.Items {
-		m.Items[i].On = m.Items[i].Reject
+func allSelectableOn(items []SelectItem) (allSelected, selectable bool) {
+	allSelected = true
+	for _, item := range items {
+		if item.Disabled || item.Fixed || item.Action || item.Cancel || item.Reject {
+			continue
+		}
+		if len(item.Children) != 0 {
+			childAll, childSel := allSelectableOn(item.Children)
+			if childSel {
+				selectable = true
+				if !childAll {
+					allSelected = false
+				}
+			}
+			continue
+		}
+		selectable = true
+		if !item.On {
+			allSelected = false
+		}
 	}
+	return allSelected && selectable, selectable
+}
+
+func setSelectItem(item *SelectItem, on bool) {
+	if item.Disabled || item.Fixed || item.Action || item.Cancel || item.Reject {
+		return
+	}
+	if len(item.Children) == 0 {
+		item.On = on
+		return
+	}
+	for index := range item.Children {
+		setSelectItem(&item.Children[index], on)
+	}
+}
+
+func (m *MultiSelect) rejectAll() {
+	var clear func([]SelectItem)
+	clear = func(items []SelectItem) {
+		for i := range items {
+			items[i].On = items[i].Reject
+			items[i].Partial = false
+			if len(items[i].Children) != 0 {
+				clear(items[i].Children)
+			}
+		}
+	}
+	clear(m.Items)
+	m.syncTreeState()
 }
 
 // chosen returns the labels of the selected rows, in list order.

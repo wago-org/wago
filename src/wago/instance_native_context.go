@@ -380,7 +380,7 @@ func (in *Instance) refreshMemoryDirectory() error {
 		}
 		pages := jm.CurrentPages()
 		binary.LittleEndian.PutUint64(entry[abi.MemoryDirBaseOffset:], uint64(jm.LinMemBase()))
-		binary.LittleEndian.PutUint64(entry[abi.MemoryDirCurrentBytesOffset:], uint64(pages)<<16)
+		binary.LittleEndian.PutUint64(entry[abi.MemoryDirCurrentBytesOffset:], uint64(pages)<<jm.PageSizeLog2())
 		binary.LittleEndian.PutUint32(entry[abi.MemoryDirCurrentPagesOffset:], pages)
 	}
 	in.jm.SetMemoryDirPtr(uintptr(unsafe.Pointer(&dir.native[0])))
@@ -570,10 +570,15 @@ func (in *Instance) lockNativeExecutionMuOnly() func() {
 		}
 		mu.Unlock()
 	}
-	mu := &nativeExecutionMu
 	if in != nil && in.usesPrivateThreadedExecution() {
-		mu = &in.memoryDir.nativeMu
+		mu := &in.memoryDir.nativeMu
+		mu.Lock()
+		if in.usesPrivateThreadedExecution() {
+			return mu.Unlock
+		}
+		mu.Unlock()
 	}
+	mu := &nativeExecutionMu
 	mu.Lock()
 	return mu.Unlock
 }
@@ -589,10 +594,16 @@ func (in *Instance) acquireInstanceNativeStateForHostAccess() *sync.Mutex {
 		}
 		mu.Unlock()
 	}
-	mu := &nativeExecutionMu
 	if in != nil && in.usesPrivateThreadedExecution() {
-		mu = &in.memoryDir.nativeMu
+		mu := &in.memoryDir.nativeMu
+		mu.Lock()
+		if in.usesPrivateThreadedExecution() {
+			in.invalidateNativeContext()
+			return mu
+		}
+		mu.Unlock()
 	}
+	mu := &nativeExecutionMu
 	mu.Lock()
 	if in != nil {
 		in.invalidateNativeContext()

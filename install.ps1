@@ -186,7 +186,7 @@ try {
                 Select-Object -First 1
             if ($version -eq "main" -and $null -ne $goCommand) {
                 & $goCommand.Source run github.com/wago-org/wago/cli/wago-installer@main install @args
-                $installerStatus = $LASTEXITCODE
+                $installerStatus = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 1 }
                 $installerWasRun = $true
             } else {
                 if ($env:WAGO_INSTALLER_DEBUG -and $downloadError) {
@@ -199,9 +199,10 @@ try {
 
     if (-not $installerWasRun) {
         & $installer install @args
-        $installerStatus = $LASTEXITCODE
+        $installerStatus = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 1 }
     }
     if ($installerStatus -eq 2) {
+        $installerStatus = 1
         throw "wago: this installer release predates the native install flow; wait for the channel to update and try again"
     }
     if ($installerStatus -ne 0) {
@@ -209,13 +210,18 @@ try {
     }
 
     if (Test-Path -LiteralPath $refreshRequest) {
-        $addedPath = (Get-Content -LiteralPath $refreshRequest -Raw -Encoding UTF8).Trim()
-        if ($addedPath) {
-            $env:Path = "$addedPath;$env:Path"
+        $rawPath = Get-Content -LiteralPath $refreshRequest -Raw -Encoding UTF8
+        if ($null -ne $rawPath) {
+            $addedPath = $rawPath.Trim()
+            if ($addedPath) {
+                $env:Path = "$addedPath;$env:Path"
+            }
         }
     }
 } catch {
-    $installerStatus = 1
+    if ($installerStatus -eq 0) {
+        $installerStatus = 1
+    }
     $message = $_.Exception.Message
     if (-not $message.StartsWith("wago:")) {
         if ($env:WAGO_INSTALLER_DEBUG) {

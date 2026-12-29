@@ -930,17 +930,15 @@ func (b *irBuilder) scanLoopWrittenLocals(r *wasm.Reader, dst []uint16) ([]uint1
 		}
 		switch op {
 		case 0x02, 0x03, 0x04: // block, loop, if
-			if b.v6GCMode {
-				if next, ok := peek.Peek(); ok && (next == 0x63 || next == 0x64) {
-					if _, err := peek.Byte(); err != nil {
-						return nil, false
-					}
-					if _, _, err := peek.RefHeapType(); err != nil {
-						return nil, false
-					}
-					depth++
-					continue
+			if next, ok := peek.Peek(); ok && (next == 0x63 || next == 0x64) {
+				if _, err := peek.Byte(); err != nil {
+					return nil, false
 				}
+				if _, _, err := peek.RefHeapType(); err != nil {
+					return nil, false
+				}
+				depth++
+				continue
 			}
 			if _, err := peek.I64(); err != nil {
 				return nil, false
@@ -3098,17 +3096,15 @@ func (b *irBuilder) skipConstIfArm(r *wasm.Reader, stopAtElse bool) (bool, error
 		}
 		switch op {
 		case 0x02, 0x03, 0x04:
-			if b.v6GCMode {
-				if next, ok := r.Peek(); ok && (next == 0x63 || next == 0x64) {
-					if _, err := r.Byte(); err != nil {
-						return false, ErrFallback
-					}
-					if _, _, err := r.RefHeapType(); err != nil {
-						return false, ErrFallback
-					}
-					depth++
-					continue
+			if next, ok := r.Peek(); ok && (next == 0x63 || next == 0x64) {
+				if _, err := r.Byte(); err != nil {
+					return false, ErrFallback
 				}
+				if _, _, err := r.RefHeapType(); err != nil {
+					return false, ErrFallback
+				}
+				depth++
+				continue
 			}
 			if _, err := r.I64(); err != nil {
 				return false, ErrFallback

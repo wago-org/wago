@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && !tinygo
+//go:build linux && !tinygo && !wago_target_tinygo
 
 package riscv64
 
@@ -95,21 +95,26 @@ func emitRVLoopFastPaths(
 	if profileEnabled {
 		return -1
 	}
-	hasMem0 := rvHasSimpleMem0(state)
-	if hasMem0 && rvByteXorMaskEnabled && emitRVByteXorMaskLoop(source, nlocals, locals, localRefs, emit) {
-		return -1
-	}
-	if hasMem0 && rvConstFillEnabled && emitRVConstFillLoop(source, nlocals, locals, localRefs, emit) {
-		return -1
-	}
-	if hasMem0 && rvFloatDotEnabled && emitRVFloatDotLoop(source, nlocals, locals, localRefs, emit) {
-		return -1
-	}
-	if hasMem0 && rvMinPlusBranchEnabled && emitRVMinPlusBranchLoop(source, nlocals, locals, localRefs, emit) {
-		return -1
-	}
-	if rvPureLaneEnabled && emitRVPureLaneLoop(source, nlocals, locals, localRefs, hasMem0, emit) {
-		return -1
+	// Non-production mode keeps the trap-cell pointer live in X12; the 5 bulk
+	// loop fast paths clobber X12 (for memSize or temp pool) so restrict them
+	// to production mode.
+	if emit.mode.production {
+		hasMem0 := rvHasSimpleMem0(state)
+		if hasMem0 && rvByteXorMaskEnabled && emitRVByteXorMaskLoop(source, nlocals, locals, localRefs, emit) {
+			return -1
+		}
+		if hasMem0 && rvConstFillEnabled && emitRVConstFillLoop(source, nlocals, locals, localRefs, emit) {
+			return -1
+		}
+		if hasMem0 && rvFloatDotEnabled && emitRVFloatDotLoop(source, nlocals, locals, localRefs, emit) {
+			return -1
+		}
+		if hasMem0 && rvMinPlusBranchEnabled && emitRVMinPlusBranchLoop(source, nlocals, locals, localRefs, emit) {
+			return -1
+		}
+		if rvPureLaneEnabled && emitRVPureLaneLoop(source, nlocals, locals, localRefs, hasMem0, emit) {
+			return -1
+		}
 	}
 	return emitRVPopcountLoopSummary(source, nlocals, locals, localRefs, emit)
 }
@@ -419,6 +424,7 @@ func inspectRVByteXorMaskLoop(source *wasm.Reader, nlocals int, locals, localRef
 			}
 
 			var sawLane [2]bool
+			var usedLoad [len(nodes)]bool
 			p.bufBaseLoc, p.keyBaseLoc = -1, -1
 			for s := 0; s < nStores; s++ {
 				st := stores[s]
@@ -434,6 +440,8 @@ func inspectRVByteXorMaskLoop(source *wasm.Reader, nlocals int, locals, localRef
 				if la.op != 0x2d || lb.op != 0x2d {
 					return p, false
 				}
+				usedLoad[xv.a] = true
+				usedLoad[xv.b] = true
 				var keyLoad rvBXNode
 				hasI2, bLoc2, bBias2, okB2 := flatten(int(la.a))
 				if okB2 && hasI2 && bLoc2 == bLoc && bBias2 == bBias && la.memOff == st.memOff {
@@ -484,6 +492,11 @@ func inspectRVByteXorMaskLoop(source *wasm.Reader, nlocals int, locals, localRef
 			}
 			for l := 0; l < nStores; l++ {
 				if !sawLane[l] {
+					return p, false
+				}
+			}
+			for i := nlocals; i < n; i++ {
+				if nodes[i].op == 0x2d && !usedLoad[i] {
 					return p, false
 				}
 			}
@@ -1490,6 +1503,16 @@ func inspectRVFloatDotLoop(source *wasm.Reader, nlocals int, locals, localRefs [
 				}
 				return st, true
 			}
+			var usedLoad [len(nodes)]bool
+			for k := 0; k < nProd; k++ {
+				usedLoad[prodA[k]] = true
+				usedLoad[prodB[k]] = true
+			}
+			for i := nlocals; i < n; i++ {
+				if nodes[i].op == 0x2b && !usedLoad[i] {
+					return p, false
+				}
+			}
 			stA, okA := checkStream(prodA[:nProd])
 			stB, okB := checkStream(prodB[:nProd])
 			if !okA || !okB {
@@ -1984,12 +2007,14 @@ func inspectRVMinPlusBranchLoop(source *wasm.Reader, nlocals int, locals, localR
 					dstPtr, srcPtr = pLocs[1], pLocs[0]
 				}
 				pivotLoc, pivotIsLoad := -1, false
+				var usedLoad [len(nodes)]bool
 				var dstBias, srcBias uint32
 				for k := 0; k < 2; k++ {
 					u := updates[k]
 					if u.stVal != u.cand || nodes[u.dstLd].op != 0x28 {
 						return p, false
 					}
+					usedLoad[u.dstLd] = true
 					hp1, iv1, b1, ok1 := flatten(u.stAddr, dstPtr)
 					hp2, iv2, b2, ok2 := flatten(int(nodes[u.dstLd].a), dstPtr)
 					if !ok1 || !ok2 || !hp1 || !hp2 || iv1 >= 0 || iv2 >= 0 || b1 != b2 {
@@ -2020,6 +2045,7 @@ func inspectRVMinPlusBranchLoop(source *wasm.Reader, nlocals int, locals, localR
 					if !okS {
 						return p, false
 					}
+					usedLoad[sNode] = true
 					if k == 0 {
 						srcBias = sb
 					} else if sb != srcBias+4 {
@@ -2030,6 +2056,7 @@ func inspectRVMinPlusBranchLoop(source *wasm.Reader, nlocals int, locals, localR
 					var isLd bool
 					if pn.op == 0x28 && nodes[pn.a].op == 0x20 && isInv(int(nodes[pn.a].a)) {
 						pl, isLd = int(nodes[pn.a].a), true
+						usedLoad[pvNode] = true
 					} else if pn.op == 0x20 && isInv(int(pn.a)) {
 						pl, isLd = int(pn.a), false
 					} else {
@@ -2038,6 +2065,11 @@ func inspectRVMinPlusBranchLoop(source *wasm.Reader, nlocals int, locals, localR
 					if k == 0 {
 						pivotLoc, pivotIsLoad = pl, isLd
 					} else if pl != pivotLoc || isLd != pivotIsLoad {
+						return p, false
+					}
+				}
+				for i := nlocals; i < n; i++ {
+					if nodes[i].op == 0x28 && !usedLoad[i] {
 						return p, false
 					}
 				}
@@ -2059,12 +2091,14 @@ func inspectRVMinPlusBranchLoop(source *wasm.Reader, nlocals int, locals, localR
 				return p, false
 			}
 			valLoc, srcInv := -1, -1
+			var usedLoadBack [len(nodes)]bool
 			var dstBias, srcBias uint32
 			for k := 0; k < 2; k++ {
 				u := updates[k]
 				if u.stVal != u.cand || nodes[u.dstLd].op != 0x28 {
 					return p, false
 				}
+				usedLoadBack[u.dstLd] = true
 				hp1, iv1, b1, ok1 := flatten(u.stAddr, idxLoc)
 				hp2, iv2, b2, ok2 := flatten(int(nodes[u.dstLd].a), idxLoc)
 				if !ok1 || !ok2 || !hp1 || !hp2 || iv1 >= 0 || iv2 >= 0 || b1 != b2 {
@@ -2086,6 +2120,7 @@ func inspectRVMinPlusBranchLoop(source *wasm.Reader, nlocals int, locals, localR
 				if nodes[sNode].op != 0x28 || nodes[vNode].op != 0x20 || !isInv(int(nodes[vNode].a)) {
 					return p, false
 				}
+				usedLoadBack[sNode] = true
 				hpS, ivS, bS, okS := flatten(int(nodes[sNode].a), idxLoc)
 				if !okS || !hpS {
 					return p, false
@@ -2093,6 +2128,11 @@ func inspectRVMinPlusBranchLoop(source *wasm.Reader, nlocals int, locals, localR
 				if k == 0 {
 					valLoc, srcInv, srcBias = int(nodes[vNode].a), ivS, bS
 				} else if int(nodes[vNode].a) != valLoc || ivS != srcInv || bS != srcBias-4 {
+					return p, false
+				}
+			}
+			for i := nlocals; i < n; i++ {
+				if nodes[i].op == 0x28 && !usedLoadBack[i] {
 					return p, false
 				}
 			}
@@ -2171,6 +2211,18 @@ func emitRVMinPlusBranchLoop(source *wasm.Reader, nlocals int, locals, localRefs
 		guard(enc.LTU, enc.X7, enc.X14)
 		if err := emit.a.PatchBranch(okDisj, emit.a.Len()); err != nil {
 			emit.err = err
+		}
+
+		// Non-overlap between [pd, pd+doneBytes) and [pivotAddr, pivotAddr+4).
+		if p.pivotIsLoad {
+			emit.Load(14, emit.LocalOffset(p.pivotLocal), false)
+			okPivot := emit.a.Len()
+			emit.a.Branch(enc.GEU, enc.X14, enc.X13, 0)
+			emit.a.Addi(enc.X15, enc.X14, 4)
+			guard(enc.LTU, enc.X7, enc.X15)
+			if err := emit.a.PatchBranch(okPivot, emit.a.Len()); err != nil {
+				emit.err = err
+			}
 		}
 
 		// Load pivot value into X10.
@@ -2758,7 +2810,15 @@ func inspectRVPureLaneLoop(source *wasm.Reader, nlocals int, locals, localRefs [
 				} else if v.op == 0x6a && posOK[v.a] && posOK[v.b] && uint64(posMax[v.a])+uint64(posMax[v.b]) <= 0x7fffffff {
 					posMin[i], posMax[i], posOK[i] = posMin[v.a]+posMin[v.b], posMax[v.a]+posMax[v.b], true
 				} else if v.op == 0x72 && p.nodes[v.b].op == 0x41 && p.nodes[v.b].v >= 1 && p.nodes[v.b].v <= 0x7fffffff && posOK[v.a] {
-					posMin[i], posMax[i] = p.nodes[v.b].v, posMax[v.a]|p.nodes[v.b].v
+					// An interval upper bound is not a bit mask: smear all bits
+					// below the highest set bit of posMax[v.a] before ORing.
+					env := posMax[v.a]
+					env |= env >> 1
+					env |= env >> 2
+					env |= env >> 4
+					env |= env >> 8
+					env |= env >> 16
+					posMin[i], posMax[i] = p.nodes[v.b].v, env|p.nodes[v.b].v
 					posOK[i] = posMax[i] <= 0x7fffffff
 				}
 			}
@@ -2947,6 +3007,11 @@ func emitRVPureLaneLoop(source *wasm.Reader, nlocals int, locals, localRefs []bo
 			mark(p.accs[i].terms[t])
 		}
 	}
+	for i := p.locals; i < p.n; i++ {
+		if p.nodes[i].op == 0x28 && !needed[i] {
+			return false
+		}
+	}
 	var useCount [rvPLMaxNodes]int16
 	for i := p.locals; i < p.n; i++ {
 		if !needed[i] {
@@ -3109,8 +3174,7 @@ func emitRVPureLaneLoop(source *wasm.Reader, nlocals int, locals, localRefs []bo
 	// Preflight guards: X5=remIters, X6=doneIters, X7/X9/X28/X29=scratch.
 	var guards []int
 	guard := func(cond enc.Cond, l, r enc.Reg) {
-		guards = append(guards, emit.a.Len())
-		emit.a.Branch(cond, l, r, 0)
+		guards = append(guards, emit.a.BranchLong(cond, l, r))
 	}
 
 	cntLoc := p.inds[p.counterInd].local
@@ -3485,7 +3549,14 @@ func emitRVPureLaneLoop(source *wasm.Reader, nlocals int, locals, localRefs []bo
 	}
 	emit.a.Addi(enc.X5, enc.X5, -1)
 	rvEmitPeriodicInterruptBreak(emit, enc.X5, &breakSites)
-	emit.a.Branch(enc.NE, enc.X5, enc.Zero, int32(loopPC-emit.a.Len()))
+	if disp := loopPC - emit.a.Len(); disp >= -4096 && disp <= 4092 {
+		emit.a.Branch(enc.NE, enc.X5, enc.Zero, int32(disp))
+	} else {
+		site := emit.a.BranchLong(enc.NE, enc.X5, enc.Zero)
+		if err := emit.Patch(site, loopPC); err != nil {
+			emit.err = err
+		}
+	}
 
 	pubPC := emit.a.Len()
 	for _, bs := range breakSites {
@@ -3513,7 +3584,7 @@ func emitRVPureLaneLoop(source *wasm.Reader, nlocals int, locals, localRefs []bo
 
 	donePC := emit.a.Len()
 	for _, g := range guards {
-		if err := emit.a.PatchBranch(g, donePC); err != nil {
+		if err := emit.Patch(g, donePC); err != nil {
 			emit.err = err
 		}
 	}

@@ -24,6 +24,7 @@ func TestRegallocImmediateCopyPrecedesPhysicalWrite(t *testing.T) {
 		{"ld", func(a *Asm) { a.Ld(X9, SP, 24) }, regalloccheck.Slot(24), 8, 0},
 		{"lwu", func(a *Asm) { a.Lwu(X9, SP, 24) }, regalloccheck.Slot(24), 4, 8},
 		{"lw", func(a *Asm) { a.Lw(X9, SP, 24) }, regalloccheck.Slot(24), 4, 8},
+		{"lhu", func(a *Asm) { a.Lhu(X9, SP, 24) }, regalloccheck.Slot(24), 2, 8},
 		{"lbu", func(a *Asm) { a.Lbu(X9, SP, 24) }, regalloccheck.Slot(24), 1, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -295,5 +296,76 @@ func TestRegallocShiftObserverScopesRestoreAfterPanic(t *testing.T) {
 	a.Addi(X9, X10, 0)
 	if outerEffects != beforeEffects+1 || outerWrites != beforeWrites+1 || innerEffects != 6 {
 		t.Fatal("enclosing observers were not restored")
+	}
+}
+
+func TestRegallocHalfwordAndFloatStoreSizes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		emit func(*Asm)
+		want []regalloccheck.Effect
+	}{
+		{
+			name: "sh-sp-copy",
+			emit: func(a *Asm) { a.Sh(X9, SP, 16) },
+			want: []regalloccheck.Effect{{Kind: regalloccheck.Copy, Dst: regalloccheck.Slot(16), Src: gp(X9), Size: 2}},
+		},
+		{
+			name: "sh-sp-zero-kill",
+			emit: func(a *Asm) { a.Sh(Zero, SP, 16) },
+			want: []regalloccheck.Effect{{Kind: regalloccheck.Kill, Dst: regalloccheck.Slot(16), Size: 2}},
+		},
+		{
+			name: "fsw-sp-kill",
+			emit: func(a *Asm) { a.Fsw(F1, SP, 24) },
+			want: []regalloccheck.Effect{{Kind: regalloccheck.Kill, Dst: regalloccheck.Slot(24), Size: 4}},
+		},
+		{
+			name: "fsd-sp-kill",
+			emit: func(a *Asm) { a.Fsd(F2, SP, 32) },
+			want: []regalloccheck.Effect{{Kind: regalloccheck.Kill, Dst: regalloccheck.Slot(32), Size: 8}},
+		},
+		{
+			name: "fsw-non-sp",
+			emit: func(a *Asm) { a.Fsw(F1, X10, 24) },
+			want: nil,
+		},
+		{
+			name: "fsd-non-sp",
+			emit: func(a *Asm) { a.Fsd(F2, X10, 32) },
+			want: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a Asm
+			var got []regalloccheck.Effect
+			a.ObserveRegalloc(func(e regalloccheck.Effect) {
+				if a.Len() != 0 {
+					t.Fatal("effect arrived after emission")
+				}
+				got = append(got, e)
+			})
+			tc.emit(&a)
+			if a.Err() != nil {
+				t.Fatalf("unexpected error: %v", a.Err())
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("effects = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	// Invalid / unaligned float stores must not report frame kills.
+	for _, bad := range []func(*Asm){
+		func(a *Asm) { a.Fsw(FReg(32), SP, 0) },
+		func(a *Asm) { a.Fsd(F0, SP, 2048) },
+		func(a *Asm) { a.B = []byte{1}; a.Fsd(F0, SP, 0) },
+	} {
+		var a Asm
+		a.ObserveRegalloc(func(regalloccheck.Effect) { t.Fatal("invalid float store reported effect") })
+		bad(&a)
+		if a.Err() == nil {
+			t.Fatal("invalid float store accepted")
+		}
 	}
 }

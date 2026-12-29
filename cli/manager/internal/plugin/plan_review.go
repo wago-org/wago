@@ -93,8 +93,8 @@ func reviewResolvedPluginPlan(plan ResolutionPlan, options pkgOpts) (reviewedPlu
 			}
 		} else if interactiveContracts {
 			selector := &tui.MultiSelect{Title: "Approve this reviewed plugin plan", Prompt: "enter accept · space decline · esc cancel", Items: []tui.SelectItem{{Label: "Apply this plan", Description: "publish the staged manifest, lock graph, and runtime together", On: true}}}
-			_, cancelled := tui.Run(selector)
-			if cancelled || !selector.Items[0].On {
+			submitted, cancelled := tui.Run(selector)
+			if !submitted || cancelled || !selector.Items[0].On {
 				return reviewedPluginPlan{}, fmt.Errorf("plugin review cancelled; no changes were made")
 			}
 		}
