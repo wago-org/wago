@@ -7193,54 +7193,11 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 	for i, bid := range f.RPO {
 		rpoIdx[bid] = i
 	}
-	if cap(f.RAIdom) < nBlks {
-		f.RAIdom = SlabMakeNoZero[int](f.Slab, nBlks)
-	} else {
-		f.RAIdom = f.RAIdom[:nBlks]
-	}
-	idom := f.RAIdom
-	for i := range idom {
-		idom[i] = -1
-	}
 	entryID := f.RPO[0]
-	idom[entryID] = 0
-	intersect := func(b1, b2 int) int {
-		for b1 != b2 {
-			for b1 > b2 {
-				b1 = idom[f.RPO[b1]]
-			}
-			for b2 > b1 {
-				b2 = idom[f.RPO[b2]]
-			}
-		}
-		return b1
-	}
-	domChanged := true
-	for domChanged {
-		domChanged = false
-		for i := 1; i < len(f.RPO); i++ {
-			bid := f.RPO[i]
-			newIdom := -1
-			for _, p := range f.Blocks[bid].Preds {
-				pi := rpoIdx[p]
-				if pi >= 0 && idom[p] >= 0 {
-					if newIdom < 0 {
-						newIdom = pi
-					} else {
-						newIdom = intersect(pi, newIdom)
-					}
-				}
-			}
-			if newIdom >= 0 && idom[bid] != newIdom {
-				idom[bid] = newIdom
-				domChanged = true
-			}
-		}
-	}
-
 	mark := f.TmpSlab.Mark()
 	defer f.TmpSlab.Rewind(mark)
 	domIn, domOut := f.buildDomEuler(rpoIdx)
+	idom := f.RAIdom
 	dominates := func(a, b uint16) bool {
 		ia := domIn[a]
 		return ia != 0 && ia <= domIn[b] && domOut[b] <= domOut[a]
@@ -7444,6 +7401,7 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 				continue
 			}
 			var step uint32
+			var varStrideBase uint16 = NoVal
 			if bn.Arg0 == phiNID {
 				if s, ok := isConstU32(bn.Arg1); ok {
 					step = s
@@ -7452,9 +7410,63 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 				if s, ok := isConstU32(bn.Arg0); ok {
 					step = s
 				}
+			} else if s, ok := isConstU32(bn.Arg1); ok && s == 1 && bn.Arg0 != NoVal && int(bn.Arg0) < nNodes {
+				b0 := &f.Nodes[bn.Arg0]
+				if !b0.Dead && b0.Op == OpPhi && inLoopEpoch[b0.Block] == loopGen {
+					step = 1
+					varStrideBase = bn.Arg0
+				}
+			} else if s, ok := isConstU32(bn.Arg0); ok && s == 1 && bn.Arg1 != NoVal && int(bn.Arg1) < nNodes {
+				b1 := &f.Nodes[bn.Arg1]
+				if !b1.Dead && b1.Op == OpPhi && inLoopEpoch[b1.Block] == loopGen {
+					step = 1
+					varStrideBase = bn.Arg1
+				}
 			}
 			if step == 0 || step > 4096 {
 				continue
+			}
+			isPhiPlusOne := func(v uint16) bool {
+				if v == NoVal || int(v) >= nNodes {
+					return false
+				}
+				vn := &f.Nodes[v]
+				if vn.Dead || vn.Op != OpI32Add {
+					return false
+				}
+				if vn.Arg0 == phiNID {
+					c, ok := isConstU32(vn.Arg1)
+					return ok && c == 1
+				}
+				if vn.Arg1 == phiNID {
+					c, ok := isConstU32(vn.Arg0)
+					return ok && c == 1
+				}
+				return false
+			}
+			isPhiMinusOne := func(v uint16) bool {
+				if v == NoVal || int(v) >= nNodes {
+					return false
+				}
+				vn := &f.Nodes[v]
+				if vn.Dead {
+					return false
+				}
+				if vn.Op == OpI32Sub && vn.Arg0 == phiNID {
+					c, ok := isConstU32(vn.Arg1)
+					return ok && c == 1
+				}
+				if vn.Op == OpI32Add {
+					if vn.Arg0 == phiNID {
+						c, ok := isConstU32(vn.Arg1)
+						return ok && c == 0xFFFFFFFF
+					}
+					if vn.Arg1 == phiNID {
+						c, ok := isConstU32(vn.Arg0)
+						return ok && c == 0xFFFFFFFF
+					}
+				}
+				return false
 			}
 
 			// Helper: extract (lim, kind) from a branch condition `cv == wantTrue` testing `testV`.
@@ -7713,10 +7725,10 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 						}
 					}
 					pid := idom[cur]
-					if pid < 0 || pid >= len(f.RPO) {
+					if pid < 0 || pid >= nBlks {
 						break
 					}
-					next := f.RPO[pid]
+					next := uint16(pid)
 					if next == cur {
 						break
 					}
@@ -7731,13 +7743,133 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 			var caps [8]uint16
 			nCaps := 0
 
+			// Verify guarded variable-stride base Phi: every incoming path is either
+			// phiNID itself or (phiNID + 1) dominated in-loop by a branch proving
+			// (phiNID + 1) < candLim (so base + 1 <= candLim cannot wrap).
+			edgeProvesInLoopBound := func(startBlk, testV, candLim uint16, kind int) bool {
+				matchPhiPlusOneBound := func(cv uint16, wantT bool) bool {
+					if cl, k := matchBoundCond(cv, wantT, testV); cl == candLim && k == kind {
+						return true
+					}
+					cv, wantT = unwrapEqz(cv, wantT)
+					if cv == NoVal || int(cv) >= nNodes {
+						return false
+					}
+					cn := &f.Nodes[cv]
+					if cn.Dead {
+						return false
+					}
+					if isPhiPlusOne(cn.Arg0) {
+						if cl, k := matchBoundCond(cv, wantT, cn.Arg0); cl == candLim && k == kind {
+							return true
+						}
+					}
+					if isPhiPlusOne(cn.Arg1) {
+						if cl, k := matchBoundCond(cv, wantT, cn.Arg1); cl == candLim && k == kind {
+							return true
+						}
+					}
+					return false
+				}
+				cur := startBlk
+				for steps := 0; steps < 12 && cur != NoBlock && inLoopEpoch[cur] == loopGen; steps++ {
+					cb := &f.Blocks[cur]
+					if len(cb.Preds) == 1 {
+						pred := cb.Preds[0]
+						pb := &f.Blocks[pred]
+						if pb.Term == TermBranch && pb.TermCond != NoVal && pb.Succ0 != pb.Succ1 {
+							wantT := pb.Succ0 == cur
+							if matchPhiPlusOneBound(pb.TermCond, wantT) {
+								return true
+							}
+							// Short-circuit `&&` / `||` Phi: if pb branches on a Phi where
+							// only one incoming edge can satisfy `wantT` (all others are
+							// constant 0 for wantT, or non-zero for !wantT), step to that pred.
+							cv, wt := unwrapEqz(pb.TermCond, wantT)
+							if cv != NoVal && int(cv) < nNodes && f.Nodes[cv].Op == OpPhi {
+								ppd := &f.Phis[f.Nodes[cv].Arg0]
+								var onlyPred uint16 = NoBlock
+								okOnly := true
+								for k := uint16(0); k < ppd.InCount; k++ {
+									pin := f.PhiInputs[ppd.InStart+uint32(k)]
+									if c, okC := isConstU32(pin.Val); okC && ((wt && c == 0) || (!wt && c != 0)) {
+										continue
+									}
+									if onlyPred != NoBlock {
+										okOnly = false
+										break
+									}
+									onlyPred = pin.Pred
+								}
+								if okOnly && onlyPred != NoBlock && onlyPred != cur && inLoopEpoch[onlyPred] == loopGen {
+									cur = onlyPred
+									continue
+								}
+							}
+						}
+						if cur == hdrID {
+							break
+						}
+						cur = pred
+						continue
+					}
+					if cur == hdrID {
+						break
+					}
+					pid := idom[cur]
+					if pid < 0 || pid >= nBlks {
+						break
+					}
+					next := uint16(pid)
+					if next == cur {
+						break
+					}
+					cur = next
+				}
+				return false
+			}
+			var verifyVarStride func(v, candLim uint16, kind, depth int) bool
+			verifyVarStride = func(v, candLim uint16, kind, depth int) bool {
+				if v == phiNID {
+					return true
+				}
+				if depth <= 0 || v == NoVal || int(v) >= nNodes {
+					return false
+				}
+				vn := &f.Nodes[v]
+				if vn.Dead || vn.Op != OpPhi || inLoopEpoch[vn.Block] != loopGen {
+					return false
+				}
+				vpd := &f.Phis[vn.Arg0]
+				if vpd.InCount == 0 {
+					return false
+				}
+				for k := uint16(0); k < vpd.InCount; k++ {
+					inp := f.PhiInputs[vpd.InStart+uint32(k)]
+					if inp.Val == phiNID {
+						continue
+					}
+					if isPhiPlusOne(inp.Val) {
+						if !edgeProvesInLoopBound(inp.Pred, inp.Val, candLim, kind) {
+							return false
+						}
+						continue
+					}
+					if !verifyVarStride(inp.Val, candLim, kind, depth-1) {
+						return false
+					}
+				}
+				return true
+			}
+
 			// Case A: Bottom-tested latch branches back to hdrID on `iNext` vs `lim`.
 			lb := &f.Blocks[latchID]
 			if lb.Term == TermBranch && lb.TermCond != NoVal && lb.Succ0 != lb.Succ1 &&
 				(lb.Succ0 == hdrID || lb.Succ1 == hdrID) {
 				wantTrue := lb.Succ0 == hdrID
 				candLim, kind := matchBoundCond(lb.TermCond, wantTrue, backVal)
-				if candLim != NoVal && isLoopInv(candLim, hdrID) {
+				if candLim != NoVal && isLoopInv(candLim, hdrID) &&
+					(varStrideBase == NoVal || ((kind == 2 || kind == 3) && verifyVarStride(varStrideBase, candLim, kind, 4))) {
 					c0LtU, nn, cs, nc := walkDomFacts(hdrID, candLim)
 					// Also check single-pred edge preID -> hdrID if preID branches to hdrID.
 					if !c0LtU && f.Blocks[preID].Term == TermBranch && f.Blocks[preID].Succ0 != f.Blocks[preID].Succ1 {
@@ -7784,7 +7916,8 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 						wantTrue = false
 					}
 					candLim, kind := matchBoundCond(hdr.TermCond, wantTrue, phiNID)
-					if candLim != NoVal && isLoopInv(candLim, hdrID) {
+					if candLim != NoVal && isLoopInv(candLim, hdrID) &&
+						(varStrideBase == NoVal || ((kind == 2 || kind == 3) && verifyVarStride(varStrideBase, candLim, kind, 4))) {
 						_, nn, cs, nc := walkDomFacts(hdrID, candLim)
 						ok := false
 						switch kind {
@@ -7832,8 +7965,88 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 				return false
 			}
 
-			var evalKnown func(v uint16, depth int) (val bool, known bool)
-			evalKnown = func(v uint16, depth int) (bool, bool) {
+			isLimMinusOne := func(v uint16) bool {
+				if v == NoVal || int(v) >= nNodes {
+					return false
+				}
+				vn := &f.Nodes[v]
+				if vn.Dead {
+					return false
+				}
+				if vn.Op == OpI32Sub && vn.Arg0 == lim {
+					c, ok := isConstU32(vn.Arg1)
+					return ok && c == 1
+				}
+				if vn.Op == OpI32Add {
+					if vn.Arg0 == lim {
+						c, ok := isConstU32(vn.Arg1)
+						return ok && c == 0xFFFFFFFF
+					}
+					if vn.Arg1 == lim {
+						c, ok := isConstU32(vn.Arg0)
+						return ok && c == 0xFFFFFFFF
+					}
+				}
+				if limIsConst && limConst >= 1 {
+					c, ok := isConstU32(v)
+					return ok && c == limConst-1
+				}
+				return false
+			}
+			blkProvesPhiPos := func(bid uint16) bool {
+				cur := bid
+				for steps := 0; steps < 12 && cur != NoBlock && inLoopEpoch[cur] == loopGen; steps++ {
+					cb := &f.Blocks[cur]
+					if len(cb.Preds) == 1 {
+						pred := cb.Preds[0]
+						pb := &f.Blocks[pred]
+						if pb.Term == TermBranch && pb.TermCond != NoVal && pb.Succ0 != pb.Succ1 {
+							cv, wantTrue := unwrapEqz(pb.TermCond, pb.Succ0 == cur)
+							if wantTrue && cv == phiNID {
+								return true
+							}
+							if cv != NoVal && int(cv) < nNodes {
+								cn := &f.Nodes[cv]
+								if !cn.Dead {
+									if wantTrue && cn.Op == OpI32Ne {
+										if (cn.Arg0 == phiNID && func() bool { c, ok := isConstU32(cn.Arg1); return ok && c == 0 }()) ||
+											(cn.Arg1 == phiNID && func() bool { c, ok := isConstU32(cn.Arg0); return ok && c == 0 }()) {
+											return true
+										}
+									}
+									if wantTrue && (cn.Op == OpI32GtS || cn.Op == OpI32GtU) && cn.Arg0 == phiNID {
+										if c, ok := isConstU32(cn.Arg1); ok && c == 0 {
+											return true
+										}
+									}
+									if !wantTrue && cn.Op == OpI32Eq {
+										if (cn.Arg0 == phiNID && func() bool { c, ok := isConstU32(cn.Arg1); return ok && c == 0 }()) ||
+											(cn.Arg1 == phiNID && func() bool { c, ok := isConstU32(cn.Arg0); return ok && c == 0 }()) {
+											return true
+										}
+									}
+								}
+							}
+						}
+					}
+					if cur == hdrID {
+						break
+					}
+					pid := idom[cur]
+					if pid < 0 || pid >= nBlks {
+						break
+					}
+					next := uint16(pid)
+					if next == cur {
+						break
+					}
+					cur = next
+				}
+				return false
+			}
+
+			var evalKnown func(v, bid uint16, depth int) (val bool, known bool)
+			evalKnown = func(v, bid uint16, depth int) (bool, bool) {
 				if depth <= 0 || v == NoVal || int(v) >= nNodes {
 					return false, false
 				}
@@ -7843,15 +8056,15 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 				}
 				switch nd.Op {
 				case OpI32Eqz:
-					if bv, ok := evalKnown(nd.Arg0, depth-1); ok {
+					if bv, ok := evalKnown(nd.Arg0, bid, depth-1); ok {
 						return !bv, true
 					}
 				case OpI32Or:
-					v0, k0 := evalKnown(nd.Arg0, depth-1)
+					v0, k0 := evalKnown(nd.Arg0, bid, depth-1)
 					if k0 && v0 {
 						return true, true
 					}
-					v1, k1 := evalKnown(nd.Arg1, depth-1)
+					v1, k1 := evalKnown(nd.Arg1, bid, depth-1)
 					if k1 && v1 {
 						return true, true
 					}
@@ -7859,11 +8072,11 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 						return false, true
 					}
 				case OpI32And:
-					v0, k0 := evalKnown(nd.Arg0, depth-1)
+					v0, k0 := evalKnown(nd.Arg0, bid, depth-1)
 					if k0 && !v0 {
 						return false, true
 					}
-					v1, k1 := evalKnown(nd.Arg1, depth-1)
+					v1, k1 := evalKnown(nd.Arg1, bid, depth-1)
 					if k1 && !v1 {
 						return false, true
 					}
@@ -7895,33 +8108,76 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 						return true, true
 					}
 				case OpI32LtS:
-					if provedNonNeg && nd.Arg0 == phiNID {
-						if nd.Arg1 == lim || (limIsConst && func() bool { c, ok := isConstU32(nd.Arg1); return ok && int32(c) >= 0 && c >= limConst }()) {
-							return true, true
+					if provedNonNeg {
+						if nd.Arg0 == phiNID {
+							if nd.Arg1 == lim || (limIsConst && func() bool { c, ok := isConstU32(nd.Arg1); return ok && int32(c) >= 0 && c >= limConst }()) {
+								return true, true
+							}
+							if c, ok := isConstU32(nd.Arg1); ok && int32(c) <= 0 {
+								return false, true
+							}
 						}
-						if c, ok := isConstU32(nd.Arg1); ok && int32(c) <= 0 {
+						if isPhiPlusOne(nd.Arg0) {
+							if c, ok := isConstU32(nd.Arg1); ok && int32(c) <= 0 {
+								return false, true
+							}
+						}
+						if isPhiMinusOne(nd.Arg0) && blkProvesPhiPos(bid) {
+							if c, ok := isConstU32(nd.Arg1); ok && int32(c) <= 0 {
+								return false, true
+							}
+						}
+						if isLimMinusOne(nd.Arg0) && nd.Arg1 == phiNID {
 							return false, true
 						}
 					}
 				case OpI32GeS:
-					if provedNonNeg && nd.Arg0 == phiNID {
-						if nd.Arg1 == lim || (limIsConst && func() bool { c, ok := isConstU32(nd.Arg1); return ok && int32(c) >= 0 && c >= limConst }()) {
-							return false, true
+					if provedNonNeg {
+						if nd.Arg0 == phiNID {
+							if nd.Arg1 == lim || (limIsConst && func() bool { c, ok := isConstU32(nd.Arg1); return ok && int32(c) >= 0 && c >= limConst }()) {
+								return false, true
+							}
+							if c, ok := isConstU32(nd.Arg1); ok && int32(c) <= 0 {
+								return true, true
+							}
 						}
-						if c, ok := isConstU32(nd.Arg1); ok && int32(c) <= 0 {
+						if isPhiPlusOne(nd.Arg0) {
+							if c, ok := isConstU32(nd.Arg1); ok && int32(c) <= 0 {
+								return true, true
+							}
+						}
+						if isPhiMinusOne(nd.Arg0) && blkProvesPhiPos(bid) {
+							if c, ok := isConstU32(nd.Arg1); ok && int32(c) <= 0 {
+								return true, true
+							}
+						}
+						if isLimMinusOne(nd.Arg0) && nd.Arg1 == phiNID {
 							return true, true
 						}
 					}
 				case OpI32GtS:
-					if provedNonNeg && nd.Arg1 == phiNID {
-						if nd.Arg0 == lim || (limIsConst && func() bool { c, ok := isConstU32(nd.Arg0); return ok && int32(c) >= 0 && c >= limConst }()) {
-							return true, true
+					if provedNonNeg {
+						if nd.Arg1 == phiNID {
+							if nd.Arg0 == lim || (limIsConst && func() bool { c, ok := isConstU32(nd.Arg0); return ok && int32(c) >= 0 && c >= limConst }()) {
+								return true, true
+							}
+						}
+						if nd.Arg0 == phiNID && isLimMinusOne(nd.Arg1) {
+							return false, true
 						}
 					}
 				case OpI32LeS:
-					if provedNonNeg && nd.Arg1 == phiNID {
-						if nd.Arg0 == lim || (limIsConst && func() bool { c, ok := isConstU32(nd.Arg0); return ok && int32(c) >= 0 && c >= limConst }()) {
-							return false, true
+					if provedNonNeg {
+						if nd.Arg1 == phiNID {
+							if nd.Arg0 == lim || (limIsConst && func() bool { c, ok := isConstU32(nd.Arg0); return ok && int32(c) >= 0 && c >= limConst }()) {
+								return false, true
+							}
+						}
+						if nd.Arg0 == phiNID && isLimMinusOne(nd.Arg1) {
+							return true, true
+						}
+						if isPhiMinusOne(nd.Arg0) && isLimMinusOne(nd.Arg1) && blkProvesPhiPos(bid) {
+							return true, true
 						}
 					}
 				}
@@ -7939,7 +8195,7 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 				if b.Term != TermBranch || b.TermCond == NoVal || b.Succ0 == b.Succ1 {
 					continue
 				}
-				if bv, ok := evalKnown(b.TermCond, 4); ok {
+				if bv, ok := evalKnown(b.TermCond, bid, 4); ok {
 					b.TermCond = getConst(bv)
 					changed = true
 					continue
@@ -7947,18 +8203,18 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 				// Partial simplification of top-level Or/And branch conditions.
 				cn := &f.Nodes[b.TermCond]
 				if !cn.Dead && cn.Op == OpI32Or {
-					if v0, k0 := evalKnown(cn.Arg0, 3); k0 && !v0 {
+					if v0, k0 := evalKnown(cn.Arg0, bid, 3); k0 && !v0 {
 						b.TermCond = cn.Arg1
 						changed = true
-					} else if v1, k1 := evalKnown(cn.Arg1, 3); k1 && !v1 {
+					} else if v1, k1 := evalKnown(cn.Arg1, bid, 3); k1 && !v1 {
 						b.TermCond = cn.Arg0
 						changed = true
 					}
 				} else if !cn.Dead && cn.Op == OpI32And {
-					if v0, k0 := evalKnown(cn.Arg0, 3); k0 && v0 {
+					if v0, k0 := evalKnown(cn.Arg0, bid, 3); k0 && v0 {
 						b.TermCond = cn.Arg1
 						changed = true
-					} else if v1, k1 := evalKnown(cn.Arg1, 3); k1 && v1 {
+					} else if v1, k1 := evalKnown(cn.Arg1, bid, 3); k1 && v1 {
 						b.TermCond = cn.Arg0
 						changed = true
 					}
