@@ -59,6 +59,10 @@ func (f *Func) scheduleInnerLoops() bool {
 		case OpLoad:
 			return 1
 		case OpStore:
+			if nd.Flags&FlagGCArrayAccess != 0 ||
+				(nd.Arg0 != NoVal && int(nd.Arg0) < len(f.Nodes) && f.Nodes[nd.Arg0].Op == OpGCV6ElemAddr) {
+				return 4
+			}
 			return 2
 		case OpGCV6StructGet, OpGCV6ArrayLoad, OpGCV6ArrayLen:
 			return 3
@@ -67,6 +71,8 @@ func (f *Func) scheduleInnerLoops() bool {
 		case OpCall, OpCallIndirect, OpTailCall, OpThrow, OpUnreachable,
 			OpGlobalGet, OpGlobalSet, OpTableGet, OpTableSet,
 			OpMemCopy, OpMemFill, OpMemGrow, OpMemSize,
+			OpHostBase, OpHostConstBase,
+			OpGCV6Decode, OpGCV6ElemAddr, OpGCV6RefTest, OpGCV6TypeHeader, OpGCV6RefFunc,
 			OpGCV6StructAlloc, OpGCV6ArrayAlloc, OpGCV6BoundsCheck, OpGCV6AsNonNull, OpGCV6RefCast,
 			OpI32DivS, OpI32DivU, OpI32RemS, OpI32RemU,
 			OpI64DivS, OpI64DivU, OpI64RemS, OpI64RemU,
@@ -201,6 +207,12 @@ func (f *Func) scheduleInnerLoops() bool {
 					}
 				}
 			})
+			if (nd.Op == OpLoad || nd.Op == OpStore) && nd.MemScale() != 0 && nd.Arg2 != NoVal && int(nd.Arg2) < nTotal {
+				if u := localIdx[nd.Arg2]; u >= 0 && int(u) < i {
+					addEdge(int(u), i)
+					remUses[u]++
+				}
+			}
 		}
 
 		// 2. Build sound memory, GC, and side-effect ordering edges, disambiguating

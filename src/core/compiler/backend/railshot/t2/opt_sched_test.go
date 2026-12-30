@@ -106,4 +106,56 @@ func TestScheduleInnerLoopsCriticalPathAndMemOrder(t *testing.T) {
 			t.Fatalf("store/load ordering violated: stPos=%d ldPos=%d", stPos, ldPos)
 		}
 	})
+
+	t.Run("never_hoists_gc_decode_across_alloc_safepoint", func(t *testing.T) {
+		f := &Func{
+			Target:     &TargetAMD64,
+			HasAnyLoop: true,
+			HasGCAlloc: true,
+			Blocks: []Block{
+				{ID: 0, Term: TermJump, Succ0: 1},
+				{ID: 1, IsLoopHdr: true, LoopDepth: 1, Term: TermBranch, Succ0: 1, Succ1: 2, Preds: []uint16{0, 1}},
+				{ID: 2, Term: TermReturn, Preds: []uint16{1}},
+			},
+		}
+		addN := func(bid uint16, n Node) uint16 {
+			n.Block = bid
+			n.PhysReg = RegNone
+			n.HomeSlot = NoSlot
+			id := uint16(len(f.Nodes))
+			f.Nodes = append(f.Nodes, n)
+			f.Blocks[bid].Nodes = append(f.Blocks[bid].Nodes, id)
+			return id
+		}
+		ref := addN(0, Node{Op: OpParam, Typ: MtI64, Imm32: 0, IsGCRef: true})
+		x := addN(0, Node{Op: OpParam, Typ: MtI32, Imm32: 1})
+
+		// Allocation safepoint must stay BEFORE OpGCV6Decode(ref), even though
+		// decode feeds a high-latency StructGet chain.
+		alloc := addN(1, Node{Op: OpGCV6StructAlloc, Typ: MtI64, Imm32: 0, Imm64: 16, IsGCRef: true})
+		dec := addN(1, Node{Op: OpGCV6Decode, Typ: MtI64, Arg0: ref, Arg1: NoVal})
+		get := addN(1, Node{Op: OpGCV6StructGet, Typ: MtI32, Sub: MemI32, Arg0: dec, Arg1: NoVal, Imm32: 4})
+		m1 := addN(1, Node{Op: OpI32Mul, Typ: MtI32, Arg0: get, Arg1: x})
+		m2 := addN(1, Node{Op: OpI32Mul, Typ: MtI32, Arg0: m1, Arg1: x})
+		m3 := addN(1, Node{Op: OpI32Add, Typ: MtI32, Arg0: m2, Arg1: x})
+		m4 := addN(1, Node{Op: OpI32Xor, Typ: MtI32, Arg0: m3, Arg1: x})
+		m5 := addN(1, Node{Op: OpI32Eqz, Typ: MtI32, Arg0: m4, Arg1: NoVal})
+		_ = alloc
+		f.Blocks[1].TermCond = m5
+		f.ComputeRPO()
+
+		f.scheduleInnerLoops()
+		allocPos, decPos := -1, -1
+		for idx, nid := range f.Blocks[1].Nodes {
+			if nid == alloc {
+				allocPos = idx
+			}
+			if nid == dec {
+				decPos = idx
+			}
+		}
+		if allocPos < 0 || decPos < 0 || allocPos >= decPos {
+			t.Fatalf("OpGCV6Decode hoisted across GC alloc safepoint: allocPos=%d decPos=%d", allocPos, decPos)
+		}
+	})
 }
