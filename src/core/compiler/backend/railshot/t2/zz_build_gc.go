@@ -374,7 +374,6 @@ func (b *zColdBuilder) lowerCallRef(r *wasm.Reader) error {
 						b.unreachable = false
 						b.carryCaches(chkBlk, armBlk)
 					} else {
-						armBlk = b.curBlk
 						b.unreachable = false
 					}
 					copy(b.curDefs, savedDefs)
