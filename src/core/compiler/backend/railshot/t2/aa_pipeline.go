@@ -401,10 +401,13 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		}
 	}
 
+	rematDoneNodes := -1
 	if f.HasAnyLoop && fastTier {
 		(&zColdFunc{f}).optimizeLoopFast(cfg, memBelow4GiB, memBelow4GiB64K, memMinBytes, idomValid, dceDirty)
 	} else if f.HasAnyLoop {
-		if err := (&zColdFunc{f}).optimizeLoopT3(cfg, tgt, nCode, memBelow4GiB, memBelow4GiB64K, memBelow2GiB, memMinBytes, allowCondStore, fastTier, idomValid, dceDirty); err != nil {
+		var err error
+		rematDoneNodes, err = (&zColdFunc{f}).optimizeLoopT3(cfg, tgt, nCode, memBelow4GiB, memBelow4GiB64K, memBelow2GiB, memMinBytes, allowCondStore, fastTier, idomValid, dceDirty)
+		if err != nil {
 			return false, err
 		}
 	} else {
@@ -446,11 +449,13 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		if !fastTier && f.OpFlags&(FlagBitwise|FlagSelect) != 0 && f.peepholeMergeBitRanges() {
 			f.runDCE()
 		}
-		if f.dedupConstants() {
+		if !fastTier && f.dedupConstants() {
 			f.runDCE()
 		}
 	}
-	f.elimRedundantZeroExt()
+	if !fastTier || f.HasAnyLoop {
+		f.elimRedundantZeroExt()
+	}
 	if !fastTier {
 		f.runDCE()
 	}
@@ -506,7 +511,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 				f.Nodes[i].Remat = true
 			}
 		}
-	} else {
+	} else if rematDoneNodes != len(f.Nodes) {
 		f.markConstRemat()
 	}
 	if !fastTier && (f.OpFlags&(FlagI64Mul|FlagShift) != 0 || len(f.RPO) >= 6) {
@@ -557,7 +562,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 	memBelow4GiB, memBelow4GiB64K, memBelow2GiB bool,
 	memMinBytes uint64,
 	allowCondStore, fastTier, idomValid, dceDirty bool,
-) error {
+) (int, error) {
 	f := zc.Func
 	if f.OpFlags&FlagSelect != 0 && zc.simplifyDeadOnExitLoopSelects() {
 		dceDirty = true
@@ -638,15 +643,8 @@ func (zc *zColdFunc) optimizeLoopT3(
 			f.runDCE()
 		}
 	}
-	if fastTier && !f.HasAnyLoop {
-		for i := range f.Nodes {
-			if f.Nodes[i].Op.IsConst() {
-				f.Nodes[i].Remat = true
-			}
-		}
-	} else {
-		f.markConstRemat()
-	}
+	f.markConstRemat()
+	rematNodes := len(f.Nodes)
 	promotedDiamond, _ := zc.runLICM(cfg.GuardMode, memBelow4GiB, memMinBytes, cfg.CalleeClobbers, idomValid, cfg.V6ReadOnly, false)
 	if len(f.RAIdom) != len(f.Blocks) {
 		idomValid = false
@@ -714,7 +712,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 		f.sinkColdExitPureNodes()
 	}
 	if err := f.verifyStage(cfg); err != nil {
-		return err
+		return -1, err
 	}
 
 	// Recognize single-block memset / memcpy / memmove and SWAR strlen/memchr
@@ -757,7 +755,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 		}
 	}
 	if err := f.verifyStage(cfg); err != nil {
-		return err
+		return -1, err
 	}
 	if !giantLoopCFG && f.targetArch() == ArchARM64 && f.OpFlags&FlagBitwise != 0 {
 		if rarePassHook(f, rareUnrollPredicatedBitScanLoops, false) {
@@ -796,7 +794,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 		f.InvalidateVecPlans()
 	}
 	if err := f.verifyStage(cfg); err != nil {
-		return err
+		return -1, err
 	}
 	postDirty := false
 	if (unrolled || loopCloned) && f.OpFlags&FlagMem != 0 {
@@ -906,7 +904,10 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if unrolled && f.OpFlags&FlagStore != 0 && f.VecLoopMatcher == nil {
 		f.MatchVecPlans()
 	}
-	return nil
+	if deduped || postDirty || unrolled || loopCloned {
+		rematNodes = -1
+	}
+	return rematNodes, nil
 }
 
 // ModuleHasMemGrow reports whether any local function body in m contains a

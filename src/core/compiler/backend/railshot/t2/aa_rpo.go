@@ -110,12 +110,15 @@ func (f *Func) ComputeRPO() {
 		if f.HasAnyCall {
 			blkHasCall = SlabMake[bool](f.TmpSlab, n)
 		}
-		for i := 0; i < n; i++ {
+		loopBlks := SlabCap[uint16](f.TmpSlab, n)
+		for i := n - 1; i >= 0; i-- {
 			b := &f.Blocks[i]
 			if b.Term == TermReturn || b.Term == TermTrap || b.Term == TermTailCall {
 				alwaysExits[i] = true
+			} else if b.LoopDepth > 0 {
+				loopBlks = append(loopBlks, uint16(i))
 			}
-			if blkHasCall != nil {
+			if blkHasCall != nil && b.LoopDepth > 0 {
 				for _, nid := range b.Nodes {
 					nd := &f.Nodes[nid]
 					if nd.Dead {
@@ -134,14 +137,11 @@ func (f *Func) ComputeRPO() {
 		}
 		for changed := true; changed; {
 			changed = false
-			for i := n - 1; i >= 0; i-- {
+			for _, i := range loopBlks {
 				if alwaysExits[i] {
 					continue
 				}
 				b := &f.Blocks[i]
-				if b.LoopDepth == 0 {
-					continue
-				}
 				switch b.Term {
 				case TermJump:
 					if b.Succ0 != NoBlock && (alwaysExits[b.Succ0] || f.Blocks[b.Succ0].LoopDepth < b.LoopDepth) {
@@ -165,9 +165,9 @@ func (f *Func) ComputeRPO() {
 		if anyCallBlk {
 			for changed := true; changed; {
 				changed = false
-				for i := n - 1; i >= 0; i-- {
+				for _, i := range loopBlks {
 					b := &f.Blocks[i]
-					if blkHasCall[i] || b.IsLoopHdr || b.LoopDepth == 0 {
+					if blkHasCall[i] || b.IsLoopHdr {
 						continue
 					}
 					if b.Term == TermJump && b.Succ0 != NoBlock &&

@@ -3330,6 +3330,8 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 	} else {
 		f.Intervals = SlabCap[Interval](f.TmpSlab, nLiveIv)
 	}
+	inOrder := true
+	prevStart := int32(-1)
 nextLiveIv:
 	for v := 0; v < nNodes; v++ {
 		if ivStart[v] < 0 {
@@ -3384,11 +3386,15 @@ nextLiveIv:
 			iv.ClobGP = valClobGP[v]
 			iv.ClobFP = valClobFP[v]
 		}
+		if iv.Start <= prevStart {
+			inOrder = false
+		}
+		prevStart = iv.Start
 		f.Intervals = append(f.Intervals, iv)
 	}
 	// Sort intervals by (start, end) in O(N + maxPos) via counting sort when
 	// positions are dense, falling back to slices.SortFunc for huge/sparse ranges.
-	if nIv := len(f.Intervals); nIv >= 32 {
+	if nIv := len(f.Intervals); !inOrder && nIv >= 32 {
 		maxStart := int32(0)
 		for i := range f.Intervals {
 			if s := f.Intervals[i].Start; s > maxStart {
@@ -3437,7 +3443,7 @@ nextLiveIv:
 				return a.End < b.End
 			}, func(i, j int) { ivs[i], ivs[j] = ivs[j], ivs[i] })
 		}
-	} else {
+	} else if !inOrder {
 		ivs := f.Intervals
 		sortInPlace(len(ivs), func(i, j int) bool {
 			a, b := ivs[i], ivs[j]
