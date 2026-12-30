@@ -493,11 +493,13 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 						continue
 					}
 				case 3:
-					// High-density nested compute loops or pure call-free compute loops
-					// reachable via indirect / vtable / delegate / closure dispatch
-					// (e.g. .NET AOT, Haskell, Go, Rust) run ahead of low-score
-					// single-loop export glue.
-					if !((in.has(RouteNestedLoop) && sc >= 54) || (!in.has(RouteHasCall|RouteHasNonDirectCall) && in.has(RouteHasLoop) && sc >= 56)) {
+					// High-density nested compute loops, pure call-free compute loops,
+					// or call-sparse FP/SIMD compute loops reachable via indirect /
+					// vtable / delegate / closure dispatch (e.g. .NET AOT, Haskell,
+					// Go, Rust) run ahead of low-score single-loop export glue.
+					if !((in.has(RouteNestedLoop) && sc >= 54) ||
+						(!in.has(RouteHasCall|RouteHasNonDirectCall) && in.has(RouteHasLoop) && sc >= 56) ||
+						(in.has(RouteHasLoop) && in.has(RouteHasSIMD|RouteHasFloat) && !in.has(RouteHasNonDirectCall) && int(in.CallSites)*128 < int(in.BodyLen) && sc >= 54)) {
 						continue
 					}
 				case 4:

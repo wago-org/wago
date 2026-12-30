@@ -236,7 +236,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	if fastTier && switched && !f.recheckFastTier(cfg, fastRPOCap, nCode) {
 		fastTier = false
 	}
-	if !t2LeanTinyGo && !fastTier && f.OpFlags&(FlagBitwise|FlagShift) != 0 && (&zColdFunc{f}).peepholeKnownBits() {
+	if !fastTier && f.OpFlags&(FlagBitwise|FlagShift) != 0 && (&zColdFunc{f}).peepholeKnownBits() {
 		dceDirty = true
 		if f.threadConstBranchEdges(false) {
 			idomValid = false
