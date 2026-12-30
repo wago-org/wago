@@ -2187,7 +2187,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		crossWords = 1
 	}
 	bsLen := nBlocks * crossWords
-	denseLiveness := f.HasGCAlloc || (!fastTier && nCross > 0 && bsLen <= maxDenseLivenessWords)
+	denseLiveness := f.HasGCAlloc || ((!fastTier || (tgt.Arch == ArchAMD64 && f.HasAnyLoop && len(f.RPO) <= 192)) && nCross > 0 && bsLen <= maxDenseLivenessWords)
 	var liveIn, liveOut []uint64
 	if denseLiveness {
 		if f.HasGCAlloc {
@@ -5733,7 +5733,7 @@ nextLiveIv:
 		}
 	}
 
-	if denseLiveness {
+	if denseLiveness && !fastTier {
 		// Post-regalloc backedge/merge Phi-def coalescing: when a block b computes a
 		// value v feeding a Phi p in successor succ (e.g. `i_next = i + 1; b hdr`),
 		// linear scan assigns v != p.PhysReg because p is live across the loop. If
@@ -5747,7 +5747,13 @@ nextLiveIv:
 		// flat [ivStart, ivEnd] spans without holes, so long-lived outer values can
 		// starve unrelated blocks/loops where they are not even live. Reclaim free
 		// hole registers inside every block with zero spills and zero reloads.
-		if !t2LeanTinyGo && (f.NumSpillGP > 0 || f.NumSpillFP > 0) && len(f.RPO) <= 128 {
+		holeCap := 128
+		lendCap := 96
+		if tgt.Arch == ArchAMD64 {
+			holeCap = 256
+			lendCap = 256
+		}
+		if !t2LeanTinyGo && (f.NumSpillGP > 0 || f.NumSpillFP > 0) && len(f.RPO) <= holeCap {
 			(&zColdFunc{f}).fillBlockHoleRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 		}
 
@@ -5761,11 +5767,11 @@ nextLiveIv:
 			lentBlkFP := SlabMake[RegMask](f.TmpSlab, nBlocks)
 			(&zColdFunc{f}).promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP)
 			if (&zColdFunc{f}).lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, false) {
-				if len(f.Phis) > 0 && len(f.RPO) <= 96 {
+				if len(f.Phis) > 0 && len(f.RPO) <= lendCap {
 					(&zColdFunc{f}).coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, lentBlkGP, lentBlkFP)
 				}
 			}
-			if len(f.RPO) <= 96 {
+			if len(f.RPO) <= lendCap {
 				(&zColdFunc{f}).lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, true)
 			}
 		}

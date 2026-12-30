@@ -405,9 +405,9 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 	} else if totalBytes < 1024<<10 {
 		// Sub-1 MiB modules (256 KiB .. 1024 KiB): laser-focus T3 on the hottest
 		// compute loops and give parsers/evaluators a generous ultra-lean T2 budget.
-		maxT3 = 160 << 10
+		maxT3 = 176 << 10
 		maxT2 = 224 << 10
-		t3Div = 6
+		t3Div = 5
 		t2Div = 4
 	} else if totalBytes <= 2500<<10 {
 		if nExportRoots > 0 && nExportRoots <= 4 {

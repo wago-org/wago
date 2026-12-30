@@ -504,7 +504,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 	f.markPreRegAllocFusions()
 	f.TmpSlab.ReclaimIfLarge(slabReclaimThreshold)
-	raFast := (fastTier || (!cfg.ForceAll && len(f.RPO) > 256 && len(f.Nodes) > 4096)) && !(f.HasAnyLoop && nCode < 32 && len(f.RPO) <= 512 && len(f.Nodes) <= 6144)
+	raFast := (fastTier || (!cfg.ForceAll && tgt.Arch != ArchAMD64 && len(f.RPO) > 256 && len(f.Nodes) > 4096)) && !(f.HasAnyLoop && nCode < 32 && len(f.RPO) <= 512 && len(f.Nodes) <= 6144)
 	return raFast, nil
 }
 
