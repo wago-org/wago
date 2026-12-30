@@ -832,10 +832,10 @@ type Block struct {
 	Term          TermKind
 	TermTrapCode  uint8
 	IsLoopHdr     bool
-	TermOvf       bool // TermBranch tests overflow flag set by TermCond
-	HasVecPlan    bool // true when VecPlan is attached and valid for this loop header
+	TermOvf       bool  // TermBranch tests overflow flag set by TermCond
+	HasVecPlan    bool  // true when VecPlan is attached and valid for this loop header
 	VecMatchState uint8 // 0=unknown, 1=not vectorizable, 2=vectorizable (cached across unroll passes)
-	Unrolled      bool // true once loop has been runtime-unrolled into a main 4x block
+	Unrolled      bool  // true once loop has been runtime-unrolled into a main 4x block
 }
 
 type Interval struct {
