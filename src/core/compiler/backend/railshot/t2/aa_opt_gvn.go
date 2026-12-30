@@ -434,9 +434,11 @@ func (f *Func) elimRedundantZeroExt() {
 			return false
 		}
 		switch nd.Op {
-		case OpLoad:
+		case OpLoad, OpGCV6StructGet, OpGCV6ArrayLoad:
 			sub := nd.Sub &^ MemFlagMask
 			return sub == MemI8U || sub == MemI16U
+		case OpGCV6ArrayLen:
+			return true
 		case OpI32Clz, OpI32Ctz, OpI32Popcnt,
 			OpI32Eqz, OpI32Eq, OpI32Ne, OpI32LtS, OpI32LtU, OpI32GtS, OpI32GtU, OpI32LeS, OpI32LeU, OpI32GeS, OpI32GeU,
 			OpI64Eqz, OpI64Eq, OpI64Ne, OpI64LtS, OpI64LtU, OpI64GtS, OpI64GtU, OpI64LeS, OpI64LeU, OpI64GeS, OpI64GeU,
@@ -446,12 +448,31 @@ func (f *Func) elimRedundantZeroExt() {
 		case OpI32And:
 			if nd.Arg1 != NoVal && int(nd.Arg1) < nNodes {
 				c := &f.Nodes[nd.Arg1]
-				return c.Op == OpConstI32 && (uint32(c.Imm64)&0x80000000) == 0
+				if c.Op == OpConstI32 && (uint32(c.Imm64)&0x80000000) == 0 {
+					return true
+				}
+			}
+			if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
+				c := &f.Nodes[nd.Arg0]
+				if c.Op == OpConstI32 && (uint32(c.Imm64)&0x80000000) == 0 {
+					return true
+				}
 			}
 		case OpI32ShrU:
 			if nd.Arg1 != NoVal && int(nd.Arg1) < nNodes {
 				c := &f.Nodes[nd.Arg1]
 				return c.Op == OpConstI32 && (c.Imm64&31) >= 1
+			}
+		case OpI32DivU:
+			if nd.Arg1 != NoVal && int(nd.Arg1) < nNodes {
+				c := &f.Nodes[nd.Arg1]
+				return c.Op == OpConstI32 && uint32(c.Imm64) >= 2
+			}
+		case OpI32RemU:
+			if nd.Arg1 != NoVal && int(nd.Arg1) < nNodes {
+				c := &f.Nodes[nd.Arg1]
+				d := uint32(c.Imm64)
+				return c.Op == OpConstI32 && d > 0 && d <= 0x80000000
 			}
 		case OpV128Unary:
 			return nd.Imm32 == 22 || nd.Imm32 == 25 || nd.Imm32 == 83 || nd.Imm32 == 99 || nd.Imm32 == 131 || nd.Imm32 == 163 || nd.Imm32 == 195 || nd.Imm32 == 196
@@ -477,9 +498,27 @@ func (f *Func) elimRedundantZeroExt() {
 		case OpI64And:
 			if nd.Arg1 != NoVal && int(nd.Arg1) < nNodes {
 				c := &f.Nodes[nd.Arg1]
-				return c.Op == OpConstI64 && c.Imm64 <= 0xFFFFFFFF
+				if c.Op == OpConstI64 && c.Imm64 <= 0xFFFFFFFF {
+					return true
+				}
 			}
-		case OpLoad:
+			if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
+				c := &f.Nodes[nd.Arg0]
+				if c.Op == OpConstI64 && c.Imm64 <= 0xFFFFFFFF {
+					return true
+				}
+			}
+		case OpI64DivU:
+			if nd.Arg1 != NoVal && int(nd.Arg1) < nNodes {
+				c := &f.Nodes[nd.Arg1]
+				return c.Op == OpConstI64 && c.Imm64 >= 0x1_0000_0000
+			}
+		case OpI64RemU:
+			if nd.Arg1 != NoVal && int(nd.Arg1) < nNodes {
+				c := &f.Nodes[nd.Arg1]
+				return c.Op == OpConstI64 && c.Imm64 > 0 && c.Imm64 <= 0x1_0000_0000
+			}
+		case OpLoad, OpGCV6StructGet, OpGCV6ArrayLoad:
 			sub := nd.Sub &^ MemFlagMask
 			return sub == MemI8U || sub == MemI16U || sub == MemI32U
 		}
