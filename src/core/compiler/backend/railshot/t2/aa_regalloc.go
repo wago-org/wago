@@ -2999,46 +2999,42 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 			}
 			csLiveVals = f.RACSLiveVals[:0]
 			if cap(f.RACSByNode) < nNodes {
-				f.RACSByNode = SlabMakeNoZero[int32](f.TmpSlab, nNodes)
+				f.RACSByNode = SlabMake[int32](f.TmpSlab, nNodes)
 			} else {
 				f.RACSByNode = f.RACSByNode[:nNodes]
+				clear(f.RACSByNode)
 			}
 			csByNode := f.RACSByNode
-			for i := range csByNode {
-				csByNode[i] = -1
-			}
 			for ci := range f.CallSites {
-				csByNode[f.CallSites[ci].NodeID] = int32(ci)
+				csByNode[f.CallSites[ci].NodeID] = int32(ci + 1)
 			}
 			csTmpMark := f.TmpSlab.Mark()
-			curLivePos := SlabMakeNoZero[int32](f.TmpSlab, nNodes)
-			for i := range curLivePos {
-				curLivePos[i] = -1
-			}
+			curLivePos := SlabMake[int32](f.TmpSlab, nNodes)
 			curLiveList := SlabCap[uint16](f.TmpSlab, min(nNodes, 256))
 			setCur := func(v uint16) {
-				if v == NoVal || int(v) >= nNodes || ivStart[v] < 0 || curLivePos[v] >= 0 {
+				if v == NoVal || int(v) >= nNodes || ivStart[v] < 0 || curLivePos[v] != 0 {
 					return
 				}
-				curLivePos[v] = int32(len(curLiveList))
+				curLivePos[v] = int32(len(curLiveList) + 1)
 				curLiveList = SlabAppendOne(f.TmpSlab, curLiveList, v)
 			}
 			clrCur := func(v uint16) {
 				if v == NoVal || int(v) >= nNodes {
 					return
 				}
-				p := curLivePos[v]
-				if p < 0 {
+				p1 := curLivePos[v]
+				if p1 == 0 {
 					return
 				}
+				p := p1 - 1
 				lastIdx := len(curLiveList) - 1
 				if int(p) != lastIdx {
 					last := curLiveList[lastIdx]
 					curLiveList[p] = last
-					curLivePos[last] = p
+					curLivePos[last] = p1
 				}
 				curLiveList = curLiveList[:lastIdx]
-				curLivePos[v] = -1
+				curLivePos[v] = 0
 			}
 			visitedBlk := SlabMake[bool](f.TmpSlab, nBlocks)
 			for ci := range f.CallSites {
@@ -3049,7 +3045,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 				visitedBlk[bid] = true
 				b := &f.Blocks[bid]
 				for _, v := range curLiveList {
-					curLivePos[v] = -1
+					curLivePos[v] = 0
 				}
 				curLiveList = curLiveList[:0]
 				bo := int(bid) * crossWords
@@ -3069,7 +3065,8 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 					}
 					clrCur(nid)
 					if nd.Op == OpCall || nd.Op == OpCallIndirect {
-						if idx := csByNode[nid]; idx >= 0 {
+						if idx1 := csByNode[nid]; idx1 != 0 {
+							idx := idx1 - 1
 							off := len(csLiveVals)
 							csLiveOff[idx] = uint32(off)
 							cgp, cfp := f.CallSites[idx].ClobGP, f.CallSites[idx].ClobFP
@@ -4997,15 +4994,12 @@ nextLiveIv:
 			clear(f.RAFinalEnd)
 		}
 		finalEnd := f.RAFinalEnd
-		ivIdx := SlabMakeNoZero[int32](f.TmpSlab, nNodes)
-		for i := range ivIdx {
-			ivIdx[i] = -1
-		}
+		ivIdx := SlabMake[int32](f.TmpSlab, nNodes)
 		for idx := range f.Intervals {
 			iv := &f.Intervals[idx]
 			if iv.End >= finalEnd[iv.Val] {
 				finalEnd[iv.Val] = iv.End
-				ivIdx[iv.Val] = int32(idx)
+				ivIdx[iv.Val] = int32(idx + 1)
 			}
 		}
 		w := 0
@@ -5100,8 +5094,8 @@ nextLiveIv:
 					}
 					if needEnd > finalEnd[nd.Arg0] {
 						finalEnd[nd.Arg0] = needEnd
-						if bi := ivIdx[nd.Arg0]; bi >= 0 && f.Intervals[bi].End < needEnd {
-							f.Intervals[bi].End = needEnd
+						if bi1 := ivIdx[nd.Arg0]; bi1 != 0 && f.Intervals[bi1-1].End < needEnd {
+							f.Intervals[bi1-1].End = needEnd
 						}
 					}
 				}
@@ -5753,7 +5747,7 @@ nextLiveIv:
 		// flat [ivStart, ivEnd] spans without holes, so long-lived outer values can
 		// starve unrelated blocks/loops where they are not even live. Reclaim free
 		// hole registers inside every block with zero spills and zero reloads.
-		if !t2LeanTinyGo && (f.NumSpillGP > 0 || f.NumSpillFP > 0) {
+		if !t2LeanTinyGo && (f.NumSpillGP > 0 || f.NumSpillFP > 0) && len(f.RPO) <= 128 {
 			(&zColdFunc{f}).fillBlockHoleRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)
 		}
 
@@ -5767,11 +5761,13 @@ nextLiveIv:
 			lentBlkFP := SlabMake[RegMask](f.TmpSlab, nBlocks)
 			(&zColdFunc{f}).promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP)
 			if (&zColdFunc{f}).lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, false) {
-				if len(f.Phis) > 0 {
+				if len(f.Phis) > 0 && len(f.RPO) <= 96 {
 					(&zColdFunc{f}).coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, lentBlkGP, lentBlkFP)
 				}
 			}
-			(&zColdFunc{f}).lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, true)
+			if len(f.RPO) <= 96 {
+				(&zColdFunc{f}).lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, true)
+			}
 		}
 	}
 	// Recompute exact callee-saved register usage after evictions and coalescing
@@ -6618,7 +6614,7 @@ func (zc *zColdFunc) promoteSpilledLoopValues(
 					if nd.Op == OpCall || nd.Op == OpCallIndirect {
 						ci := -1
 						if int(nid) < len(csByNode) {
-							ci = int(csByNode[nid])
+							ci = int(csByNode[nid]) - 1
 						}
 						if ci >= 0 {
 							callClobGP |= f.CallSites[ci].ClobGP
@@ -7047,15 +7043,7 @@ func (zc *zColdFunc) fillBlockHoleRegisters(
 	defer f.TmpSlab.Rewind(mark)
 	var csByNode []int32
 	if len(f.CallSites) > 0 {
-		csByNode = SlabMakeNoZero[int32](f.TmpSlab, nNodes)
-		for i := range csByNode {
-			csByNode[i] = -1
-		}
-		for i, cs := range f.CallSites {
-			if int(cs.NodeID) < nNodes {
-				csByNode[cs.NodeID] = int32(i)
-			}
-		}
+		csByNode = f.RACSByNode
 	}
 	var allCallerGP, allCallerFP RegMask
 	for _, r := range gpCallerRegs {
@@ -7106,9 +7094,10 @@ func (zc *zColdFunc) fillBlockHoleRegisters(
 		return liveOut[int(bid)*words+int(c)/64]&(uint64(1)<<(uint(c)%64)) != 0
 	}
 
+	skipCold := len(f.RPO) > 48
 	for _, bid := range f.RPO {
 		b := &f.Blocks[bid]
-		if len(b.Nodes) == 0 {
+		if len(b.Nodes) == 0 || (skipCold && b.LoopDepth == 0) {
 			continue
 		}
 		hasSpill := false
@@ -7209,8 +7198,8 @@ func (zc *zColdFunc) fillBlockHoleRegisters(
 				calls = append(calls, blkCall{pos: nd.Pos, clobGP: allCallerGP, clobFP: allCallerFP})
 			} else if nd.Op == OpCall || nd.Op == OpCallIndirect {
 				var cgp, cfp RegMask
-				if int(nid) < len(csByNode) && csByNode[nid] >= 0 {
-					cs := &f.CallSites[csByNode[nid]]
+				if int(nid) < len(csByNode) && csByNode[nid] != 0 {
+					cs := &f.CallSites[csByNode[nid]-1]
 					cgp, cfp = cs.ClobGP, cs.ClobFP
 				} else {
 					cgp, cfp = ^RegMask(0), ^RegMask(0)
@@ -7393,17 +7382,32 @@ func (zc *zColdFunc) lendLoopRegisters(
 
 	mark := f.TmpSlab.Mark()
 	defer f.TmpSlab.Rewind(mark)
+
+	type lendHdr struct {
+		ri    int
+		hdrID uint16
+		depth uint8
+	}
+	var lendHdrBuf [64]lendHdr
+	lendHdrs := lendHdrBuf[:0]
+	for ri, hdrID := range f.RPO {
+		if b := &f.Blocks[hdrID]; b.IsLoopHdr {
+			lendHdrs = append(lendHdrs, lendHdr{ri: ri, hdrID: hdrID, depth: b.LoopDepth})
+		}
+	}
+	if len(lendHdrs) == 0 {
+		return false
+	}
+	sortInPlace(len(lendHdrs), func(i, j int) bool {
+		if lendHdrs[i].depth != lendHdrs[j].depth {
+			return lendHdrs[i].depth > lendHdrs[j].depth
+		}
+		return lendHdrs[i].ri < lendHdrs[j].ri
+	}, func(i, j int) { lendHdrs[i], lendHdrs[j] = lendHdrs[j], lendHdrs[i] })
+
 	var csByNode []int32
 	if len(f.CallSites) > 0 {
-		csByNode = SlabMakeNoZero[int32](f.TmpSlab, nOrigNodes)
-		for i := range csByNode {
-			csByNode[i] = -1
-		}
-		for i, cs := range f.CallSites {
-			if int(cs.NodeID) < nOrigNodes {
-				csByNode[cs.NodeID] = int32(i)
-			}
-		}
+		csByNode = f.RACSByNode
 	}
 
 	inLoop := SlabMake[bool](f.TmpSlab, nBlocks)
@@ -7433,24 +7437,6 @@ func (zc *zColdFunc) lendLoopRegisters(
 		}
 		return liveIn[int(bid)*words+int(c)/64]&(uint64(1)<<(uint(c)%64)) != 0
 	}
-
-	type lendHdr struct {
-		ri    int
-		hdrID uint16
-		depth uint8
-	}
-	lendHdrs := SlabCap[lendHdr](f.TmpSlab, 64)
-	for ri, hdrID := range f.RPO {
-		if b := &f.Blocks[hdrID]; b.IsLoopHdr {
-			lendHdrs = SlabAppendOne(f.TmpSlab, lendHdrs, lendHdr{ri: ri, hdrID: hdrID, depth: b.LoopDepth})
-		}
-	}
-	sortInPlace(len(lendHdrs), func(i, j int) bool {
-		if lendHdrs[i].depth != lendHdrs[j].depth {
-			return lendHdrs[i].depth > lendHdrs[j].depth
-		}
-		return lendHdrs[i].ri < lendHdrs[j].ri
-	}, func(i, j int) { lendHdrs[i], lendHdrs[j] = lendHdrs[j], lendHdrs[i] })
 
 	for _, lh := range lendHdrs {
 		ri := lh.ri
@@ -7795,7 +7781,7 @@ func (zc *zColdFunc) lendLoopRegisters(
 				} else if nd.Op == OpCall || nd.Op == OpCallIndirect {
 					ci := -1
 					if int(nid) < len(csByNode) {
-						ci = int(csByNode[nid])
+						ci = int(csByNode[nid]) - 1
 					}
 					if ci >= 0 {
 						callClobGP |= f.CallSites[ci].ClobGP

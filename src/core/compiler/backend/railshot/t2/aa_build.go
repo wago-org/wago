@@ -137,6 +137,7 @@ type irBuilder struct {
 	inTailInline         bool
 	classifier           wasm.ModuleInstructionClassifier
 	allowInline          bool
+	fastTier             bool
 	regABIEnabled        bool
 	inHotCaller          bool
 	lowerCallDirect      func(globalIdx int, coldSite bool) error
@@ -1226,6 +1227,7 @@ func (*irBuilder) build(cfg *BuildConfig) (*Func, error) {
 		selfTailHdr:          NoBlock,
 		classifier:           cachedCls,
 		allowInline:          allowInline,
+		fastTier:             cfg.FastTier,
 		regABIEnabled:        regABIEnabled,
 		inHotCaller:          inHotCaller,
 		calleeClobbers:       calleeClobbers,
@@ -3578,7 +3580,10 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// the same function (which get up to 10240 inline nodes).
 	eagerFull := b.LazyCompile || b.smallModule || (b.inHotCaller && len(b.m.Code) >= 10000)
 	callerLen := len(b.m.Code[b.funcIdx].BodyBytes)
-	maxInlineNodes := 3072
+	maxInlineNodes := 1024
+	if len(b.m.Code) <= 64 {
+		maxInlineNodes = 3072
+	}
 	if b.LoopDepth > 0 {
 		if !eagerFull && len(b.m.Code) >= 512 && callerLen > 8192 {
 			maxInlineNodes = 3072
@@ -3586,13 +3591,15 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 			maxInlineNodes = 4096
 		} else if callerLen > 4096 {
 			maxInlineNodes = 6144
-		} else if len(b.m.Code) <= 512 || eagerFull {
+		} else if len(b.m.Code) <= 64 {
 			maxInlineNodes = 16384
+		} else if len(b.m.Code) <= 512 || eagerFull {
+			maxInlineNodes = 8192
 		} else {
-			maxInlineNodes = 10240
+			maxInlineNodes = 6144
 		}
 	} else if !eagerFull && (callerLen > 16384 || len(b.m.Code) >= 32) {
-		maxInlineNodes = 1024
+		maxInlineNodes = 512
 	}
 	maxInlineBlocks := MaxBlocks - 16
 	if !b.v6GCMode && !eagerFull {
@@ -3604,6 +3611,13 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		}
 	}
 	tinyLeafInLoop := b.LoopDepth > 0 && len(b.m.Code[localIdx].BodyBytes) <= 96 && len(b.fn.Blocks) < 1536
+	if b.fastTier {
+		if b.LoopDepth == 0 || b.inlineDepth > 0 || b.inlineNodes >= 512 || len(b.m.Code[localIdx].BodyBytes) > 128 {
+			maxInlineNodes = 0
+		} else {
+			maxInlineNodes = 512
+		}
+	}
 	if len(ft.Results) <= 4 && b.inlineDepth < 6 && b.allowInline && b.inlineNodes < maxInlineNodes && len(b.fn.Nodes) < MaxNodes-512 && (len(b.fn.Blocks) < maxInlineBlocks || tinyLeafInLoop) {
 		c := &b.m.Code[localIdx]
 		isSelfRec := localIdx == b.funcIdx
@@ -3633,7 +3647,10 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 				}
 			}
 		}
-		maxInlineBytes := 256
+		maxInlineBytes := 128
+		if len(b.m.Code) <= 64 {
+			maxInlineBytes = 256
+		}
 		if b.inlineDepth >= 3 {
 			maxInlineBytes = 96
 		} else if allowSelfOnce {
@@ -3652,14 +3669,24 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 			} else {
 				maxInlineBytes = 640
 			}
-		} else if b.LoopDepth > 0 || b.inHotCaller {
+		} else if b.LoopDepth > 0 {
 			if len(b.m.Code) <= 256 || eagerFull {
 				maxInlineBytes = 1280
 			} else {
 				maxInlineBytes = 512
 			}
+		} else if b.inHotCaller {
+			if len(b.m.Code) <= 256 || eagerFull {
+				maxInlineBytes = 1024
+			} else {
+				maxInlineBytes = 512
+			}
 		} else if hasConstArg {
-			maxInlineBytes = 1024
+			if len(b.m.Code) <= 64 {
+				maxInlineBytes = 1024
+			} else {
+				maxInlineBytes = 256
+			}
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes {
 			var okInline bool

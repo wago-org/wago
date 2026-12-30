@@ -271,8 +271,8 @@ func (p *ModuleTierPlan) IsExportRoot(i int) bool {
 }
 
 const (
-	routerSmallModuleBytes = 512 << 10 // <= 512 KiB total Wasm body bytes -> generous T3 admission
-	routerSmallModuleFuncs = 128       // <= 128 local functions -> generous T3 admission
+	routerSmallModuleBytes = 64 << 10  // <= 64 KiB total Wasm body bytes -> generous T3 admission
+	routerSmallModuleFuncs = 96        // <= 96 local functions -> generous T3 admission
 	routerMaxT3BudgetBytes = 192 << 10 // cap full T3 SSA bytes on multi-MB AOT apps
 	routerMaxT2BudgetBytes = 128 << 10 // cap fast T2 SSA bytes on multi-MB AOT apps
 	routerMinLargeScore    = 22        // minimum inner-loop compute-density score for large modules
@@ -346,6 +346,29 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 				plan.T1Bytes += bl
 				continue
 			}
+			// In larger small-modules (> 64 KiB, e.g. Rust/C codecs & parsers),
+			// keep all compact loop functions, export roots, and loop-called helpers
+			// on T3, while routing cold loopless helpers to T1/T2 and huge call-heavy
+			// loop functions to fast O(N) T2.
+			// In larger small-modules (> 64 KiB, n > 128 where MarkExportHot ran),
+			// functions unreachable from exports (cold panic/fmt/drop/vtable glue)
+			// go straight to T1 (or lean T2 if nested loop); loopless non-export
+			// non-loop-called helpers > 256B go to T1/T2; all export-reachable
+			// loops & hot helpers stay at full T3.
+			if totalBytes > 8<<10 && n >= 16 && !in.has(RouteHasLoop) && !in.has(RouteExportRoot) && !in.has(RouteCalledInLoop) {
+				if in.has(RouteHasCall) {
+					plan.Tiers[i] = TierT1
+					plan.T1Funcs++
+					plan.T1Bytes += bl
+					continue
+				}
+				if bl > 128 {
+					plan.Tiers[i] = TierT2
+					plan.T2Funcs++
+					plan.T2Bytes += bl
+					continue
+				}
+			}
 			plan.Tiers[i] = TierT3
 			plan.T3Funcs++
 			plan.T3Bytes += bl
@@ -373,13 +396,21 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 		maxT2 = 384 << 10
 		t3Div = 3
 		t2Div = 5
-	} else if totalBytes < 1024<<10 {
-		// Sub-1 MiB modules (512 KiB .. 1024 KiB): keep hot loops on T3/T2
-		// while keeping code size and RSS tight below sqlite3 (~1.14 MiB).
-		maxT3 = 320 << 10
-		maxT2 = 128 << 10
+	} else if totalBytes < 256<<10 {
+		// Medium-small modules (64 KiB .. 256 KiB with > 96 funcs, e.g. Rust/C
+		// parsers & image codecs): keep hot compute & parser loops on T3
+		// and give remaining helpers a generous ultra-lean O(N) T2 budget.
+		maxT3 = 88 << 10
+		maxT2 = 96 << 10
 		t3Div = 3
-		t2Div = 6
+		t2Div = 3
+	} else if totalBytes < 1024<<10 {
+		// Sub-1 MiB modules (256 KiB .. 1024 KiB): laser-focus T3 on the hottest
+		// compute loops and give parsers/evaluators a generous ultra-lean T2 budget.
+		maxT3 = 160 << 10
+		maxT2 = 224 << 10
+		t3Div = 6
+		t2Div = 4
 	} else if totalBytes <= 2500<<10 {
 		if nExportRoots > 0 && nExportRoots <= 4 {
 			// Single-entry 1..2.5 MiB app/kernel (e.g. WasmGC/Rust/Zig/Go binary):
@@ -432,6 +463,11 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 			exportRootBits[i>>6] |= uint64(1) << uint(i&63)
 		}
 		sc := scoreLargeModuleFunc(&infos[i])
+		if totalBytes < 256<<10 && sc < routerMinLargeScore && !infos[i].has(RouteDisqualified) &&
+			((infos[i].has(RouteHasLoop) && infos[i].BodyLen <= 49152) ||
+				(infos[i].has(RouteExportHot|RouteCalledInLoop) && infos[i].BodyLen <= 24576)) {
+			sc = routerMinLargeScore
+		}
 		scores[i] = sc
 		if sc >= routerMinLargeScore {
 			bucketCount[sc]++
@@ -513,9 +549,15 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 				}
 				bl := int(in.BodyLen)
 				// Very large functions belong at most in T2 Fast (or T1 if >24 KiB).
-				t3Eligible := (in.has(RouteExportHot) && bl <= 24576) ||
+				t3Eligible := pass <= 3 && ((in.has(RouteExportHot) && bl <= 24576) ||
 					(in.has(RouteNestedLoop) && bl <= 24576 && sc >= 48) ||
-					(bl <= 14336 && sc >= 36 && (!in.has(RouteHasCall) || bl <= 4096 || int(in.CallSites)*64 < bl))
+					(bl <= 14336 && sc >= 36 && (!in.has(RouteHasCall) || bl <= 4096 || int(in.CallSites)*64 < bl)))
+				if pass == 4 && in.has(RouteHasLoop) && bl <= 16384 {
+					t3Eligible = true
+				}
+				if pass == 5 && in.has(RouteHasLoop) && ((bl <= 16384 && sc >= 46) || (totalBytes < 256<<10 && bl <= 49152 && sc >= 22)) {
+					t3Eligible = true
+				}
 				t3Limit := t3Budget
 				if in.has(RouteExportHot) && totalBytes <= 1024<<10 && t3Limit < 128<<10 {
 					t3Limit = 128 << 10
@@ -523,7 +565,7 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 				if t3Eligible && t3Used+bl <= t3Limit {
 					plan.Tiers[idx] = TierT3
 					t3Used += bl
-				} else if t2Used+bl <= t2Budget && (bl <= 12288 || (in.has(RouteNestedLoop) && bl <= 24576)) {
+				} else if t2Used+bl <= t2Budget && (bl <= 12288 || (in.has(RouteNestedLoop) && bl <= 24576) || (totalBytes < 256<<10 && bl <= 49152)) {
 					plan.Tiers[idx] = TierT2
 					t2Used += bl
 				}

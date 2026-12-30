@@ -15,6 +15,27 @@ func (f *Func) threadConstBranchEdges(allowShortCircuit bool) bool {
 	if len(f.Blocks) < 3 {
 		return false
 	}
+	// Fast O(blocks) pre-check: only build the whole-function use-count table if
+	// at least one non-header branch block is controlled by a Phi (or eqz(Phi)).
+	hasCand := false
+	for _, mID := range f.RPO {
+		m := &f.Blocks[mID]
+		if mID == 0 || m.IsLoopHdr || m.Term != TermBranch || m.TermCond == NoVal ||
+			m.Succ0 == NoBlock || m.Succ1 == NoBlock || m.Succ0 == m.Succ1 || len(m.Phis) == 0 {
+			continue
+		}
+		phiID := m.TermCond
+		if int(phiID) < len(f.Nodes) && f.Nodes[phiID].Op == OpI32Eqz && f.Nodes[phiID].Arg0 != NoVal {
+			phiID = f.Nodes[phiID].Arg0
+		}
+		if int(phiID) < len(f.Nodes) && !f.Nodes[phiID].Dead && f.Nodes[phiID].Op == OpPhi && f.Nodes[phiID].Block == mID {
+			hasCand = true
+			break
+		}
+	}
+	if !hasCand {
+		return false
+	}
 	// Count all uses, including branch conditions. A Phi may also be the
 	// condition of a different block's branch, so the candidate's own branch
 	// must be its only use.

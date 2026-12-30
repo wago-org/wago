@@ -129,6 +129,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		fastRPOCap = 256
 	}
 	if !fastTier && !cfg.ForceAll && (len(f.RPO) > 2048 || len(f.Nodes) > 32768 ||
+		(!f.HasAnyLoop && (len(f.RPO) > 32 || len(f.Nodes) > 512)) ||
 		(t2LeanTinyGo && f.OpFlags&FlagBrTable != 0 && len(f.RPO) > 512 && len(f.Nodes) > 5000)) {
 		fastTier = true
 	}
@@ -156,21 +157,23 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 
 	// Early algebraic peepholes.
-	if f.OpFlags&FlagI64Mul != 0 {
-		(&zRareFunc{f}).peepholeUmulh()
-	}
-	if f.OpFlags&FlagBitwise != 0 {
-		f.peepholeDeMorgan()
-		f.peepholeRangeChecks()
-	}
-	if f.OpFlags&FlagShift != 0 && tgt.Caps.SupportsBswap32 {
-		(&zRareFunc{f}).peepholeBswap32()
-	}
-	if f.OpFlags&FlagBitwise != 0 && f.OpFlags&FlagShift != 0 && tgt.Caps.SupportsPrefixXor {
-		rarePassHook(f, rarePeepholePrefixXor, cfg.AllowPMULL)
-	}
-	if f.HasV128 && f.targetArch() == ArchARM64 {
-		ultraColdHook(f, ultraPeepholeSIMDBitmask)
+	if !fastTier {
+		if f.OpFlags&FlagI64Mul != 0 {
+			(&zRareFunc{f}).peepholeUmulh()
+		}
+		if f.OpFlags&FlagBitwise != 0 {
+			f.peepholeDeMorgan()
+			f.peepholeRangeChecks()
+		}
+		if f.OpFlags&FlagShift != 0 && tgt.Caps.SupportsBswap32 {
+			(&zRareFunc{f}).peepholeBswap32()
+		}
+		if f.OpFlags&FlagBitwise != 0 && f.OpFlags&FlagShift != 0 && tgt.Caps.SupportsPrefixXor {
+			rarePassHook(f, rarePeepholePrefixXor, cfg.AllowPMULL)
+		}
+		if f.HasV128 && f.targetArch() == ArchARM64 {
+			ultraColdHook(f, ultraPeepholeSIMDBitmask)
+		}
 	}
 
 	var memMinBytes uint64
@@ -211,7 +214,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		}
 	}
 
-	f.runDCE()
+	if !fastTier {
+		f.runDCE()
+	}
 	if err := f.verifyStage(cfg); err != nil {
 		return false, err
 	}
@@ -220,7 +225,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 
 	dceDirty := false
-	if !fastTier && len(f.Nodes) >= 20 {
+	if !fastTier && !f.HasAnyLoop && len(f.Nodes) >= 20 {
 		dceDirty = f.runLocalCSE()
 	}
 	if !fastTier && f.OpFlags&FlagMem != 0 {
@@ -228,8 +233,8 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		dceDirty = true
 	}
 	idomValid := false
-	if !fastTier && len(f.RPO) >= 5 {
-		if !t2LeanTinyGo && len(f.RPO) >= 6 {
+	if !fastTier && len(f.RPO) >= 8 {
+		if !t2LeanTinyGo {
 			(&zColdFunc{f}).foldRangeCheckBranches()
 		}
 		idomValid = f.foldDominatedBranches()
@@ -242,7 +247,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			}
 		}
 	}
-	switched := !t2LeanTinyGo && len(f.RPO) >= 8 && (&zColdFunc{f}).foldSwitchChainsToBrTable()
+	switched := !fastTier && !t2LeanTinyGo && len(f.RPO) >= 12 && (&zColdFunc{f}).foldSwitchChainsToBrTable()
 	if switched {
 		f.OpFlags |= FlagBrTable
 		idomValid = false
@@ -266,7 +271,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	if fastTier && switched && !f.recheckFastTier(cfg, fastRPOCap, nCode) {
 		fastTier = false
 	}
-	if !fastTier && f.OpFlags&(FlagBitwise|FlagShift) != 0 && (&zColdFunc{f}).peepholeKnownBits() {
+	if !fastTier && len(f.RPO) > 2 && f.OpFlags&(FlagBitwise|FlagShift) != 0 && (&zColdFunc{f}).peepholeKnownBits() {
 		dceDirty = true
 		if f.threadConstBranchEdges(false) {
 			idomValid = false
@@ -282,7 +287,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		}
 	}
 	allowCondStore := m == nil || len(m.Memories) == 0 || !m.Memories[0].Shared
-	ifConverted := (!fastTier || len(f.RPO) <= 256) && f.ifConvertDiamonds(allowCondStore)
+	ifConverted := (!fastTier || len(f.RPO) <= 32) && f.ifConvertDiamonds(allowCondStore)
 	if ifConverted {
 		f.OpFlags |= FlagSelect
 		idomValid = false
@@ -312,7 +317,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			fastTier = false
 		}
 	}
-	if !fastTier {
+	if !fastTier && len(f.RPO) > 3 {
 		if f.threadConstBranchEdges(true) {
 			idomValid = false
 			f.threadConstBranchEdges(true)
@@ -332,7 +337,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			f.runDCE()
 			dceDirty = false
 		}
-		if !t2LeanTinyGo && f.OpFlags&FlagSelect != 0 && (&zColdFunc{f}).sinkBitmaskSelectChains() {
+		if !t2LeanTinyGo && f.OpFlags&(FlagSelect|FlagBitwise) == (FlagSelect|FlagBitwise) && (&zColdFunc{f}).sinkBitmaskSelectChains() {
 			idomValid = false
 			dceDirty = true
 		}
@@ -444,7 +449,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		}
 	}
 	f.elimRedundantZeroExt()
-	f.runDCE()
+	if !fastTier {
+		f.runDCE()
+	}
 	if f.OpFlags&FlagDivRem != 0 {
 		(&zRareFunc{f}).markNonTrappingDivs()
 	}
@@ -492,12 +499,16 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 
 	f.markConstRemat()
-	if f.OpFlags&(FlagI64Mul|FlagShift) != 0 || len(f.RPO) >= 6 {
-		f.fuseOverflowChecks()
+	if !fastTier {
+		if f.OpFlags&(FlagI64Mul|FlagShift) != 0 || len(f.RPO) >= 6 {
+			f.fuseOverflowChecks()
+		}
+		f.markPreRegAllocFusions()
+	} else {
+		f.Fused = f.Fused[:0]
 	}
-	f.markPreRegAllocFusions()
 	f.TmpSlab.ReclaimIfLarge(slabReclaimThreshold)
-	raFast := fastTier && !(f.HasAnyLoop && nCode < 32 && len(f.RPO) <= 512 && len(f.Nodes) <= 6144)
+	raFast := (fastTier || (!cfg.ForceAll && len(f.RPO) > 256 && len(f.Nodes) > 4096)) && !(f.HasAnyLoop && nCode < 32 && len(f.RPO) <= 512 && len(f.Nodes) <= 6144)
 	return raFast, nil
 }
 
@@ -511,20 +522,9 @@ func (zc *zColdFunc) optimizeLoopFast(cfg *OptimizeConfig, memBelow4GiB, memBelo
 	if dceDirty {
 		f.runDCE()
 	}
-	if len(f.Nodes) <= 1536 && len(f.RPO) <= 96 && zc.rotateTopTestedLoops(idomValid) {
-		idomValid = false
-		if f.foldConstCmpSelectAndBranches() {
-			f.rebuildPredsAndPrunePhis()
-			if f.mergeSinglePredBlocks() {
-				f.ComputeRPO()
-			}
-		}
-		f.runDCE()
+	if len(f.Nodes) >= 16 && len(f.RPO) <= 256 {
+		zc.runLICM(cfg.GuardMode, memBelow4GiB, memMinBytes, cfg.CalleeClobbers, idomValid, cfg.V6ReadOnly, true)
 	}
-	if len(f.Nodes) <= 2048 && len(f.RPO) <= 128 && zc.ensureLoopPreheaders() {
-		idomValid = false
-	}
-	zc.runLICM(cfg.GuardMode, memBelow4GiB, memMinBytes, cfg.CalleeClobbers, idomValid, cfg.V6ReadOnly, true)
 	if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
 		if f.HasGCAlloc {
 			ultraColdHook(f, ultraElideFreshGCWriteBarriers)
@@ -541,21 +541,9 @@ func (zc *zColdFunc) optimizeLoopFast(cfg *OptimizeConfig, memBelow4GiB, memBelo
 	if f.OpFlags&FlagStore != 0 && f.VecLoopMatcher == nil {
 		f.MatchVecPlans()
 	}
-	if len(f.Nodes) <= 2048 && len(f.RPO) <= 128 && zc.unrollDynamicCountedLoops(4, cfg.GuardMode) {
-		zc.foldUnrolledConstants()
-		if cfg.GuardMode && f.OpFlags&FlagMem != 0 {
-			f.foldSafeLoadOffsets()
-			if !f.MemAddr64 && !f.hasRegRegDisp() {
-				f.promoteBlockHostBases(cfg.GuardMode)
-			}
-		}
-		f.runDCE()
-		f.InvalidateVecPlans()
-	}
 	if f.dedupConstants() {
 		f.runDCE()
 	}
-	f.scheduleTermCondEarly()
 }
 
 //go:noinline
@@ -568,7 +556,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 	allowCondStore, fastTier, idomValid, dceDirty bool,
 ) error {
 	f := zc.Func
-	if zc.simplifyDeadOnExitLoopSelects() {
+	if f.OpFlags&FlagSelect != 0 && zc.simplifyDeadOnExitLoopSelects() {
 		dceDirty = true
 	}
 	hasMultiBlockLoop := func() bool {
@@ -673,13 +661,15 @@ func (zc *zColdFunc) optimizeLoopT3(
 		f.runDCE()
 	}
 	loopCloned := false
+	giantLoopCFG := !cfg.ForceAll && (len(f.RPO) > 192 || len(f.Nodes) > 3072)
+	medLoopCFG := giantLoopCFG || (!cfg.ForceAll && nCode > 64 && (len(f.RPO) > 96 || len(f.Nodes) > 1536))
 	multiLoop := hasMultiBlockLoop()
-	if multiLoop && rarePassHook(f, rareUnswitchInvariantLoopBranches, false) {
+	if !giantLoopCFG && multiLoop && rarePassHook(f, rareUnswitchInvariantLoopBranches, false) {
 		f.runDCE()
 		idomValid = false
 		loopCloned = true
 	}
-	if ((multiLoop && hasTrapBlock()) || (cfg.V6GCMode && f.OpFlags&FlagGC != 0)) && rarePassHook(f, rareVersionCountedLoopTrapGuards, false) {
+	if !giantLoopCFG && ((multiLoop && hasTrapBlock()) || (cfg.V6GCMode && f.OpFlags&FlagGC != 0)) && rarePassHook(f, rareVersionCountedLoopTrapGuards, false) {
 		f.runDCE()
 		idomValid = false
 		loopCloned = true
@@ -696,7 +686,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 		ultraColdHook(f, ultraPromoteLoopStructFields)
 	}
 	if cfg.GuardMode && f.OpFlags&FlagMem != 0 {
-		f.foldSafeLoadOffsets()
+		f.foldSafeLoadOffsetsMem(memBelow4GiB64K)
 		if f.OpFlags&FlagShift != 0 {
 			f.foldSafeScaledLoads(memBelow4GiB)
 		}
@@ -736,15 +726,15 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if f.MemAddr64 && f.OpFlags&FlagMem != 0 && ultraColdHook(f, ultraHoistMem64LoopBounds) {
 		f.runDCE()
 	}
-	eagerHeavyOK := cfg.LazyCompile || cfg.SmallModule || nCode < 32 || len(f.RPO) <= 64
+	eagerHeavyOK := !giantLoopCFG && (cfg.LazyCompile || cfg.SmallModule || nCode < 32 || len(f.RPO) <= 64)
 	unrolled := false
-	if zc.unrollCountedLoops() {
+	if !giantLoopCFG && zc.unrollCountedLoops() {
 		unrolled = true
 		f.ComputeRPO()
 		zc.foldUnrolledConstants()
 		f.runLocalCSE()
 		f.runDCE()
-		if (eagerHeavyOK || !fastTier) && zc.unrollCountedLoops() {
+		if (eagerHeavyOK || !fastTier) && len(f.Nodes) <= 1024 && zc.unrollCountedLoops() {
 			f.ComputeRPO()
 			zc.foldUnrolledConstants()
 			f.runLocalCSE()
@@ -754,35 +744,25 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if err := f.verifyStage(cfg); err != nil {
 		return err
 	}
-	if f.targetArch() == ArchARM64 && f.OpFlags&FlagBitwise != 0 {
+	if !giantLoopCFG && f.targetArch() == ArchARM64 && f.OpFlags&FlagBitwise != 0 {
 		if rarePassHook(f, rareUnrollPredicatedBitScanLoops, false) {
 			unrolled = true
 		}
 	}
-	if eagerHeavyOK || !fastTier {
+	if !giantLoopCFG && (eagerHeavyOK || !fastTier) {
 		dynUnrolled := zc.unrollDynamicCountedLoops(4, cfg.GuardMode)
-		if (cfg.SmallModule || cfg.LazyCompile || len(f.RPO) <= 256) && zc.unrollDynamicCountedLoops(2, cfg.GuardMode) {
+		if (cfg.SmallModule || cfg.LazyCompile || (len(f.RPO) <= 64 && len(f.Nodes) <= 1536)) && zc.unrollDynamicCountedLoops(2, cfg.GuardMode) {
 			dynUnrolled = true
 		}
 		if dynUnrolled {
-			unrolled = true
 			zc.foldUnrolledConstants()
-			if cfg.GuardMode && f.OpFlags&FlagMem != 0 {
-				f.foldSafeLoadOffsetsMem(memBelow4GiB64K)
-				if f.OpFlags&FlagShift != 0 {
-					f.foldSafeScaledLoads(memBelow4GiB)
-				}
-				zc.foldSafeAddOffsets(cfg.GuardMode, memBelow4GiB, memBelow2GiB)
-				if !f.MemAddr64 && !f.hasRegRegDisp() {
-					f.promoteBlockHostBases(cfg.GuardMode)
-				}
-			}
-			f.runLocalCSE()
-			f.runDCE()
 		}
-		if zc.unrollSmallInnerLoops(4) {
-			unrolled = true
+		smallUnrolled := (nCode <= 96 || (len(f.RPO) <= 128 && len(f.Nodes) <= 2048)) && zc.unrollSmallInnerLoops(4)
+		if smallUnrolled {
 			zc.foldUnrolledConstants()
+		}
+		if dynUnrolled || smallUnrolled {
+			unrolled = true
 			if cfg.GuardMode && f.OpFlags&FlagMem != 0 {
 				f.foldSafeLoadOffsetsMem(memBelow4GiB64K)
 				if f.OpFlags&FlagShift != 0 {
@@ -804,37 +784,29 @@ func (zc *zColdFunc) optimizeLoopT3(
 		return err
 	}
 	postDirty := false
-	if f.OpFlags&FlagMem != 0 {
-		if cfg.GuardMode && memBelow4GiB64K {
+	if (unrolled || loopCloned) && f.OpFlags&FlagMem != 0 {
+		if cfg.GuardMode && memBelow4GiB64K && !unrolled {
 			f.foldSafeLoadOffsetsMem(true)
 		}
 		f.foldKnownBoundOffsets()
 		postDirty = true
 	}
-	if f.targetArch() != ArchAMD64 && hasMultiBlockLoop() {
+	if !medLoopCFG && f.targetArch() != ArchAMD64 && hasMultiBlockLoop() {
 		rarePassHook(f, rareDupTinyLoopLatches, false)
 	}
 	deduped := f.dedupConstants()
 	if deduped {
 		postDirty = true
 	}
-	if unrolled || deduped {
-		// Unrolling, divrem, and constant dedup can create/merge multi-insn
-		// constants with Remat=true; re-mark them so regalloc hoists one copy.
-		f.markConstRemat()
-	}
-	if (eagerHeavyOK || !fastTier) && hasTrapBlock() && rarePassHook(f, rareSplitColdTrapOrBranches, false) {
+	if !medLoopCFG && (eagerHeavyOK || !fastTier) && hasTrapBlock() && rarePassHook(f, rareSplitColdTrapOrBranches, false) {
 		f.foldDominatedBranches()
 		f.mergeSinglePredBlocks()
 		postDirty = true
 	}
-	if f.propagateBranchFacts() {
+	if len(f.RPO) >= 6 && f.propagateBranchFacts() {
 		postDirty = true
 	}
-	if f.runLocalCSE() {
-		postDirty = true
-	}
-	if f.runDomGVN() {
+	if len(f.RPO) > 1 && len(f.Nodes) >= 24 && (!giantLoopCFG || len(f.RPO) <= 256) && f.runDomGVN() {
 		postDirty = true
 	}
 	if f.OpFlags&(FlagBitwise|FlagSelect) != 0 && f.peepholeMergeBitRanges() {
@@ -852,17 +824,19 @@ func (zc *zColdFunc) optimizeLoopT3(
 		}
 	}
 	if f.OpFlags&FlagMem != 0 {
-		f.forwardDominatedLoads()
+		if unrolled || postDirty {
+			f.forwardDominatedLoads()
+		}
 		if !f.HasAnyCall && f.OpFlags&(FlagGlobal|FlagStore) == (FlagGlobal|FlagStore) {
 			if f.promotePrivateShadowStack() {
 				postDirty = true
 			}
 		}
 		if f.OpFlags&FlagStore != 0 {
-			if f.elimDeadStores() {
+			if len(f.RPO) <= 128 && f.elimDeadStores() {
 				postDirty = true
 			}
-			if (&zRareFunc{f}).coalesceAdjacentConstStores() {
+			if (unrolled || postDirty) && (&zRareFunc{f}).coalesceAdjacentConstStores() {
 				postDirty = true
 			}
 			if f.OpFlags&FlagShift != 0 && (&zRareFunc{f}).combineAdjacentByteStores() {
@@ -870,7 +844,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 			}
 		}
 	}
-	if (cfg.GuardMode || f.MemAddr64) && (tgt.Caps.SupportsV128 || tgt.Arch == ArchAMD64) && f.OpFlags&FlagMem != 0 && (&zRareFunc{f}).runSLPVectorize(cfg.AllowFullSIMD) {
+	if !giantLoopCFG && (cfg.GuardMode || f.MemAddr64) && (tgt.Caps.SupportsV128 || tgt.Arch == ArchAMD64) && f.OpFlags&FlagMem != 0 && (&zRareFunc{f}).runSLPVectorize(cfg.AllowFullSIMD) {
 		postDirty = true
 	}
 	if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
@@ -893,23 +867,25 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if f.OpFlags&FlagBrTable != 0 && !fastTier && !t2LeanTinyGo && f.threadBrTableDispatchLoops() {
 		f.runDCE()
 	}
-	if !fastTier && !t2LeanTinyGo && f.targetArch() != ArchAMD64 {
+	if !medLoopCFG && !fastTier && !t2LeanTinyGo && f.targetArch() != ArchAMD64 && len(f.RPO) <= 64 {
 		f.scheduleInnerLoops()
 	}
-	if cfg.GuardMode && f.OpFlags&FlagMem != 0 {
+	if cfg.GuardMode && f.OpFlags&FlagMem != 0 && len(f.Nodes) <= 1536 {
 		f.clusterAdjacentMemOps()
 	}
 	f.scheduleTermCondEarly()
-	if f.HasAnyCall {
-		rarePassHook(f, rareSplitCallFreeLoopExits, false)
-		rarePassHook(f, rareSplitOuterLoopGaps, false)
-	} else if f.HasAnyLoop && len(f.RPO) >= 4 && len(f.RPO) <= 512 && len(f.Nodes) <= 8192 {
-		minNodes := 96
-		if tgt.Arch == ArchARM64 {
-			minNodes = 192
-		}
-		if len(f.Nodes) >= minNodes {
+	if !medLoopCFG {
+		if f.HasAnyCall {
+			rarePassHook(f, rareSplitCallFreeLoopExits, false)
 			rarePassHook(f, rareSplitOuterLoopGaps, false)
+		} else if f.HasAnyLoop && len(f.RPO) >= 4 && len(f.RPO) <= 512 && len(f.Nodes) <= 8192 {
+			minNodes := 96
+			if tgt.Arch == ArchARM64 {
+				minNodes = 192
+			}
+			if len(f.Nodes) >= minNodes {
+				rarePassHook(f, rareSplitOuterLoopGaps, false)
+			}
 		}
 	}
 	if unrolled && f.OpFlags&FlagStore != 0 && f.VecLoopMatcher == nil {

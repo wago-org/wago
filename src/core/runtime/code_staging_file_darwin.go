@@ -25,7 +25,7 @@ type codeStagingFile struct {
 }
 
 func newCodeStagingFile(capacity int) (*codeStagingFile, []byte) {
-	if capacity < 2<<20 {
+	if capacity < 8<<20 {
 		return nil, nil
 	}
 	file, err := os.CreateTemp("", "wago-code-*")

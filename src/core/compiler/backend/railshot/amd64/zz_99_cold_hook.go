@@ -75,6 +75,9 @@ func dispatchColdVecMatch(f *t2.Func, hdrID uint16, hasLoad, hasStore bool) bool
 //go:noinline
 func dispatchColdVecPreLoop(e *irEmitter, bid uint16, hasLoad, hasStore bool) int {
 	ir := e.ir
+	if int(bid) < len(ir.Blocks) && ir.Blocks[bid].VecMatchState == 1 {
+		return -1
+	}
 	var zs zColdSIMD
 	scalarOff := -1
 	if hasStore && zs.isSIMDConstFillLoop(ir, bid) {

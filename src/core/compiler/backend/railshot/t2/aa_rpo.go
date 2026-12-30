@@ -15,6 +15,33 @@ type irRPOFrame struct {
 // ComputeRPO computes reverse postorder, prunes dead predecessors, and marks loop headers/depths.
 func (f *Func) ComputeRPO() {
 	n := len(f.Blocks)
+	if n == 1 {
+		b := &f.Blocks[0]
+		if b.Term == TermBranch && b.TermCond != NoVal && f.Nodes[b.TermCond].Op == OpConstI32 {
+			if uint32(f.Nodes[b.TermCond].Imm64) == 0 {
+				b.Succ0 = b.Succ1
+			}
+			b.Succ1 = NoBlock
+			b.Term = TermJump
+			b.TermCond = NoVal
+		}
+		if cap(f.RPO) < 1 {
+			f.RPO = SlabCap[uint16](f.Slab, 1)
+		}
+		f.RPO = f.RPO[:1]
+		f.RPO[0] = 0
+		isLoop := (b.Term == TermJump && b.Succ0 == 0) || (b.Term == TermBranch && (b.Succ0 == 0 || b.Succ1 == 0))
+		b.IsLoopHdr = isLoop
+		if isLoop {
+			b.LoopDepth = 1
+			b.LoopEndBlk = 0
+		} else {
+			b.LoopDepth = 0
+			b.LoopEndBlk = NoBlock
+		}
+		f.HasAnyLoop = isLoop
+		return
+	}
 	// Fold constant-condition branches before RPO so untaken arms (common after
 	// inlining helpers with constant mode/flag params) are pruned completely.
 	prunedAny := false

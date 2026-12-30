@@ -67,7 +67,11 @@ func dispatchColdVecMatch(f *t2.Func, hdrID uint16, hasLoad, hasStore bool) bool
 func dispatchColdVecPreLoop(e *irEmitter, bid uint16, hasLoad, hasStore bool) int {
 	ir := e.ir
 	var zn zColdNeon
+	vecRejected := ir.Blocks[bid].VecMatchState == 1
 	if !e.f.guardMode {
+		if vecRejected {
+			return -1
+		}
 		if hasLoad && !hasStore && len(ir.Blocks[bid].Phis) >= 2 && coldVecMatchDAGHook(ir, bid) {
 			if off := coldVecEmitHook(e, 2, bid); off >= 0 {
 				return off
@@ -108,30 +112,32 @@ func dispatchColdVecPreLoop(e *irEmitter, bid uint16, hasLoad, hasStore bool) in
 				return off
 			}
 		}
-		if zn.isNeonIndexedCopyLoop(ir, bid) {
+		if !vecRejected && zn.isNeonIndexedCopyLoop(ir, bid) {
 			if off := coldVecEmitHook(e, 1, bid); off >= 0 {
 				return off
 			}
 		}
 	}
-	if hasStore && zn.isNeonConstFillLoop(ir, bid) {
-		if off := coldVecEmitHook(e, 0, bid); off >= 0 {
-			return off
+	if !vecRejected {
+		if hasStore && zn.isNeonConstFillLoop(ir, bid) {
+			if off := coldVecEmitHook(e, 0, bid); off >= 0 {
+				return off
+			}
 		}
-	}
-	if hasLoad && !hasStore && len(ir.Blocks[bid].Phis) >= 2 && coldVecMatchDAGHook(ir, bid) {
-		if off := coldVecEmitHook(e, 2, bid); off >= 0 {
-			return off
+		if hasLoad && !hasStore && len(ir.Blocks[bid].Phis) >= 2 && coldVecMatchDAGHook(ir, bid) {
+			if off := coldVecEmitHook(e, 2, bid); off >= 0 {
+				return off
+			}
 		}
-	}
-	if hasStore && zn.isNeonMapLoop(ir, bid) {
-		if off := coldVecEmitHook(e, 3, bid); off >= 0 {
-			return off
+		if hasStore && zn.isNeonMapLoop(ir, bid) {
+			if off := coldVecEmitHook(e, 3, bid); off >= 0 {
+				return off
+			}
 		}
-	}
-	if zn.isNeonArrayVectorizable(ir, bid) {
-		if off := coldVecEmitHook(e, 4, bid); off >= 0 {
-			return off
+		if zn.isNeonArrayVectorizable(ir, bid) {
+			if off := coldVecEmitHook(e, 4, bid); off >= 0 {
+				return off
+			}
 		}
 	}
 	if hasLoad {

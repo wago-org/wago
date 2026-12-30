@@ -99,7 +99,7 @@ func NewDeferredCompilerCodeBuffer(capacity, bodyBytes, functions int, mapped bo
 	if mapped && capacity >= minMapped && (capacity <= 8<<20 || capacity >= 64<<20 || codeStagingFileSupported) {
 		// If a Darwin backing file cannot be created, preserve the ordinary
 		// heap path instead of imposing a new filesystem requirement.
-		if codeStagingLargeDarwin && capacity >= 2<<20 && bodyBytes >= 64<<10 {
+		if codeStagingLargeDarwin && capacity >= 8<<20 && bodyBytes >= 64<<10 {
 			stagingCapacity := capacity
 			if capacity >= 64<<20 {
 				const maxInt = int(^uint(0) >> 1)

@@ -8305,6 +8305,7 @@ func tryCompileRailIR(
 		LocalTypes:           t2Locals,
 		Body:                 body,
 		AllowInline:          allowInline,
+		FastTier:             hasRoute && routedTier == t2.TierT2,
 		RegABIEnabled:        true,
 		HasTailCall:          hints.hasFuncTailCall(),
 		InHotCaller:          inHotCaller,

@@ -9539,6 +9539,7 @@ func tryCompileRailIR(
 		LocalTypes:           t2Locals,
 		Body:                 body,
 		AllowInline:          policy.EnabledOption(optInline) && !(hasRoute && routedTier == t2.TierT2 && !hints.flags.has(hintHasLoop)),
+		FastTier:             hasRoute && routedTier == t2.TierT2,
 		RegABIEnabled:        policy.EnabledOption(optRegABI),
 		InHotCaller:          inHotCaller,
 		CalleeClobbers:       calleeClobbers,
