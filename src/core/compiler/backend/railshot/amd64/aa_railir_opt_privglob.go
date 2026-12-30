@@ -10,8 +10,6 @@
 package amd64
 
 import (
-	"bytes"
-
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
@@ -132,11 +130,18 @@ func computeGlobalInitOnlyWriters(m *wasm.Module, nGlobals int, allHints []funcH
 			}
 		}
 	}
+	hasCandidate := false
+	for g := 0; g < nGlobals; g++ {
+		if writer[g] >= 0 {
+			hasCandidate = true
+			break
+		}
+	}
 	hasImports := m.ImportedFuncCount() > 0
 	var inTable []bool
 	var exportedFuncs []bool
 	nonFuncElems := false
-	if !hasImports {
+	if hasCandidate && !hasImports {
 		importedFuncs := m.ImportedFuncCount()
 		if m.TableCount() > 0 {
 			for _, ex := range m.Exports {
@@ -167,8 +172,9 @@ func computeGlobalInitOnlyWriters(m *wasm.Module, nGlobals int, allHints []funcH
 			}
 		}
 		if !nonFuncElems {
+			cl := wasm.NewModuleInstructionClassifier(m, true)
 			exprHasRefFunc := func(e wasm.Expr) bool {
-				if bytes.IndexByte(e.BodyBytes, 0xd2) >= 0 {
+				if shared.BodyHasRefFunc(e.BodyBytes, &cl) {
 					return true
 				}
 				for _, in := range e.Instrs {
@@ -194,7 +200,7 @@ func computeGlobalInitOnlyWriters(m *wasm.Module, nGlobals int, allHints []funcH
 			}
 			if !nonFuncElems {
 				for i := range m.Code {
-					if exprHasRefFunc(m.Code[i].Body) || bytes.IndexByte(m.Code[i].BodyBytes, 0xd2) >= 0 {
+					if exprHasRefFunc(m.Code[i].Body) || shared.BodyHasRefFunc(m.Code[i].BodyBytes, &cl) {
 						nonFuncElems = true
 						break
 					}

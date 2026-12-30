@@ -8,6 +8,7 @@
 package shared
 
 import (
+	"bytes"
 	"encoding/binary"
 
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -415,4 +416,27 @@ func ComputeStartGlobalConstsWithBodies(m *wasm.Module, globalInitOnlyWriter []i
 	}
 
 	return consts, startReachable, startLocal
+}
+
+// BodyHasRefFunc reports whether a raw Wasm bytecode slice contains an actual
+// `ref.func` (0xd2) opcode. It fast-paths on bytes.IndexByte(body, 0xd2) < 0
+// and decodes instructions only when the byte 0xd2 appears, avoiding false
+// positives on LEB128/float immediates that happen to contain 0xd2.
+func BodyHasRefFunc(body []byte, cl *wasm.ModuleInstructionClassifier) bool {
+	if bytes.IndexByte(body, 0xd2) < 0 {
+		return false
+	}
+	r := wasm.NewReader(body)
+	for {
+		op, err := r.Byte()
+		if err != nil {
+			return false
+		}
+		if op == 0xd2 {
+			return true
+		}
+		if err := cl.SkipImmediate(r, op); err != nil {
+			return true // fail closed on decode error
+		}
+	}
 }

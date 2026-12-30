@@ -204,7 +204,7 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 		for bi := 0; bi < nLoopBlks; bi++ {
 			b := &f.Blocks[loopBlks[bi]]
 			totalNodes += len(b.Nodes)
-			if totalNodes > 140 {
+			if totalNodes > 220 {
 				okBody = false
 				break
 			}
@@ -228,7 +228,7 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 				break
 			}
 		}
-		if !okBody || !hasMemOp || len(f.Nodes)+totalNodes+48 >= MaxNodes || len(f.Blocks)+nLoopBlks+4 >= MaxBlocks {
+		if !okBody || !hasMemOp || len(f.Nodes)+totalNodes+80 >= MaxNodes || len(f.Blocks)+nLoopBlks+4 >= MaxBlocks {
 			continue
 		}
 
@@ -359,17 +359,18 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 
 		// Match linear Memory64 streams:
 		//   kind 0: direct stepping pointer Phi p_k (step > 0, <= 256)
-		//   kind 1: base + (iv << sh) (when !ivNeg && ivStep == 1)
+		//   kind 1: base + (iv << sh) (when !ivNeg && ivStep*2^sh <= 256)
+		//   kind 2: loop-invariant Memory64 address (stride == 0, single OpHostBase in preheader)
 		type streamSpec struct {
-			kind      uint8  // 0 = ptrPhi, 1 = base+(iv<<sh)
+			kind      uint8  // 0 = ptrPhi, 1 = base+(iv<<sh), 2 = invariant
 			ptrPhiIdx int    // phi index for kind 0
-			baseNode  uint16 // invariant base for kind 1 (NoVal if none)
+			baseNode  uint16 // invariant base for kind 1/2 (NoVal if none)
 			scaleSh   uint64 // shift for kind 1
-			stride    uint64 // byte advance per iteration
+			stride    uint64 // byte advance per iteration (0 for kind 2)
 			maxEnd    uint64 // max(nd.Imm32 + elemSize)
 			uses      []uint16
 		}
-		var streams [4]streamSpec
+		var streams [6]streamSpec
 		nStreams := 0
 
 		memSizeOf := func(sub uint8) uint64 {
@@ -417,7 +418,7 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 			nStreams++
 		}
 
-		findOrAddIdxStream := func(base uint16, sh uint64, nid uint16, endOff uint64) {
+		findOrAddIdxStream := func(base uint16, sh uint64, stride uint64, nid uint16, endOff uint64) {
 			for si := 0; si < nStreams; si++ {
 				if streams[si].kind == 1 && streams[si].baseNode == base && streams[si].scaleSh == sh {
 					if endOff > streams[si].maxEnd {
@@ -434,7 +435,30 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 				kind:     1,
 				baseNode: base,
 				scaleSh:  sh,
-				stride:   uint64(1) << sh,
+				stride:   stride,
+				maxEnd:   endOff,
+				uses:     []uint16{nid},
+			}
+			nStreams++
+		}
+
+		findOrAddInvStream := func(base uint16, nid uint16, endOff uint64) {
+			for si := 0; si < nStreams; si++ {
+				if streams[si].kind == 2 && streams[si].baseNode == base {
+					if endOff > streams[si].maxEnd {
+						streams[si].maxEnd = endOff
+					}
+					streams[si].uses = append(streams[si].uses, nid)
+					return
+				}
+			}
+			if nStreams >= len(streams) {
+				return
+			}
+			streams[nStreams] = streamSpec{
+				kind:     2,
+				baseNode: base,
+				stride:   0,
 				maxEnd:   endOff,
 				uses:     []uint16{nid},
 			}
@@ -467,13 +491,18 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 				if matchedPtr {
 					continue
 				}
-				// Form 1: [base +] (iv << sh) when !ivNeg && ivStep == 1.
-				if !ivNeg && ivStep == 1 && addrV != NoVal && int(addrV) < len(f.Nodes) {
+				// Form 2: loop-invariant Memory64 address (zero-stride OpHostBase in preheader).
+				if isInv(addrV) && f.Nodes[addrV].Typ == MtI64 {
+					findOrAddInvStream(addrV, nid, endOff)
+					continue
+				}
+				// Form 1: [base +] (iv << sh) when !ivNeg && ivStep*2^sh <= 256.
+				if !ivNeg && ivStep > 0 && addrV != NoVal && int(addrV) < len(f.Nodes) {
 					an := &f.Nodes[addrV]
 					if !an.Dead && an.Op == OpI64Shl && an.Arg0 == ivPhiID && f.Nodes[an.Arg1].Op == OpConstI64 {
 						sh := f.Nodes[an.Arg1].Imm64 & 63
-						if sh <= 4 {
-							findOrAddIdxStream(NoVal, sh, nid, endOff)
+						if sh <= 4 && (uint64(ivStep)<<sh) <= 256 {
+							findOrAddIdxStream(NoVal, sh, uint64(ivStep)<<sh, nid, endOff)
 						}
 					} else if !an.Dead && an.Op == OpI64Add {
 						matchScaled := func(t uint16) (uint64, bool) {
@@ -490,10 +519,10 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 							}
 							return 0, false
 						}
-						if sh, ok := matchScaled(an.Arg0); ok && isInv(an.Arg1) {
-							findOrAddIdxStream(an.Arg1, sh, nid, endOff)
-						} else if sh, ok := matchScaled(an.Arg1); ok && isInv(an.Arg0) {
-							findOrAddIdxStream(an.Arg0, sh, nid, endOff)
+						if sh, ok := matchScaled(an.Arg0); ok && isInv(an.Arg1) && (uint64(ivStep)<<sh) <= 256 {
+							findOrAddIdxStream(an.Arg1, sh, uint64(ivStep)<<sh, nid, endOff)
+						} else if sh, ok := matchScaled(an.Arg1); ok && isInv(an.Arg0) && (uint64(ivStep)<<sh) <= 256 {
+							findOrAddIdxStream(an.Arg0, sh, uint64(ivStep)<<sh, nid, endOff)
 						}
 					}
 				}
@@ -503,7 +532,13 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 		if f.target().Arch == ArchARM64 {
 			maxGPBudget = 12
 		}
-		if nStreams == 0 || nGPPhis+nStreams > maxGPBudget {
+		nStepping := 0
+		for si := 0; si < nStreams; si++ {
+			if streams[si].kind != 2 {
+				nStepping++
+			}
+		}
+		if nStreams == 0 || nGPPhis+nStepping > maxGPBudget {
 			continue
 		}
 
@@ -615,12 +650,14 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 		memSz := addPre(Node{Op: OpMemSize, Typ: MtI64})
 		memBytes := addPre(Node{Op: OpI64Shl, Typ: MtI64, Arg0: memSz, Arg1: mkConst64(16)})
 
-		var streamHostInit [4]uint16
+		var streamHostInit [6]uint16
 		for si := 0; si < nStreams; si++ {
 			st := &streams[si]
 			var startAddr uint16
 			if st.kind == 0 {
 				startAddr = phis[st.ptrPhiIdx].initV
+			} else if st.kind == 2 {
+				startAddr = st.baseNode
 			} else {
 				var scaledInit uint16
 				if st.scaleSh == 0 {
@@ -641,19 +678,24 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 				}
 			}
 			// byteSpan = (tripCnt - 1) * stride + maxEnd (cannot overflow uint64 since tripM1 <= 0x0FFFFFFF, stride <= 256).
-			var iterBytes uint16
-			if st.stride == 1 {
-				iterBytes = tripM1
-			} else if st.stride&(st.stride-1) == 0 {
-				var sh uint64
-				for s := st.stride; s > 1; s >>= 1 {
-					sh++
-				}
-				iterBytes = addPre(Node{Op: OpI64Shl, Typ: MtI64, Arg0: tripM1, Arg1: mkConst64(sh)})
+			var spanBytes uint16
+			if st.stride == 0 {
+				spanBytes = mkConst64(st.maxEnd)
 			} else {
-				iterBytes = addPre(Node{Op: OpI64Mul, Typ: MtI64, Arg0: tripM1, Arg1: mkConst64(st.stride)})
+				var iterBytes uint16
+				if st.stride == 1 {
+					iterBytes = tripM1
+				} else if st.stride&(st.stride-1) == 0 {
+					var sh uint64
+					for s := st.stride; s > 1; s >>= 1 {
+						sh++
+					}
+					iterBytes = addPre(Node{Op: OpI64Shl, Typ: MtI64, Arg0: tripM1, Arg1: mkConst64(sh)})
+				} else {
+					iterBytes = addPre(Node{Op: OpI64Mul, Typ: MtI64, Arg0: tripM1, Arg1: mkConst64(st.stride)})
+				}
+				spanBytes = addPre(Node{Op: OpI64Add, Typ: MtI64, Arg0: iterBytes, Arg1: mkConst64(st.maxEnd)})
 			}
-			spanBytes := addPre(Node{Op: OpI64Add, Typ: MtI64, Arg0: iterBytes, Arg1: mkConst64(st.maxEnd)})
 			endAddr := addPre(Node{Op: OpI64Add, Typ: MtI64, Arg0: startAddr, Arg1: spanBytes})
 			noWrap := addPre(Node{Op: OpI64GeU, Typ: MtI32, Arg0: endAddr, Arg1: startAddr})
 			inBnd := addPre(Node{Op: OpI64LeU, Typ: MtI32, Arg0: endAddr, Arg1: memBytes})
@@ -719,10 +761,14 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 			valMap[phis[pi].id] = newPNID
 		}
 
-		// Add host-pointer Phis for each promoted stream.
-		var streamHostPhi [4]uint16
-		var streamHostPhiDesc [4]uint16
+		// Add host-pointer Phis for each stepping promoted stream (invariant kind 2 reuses streamHostInit directly).
+		var streamHostPhi [6]uint16
+		var streamHostPhiDesc [6]uint16
 		for si := 0; si < nStreams; si++ {
+			if streams[si].kind == 2 {
+				streamHostPhi[si] = streamHostInit[si]
+				continue
+			}
 			hpID := uint16(len(f.Nodes))
 			phiDataIdx := uint16(len(f.Phis))
 			inStart := uint32(len(f.PhiInputs))
@@ -805,6 +851,9 @@ func (f *zRareFunc) hoistMem64LoopBounds() bool {
 
 		// Emit host-pointer step nodes in fastLatchID and patch all fastHdr Phis.
 		for si := 0; si < nStreams; si++ {
+			if streams[si].kind == 2 {
+				continue
+			}
 			cID := uint16(len(f.Nodes))
 			f.Nodes = SlabAppendOne(f.Slab,
 

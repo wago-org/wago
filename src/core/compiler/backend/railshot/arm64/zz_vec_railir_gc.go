@@ -198,13 +198,22 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 		e.commitGP(nd, d)
 
 	case irGCV6ArrayLen:
-		rAddr := e.loadGP(nd.Arg0, X16)
+		rAddr := e.loadGCV6Base(nd.Arg0)
 		d := e.destGP(nd, X1)
 		e.f.ld32(d, rAddr, 4)
 		e.commitGP(nd, d)
 
 	case irGCV6BoundsCheck:
 		e.clobberFlags()
+		if idxNd := &e.ir.Nodes[nd.Arg0]; idxNd.Op == irConstI32 {
+			c := uint32(idxNd.Imm64)
+			if c <= 4095 {
+				rLen := e.loadGP(nd.Arg1, X17)
+				e.f.a.CmpImm32(rLen, c)
+				e.f.trapIf(condBE, trapCastFailure)
+				return
+			}
+		}
 		rIdx := e.loadGP(nd.Arg0, X16)
 		rLen := e.loadGP(nd.Arg1, X17)
 		e.f.cmpRR(rIdx, rLen, false)
@@ -265,10 +274,14 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 		if !skipNullCheck {
 			isNull = a.Cbz64(rRef)
 		}
+		skipI31Check := skipTagChecks || (!nonFinal && nd.Sub&4 != 0)
+		skipExternCheck := skipTagChecks || (!nonFinal && nd.Sub&8 != 0)
 		failI31, failExt := -1, -1
-		if !skipTagChecks {
+		if !skipI31Check {
 			a.TstImm32(rRef, 1)
 			failI31 = a.Bcond(a64.CondNE)
+		}
+		if !skipExternCheck {
 			a.LsrImm(X17, rRef, 28, false)
 			a.CmpImm64(X17, 15)
 			failExt = a.Bcond(condAE)
@@ -280,7 +293,7 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 		var done int
 		if !nonFinal {
 			a.Cset32(d, a64.CondEQ)
-			if isNull < 0 && failI31 < 0 {
+			if isNull < 0 && failI31 < 0 && failExt < 0 {
 				e.commitGP(nd, d)
 				break
 			}
@@ -308,10 +321,12 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 			a.MovImm32(d, 0)
 			doneOOB := a.Branch()
 			doneFail := -1
-			if failI31 >= 0 || (isNull >= 0 && !nullable) {
+			if failI31 >= 0 || failExt >= 0 || (isNull >= 0 && !nullable) {
 				failLbl := a.Len()
 				if failI31 >= 0 {
 					a.PatchBranch19(failI31, failLbl)
+				}
+				if failExt >= 0 {
 					a.PatchBranch19(failExt, failLbl)
 				}
 				if isNull >= 0 && !nullable {
@@ -338,10 +353,12 @@ func (e *zColdEmitter) emitNodeCold(nid uint16, nd *irNode) {
 		}
 
 		doneFail := -1
-		if failI31 >= 0 || (isNull >= 0 && !nullable) {
+		if failI31 >= 0 || failExt >= 0 || (isNull >= 0 && !nullable) {
 			failLbl := a.Len()
 			if failI31 >= 0 {
 				a.PatchBranch19(failI31, failLbl)
+			}
+			if failExt >= 0 {
 				a.PatchBranch19(failExt, failLbl)
 			}
 			if isNull >= 0 && !nullable {
@@ -481,12 +498,27 @@ func (e *zColdEmitter) emitV6LoadExpectedHeaderInline(dst Reg, typeIndex uint32)
 	}
 }
 
+func (e *zColdEmitter) loadGCV6Base(arg0 uint16) Reg {
+	if int(arg0) < len(e.fused) && e.fused[arg0] && e.ir.Nodes[arg0].Op == irGCV6Decode {
+		refID := e.ir.Nodes[arg0].Arg0
+		if e.x16DecodeVal != railIRNoVal && e.x16DecodeVal == refID {
+			return X16
+		}
+		rRef := e.loadGP(refID, X16)
+		e.clobberX16()
+		e.f.a.AddShifted(X16, gcCageBaseReg, rRef, 2, false)
+		e.x16DecodeVal = refID
+		return X16
+	}
+	return e.loadGP(arg0, X16)
+}
+
 func (e *zColdEmitter) emitGCV6StructGet(nd *irNode) {
 	a := e.f.a
 	sub := nd.Sub &^ irMemFlagMask
 	size := irMemSizeBytes(sub)
 	disp := int32(nd.Imm32)
-	base := e.loadGP(nd.Arg0, X16)
+	base := e.loadGCV6Base(nd.Arg0)
 	signed, wide := irMemSignedWide(sub)
 	needsUnscaled := size > 1 && disp%int32(size) != 0
 	canUseUnscaled := !signed && (size == 4 || size == 8) && sub != irMemF32 && sub != irMemF64 && disp >= -256 && disp <= 255
@@ -542,6 +574,32 @@ func (e *zColdEmitter) emitGCV6StructGet(nd *irNode) {
 	e.commitGP(nd, d)
 }
 
+func isNonHeapGCRefStore(ir *irFunc, valID uint16) bool {
+	if valID == railIRNoVal || int(valID) >= len(ir.Nodes) {
+		return false
+	}
+	vn := &ir.Nodes[valID]
+	if vn.Op.IsConst() {
+		return vn.Imm64 == 0 || vn.Imm64&1 != 0
+	}
+	if vn.Op == irI64ExtendI32U && vn.Arg0 != railIRNoVal && int(vn.Arg0) < len(ir.Nodes) {
+		inner := &ir.Nodes[vn.Arg0]
+		if inner.Op == irI32Or {
+			if (inner.Arg1 != railIRNoVal && ir.Nodes[inner.Arg1].Op == irConstI32 && ir.Nodes[inner.Arg1].Imm64&1 != 0) ||
+				(inner.Arg0 != railIRNoVal && ir.Nodes[inner.Arg0].Op == irConstI32 && ir.Nodes[inner.Arg0].Imm64&1 != 0) {
+				return true
+			}
+		}
+	}
+	if vn.Op == irI64Or {
+		if (vn.Arg1 != railIRNoVal && ir.Nodes[vn.Arg1].Op == irConstI64 && ir.Nodes[vn.Arg1].Imm64&1 != 0) ||
+			(vn.Arg0 != railIRNoVal && ir.Nodes[vn.Arg0].Op == irConstI64 && ir.Nodes[vn.Arg0].Imm64&1 != 0) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *zColdEmitter) emitGCV6StructSet(nd *irNode) {
 	a := e.f.a
 	sub := nd.Sub &^ irMemFlagMask
@@ -550,10 +608,11 @@ func (e *zColdEmitter) emitGCV6StructSet(nd *irNode) {
 	if needsBarrier {
 		e.clobberFlags()
 		e.clobberX16()
-		isNullStore := e.ir.Nodes[nd.Arg1].Op.IsConst() && e.ir.Nodes[nd.Arg1].Imm64 == 0
-		if isNullStore {
-			// Storing ref.null can never create an old->young or candidate edge;
-			// only MarkActive (SATB oldVal logging) requires the cold barrier stub.
+		isNonHeap := isNonHeapGCRefStore(e.ir, nd.Arg1)
+		if isNonHeap {
+			// Storing ref.null or i31 (tagged immediate) can never create an
+			// old->young heap edge; only MarkActive (SATB oldVal logging) needs
+			// the cold barrier stub.
 			e.f.ld32(X16, gcMutatorCtxReg, v6gc.CtxOffMarkActive)
 		} else {
 			e.f.ld32(X16, gcMutatorCtxReg, v6gc.CtxOffBarrierFlags)
@@ -632,7 +691,7 @@ func (e *zColdEmitter) emitGCV6StructSet(nd *irNode) {
 		return
 	}
 	disp := int32(nd.Imm32)
-	base := e.loadGP(nd.Arg0, X16)
+	base := e.loadGCV6Base(nd.Arg0)
 	needsUnscaled := size > 1 && disp%int32(size) != 0
 	canUseUnscaled := (size == 4 || size == 8) && sub != irMemF32 && sub != irMemF64 && disp >= -256 && disp <= 255
 	if disp < 0 || disp > 4095*int32(size) || (needsUnscaled && !canUseUnscaled) {
@@ -1753,10 +1812,10 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() error {
 		if !a.PatchBranch19(st.branchAt, a.Len()) {
 			return errRailIRFallback
 		}
-		// X16 holds BarrierFlags (bit 1 = MarkActive) or MarkActive (bit 0 = 1) when isNullStore.
-		isNullVal := e.ir.Nodes[st.valID].Op.IsConst() && e.ir.Nodes[st.valID].Imm64 == 0
+		// X16 holds BarrierFlags (bit 1 = MarkActive) or MarkActive (bit 0 = 1) when isNonHeap.
+		isNonHeap := isNonHeapGCRefStore(e.ir, st.valID)
 		var skipSATB int
-		if !isNullVal {
+		if !isNonHeap {
 			a.TstImm32(X16, 2)
 			skipSATB = a.Bcond(a64.CondEQ)
 		} else {
@@ -1806,36 +1865,42 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() error {
 		// Store newVal to slot.
 		if st.idxID != railIRNoVal {
 			e.emitGCV6RefStoreIndexed(st.baseID, st.idxID, st.valID)
-			e.clobberX16()
-			e.clobberScratchGP()
-			// Compute slotAddr = base + uint32(idx)*4 into X16.
-			rBase := e.loadGP(st.baseID, X16)
-			rIdx := e.loadGP(st.idxID, X17)
-			a.MovReg32(X17, rIdx)
-			a.AddShifted(X16, rBase, X17, 2, false)
+			if !isNonHeap {
+				e.clobberX16()
+				e.clobberScratchGP()
+				// Compute slotAddr = base + uint32(idx)*4 into X16.
+				rBase := e.loadGP(st.baseID, X16)
+				rIdx := e.loadGP(st.idxID, X17)
+				a.MovReg32(X17, rIdx)
+				a.AddShifted(X16, rBase, X17, 2, false)
+			}
 		} else {
 			e.emitGCV6RefStoreDisp(st.baseID, st.disp, st.valID)
-			e.clobberX16()
-			e.clobberScratchGP()
-			rBase := e.loadGP(st.baseID, X16)
-			if st.disp == 0 {
-				if rBase != X16 {
-					a.MovReg64(X16, rBase)
+			if !isNonHeap {
+				e.clobberX16()
+				e.clobberScratchGP()
+				rBase := e.loadGP(st.baseID, X16)
+				if st.disp == 0 {
+					if rBase != X16 {
+						a.MovReg64(X16, rBase)
+					}
+				} else if st.disp >= 0 && st.disp <= 4095 {
+					a.AddImm64(X16, rBase, uint32(st.disp))
+				} else {
+					a.MovImm64(X17, uint64(st.disp))
+					a.Add64(X16, rBase, X17)
 				}
-			} else if st.disp >= 0 && st.disp <= 4095 {
-				a.AddImm64(X16, rBase, uint32(st.disp))
-			} else {
-				a.MovImm64(X17, uint64(st.disp))
-				a.Add64(X16, rBase, X17)
 			}
 		}
-		// Dual-bit card mark: cardTable[(slotAddr - CAGE_BASE) >> 9] = 0x03.
-		a.Sub64(X16, X16, gcCageBaseReg)
-		a.LsrImm(X16, X16, 9, false)
-		e.f.ld64(X17, gcMutatorCtxReg, int32(v6gc.CtxOffCardTableBase))
-		a.Add64(X16, X17, X16)
-		a.MovImm32(X17, 3)
-		a.Strb(X17, X16, 0)
+		if !isNonHeap {
+			// Dual-bit card mark: cardTable[(slotAddr - CAGE_BASE) >> 9] = 0x03.
+			a.Sub64(X16, X16, gcCageBaseReg)
+			a.LsrImm(X16, X16, 9, false)
+			e.f.ld64(X17, gcMutatorCtxReg, int32(v6gc.CtxOffCardTableBase))
+			a.Add64(X16, X17, X16)
+			a.MovImm32(X17, 3)
+			a.Strb(X17, X16, 0)
+		}
 		e.clobberX16()
 		e.clobberScratchGP()
 
@@ -1852,6 +1917,43 @@ func (e *zColdEmitter) emitGCV6ArrayLoad(nd *irNode) {
 	sub := nd.Sub &^ irMemFlagMask
 	size := irMemSizeBytes(sub)
 	base := e.loadGP(nd.Arg0, X16)
+	if idxNd := &e.ir.Nodes[nd.Arg1]; idxNd.Op == irConstI32 {
+		disp64 := uint64(uint32(idxNd.Imm64)) * uint64(size)
+		if disp64 <= 0x7FFF_FFFF && irArm64OffEncodable(sub, uint32(disp64)) {
+			disp := int32(disp64)
+			if sub == irMemF32 || sub == irMemF64 {
+				d := e.destFP(nd, 1)
+				a.FLoadDisp(d, base, disp, sub == irMemF64)
+				e.commitFP(nd, d)
+				return
+			}
+			signed, wide := irMemSignedWide(sub)
+			d := e.destGP(nd, X1)
+			if signed {
+				switch size {
+				case 1:
+					a.LdrsbImm(d, base, uint32(disp), wide)
+				case 2:
+					a.LdrshImm(d, base, uint32(disp), wide)
+				default:
+					a.LdrswImm(d, base, uint32(disp))
+				}
+			} else {
+				switch size {
+				case 1:
+					a.Ldrb(d, base, uint32(disp))
+				case 2:
+					a.Ldrh(d, base, uint32(disp))
+				case 4:
+					a.Load32(d, base, uint32(disp))
+				default:
+					a.Load64(d, base, uint32(disp))
+				}
+			}
+			e.commitGP(nd, d)
+			return
+		}
+	}
 	idxReg := e.loadGP(nd.Arg1, X17)
 	if sub == irMemF32 || sub == irMemF64 {
 		f64 := sub == irMemF64
@@ -1869,6 +1971,23 @@ func (e *zColdEmitter) emitGCV6ArrayLoad(nd *irNode) {
 func (e *zColdEmitter) emitGCV6ElemAddr(nd *irNode) {
 	a := e.f.a
 	base := e.loadGP(nd.Arg0, X16)
+	if idxNd := &e.ir.Nodes[nd.Arg1]; idxNd.Op == irConstI32 {
+		disp64 := uint64(uint32(idxNd.Imm64)) << nd.Sub
+		if disp64 == 0 {
+			d := e.destGP(nd, X1)
+			if d != base {
+				a.MovReg64(d, base)
+			}
+			e.commitGP(nd, d)
+			return
+		}
+		if disp64 <= 4095 {
+			d := e.destGP(nd, X1)
+			a.AddImm64(d, base, uint32(disp64))
+			e.commitGP(nd, d)
+			return
+		}
+	}
 	idxReg := e.loadGP(nd.Arg1, X17)
 	d := e.destGP(nd, X1)
 	if !a.AddExtUXTWShift(d, base, idxReg, nd.Sub) {

@@ -12,17 +12,20 @@ package analysis
 type ReturnFactFlags uint8
 
 const (
-	ReturnFactConstI32   ReturnFactFlags = 1 << iota // always returns ConstVal (i32) when returning normally
-	ReturnFactConstI64                               // always returns ConstVal (i64) when returning normally
-	ReturnFactKnownBits                              // KnownZero / KnownOne masks are sound for the return value
-	ReturnFactNonNegI32                              // sign bit (bit 31) of i32 return is provably 0
-	ReturnFactNonNullRef                             // reference return is provably non-null
+	ReturnFactConstI32      ReturnFactFlags = 1 << iota // always returns ConstVal (i32) when returning normally
+	ReturnFactConstI64                                  // always returns ConstVal (i64) when returning normally
+	ReturnFactKnownBits                                 // KnownZero / KnownOne masks are sound for the return value
+	ReturnFactNonNegI32                                 // sign bit (bit 31) of i32 return is provably 0
+	ReturnFactNonNullRef                                // reference return is provably non-null
+	ReturnFactConcreteGCRef                             // reference return is provably a non-null heap struct/array (not null, i31, or externref)
+	ReturnFactExactGCType                               // reference return is provably of GC type GCTypeIdx (when non-null)
 )
 
 // ReturnFact summarizes sound interprocedural facts about a callee's return
 // value, collected from earlier SCC waves and consumed by callers in `t2/`.
 type ReturnFact struct {
 	Flags     ReturnFactFlags
+	GCTypeIdx uint32
 	ConstVal  uint64
 	KnownZero uint64 // bits provably 0 in the return value
 	KnownOne  uint64 // bits provably 1 in the return value
@@ -57,6 +60,13 @@ func MergeReturnFacts(a, b ReturnFact) ReturnFact {
 	}
 	if a.Flags&ReturnFactNonNullRef != 0 && b.Flags&ReturnFactNonNullRef != 0 {
 		out.Flags |= ReturnFactNonNullRef
+	}
+	if a.Flags&ReturnFactConcreteGCRef != 0 && b.Flags&ReturnFactConcreteGCRef != 0 {
+		out.Flags |= ReturnFactConcreteGCRef
+	}
+	if a.Flags&ReturnFactExactGCType != 0 && b.Flags&ReturnFactExactGCType != 0 && a.GCTypeIdx == b.GCTypeIdx {
+		out.Flags |= ReturnFactExactGCType
+		out.GCTypeIdx = a.GCTypeIdx
 	}
 	return out
 }

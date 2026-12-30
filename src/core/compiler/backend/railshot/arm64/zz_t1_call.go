@@ -1350,7 +1350,8 @@ func (f *zT1Body) callIndirect(r *wasm.Reader) error {
 	// therefore have valid local descriptors. Keep the entry cursor until the
 	// wrapper arm needs that descriptor, while retaining the runtime ABI tag fork.
 	localDescriptors := tableIdx == 0 && f.immutableLocalTable && f.immutableTableTyped && f.immutableTableType == canon && f.m.ImportedFuncCount() == 0
-	if f.opt(optRegABI) && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft)) {
+	v6RegCall := f.gcDisableLegacyHandleCast && !f.v6NoRefRegABI && sigFitsV6RefRegABI(ft)
+	if f.opt(optRegABI) && (sigFitsRegABI(ft) || sigFitsReferenceResultRegABI(ft) || v6RegCall) {
 		// Flush once, then emit both guarded paths from the same canonical stack
 		// state. Keep targetContext loading and tag stripping exclusively in the
 		// cold wrapper arm so same-instance regABI calls take the leanest path.
@@ -1376,7 +1377,7 @@ func (f *zT1Body) callIndirect(r *wasm.Reader) error {
 		}
 		f.pinned = f.pinned.remove(home).remove(idxReg)
 		var returnOffset uint32
-		if sigIsIntOnly(ft) {
+		if sigIsIntOnly(ft) || (v6RegCall && sigIsV6GPOnly(ft)) {
 			returnOffset = f.emitRegisterCallVia(ft, -1, false, -1, code)
 		} else {
 			returnOffset = f.emitMixedRegisterCallVia(-1, code, ft)
@@ -1909,11 +1910,12 @@ var noStackReg = false
 // callReloc records a Bl (BL) site whose imm26 must be patched to point at the
 // target local function's entry once the module is laid out.
 type callReloc struct {
-	at       uint32 // byte offset of the BL instruction within this function's code
-	target   uint32 // target function index; gcObject uses the positive helper-fallback byte delta
-	internal bool   // target the callee's register-ABI internal entry (else offset 0)
-	gcObject bool   // target the module checked-object leaf (not a local function)
-	tail     bool   // integer proper-tail transfer eligible for entry-test threading
+	at                  uint32 // byte offset of the BL instruction within this function's code
+	target              uint32 // target function index; gcObject uses the positive helper-fallback byte delta
+	internal            bool   // target the callee's register-ABI internal entry (else offset 0)
+	gcObject            bool   // target the module checked-object leaf (not a local function)
+	tail                bool   // integer proper-tail transfer eligible for entry-test threading
+	sharedAdapterReturn bool   // ADRP+ADD site targeting relocs.sharedAdapterReturnOff[target]
 }
 
 type callRelocSpan struct {
@@ -1926,10 +1928,97 @@ type callRelocSpan struct {
 // slice header per function and supports emitting functions in arbitrary SCC
 // wave order with zero intermediate copies.
 type callRelocTable struct {
-	spans         []callRelocSpan
-	data          []callReloc
-	arena         *runtime.ScratchArena
-	gcObjectEntry int // appended checked-object leaf; zero if not emitted
+	spans                  []callRelocSpan
+	data                   []callReloc
+	arena                  *runtime.ScratchArena
+	gcObjectEntry          int    // appended checked-object leaf; zero if not emitted
+	sharedAdapterReturnOff [4]int // appended shared tail-adapter return stubs (void/gp/f32/f64)
+}
+
+func sharedTailAdapterShape(ft *wasm.CompType) int {
+	if ft == nil {
+		return -1
+	}
+	if len(ft.Results) == 0 {
+		return 0
+	}
+	if len(ft.Results) == 1 {
+		mt := mtOf(ft.Results[0])
+		if mt == mtF32 {
+			return 2
+		}
+		if mt == mtF64 {
+			return 3
+		}
+		return 1
+	}
+	return -1
+}
+
+func (f *zT1Fn) emitSharedAdapterReturnAddr(rd Reg, shape int) {
+	site := f.a.Len()
+	// Placeholder ADRP rd, #0 + ADD rd, rd, #0; patched by module linker.
+	f.a.B = binary.LittleEndian.AppendUint32(f.a.B, 0x90000000|uint32(rd&31))
+	f.a.B = binary.LittleEndian.AppendUint32(f.a.B, 0x91000000|(uint32(rd&31)<<5)|uint32(rd&31))
+	f.relocs = append(f.relocs, callReloc{
+		at:                  uint32(site),
+		target:              uint32(shape),
+		sharedAdapterReturn: true,
+	})
+}
+
+func needsSharedAdapterReturnStubs(relocs *callRelocTable) bool {
+	if relocs == nil {
+		return false
+	}
+	for i := range relocs.data {
+		if relocs.data[i].sharedAdapterReturn {
+			return true
+		}
+	}
+	return false
+}
+
+func emitSharedTailAdapterReturnStubs(dst []byte, m *wasm.Module, modGlobals []moduleGlobalPin) ([]byte, [4]int) {
+	a := a64.Asm{B: dst[:0]}
+	stubFn := zT1Fn{m: m, a: &a, globalCellReg: regNone}
+	stubFn.installModuleGlobals(modGlobals)
+	var offs [4]int
+	for s := range 4 {
+		offs[s] = a.Len()
+		a.LdpPost(LR, X3, SP, 16)
+		stubFn.storeModuleGlobals(X2)
+		switch s {
+		case 1:
+			stubFn.st64(X3, 0, X0)
+		case 2:
+			a.FStoreDisp(X3, 0, 0, false)
+		case 3:
+			a.FStoreDisp(X3, 0, 0, true)
+		}
+		a.Ret()
+	}
+	return a.B, offs
+}
+
+func patchSharedAdapterReturnAddr(asm *a64.Asm, site, target int) bool {
+	if site < 0 || site+8 > len(asm.B) || target <= 0 || target >= len(asm.B) {
+		return false
+	}
+	existing := binary.LittleEndian.Uint32(asm.B[site:])
+	rd := existing & 31
+	pageDelta := int64(target&^0xFFF) - int64(site&^0xFFF)
+	imm21 := pageDelta >> 12
+	if imm21 < -(1<<20) || imm21 >= (1<<20) {
+		return false
+	}
+	u21 := uint32(imm21) & 0x1FFFFF
+	adrpInsn := uint32(0x90000000) | ((u21 & 3) << 29) | (((u21 >> 2) & 0x7FFFF) << 5) | rd
+	imm12 := uint32(target & 0xFFF)
+	addInsn := uint32(0x91000000) | (imm12 << 10) | (rd << 5) | rd
+	asm.PatchU32(site, adrpInsn)
+	asm.PatchU32(site+4, addInsn)
+	return true
 }
 
 const invalidCallRelocField = ^uint32(0)
@@ -2331,11 +2420,24 @@ func (f *zT1Body) emitTailWrapperJump(ft *wasm.CompType, emitJump func()) {
 	}
 
 	f.emitTailFrameRelease()
-	adapterPC := f.a.Adr(X16)
-	f.recordPCRelative(adapterPC)
-	f.patchAdr(adapterPC, f.adapterReturnOff)
-	if f.policy.CompactNative {
-		f.adapterReturnReferenced = true
+	if f.sharedTailAdapterReturn {
+		if shape := sharedTailAdapterShape(f.ft); shape >= 0 {
+			f.emitSharedAdapterReturnAddr(X16, shape)
+		} else {
+			adapterPC := f.a.Adr(X16)
+			f.recordPCRelative(adapterPC)
+			f.patchAdr(adapterPC, f.adapterReturnOff)
+			if f.policy.CompactNative {
+				f.adapterReturnReferenced = true
+			}
+		}
+	} else {
+		adapterPC := f.a.Adr(X16)
+		f.recordPCRelative(adapterPC)
+		f.patchAdr(adapterPC, f.adapterReturnOff)
+		if f.policy.CompactNative {
+			f.adapterReturnReferenced = true
+		}
 	}
 	f.cmpRR(LR, X16, true)
 	nested := f.a.Bcond(condNE)
@@ -2439,11 +2541,24 @@ func (f *zT1Body) emitTailDynamicImportJump(ft *wasm.CompType, b ImportBinding) 
 
 	// A register-ABI function entered through its own wrapper can discard the
 	// wrapper record as well, preserving the outer LR/results destination.
-	adapterPC := f.a.Adr(X16)
-	f.recordPCRelative(adapterPC)
-	f.patchAdr(adapterPC, f.adapterReturnOff)
-	if f.policy.CompactNative {
-		f.adapterReturnReferenced = true
+	if f.sharedTailAdapterReturn {
+		if shape := sharedTailAdapterShape(f.ft); shape >= 0 {
+			f.emitSharedAdapterReturnAddr(X16, shape)
+		} else {
+			adapterPC := f.a.Adr(X16)
+			f.recordPCRelative(adapterPC)
+			f.patchAdr(adapterPC, f.adapterReturnOff)
+			if f.policy.CompactNative {
+				f.adapterReturnReferenced = true
+			}
+		}
+	} else {
+		adapterPC := f.a.Adr(X16)
+		f.recordPCRelative(adapterPC)
+		f.patchAdr(adapterPC, f.adapterReturnOff)
+		if f.policy.CompactNative {
+			f.adapterReturnReferenced = true
+		}
 	}
 	f.cmpRR(LR, X16, true)
 	nested := f.a.Bcond(condNE)
@@ -2764,11 +2879,24 @@ func (f *zT1Body) emitTailDescriptorWrapperJump(ft *wasm.CompType) {
 	}
 
 	f.emitTailFrameRelease()
-	adapterPC := f.a.Adr(X16)
-	f.recordPCRelative(adapterPC)
-	f.patchAdr(adapterPC, f.adapterReturnOff)
-	if f.policy.CompactNative {
-		f.adapterReturnReferenced = true
+	if f.sharedTailAdapterReturn {
+		if shape := sharedTailAdapterShape(f.ft); shape >= 0 {
+			f.emitSharedAdapterReturnAddr(X16, shape)
+		} else {
+			adapterPC := f.a.Adr(X16)
+			f.recordPCRelative(adapterPC)
+			f.patchAdr(adapterPC, f.adapterReturnOff)
+			if f.policy.CompactNative {
+				f.adapterReturnReferenced = true
+			}
+		}
+	} else {
+		adapterPC := f.a.Adr(X16)
+		f.recordPCRelative(adapterPC)
+		f.patchAdr(adapterPC, f.adapterReturnOff)
+		if f.policy.CompactNative {
+			f.adapterReturnReferenced = true
+		}
 	}
 	f.cmpRR(LR, X16, true)
 	nested := f.a.Bcond(condNE)

@@ -27,7 +27,7 @@ func (f *Func) ExtractReturnFact() analysis.ReturnFact {
 		if b.Term != TermReturn || b.TermCond == NoVal || int(b.TermCond) >= len(f.Nodes) {
 			continue
 		}
-		rf := f.nodeReturnFact(b.TermCond)
+		rf := f.nodeReturnFact(b.TermCond, 0)
 		if !hasRet {
 			acc = rf
 			hasRet = true
@@ -44,9 +44,86 @@ func (f *Func) ExtractReturnFact() analysis.ReturnFact {
 	return acc
 }
 
-func (f *Func) nodeReturnFact(nid uint16) analysis.ReturnFact {
+func (f *Func) nodeReturnFact(nid uint16, depth int) analysis.ReturnFact {
+	if nid == NoVal || int(nid) >= len(f.Nodes) || depth > 2 {
+		return analysis.ReturnFact{}
+	}
 	nd := &f.Nodes[nid]
 	if nd.Dead {
+		return analysis.ReturnFact{}
+	}
+	if nd.Op == OpCopy && nd.Arg0 != NoVal {
+		return f.nodeReturnFact(nd.Arg0, depth+1)
+	}
+	if nd.Op == OpSelect && depth < 2 && nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+		return analysis.MergeReturnFacts(f.nodeReturnFact(nd.Arg0, depth+1), f.nodeReturnFact(nd.Arg1, depth+1))
+	}
+	if nd.Op == OpPhi && depth < 2 {
+		pd := &f.Phis[nd.Arg0]
+		if pd.InCount == 0 {
+			return analysis.ReturnFact{}
+		}
+		has := false
+		var acc analysis.ReturnFact
+		for k := uint16(0); k < pd.InCount; k++ {
+			inV := f.PhiInputs[pd.InStart+uint32(k)].Val
+			if inV == NoVal || inV == nid {
+				continue
+			}
+			rf := f.nodeReturnFact(inV, depth+1)
+			if !has {
+				acc = rf
+				has = true
+			} else {
+				acc = analysis.MergeReturnFacts(acc, rf)
+			}
+			if acc.Flags == 0 {
+				return analysis.ReturnFact{}
+			}
+		}
+		if has {
+			return acc
+		}
+		return analysis.ReturnFact{}
+	}
+	if nd.IsGCRef {
+		switch nd.Op {
+		case OpGCV6StructAlloc, OpGCV6ArrayAlloc:
+			return analysis.ReturnFact{
+				Flags:     analysis.ReturnFactNonNullRef | analysis.ReturnFactConcreteGCRef | analysis.ReturnFactExactGCType,
+				GCTypeIdx: nd.Imm32,
+			}
+		case OpGCV6RefCast:
+			var flags analysis.ReturnFactFlags = analysis.ReturnFactExactGCType
+			if nd.Sub&1 == 0 {
+				flags |= analysis.ReturnFactNonNullRef | analysis.ReturnFactConcreteGCRef
+			} else if nd.RefKind == 2 {
+				flags |= analysis.ReturnFactNonNullRef | analysis.ReturnFactConcreteGCRef
+			} else if nd.RefKind == 3 {
+				flags |= analysis.ReturnFactNonNullRef
+			}
+			return analysis.ReturnFact{Flags: flags, GCTypeIdx: nd.Imm32}
+		case OpGCV6AsNonNull:
+			rf := f.nodeReturnFact(nd.Arg0, depth+1)
+			rf.Flags |= analysis.ReturnFactNonNullRef
+			if nd.RefKind == 2 {
+				rf.Flags |= analysis.ReturnFactConcreteGCRef
+			}
+			return rf
+		case OpCall:
+			if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) {
+				rf := f.CalleeReturnFacts[nd.Imm32]
+				if rf.Flags&(analysis.ReturnFactNonNullRef|analysis.ReturnFactConcreteGCRef|analysis.ReturnFactExactGCType) != 0 {
+					return rf
+				}
+			}
+		}
+		if nd.RefKind == 2 {
+			return analysis.ReturnFact{Flags: analysis.ReturnFactNonNullRef | analysis.ReturnFactConcreteGCRef}
+		}
+		if nd.RefKind == 3 {
+			return analysis.ReturnFact{Flags: analysis.ReturnFactNonNullRef}
+		}
 		return analysis.ReturnFact{}
 	}
 	switch nd.Op {
@@ -70,7 +147,12 @@ func (f *Func) nodeReturnFact(nid uint16) analysis.ReturnFact {
 			KnownZero: ^v,
 			KnownOne:  v,
 		}
-	case OpI32Eqz, OpI64Eqz,
+	case OpCall:
+		if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) {
+			return f.CalleeReturnFacts[nd.Imm32]
+		}
+	case OpGCV6RefTest,
+		OpI32Eqz, OpI64Eqz,
 		OpI32Eq, OpI32Ne, OpI32LtS, OpI32LtU, OpI32GtS, OpI32GtU, OpI32LeS, OpI32LeU, OpI32GeS, OpI32GeU,
 		OpI64Eq, OpI64Ne, OpI64LtS, OpI64LtU, OpI64GtS, OpI64GtU, OpI64LeS, OpI64LeU, OpI64GeS, OpI64GeU,
 		OpF32Eq, OpF32Ne, OpF32Lt, OpF32Gt, OpF32Le, OpF32Ge,
@@ -78,6 +160,11 @@ func (f *Func) nodeReturnFact(nid uint16) analysis.ReturnFact {
 		return analysis.ReturnFact{
 			Flags:     analysis.ReturnFactKnownBits | analysis.ReturnFactNonNegI32,
 			KnownZero: ^uint64(1) & 0xFFFFFFFF,
+		}
+	case OpI64ExtendI32U:
+		return analysis.ReturnFact{
+			Flags:     analysis.ReturnFactKnownBits,
+			KnownZero: 0xFFFFFFFF00000000,
 		}
 	case OpI32Clz, OpI32Ctz, OpI32Popcnt:
 		return analysis.ReturnFact{
@@ -111,7 +198,18 @@ func (f *Func) nodeReturnFact(nid uint16) analysis.ReturnFact {
 				}
 			}
 		}
-	case OpLoad:
+	case OpI32Shl:
+		if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 {
+			sh := uint32(f.Nodes[nd.Arg1].Imm64) & 31
+			if sh > 0 {
+				kz := (uint64(1) << sh) - 1
+				return analysis.ReturnFact{
+					Flags:     analysis.ReturnFactKnownBits,
+					KnownZero: kz,
+				}
+			}
+		}
+	case OpLoad, OpGCV6StructGet, OpGCV6ArrayLoad:
 		sub := nd.Sub &^ MemFlagMask
 		switch sub {
 		case MemI8U:
@@ -142,7 +240,7 @@ func (f *Func) ApplyCalleeReturnFacts(facts []analysis.ReturnFact) bool {
 		b := &f.Blocks[bid]
 		for _, nid := range b.Nodes {
 			nd := &f.Nodes[nid]
-			if nd.Dead || nd.Op != OpCall {
+			if nd.Dead || nd.Op != OpCall || nd.Sub != 0 {
 				continue
 			}
 			tgt := int(nd.Imm32)
@@ -150,6 +248,14 @@ func (f *Func) ApplyCalleeReturnFacts(facts []analysis.ReturnFact) bool {
 				continue
 			}
 			rf := facts[tgt]
+			if nd.IsGCRef {
+				if rf.Flags&analysis.ReturnFactConcreteGCRef != 0 {
+					nd.RefKind = 2
+				} else if rf.Flags&analysis.ReturnFactNonNullRef != 0 && nd.RefKind == 0 {
+					nd.RefKind = 3
+				}
+				continue
+			}
 			var cOp Op
 			var cTyp MachineType
 			if nd.Typ == MtI32 && rf.Flags&analysis.ReturnFactConstI32 != 0 {

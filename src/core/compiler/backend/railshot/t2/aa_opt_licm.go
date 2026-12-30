@@ -2082,8 +2082,46 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 		}
 		// Hoisting from hdrID alone guarantees unconditional first-iteration execution
 		// only when preID jumps unconditionally into hdrID (preUncond).
-		kept := hdr.Nodes[:0]
+		var preDecodes [4]struct{ ref, dec uint16 }
+		nPreDecodes := 0
 		sawEffectOrTrap := false
+		hoistImmutableGCOverDecode := func(nid uint16) bool {
+			if !loopHasGCAlloc || !preUncond || sawEffectOrTrap || len(f.Nodes) >= MaxNodes-16 {
+				return false
+			}
+			arg0 := f.Nodes[nid].Arg0
+			if arg0 == NoVal || int(arg0) >= len(f.Nodes) {
+				return false
+			}
+			dec := &f.Nodes[arg0]
+			if dec.Op != OpGCV6Decode || dec.Arg0 == NoVal || !isInvariant(dec.Arg0) {
+				return false
+			}
+			ref := dec.Arg0
+			decSub := dec.Sub
+			var preDec uint16 = NoVal
+			for k := 0; k < nPreDecodes; k++ {
+				if preDecodes[k].ref == ref {
+					preDec = preDecodes[k].dec
+					break
+				}
+			}
+			if preDec == NoVal {
+				preDec = uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: OpGCV6Decode, Typ: MtI64, Sub: decSub, Block: preID,
+					Arg0: ref, Arg1: NoVal, Arg2: NoVal, HomeSlot: NoSlot,
+				})
+				appendToPreheader(preDec)
+				if nPreDecodes < len(preDecodes) {
+					preDecodes[nPreDecodes] = struct{ ref, dec uint16 }{ref, preDec}
+					nPreDecodes++
+				}
+			}
+			f.Nodes[nid].Arg0 = preDec
+			return true
+		}
+		kept := hdr.Nodes[:0]
 		for _, nid := range hdr.Nodes {
 			nd := &f.Nodes[nid]
 			if nd.Dead {
@@ -2097,11 +2135,13 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 			} else if nd.Op == OpLoad && ((preUncond && !sawEffectOrTrap) || loadDominatedAccess(nd) || loadNeverTraps(nd)) && loadUnaliased(nd) {
 				canHoist = isInvariant(nd.Arg0)
 			} else if nd.Op == OpGCV6ArrayLen && ((preUncond && !sawEffectOrTrap) || isArrayAllocAddr(nd.Arg0)) {
-				canHoist = isInvariant(nd.Arg0)
+				canHoist = isInvariant(nd.Arg0) || hoistImmutableGCOverDecode(nid)
+				nd = &f.Nodes[nid]
 			} else if nd.Op == OpGCV6AsNonNull && preUncond && !sawEffectOrTrap {
 				canHoist = isInvariant(nd.Arg0)
 			} else if nd.Op == OpGCV6StructGet && preUncond && !sawEffectOrTrap && gcStructGetUnaliased(nd) {
-				canHoist = isInvariant(nd.Arg0)
+				canHoist = isInvariant(nd.Arg0) || (nd.Flags&FlagGCArrayAccess == 0 && nd.Sub&MemConstBaseFlag != 0 && hoistImmutableGCOverDecode(nid))
+				nd = &f.Nodes[nid]
 			} else if nd.Op == OpMemSize && !loopHasCall {
 				canHoist = true
 			} else if nd.Op == OpGlobalGet {
@@ -3804,6 +3844,9 @@ func (f *zColdFunc) promoteLoopMemScalars(
 		if arg0 == NoVal || int(arg0) >= len(f.Nodes) {
 			return NoVal, 0, false
 		}
+		if !f.MemAddr64 && f.Nodes[arg0].Op == OpConstI32 {
+			return NoVal, uint64(uint32(f.Nodes[arg0].Imm64)) + uint64(imm32), true
+		}
 		if !isInv(arg0) || f.Nodes[arg0].Op.IsConst() {
 			return NoVal, 0, false
 		}
@@ -3976,14 +4019,16 @@ func (f *zColdFunc) promoteLoopMemScalars(
 				}
 				if idx < c.firstIdx && vInit == NoVal && nd.Op == OpStore {
 					// Store before first access of c: safe only if c cannot trap when nd succeeded.
-					if nd.Arg0 != c.rawArg0 || cRawEnd > uint64(nd.Imm32)+uint64(MemSizeBytes(nd.Sub)) {
+					cNoTrap := c.key.base == NoVal && cEnd <= memMinBytes
+					if !cNoTrap && (nd.Arg0 != c.rawArg0 || cRawEnd > uint64(nd.Imm32)+uint64(MemSizeBytes(nd.Sub))) {
 						ok = false
 						break
 					}
 				}
 				if idx > c.firstSt {
 					// Access after first store of c: safe only if nd cannot trap (dominated by an earlier in-bounds check).
-					if nd.Arg0 != c.rawArg0 || uint64(nd.Imm32)+uint64(MemSizeBytes(nd.Sub)) > maxCheckedEnd {
+					ndNoTrap := oBase == NoVal && oEnd <= memMinBytes
+					if !ndNoTrap && (nd.Arg0 != c.rawArg0 || uint64(nd.Imm32)+uint64(MemSizeBytes(nd.Sub)) > maxCheckedEnd) {
 						ok = false
 						break
 					}
@@ -4295,6 +4340,8 @@ func (f *zColdFunc) reduceLoopMulIVs(
 	maxCands := 3
 	if hasInnerLoop {
 		maxCands = 2
+	} else if (!f.target().AddrModes.HasRegRegDisp && len(hdr.Phis) <= 8) || len(hdr.Phis) <= 5 {
+		maxCands = 4
 	}
 	cands := SlabCap[mulCand](f.TmpSlab, 16)
 	for ri := hdrRPO; ri <= endRPO && len(cands) < maxCands; ri++ {

@@ -294,6 +294,8 @@ func (*zT1Fn) compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeL
 	f.gcStructHelpers, f.gcArrayHelpers, f.gcFrameRoots = gcStructHelpers, gcArrayHelpers, gcFrameRoots
 	f.gcDisableLegacyHandleCast = sc.v6GCABI
 	f.v6NoRefRegABI = sc.v6NoRefRegABI
+	f.sharedTailAdapterReturn = sc.sharedTailAdapterReturn
+	f.sharedTailAdapterShape = -1
 	f.v6NoGC = sc.v6GCABI && funcIdx >= 0 && funcIdx < len(sc.v6FuncNoGC) && sc.v6FuncNoGC[funcIdx]
 	if sc.v6GCABI {
 		f.v6FuncNoGC = sc.v6FuncNoGC
@@ -1721,6 +1723,19 @@ func (f *zT1Fn) emitHostAdapter(np, rN int) int {
 	if x0ArgOff >= 0 {
 		f.ld64(X0, X0, x0ArgOff)
 	}
+	if f.sharedTailAdapterReturn {
+		if shape := sharedTailAdapterShape(f.ft); shape >= 0 {
+			f.emitSharedAdapterReturnAddr(LR, shape)
+			adapterCall := a.Branch()
+			f.adapterReturnOff = 0
+			f.sharedTailAdapterShape = int8(shape)
+			f.adapterEndOff = a.Len()
+			if diagnosticsEnabled && f.stats != nil {
+				f.stats.NativeSize.HostAdapterBytes = a.Len()
+			}
+			return adapterCall
+		}
+	}
 	adapterCall := a.Bl()
 	f.adapterReturnOff = adapterCall + 4
 	if f.gcFrameRoots != nil {
@@ -1795,7 +1810,7 @@ func (f *zT1Body) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint3
 	var adapterCall int
 	cachedAdapter := false
 	if hostAdapter {
-		if f.sc != nil {
+		if f.sc != nil && !f.sharedTailAdapterReturn {
 			if template, returnOff, endOff, ok := f.sc.adapterTemplate.lookup(f.ft, f.memSizeReg); ok {
 				a.B = append(a.B, template...)
 				f.adapterReturnOff = returnOff

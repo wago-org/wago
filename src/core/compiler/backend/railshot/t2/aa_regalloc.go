@@ -984,12 +984,55 @@ func (zc *zRareFunc) splitOuterLoopGaps() {
 			}
 		}
 		var toSplit []uint16
-		// Only split when simultaneously live values across L exceed comfortable register pressure.
-		if len(gpCands) > 0 && loopGPPhis+usedOuterGP+len(gpCands) > 16 {
-			toSplit = append(toSplit, gpCands...)
+		// Only split when simultaneously live values across L exceed the target's
+		// comfortable register budget, and split only the excess candidates so outer
+		// values that still fit in registers stay live without spill/reload traffic.
+		tgt := f.target()
+		gpBudget := len(tgt.Regs.GPCallerOrder) + len(tgt.Regs.GPCalleeOrder) - 2
+		if gpBudget < 8 {
+			gpBudget = 8
 		}
-		if len(fpCands) > 0 && loopFPPhis+usedOuterFP+len(fpCands) > 20 {
-			toSplit = append(toSplit, fpCands...)
+		fpBudget := len(tgt.Regs.FPCallerOrder) + len(tgt.Regs.FPCalleeOrder) - 2
+		if fpBudget < 10 {
+			fpBudget = 10
+		}
+		sortColdestFirst := func(cands []uint16) {
+			if len(cands) <= 1 {
+				return
+			}
+			sortInPlace(len(cands), func(i, j int) bool {
+				a, b := cands[i], cands[j]
+				na, nb := &f.Nodes[a], &f.Nodes[b]
+				da, db := f.Blocks[na.Block].LoopDepth, f.Blocks[nb.Block].LoopDepth
+				if da != db {
+					return da < db
+				}
+				pa, pb := na.Op == OpPhi, nb.Op == OpPhi
+				if pa != pb {
+					return !pa && pb
+				}
+				return a < b
+			}, func(i, j int) { cands[i], cands[j] = cands[j], cands[i] })
+		}
+		if len(gpCands) > 0 && loopGPPhis+usedOuterGP+len(gpCands) > gpBudget {
+			excess := loopGPPhis + usedOuterGP + len(gpCands) - gpBudget
+			if excess > len(gpCands) {
+				excess = len(gpCands)
+			}
+			if excess < len(gpCands) {
+				sortColdestFirst(gpCands)
+			}
+			toSplit = append(toSplit, gpCands[:excess]...)
+		}
+		if len(fpCands) > 0 && loopFPPhis+usedOuterFP+len(fpCands) > fpBudget {
+			excess := loopFPPhis + usedOuterFP + len(fpCands) - fpBudget
+			if excess > len(fpCands) {
+				excess = len(fpCands)
+			}
+			if excess < len(fpCands) {
+				sortColdestFirst(fpCands)
+			}
+			toSplit = append(toSplit, fpCands[:excess]...)
 		}
 		if len(toSplit) == 0 {
 			continue
@@ -1471,13 +1514,24 @@ func (f *Func) markPreRegAllocFusions() {
 			if nd.Dead || (nd.Op.IsConst() && nd.Remat) || nd.Op == OpParam || nd.Op == OpPhi || nd.Op == OpNop {
 				continue
 			}
-			if nd.Op == OpCall || nd.Op == OpCallIndirect {
+			if nd.Op == OpCall || nd.Op == OpCallIndirect || nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc {
 				epoch++
 				defEpoch[nid] = epoch
 				continue
 			}
 			defEpoch[nid] = epoch
 			switch nd.Op {
+			case OpGCV6ArrayLen, OpGCV6StructGet, OpGCV6StructSet:
+				// Fuse single-use same-epoch OpGCV6Decode(ref) into X16 decode cache,
+				// freeing a GP register and reusing X16 across consecutive accesses.
+				if (nd.Op != OpGCV6StructSet || nd.Sub&MemRefBarrierFlag == 0) &&
+					nd.Arg0 != NoVal && int(nd.Arg0) < n && useCount[nd.Arg0] == 1 && !f.Fused[nd.Arg0] {
+					dn := &f.Nodes[nd.Arg0]
+					if !dn.Dead && dn.Op == OpGCV6Decode && dn.Block == bid && defEpoch[nd.Arg0] == epoch &&
+						dn.Arg0 != NoVal && !hasFusedInput(dn) {
+						f.Fused[nd.Arg0] = true
+					}
+				}
 			case OpSelect:
 				c := nd.Arg2
 				if c != NoVal && int(c) < n && !f.Fused[c] && useCount[c] == 1 && f.Nodes[c].Block == bid && defEpoch[c] == epoch {
@@ -1613,6 +1667,15 @@ func (f *Func) markPreRegAllocFusions() {
 				if nd.NeedOF() {
 					continue
 				}
+				isExt32 := func(v uint16) bool {
+					if v == NoVal || int(v) >= n || useCount[v] != 1 || f.Fused[v] {
+						return false
+					}
+					en := &f.Nodes[v]
+					return !en.Dead && en.Block == bid && defEpoch[v] == epoch &&
+						(en.Op == OpI64ExtendI32U || en.Op == OpI64ExtendI32S) &&
+						en.Arg0 != NoVal && !f.Nodes[en.Arg0].Op.IsConst() && !hasFusedInput(en)
+				}
 				if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Block == bid && defEpoch[nd.Arg1] == epoch && isConstShift(nd.Arg1, true) {
 					f.Fused[nd.Arg1] = true
 				} else if nd.Arg0 != NoVal && f.Nodes[nd.Arg0].Block == bid && defEpoch[nd.Arg0] == epoch && isConstShift(nd.Arg0, true) {
@@ -1621,6 +1684,16 @@ func (f *Func) markPreRegAllocFusions() {
 					f.Fused[nd.Arg1] = true
 				} else if nd.Arg0 != NoVal && nd.Arg1 != NoVal && !f.Nodes[nd.Arg1].Op.IsConst() && f.Nodes[nd.Arg0].Block == bid && defEpoch[nd.Arg0] == epoch && isNearNode(nd.Arg0, ni) && isFusableMul(nd.Arg0, true, true) {
 					f.Fused[nd.Arg0] = true
+				} else if nd.Arg1 != NoVal && nd.Arg0 != NoVal && !f.Nodes[nd.Arg0].Op.IsConst() && isExt32(nd.Arg1) {
+					f.Fused[nd.Arg1] = true
+					if en := &f.Nodes[nd.Arg1]; en.Op == OpI64ExtendI32U && isIntCmp(en.Arg0, bid, epoch) {
+						f.Fused[en.Arg0] = true
+					}
+				} else if nd.Arg0 != NoVal && nd.Arg1 != NoVal && !f.Nodes[nd.Arg1].Op.IsConst() && isExt32(nd.Arg0) {
+					f.Fused[nd.Arg0] = true
+					if en := &f.Nodes[nd.Arg0]; en.Op == OpI64ExtendI32U && isIntCmp(en.Arg0, bid, epoch) {
+						f.Fused[en.Arg0] = true
+					}
 				}
 			case OpI64And, OpI64Or, OpI64Xor:
 				if nd.Op == OpI64Or && nd.Arg0 != NoVal && nd.Arg1 != NoVal && nd.Arg0 != nd.Arg1 &&
@@ -1674,9 +1747,17 @@ func (f *Func) markPreRegAllocFusions() {
 					f.Fused[nd.Arg1] = true
 				} else if nd.Arg1 != NoVal && nd.Arg0 != NoVal && !f.Nodes[nd.Arg0].Op.IsConst() && f.Nodes[nd.Arg1].Block == bid && defEpoch[nd.Arg1] == epoch && isNearNode(nd.Arg1, ni) && isFusableMul(nd.Arg1, true, false) {
 					f.Fused[nd.Arg1] = true
+				} else if nd.Arg1 != NoVal && nd.Arg0 != NoVal && !f.Nodes[nd.Arg0].Op.IsConst() &&
+					int(nd.Arg1) < n && useCount[nd.Arg1] == 1 && !f.Fused[nd.Arg1] {
+					en := &f.Nodes[nd.Arg1]
+					if !en.Dead && en.Block == bid && defEpoch[nd.Arg1] == epoch &&
+						(en.Op == OpI64ExtendI32U || en.Op == OpI64ExtendI32S) &&
+						en.Arg0 != NoVal && !f.Nodes[en.Arg0].Op.IsConst() && !hasFusedInput(en) {
+						f.Fused[nd.Arg1] = true
+					}
 				}
-			case OpI32ShrU:
-				// UBFX fusion: (x << s1) >>u s2 when s2 >= s1 && s2 > 0 -> UBFX d, x, #(s2-s1), #(32-s2).
+			case OpI32ShrU, OpI32ShrS:
+				// UBFX/SBFX fusion: (x << s1) >>{u,s} s2 when s2 >= s1 && s2 > 0 -> {U,S}BFX d, x, #(s2-s1), #(32-s2).
 				if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 &&
 					f.Nodes[nd.Arg0].Block == bid && defEpoch[nd.Arg0] == epoch && isConstShift(nd.Arg0, false) {
 					s0 := &f.Nodes[nd.Arg0]
@@ -1688,8 +1769,8 @@ func (f *Func) markPreRegAllocFusions() {
 						}
 					}
 				}
-			case OpI64ShrU:
-				// UBFX fusion: (x << s1) >>u s2 when s2 >= s1 && s2 > 0 -> UBFX d, x, #(s2-s1), #(64-s2).
+			case OpI64ShrU, OpI64ShrS:
+				// UBFX/SBFX fusion: (x << s1) >>{u,s} s2 when s2 >= s1 && s2 > 0 -> {U,S}BFX d, x, #(s2-s1), #(64-s2).
 				if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 &&
 					f.Nodes[nd.Arg0].Block == bid && defEpoch[nd.Arg0] == epoch && isConstShift(nd.Arg0, true) {
 					s0 := &f.Nodes[nd.Arg0]
@@ -1956,6 +2037,13 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 					if nGP <= len(intArgRegs) && nFP <= len(fpArgRegs) {
 						cgp = calleeClobbers[tgt].GP | argGP
 						cfp = calleeClobbers[tgt].FP | argFP
+						if f.HasCrossCallV128 {
+							// Callee clobber summaries strip calleeSavedFP assuming 64-bit
+							// preservation; when a callee saves only the low 64 bits (e.g.
+							// Wasm 1.0 module with SLP V128 in caller), the upper 64 bits
+							// of calleeSavedFP are clobbered across the call.
+							cfp |= calleeSavedFP
+						}
 					}
 				}
 				if calleeSavedABI {
@@ -2675,7 +2763,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 				if nd.Sub&MemConstBaseFlag != 0 {
 					useOp(nd.Arg2, usePos, w)
 				}
-			case OpCopy, OpResult, OpHostBase, OpGlobalSet, OpSpillGap, OpI32Eqz, OpI64Eqz, OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap,
+			case OpCopy, OpResult, OpHostBase, OpGlobalSet, OpSpillGap, OpI32Eqz, OpI64Eqz, OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap, OpI64Bswap,
 				OpI64Clz, OpI64Ctz, OpI64Popcnt, OpPrefixXor,
 				OpF32Abs, OpF32Neg, OpF32Ceil, OpF32Floor, OpF32Trunc, OpF32Nearest, OpF32Sqrt,
 				OpF64Abs, OpF64Neg, OpF64Ceil, OpF64Floor, OpF64Trunc, OpF64Nearest, OpF64Sqrt,
@@ -5791,13 +5879,25 @@ func (f *Func) markPreRegAllocFusionsAMD64(n int, useCount []uint16, hasFusedInp
 			if nd.Dead || (nd.Op.IsConst() && nd.Remat) || nd.Op == OpParam || nd.Op == OpPhi || nd.Op == OpNop {
 				continue
 			}
-			if nd.Op == OpCall || nd.Op == OpCallIndirect {
+			if nd.Op == OpCall || nd.Op == OpCallIndirect || nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc {
 				epoch++
 				defEpoch[nid] = epoch
 				continue
 			}
 			defEpoch[nid] = epoch
 			switch nd.Op {
+			case OpGCV6ArrayLen, OpGCV6StructGet, OpGCV6StructSet:
+				// Fuse single-use same-epoch OpGCV6Decode(ref) directly into x86-64
+				// SIB addressing [gcCageBaseReg + ref*4 + disp], eliminating LEA and
+				// freeing a GP register.
+				if (nd.Op != OpGCV6StructSet || nd.Sub&MemRefBarrierFlag == 0) &&
+					nd.Arg0 != NoVal && int(nd.Arg0) < n && useCount[nd.Arg0] == 1 && !f.Fused[nd.Arg0] {
+					dn := &f.Nodes[nd.Arg0]
+					if !dn.Dead && dn.Op == OpGCV6Decode && dn.Block == bid && defEpoch[nd.Arg0] == epoch &&
+						dn.Arg0 != NoVal && !hasFusedInput(dn) {
+						f.Fused[nd.Arg0] = true
+					}
+				}
 			case OpI32Eqz, OpI64Eqz:
 				w := nd.Op == OpI64Eqz
 				if isTestAnd(nd.Arg0, w, bid, epoch) {

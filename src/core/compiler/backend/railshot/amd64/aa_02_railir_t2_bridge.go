@@ -184,6 +184,7 @@ const (
 	irI32Ctz            = t2.OpI32Ctz
 	irI32Popcnt         = t2.OpI32Popcnt
 	irI32Bswap          = t2.OpI32Bswap
+	irI64Bswap          = t2.OpI64Bswap
 	irI64Clz            = t2.OpI64Clz
 	irI64Ctz            = t2.OpI64Ctz
 	irI64Popcnt         = t2.OpI64Popcnt

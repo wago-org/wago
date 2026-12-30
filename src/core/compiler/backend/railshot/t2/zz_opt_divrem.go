@@ -293,10 +293,380 @@ func (f *zRareFunc) simplifyPow2DivParityLoops() bool {
 }
 
 //go:noinline
+func (f *Func) irKnownNonNeg64(v uint16, depth int) bool {
+	if depth > 4 || v == NoVal || int(v) >= len(f.Nodes) {
+		return false
+	}
+	nd := &f.Nodes[v]
+	if nd.Dead {
+		return false
+	}
+	switch nd.Op {
+	case OpCopy:
+		return f.irKnownNonNeg64(nd.Arg0, depth+1)
+	case OpConstI64:
+		return int64(nd.Imm64) >= 0
+	case OpI64ExtendI32U, OpI64Clz, OpI64Ctz, OpI64Popcnt:
+		return true
+	case OpI64ExtendI32S:
+		return f.irKnownLZ32(nd.Arg0) >= 1
+	case OpI64And:
+		if (nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && int64(f.Nodes[nd.Arg1].Imm64) >= 0) ||
+			(nd.Arg0 != NoVal && f.Nodes[nd.Arg0].Op == OpConstI64 && int64(f.Nodes[nd.Arg0].Imm64) >= 0) {
+			return true
+		}
+		return f.irKnownNonNeg64(nd.Arg0, depth+1) || f.irKnownNonNeg64(nd.Arg1, depth+1)
+	case OpI64Or, OpI64Xor:
+		return f.irKnownNonNeg64(nd.Arg0, depth+1) && f.irKnownNonNeg64(nd.Arg1, depth+1)
+	case OpI64DivU:
+		if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && f.Nodes[nd.Arg1].Imm64 >= 2 {
+			return true
+		}
+	case OpI64RemU:
+		if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && int64(f.Nodes[nd.Arg1].Imm64) > 0 {
+			return true
+		}
+	case OpI64DivS, OpI64RemS:
+		if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && int64(f.Nodes[nd.Arg1].Imm64) > 0 {
+			return f.irKnownNonNeg64(nd.Arg0, depth+1)
+		}
+	case OpI64ShrU:
+		if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && (f.Nodes[nd.Arg1].Imm64&63) >= 1 {
+			return true
+		}
+		return f.irKnownNonNeg64(nd.Arg0, depth+1)
+	case OpI64ShrS:
+		return f.irKnownNonNeg64(nd.Arg0, depth+1)
+	case OpLoad, OpGCV6StructGet, OpGCV6ArrayLoad:
+		sub := nd.Sub &^ MemFlagMask
+		return sub == MemI8U || sub == MemI16U || sub == MemI32U
+	case OpSelect:
+		return f.irKnownNonNeg64(nd.Arg0, depth+1) && f.irKnownNonNeg64(nd.Arg1, depth+1)
+	}
+	return false
+}
+
+// foldExactDivisibility lowers single-use constant-divisor remainder zero tests
+// `(x % C) == 0` / `(x % C) != 0` into Granlund-Montgomery / Lemire exact
+// multiplicative checks:
+//   - Unsigned (or proven non-negative signed) C = d * 2^k (d >= 3 odd):
+//     rotr(x * inv(d), k) <=u floor(MaxUint / C)
+//   - Arbitrary signed odd C >= 3:
+//     (x * inv(C) + limit) <=u 2*limit, where limit = floor(MaxInt / C)
+//
+// Replacing a 20-40 cycle div/rem or 2-multiply magic sequence with 1 multiply
+// (+ optional 1 rotate/add) + 1 unsigned compare.
+//
+//go:noinline
+func (f *zRareFunc) foldExactDivisibility() bool {
+	if len(f.Nodes) >= MaxNodes-32 {
+		return false
+	}
+	hasConstRem := false
+	for i := range f.Nodes {
+		nd := &f.Nodes[i]
+		if nd.Dead || nd.Arg1 == NoVal {
+			continue
+		}
+		if (nd.Op == OpI32RemU || nd.Op == OpI32RemS || nd.Op == OpI64RemU || nd.Op == OpI64RemS) &&
+			f.Nodes[nd.Arg1].Op.IsConst() {
+			hasConstRem = true
+			break
+		}
+	}
+	if !hasConstRem {
+		return false
+	}
+	mark := f.TmpSlab.Mark()
+	defer f.TmpSlab.Rewind(mark)
+	uses := SlabMake[uint16](f.TmpSlab, len(f.Nodes))
+	incUse := func(v uint16) {
+		if v != NoVal && int(v) < len(uses) {
+			uses[v]++
+		}
+	}
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if b.TermCond != NoVal {
+			incUse(b.TermCond)
+		}
+		for _, pnid := range b.Phis {
+			if f.Nodes[pnid].Dead {
+				continue
+			}
+			p := &f.Phis[f.Nodes[pnid].Arg0]
+			for k := uint16(0); k < p.InCount; k++ {
+				incUse(f.PhiInputs[p.InStart+uint32(k)].Val)
+			}
+		}
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			f.VisitNodeArgs(nd, func(vp *uint16) { incUse(*vp) })
+		}
+	}
+
+	modInv32 := func(d uint32) uint32 {
+		inv := d
+		inv *= 2 - d*inv
+		inv *= 2 - d*inv
+		inv *= 2 - d*inv
+		inv *= 2 - d*inv
+		return inv
+	}
+	modInv64 := func(d uint64) uint64 {
+		inv := d
+		inv *= 2 - d*inv
+		inv *= 2 - d*inv
+		inv *= 2 - d*inv
+		inv *= 2 - d*inv
+		inv *= 2 - d*inv
+		return inv
+	}
+
+	changed := false
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if len(b.Nodes) < 2 {
+			continue
+		}
+		var newNodes []uint16
+		for ni, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || len(f.Nodes) >= MaxNodes-12 {
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			var remID uint16 = NoVal
+			var eqZero bool
+			var is64 bool
+			switch nd.Op {
+			case OpI32Eqz:
+				remID, eqZero = nd.Arg0, true
+			case OpI32Eq, OpI32Ne:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+					if f.Nodes[nd.Arg1].Op == OpConstI32 && uint32(f.Nodes[nd.Arg1].Imm64) == 0 {
+						remID, eqZero = nd.Arg0, nd.Op == OpI32Eq
+					} else if f.Nodes[nd.Arg0].Op == OpConstI32 && uint32(f.Nodes[nd.Arg0].Imm64) == 0 {
+						remID, eqZero = nd.Arg1, nd.Op == OpI32Eq
+					}
+				}
+			case OpI64Eqz:
+				remID, eqZero, is64 = nd.Arg0, true, true
+			case OpI64Eq, OpI64Ne:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+					if f.Nodes[nd.Arg1].Op == OpConstI64 && f.Nodes[nd.Arg1].Imm64 == 0 {
+						remID, eqZero, is64 = nd.Arg0, nd.Op == OpI64Eq, true
+					} else if f.Nodes[nd.Arg0].Op == OpConstI64 && f.Nodes[nd.Arg0].Imm64 == 0 {
+						remID, eqZero, is64 = nd.Arg1, nd.Op == OpI64Eq, true
+					}
+				}
+			}
+			if remID == NoVal || int(remID) >= len(uses) || uses[remID] != 1 {
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			rn := &f.Nodes[remID]
+			if rn.Dead || rn.Block != bid || rn.Arg0 == NoVal || rn.Arg1 == NoVal {
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			matched := false
+			if !is64 && (rn.Op == OpI32RemU || rn.Op == OpI32RemS) && f.Nodes[rn.Arg1].Op == OpConstI32 {
+				c := uint32(f.Nodes[rn.Arg1].Imm64)
+				isSigned := rn.Op == OpI32RemS
+				if c >= 3 && (c&(c-1)) != 0 && (!isSigned || int32(c) >= 3) {
+					treatUnsigned := !isSigned || f.irKnownLZ32(rn.Arg0) > 0
+					if treatUnsigned || (c&1) != 0 {
+						if newNodes == nil {
+							newNodes = SlabCap[uint16](f.Slab, len(b.Nodes)+8)
+							newNodes = append(newNodes, b.Nodes[:ni]...)
+						}
+						addN := func(n Node) uint16 {
+							id := uint16(len(f.Nodes))
+							n.Block = bid
+							n.PhysReg = RegNone
+							n.HomeSlot = NoSlot
+							f.Nodes = SlabAppendOne(f.Slab, f.Nodes, n)
+							newNodes = append(newNodes, id)
+							return id
+						}
+						x := rn.Arg0
+						var lhs uint16
+						var lim uint32
+						if treatUnsigned {
+							k := uint32(bits.TrailingZeros32(c))
+							inv := modInv32(c >> k)
+							lim = 0xFFFFFFFF / c
+							invC := addN(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(inv), Remat: true})
+							mul := addN(Node{Op: OpI32Mul, Typ: MtI32, Arg0: x, Arg1: invC})
+							lhs = mul
+							if k > 0 {
+								kC := addN(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(k), Remat: true})
+								lhs = addN(Node{Op: OpI32Rotr, Typ: MtI32, Arg0: mul, Arg1: kC})
+							}
+						} else {
+							inv := modInv32(c)
+							halfLim := 0x7FFFFFFF / c
+							lim = halfLim * 2
+							invC := addN(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(inv), Remat: true})
+							mul := addN(Node{Op: OpI32Mul, Typ: MtI32, Arg0: x, Arg1: invC})
+							biasC := addN(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(halfLim), Remat: true})
+							lhs = addN(Node{Op: OpI32Add, Typ: MtI32, Arg0: mul, Arg1: biasC})
+						}
+						limC := addN(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(lim), Remat: true})
+						nd = &f.Nodes[nid]
+						if eqZero {
+							nd.Op = OpI32LeU
+						} else {
+							nd.Op = OpI32GtU
+						}
+						nd.Typ = MtI32
+						nd.Arg0 = lhs
+						nd.Arg1 = limC
+						nd.Arg2 = NoVal
+						f.Nodes[remID].Dead = true
+						newNodes = append(newNodes, nid)
+						changed = true
+						matched = true
+					}
+				}
+			} else if is64 && (rn.Op == OpI64RemU || rn.Op == OpI64RemS) && f.Nodes[rn.Arg1].Op == OpConstI64 {
+				c := f.Nodes[rn.Arg1].Imm64
+				isSigned := rn.Op == OpI64RemS
+				if c >= 3 && (c&(c-1)) != 0 && (!isSigned || int64(c) >= 3) {
+					treatUnsigned := !isSigned || f.irKnownNonNeg64(rn.Arg0, 0)
+					if treatUnsigned || (c&1) != 0 {
+						if newNodes == nil {
+							newNodes = SlabCap[uint16](f.Slab, len(b.Nodes)+8)
+							newNodes = append(newNodes, b.Nodes[:ni]...)
+						}
+						addN := func(n Node) uint16 {
+							id := uint16(len(f.Nodes))
+							n.Block = bid
+							n.PhysReg = RegNone
+							n.HomeSlot = NoSlot
+							f.Nodes = SlabAppendOne(f.Slab, f.Nodes, n)
+							newNodes = append(newNodes, id)
+							return id
+						}
+						x := rn.Arg0
+						var lhs uint16
+						var lim uint64
+						if treatUnsigned {
+							k := uint64(bits.TrailingZeros64(c))
+							inv := modInv64(c >> k)
+							lim = ^uint64(0) / c
+							invC := addN(Node{Op: OpConstI64, Typ: MtI64, Imm64: inv, Remat: true})
+							mul := addN(Node{Op: OpI64Mul, Typ: MtI64, Arg0: x, Arg1: invC})
+							lhs = mul
+							if k > 0 {
+								kC := addN(Node{Op: OpConstI64, Typ: MtI64, Imm64: k, Remat: true})
+								lhs = addN(Node{Op: OpI64Rotr, Typ: MtI64, Arg0: mul, Arg1: kC})
+							}
+						} else {
+							inv := modInv64(c)
+							halfLim := uint64(0x7FFFFFFFFFFFFFFF) / c
+							lim = halfLim * 2
+							invC := addN(Node{Op: OpConstI64, Typ: MtI64, Imm64: inv, Remat: true})
+							mul := addN(Node{Op: OpI64Mul, Typ: MtI64, Arg0: x, Arg1: invC})
+							biasC := addN(Node{Op: OpConstI64, Typ: MtI64, Imm64: halfLim, Remat: true})
+							lhs = addN(Node{Op: OpI64Add, Typ: MtI64, Arg0: mul, Arg1: biasC})
+						}
+						limC := addN(Node{Op: OpConstI64, Typ: MtI64, Imm64: lim, Remat: true})
+						nd = &f.Nodes[nid]
+						if eqZero {
+							nd.Op = OpI64LeU
+						} else {
+							nd.Op = OpI64GtU
+						}
+						nd.Typ = MtI32
+						nd.Arg0 = lhs
+						nd.Arg1 = limC
+						nd.Arg2 = NoVal
+						f.Nodes[remID].Dead = true
+						newNodes = append(newNodes, nid)
+						changed = true
+						matched = true
+					}
+				}
+			}
+			if !matched && newNodes != nil {
+				newNodes = append(newNodes, nid)
+			}
+		}
+		if newNodes != nil {
+			b.Nodes = newNodes
+		}
+		// Also handle direct branch on `(x % C)` (`br_if` branches when rem != 0).
+		if b.Term == TermBranch && b.TermCond != NoVal && int(b.TermCond) < len(uses) && uses[b.TermCond] == 1 && len(f.Nodes) < MaxNodes-12 {
+			remID := b.TermCond
+			rn := &f.Nodes[remID]
+			if !rn.Dead && rn.Block == bid && rn.Arg0 != NoVal && rn.Arg1 != NoVal &&
+				(rn.Op == OpI32RemU || rn.Op == OpI32RemS) && f.Nodes[rn.Arg1].Op == OpConstI32 {
+				c := uint32(f.Nodes[rn.Arg1].Imm64)
+				isSigned := rn.Op == OpI32RemS
+				if c >= 3 && (c&(c-1)) != 0 && (!isSigned || int32(c) >= 3) {
+					treatUnsigned := !isSigned || f.irKnownLZ32(rn.Arg0) > 0
+					if treatUnsigned || (c&1) != 0 {
+						addEnd := func(n Node) uint16 {
+							id := uint16(len(f.Nodes))
+							n.Block = bid
+							n.PhysReg = RegNone
+							n.HomeSlot = NoSlot
+							f.Nodes = SlabAppendOne(f.Slab, f.Nodes, n)
+							b.Nodes = SlabAppendOne(f.Slab, b.Nodes, id)
+							return id
+						}
+						x := rn.Arg0
+						var lhs uint16
+						var lim uint32
+						if treatUnsigned {
+							k := uint32(bits.TrailingZeros32(c))
+							inv := modInv32(c >> k)
+							lim = 0xFFFFFFFF / c
+							invC := addEnd(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(inv), Remat: true})
+							mul := addEnd(Node{Op: OpI32Mul, Typ: MtI32, Arg0: x, Arg1: invC})
+							lhs = mul
+							if k > 0 {
+								kC := addEnd(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(k), Remat: true})
+								lhs = addEnd(Node{Op: OpI32Rotr, Typ: MtI32, Arg0: mul, Arg1: kC})
+							}
+						} else {
+							inv := modInv32(c)
+							halfLim := 0x7FFFFFFF / c
+							lim = halfLim * 2
+							invC := addEnd(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(inv), Remat: true})
+							mul := addEnd(Node{Op: OpI32Mul, Typ: MtI32, Arg0: x, Arg1: invC})
+							biasC := addEnd(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(halfLim), Remat: true})
+							lhs = addEnd(Node{Op: OpI32Add, Typ: MtI32, Arg0: mul, Arg1: biasC})
+						}
+						limC := addEnd(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(lim), Remat: true})
+						cmpID := addEnd(Node{Op: OpI32GtU, Typ: MtI32, Arg0: lhs, Arg1: limC})
+						b.TermCond = cmpID
+						f.Nodes[remID].Dead = true
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
+
 func (f *zRareFunc) lowerLoopConstDivRem() bool {
 	if len(f.Nodes) >= MaxNodes-64 {
 		return false
 	}
+	changed := f.foldExactDivisibility()
 	// Count repeated non-loop constant divisors so straight-line helper functions
 	// with >= 2 divisions by the same constant (e.g. 6x `/24`) also lower and
 	// deduplicate their magic multiplier via dedupConstants + markConstRemat.
@@ -340,7 +710,7 @@ func (f *zRareFunc) lowerLoopConstDivRem() bool {
 		}
 	}
 	if !f.HasAnyLoop && !hasRepeatedNonLoopDiv {
-		return false
+		return changed
 	}
 	isRepeatedNonLoopDiv := func(d uint64) bool {
 		for i := 0; i < nNonLoopDiv; i++ {
@@ -350,9 +720,10 @@ func (f *zRareFunc) lowerLoopConstDivRem() bool {
 		}
 		return false
 	}
-	changed := false
 	if f.HasAnyLoop {
-		changed = f.simplifyPow2DivParityLoops()
+		if f.simplifyPow2DivParityLoops() {
+			changed = true
+		}
 	}
 	type divKey struct {
 		is64   bool
@@ -994,8 +1365,36 @@ func (f *zRareFunc) lowerLoopConstDivRem() bool {
 						continue
 					}
 				}
-			} else if (nd.Op == OpI64DivU || nd.Op == OpI64RemU) && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && (b.LoopDepth > 0 || isRepeatedNonLoopDiv(f.Nodes[nd.Arg1].Imm64)) {
+			} else if (nd.Op == OpI64DivU || nd.Op == OpI64RemU ||
+				((nd.Op == OpI64DivS || nd.Op == OpI64RemS) && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && int64(f.Nodes[nd.Arg1].Imm64) >= 2 && f.irKnownNonNeg64(nd.Arg0, 0))) &&
+				nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 && (b.LoopDepth > 0 || isRepeatedNonLoopDiv(f.Nodes[nd.Arg1].Imm64)) {
 				d := f.Nodes[nd.Arg1].Imm64
+				if (nd.Op == OpI64DivS || nd.Op == OpI64RemS) && (d&(d-1)) == 0 {
+					cID := uint16(len(f.Nodes))
+					var newOp Op
+					var cVal uint64
+					if nd.Op == OpI64DivS {
+						newOp, cVal = OpI64ShrU, uint64(bits.TrailingZeros64(d))
+					} else {
+						newOp, cVal = OpI64And, d-1
+					}
+					f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+						Op: OpConstI64, Typ: MtI64, Imm64: cVal, Block: bid,
+						PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+					})
+					newNodes = append(newNodes, cID)
+					nd = &f.Nodes[nid]
+					nd.Op = newOp
+					nd.Arg1 = cID
+					newNodes = append(newNodes, nid)
+					changed = true
+					continue
+				}
+				if nd.Op == OpI64DivS {
+					nd.Op = OpI64DivU
+				} else if nd.Op == OpI64RemS {
+					nd.Op = OpI64RemU
+				}
 				if d >= 3 && (d&(d-1)) != 0 {
 					if magic, shift, add := railcore.MagicU(d, 64); shift < 64 && (!add || len(f.Nodes) < MaxNodes-24) {
 						x := nd.Arg0
@@ -1996,8 +2395,31 @@ func (f *zRareFunc) markNonTrappingDivs() {
 				}
 				return false
 			}
-			if walkDomProves(nd.Arg1, signed, is64) {
+			ovfImpossible := false
+			if signed {
+				if !is64 {
+					ovfImpossible = f.irKnownLZ32(nd.Arg0) >= 1 || f.irKnownLZ32(nd.Arg1) >= 1
+				} else {
+					ovfImpossible = f.irKnownNonNeg64(nd.Arg0, 0) || f.irKnownNonNeg64(nd.Arg1, 0)
+				}
+			}
+			divNonZero := false
+			if dn := &f.Nodes[nd.Arg1]; !dn.Dead {
+				if !is64 && dn.Op == OpI32Or && dn.Arg0 != NoVal && dn.Arg1 != NoVal {
+					divNonZero = (f.Nodes[dn.Arg1].Op == OpConstI32 && uint32(f.Nodes[dn.Arg1].Imm64) != 0) ||
+						(f.Nodes[dn.Arg0].Op == OpConstI32 && uint32(f.Nodes[dn.Arg0].Imm64) != 0)
+				} else if is64 && dn.Op == OpI64Or && dn.Arg0 != NoVal && dn.Arg1 != NoVal {
+					divNonZero = (f.Nodes[dn.Arg1].Op == OpConstI64 && f.Nodes[dn.Arg1].Imm64 != 0) ||
+						(f.Nodes[dn.Arg0].Op == OpConstI64 && f.Nodes[dn.Arg0].Imm64 != 0)
+				}
+			}
+			reqSigned := signed && !ovfImpossible
+			if divNonZero && !reqSigned {
 				nd.Sub = 1
+			} else if walkDomProves(nd.Arg1, reqSigned, is64) {
+				nd.Sub = 1
+			} else if ovfImpossible {
+				nd.Sub = 2
 			}
 			if nd.Sub == 0 {
 				dn := &f.Nodes[nd.Arg1]

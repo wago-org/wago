@@ -1370,6 +1370,10 @@ const (
 	gcSharedStubResolveArrayObject
 	gcSharedStubTrustedFinalCast
 	gcSharedStubDefinedCast
+	gcSharedStubTailAdapterReturnVoid
+	gcSharedStubTailAdapterReturnGP
+	gcSharedStubTailAdapterReturnF32
+	gcSharedStubTailAdapterReturnF64
 	gcSharedStubMax
 )
 

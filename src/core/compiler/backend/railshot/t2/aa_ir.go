@@ -12,6 +12,7 @@ import (
 	"math/bits"
 	"sync"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/codegen"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
@@ -145,6 +146,7 @@ const (
 	OpI64Clz
 	OpI64Ctz
 	OpI64Popcnt
+	OpI64Bswap
 	OpPrefixXor // inclusive prefix-XOR (PMULL on arm64 when available)
 
 	// Integer binary
@@ -951,7 +953,7 @@ func init() {
 		OpI64Sub, OpI64Rotl, OpI64Rotr,
 		OpI32Clz, OpI32Ctz, OpI32Popcnt, OpI32Bswap,
 		OpI32Umulh, OpI32Smulh, OpI64Umulh, OpI64Smulh,
-		OpI64Clz, OpI64Ctz, OpI64Popcnt,
+		OpI64Clz, OpI64Ctz, OpI64Popcnt, OpI64Bswap,
 		OpI32WrapI64, OpI64ExtendI32S, OpI64ExtendI32U,
 		OpI32Extend8S, OpI32Extend16S, OpI64Extend8S, OpI64Extend16S, OpI64Extend32S,
 		OpF32Sub, OpF32Div, OpF64Sub, OpF64Div,
@@ -1030,6 +1032,7 @@ var opArgShape = [256]uint8{
 	OpI64Clz:            argShapeUnary,
 	OpI64Ctz:            argShapeUnary,
 	OpI64Popcnt:         argShapeUnary,
+	OpI64Bswap:          argShapeUnary,
 	OpPrefixXor:         argShapeUnary,
 	OpF32Abs:            argShapeUnary,
 	OpF32Neg:            argShapeUnary,
@@ -1385,8 +1388,9 @@ type Func struct {
 	RegAllocated     bool
 
 	// Optional vectorizable-loop predicate and cached per-header VecPlans.
-	VecLoopMatcher func(f *Func, hdrID uint16) bool
-	VecPlans       map[uint16]*VecPlan
+	VecLoopMatcher    func(f *Func, hdrID uint16) bool
+	VecPlans          map[uint16]*VecPlan
+	CalleeReturnFacts []analysis.ReturnFact
 
 	// Pooled geometric slabs reused across compilations.
 	Slab    *Slab
@@ -1730,6 +1734,7 @@ func ResetFunc(f *Func) *Func {
 	f.SIMDClobFP = 0
 	f.RegAllocated = false
 	f.VecLoopMatcher = nil
+	f.CalleeReturnFacts = nil
 	if f.VecPlans != nil {
 		clear(f.VecPlans)
 	}
@@ -1778,6 +1783,7 @@ func ReleaseFunc(f *Func) {
 	f.CallSiteNodeIdx = nil
 	f.Target = nil
 	f.VecLoopMatcher = nil
+	f.CalleeReturnFacts = nil
 	f.VecPlans = nil
 	if f.builder != nil {
 		*f.builder = irBuilder{}

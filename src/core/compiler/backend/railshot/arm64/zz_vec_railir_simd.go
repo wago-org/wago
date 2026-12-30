@@ -55,6 +55,33 @@ func (e *zColdEmitter) emitV128ConstBits(dst Reg, lo, hi uint64) {
 		a.NeonDupGprH(dst, X17)
 		return
 	case 4:
+		w := uint32(v)
+		switch {
+		case w&0xFFFF_FF00 == 0:
+			a.NeonMoviS(dst, uint8(w), 0)
+			return
+		case w&0xFFFF_00FF == 0:
+			a.NeonMoviS(dst, uint8(w>>8), 1)
+			return
+		case w&0xFF00_FFFF == 0:
+			a.NeonMoviS(dst, uint8(w>>16), 2)
+			return
+		case w&0x00FF_FFFF == 0:
+			a.NeonMoviS(dst, uint8(w>>24), 3)
+			return
+		case (^w)&0xFFFF_FF00 == 0:
+			a.NeonMvniS(dst, uint8(^w), 0)
+			return
+		case (^w)&0xFFFF_00FF == 0:
+			a.NeonMvniS(dst, uint8((^w)>>8), 1)
+			return
+		case (^w)&0xFF00_FFFF == 0:
+			a.NeonMvniS(dst, uint8((^w)>>16), 2)
+			return
+		case (^w)&0x00FF_FFFF == 0:
+			a.NeonMvniS(dst, uint8((^w)>>24), 3)
+			return
+		}
 		if e.canUseV128LiteralPool() {
 			e.f.recordV128Literal(lo, hi, a.LdrLiteralQ(dst))
 			return
@@ -206,13 +233,29 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 		e.commitFP(nd, d)
 
 	case 15, 16, 17, 18: // integer splat
-		if sub == 15 {
-			if a0 := &e.ir.Nodes[nd.Arg0]; a0.Op == irConstI32 {
-				d := e.destFP(nd, 1)
-				a.NeonMoviB(d, uint8(a0.Imm64))
-				e.commitFP(nd, d)
-				return
+		if a0 := &e.ir.Nodes[nd.Arg0]; a0.Op.IsConst() {
+			d := e.destFP(nd, 1)
+			var lo, hi uint64
+			switch sub {
+			case 15:
+				b := uint64(uint8(a0.Imm64))
+				lo = b * 0x0101010101010101
+				hi = lo
+			case 16:
+				h := uint64(uint16(a0.Imm64))
+				lo = h | (h << 16) | (h << 32) | (h << 48)
+				hi = lo
+			case 17:
+				w := uint64(uint32(a0.Imm64))
+				lo = w | (w << 32)
+				hi = lo
+			case 18:
+				lo = a0.Imm64
+				hi = a0.Imm64
 			}
+			e.emitV128ConstBits(d, lo, hi)
+			e.commitFP(nd, d)
+			return
 		}
 		r0 := e.loadGP(nd.Arg0, X1)
 		d := e.destFP(nd, 1)
@@ -229,6 +272,21 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 		e.commitFP(nd, d)
 
 	case 19, 20: // float splat
+		if a0 := &e.ir.Nodes[nd.Arg0]; a0.Op.IsConst() {
+			d := e.destFP(nd, 1)
+			var lo, hi uint64
+			if sub == 19 {
+				w := uint64(uint32(a0.Imm64))
+				lo = w | (w << 32)
+				hi = lo
+			} else {
+				lo = a0.Imm64
+				hi = a0.Imm64
+			}
+			e.emitV128ConstBits(d, lo, hi)
+			e.commitFP(nd, d)
+			return
+		}
 		r0 := e.loadFP(nd.Arg0, 1)
 		d := e.destFP(nd, 1)
 		if sub == 19 {
@@ -244,13 +302,11 @@ func (e *zColdEmitter) emitV128Unary(nid uint16, nd *irNode) {
 		lane := nd.Sub
 		switch sub {
 		case 21:
-			a.NeonUmovB(d, r0, lane)
-			a.Sxtb(d, d, true)
+			a.NeonSmovB(d, r0, lane)
 		case 22:
 			a.NeonUmovB(d, r0, lane)
 		case 24:
-			a.NeonUmovH(d, r0, lane)
-			a.Sxth(d, d, true)
+			a.NeonSmovH(d, r0, lane)
 		case 25:
 			a.NeonUmovH(d, r0, lane)
 		case 27:
@@ -560,6 +616,54 @@ func (e *zColdEmitter) emitV128Shuffle2(d, rA, rB Reg, laneWords [2]uint64) {
 		return
 	case i8x16Zip2S:
 		a.NeonZip2S(d, rA, rB)
+		return
+	case [16]byte{0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23}:
+		a.NeonZip1B(d, rA, rB)
+		return
+	case [16]byte{8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31}:
+		a.NeonZip2B(d, rA, rB)
+		return
+	case [16]byte{0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23}:
+		a.NeonZip1H(d, rA, rB)
+		return
+	case [16]byte{8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31}:
+		a.NeonZip2H(d, rA, rB)
+		return
+	case [16]byte{0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30}:
+		a.NeonUzp1B(d, rA, rB)
+		return
+	case [16]byte{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31}:
+		a.NeonUzp2B(d, rA, rB)
+		return
+	case [16]byte{0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29}:
+		a.NeonUzp1H(d, rA, rB)
+		return
+	case [16]byte{2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31}:
+		a.NeonUzp2H(d, rA, rB)
+		return
+	case [16]byte{0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27}:
+		a.NeonUzp1S(d, rA, rB)
+		return
+	case [16]byte{4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31}:
+		a.NeonUzp2S(d, rA, rB)
+		return
+	case [16]byte{0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30}:
+		a.NeonTrn1B(d, rA, rB)
+		return
+	case [16]byte{1, 17, 3, 19, 5, 21, 7, 23, 9, 25, 11, 27, 13, 29, 15, 31}:
+		a.NeonTrn2B(d, rA, rB)
+		return
+	case [16]byte{0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29}:
+		a.NeonTrn1H(d, rA, rB)
+		return
+	case [16]byte{2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31}:
+		a.NeonTrn2H(d, rA, rB)
+		return
+	case [16]byte{0, 1, 2, 3, 16, 17, 18, 19, 8, 9, 10, 11, 24, 25, 26, 27}:
+		a.NeonTrn1S(d, rA, rB)
+		return
+	case [16]byte{4, 5, 6, 7, 20, 21, 22, 23, 12, 13, 14, 15, 28, 29, 30, 31}:
+		a.NeonTrn2S(d, rA, rB)
 		return
 	}
 
@@ -951,6 +1055,13 @@ func (e *zColdEmitter) emitV128Load(nd *irNode, sub uint8, base Reg, disp int32,
 				a.FLdrIdxUXTW(d, base, idxReg, f64)
 			}
 		} else {
+			encSub := uint8(irMemF32)
+			if f64 {
+				encSub = irMemF64
+			}
+			if !irArm64OffEncodable(encSub, uint32(disp)) {
+				e.clobberX16()
+			}
 			a.FLoadDisp(d, base, disp, f64)
 		}
 	}

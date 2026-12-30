@@ -157,6 +157,8 @@ type irBuilder struct {
 	nonI31Val            uint16
 	noExternRefChecked   bool
 	noExternRef          bool
+	noDataDropChecked    bool
+	noDataDrop           bool
 	structFwd            [8]irStructFieldFwd
 	structFwdLen         uint8
 	structFwdBlk         uint16
@@ -732,6 +734,9 @@ func (b *irBuilder) concreteHeapRefKind(ownerTypeIdx uint32, vt wasm.ValType) ui
 		}
 	}
 	if !isHeap {
+		if !rt.Nullable() {
+			return 3
+		}
 		return 0
 	}
 	if !rt.Nullable() {
@@ -2219,11 +2224,15 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				b.pushVal(hit)
 				break
 			}
+			effectivelyConst := !gt.Mutable ||
+				(int(g) < len(b.globalInitOnlyWriter) &&
+					(b.globalInitOnlyWriter[g] == -1 ||
+						(b.globalInitOnlyWriter[g] >= 0 && b.funcIdx >= 0 && b.funcIdx != int(b.globalInitOnlyWriter[g]))))
 			var sub uint8
-			if !gt.Mutable {
+			if effectivelyConst {
 				sub = 1 // immutable global: never invalidated by calls or global.set
 			}
-			id, err := b.addGVNNode(Node{Op: OpGlobalGet, Typ: mt, Sub: sub, Imm32: g, IsGCRef: b.v6AllocMode && b.isTracedWasmRef(0, gt.Type), RefKind: b.concreteHeapRefKind(0, gt.Type)}, gt.Mutable)
+			id, err := b.addGVNNode(Node{Op: OpGlobalGet, Typ: mt, Sub: sub, Imm32: g, IsGCRef: b.v6AllocMode && b.isTracedWasmRef(0, gt.Type), RefKind: b.concreteHeapRefKind(0, gt.Type)}, !effectivelyConst)
 			if err != nil {
 				return err
 			}
@@ -2448,7 +2457,8 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 				vn.Op == OpGCV6AsNonNull ||
 				vn.Op == OpGCV6StructAlloc ||
 				vn.Op == OpGCV6ArrayAlloc ||
-				(vn.Op == OpGCV6RefCast && vn.Sub&1 == 0)
+				(vn.Op == OpGCV6RefCast && vn.Sub&1 == 0) ||
+				vn.RefKind == 2 || vn.RefKind == 3
 			if !isKnownNonNull && vn.Op == OpGlobalGet {
 				if gt, ok := b.m.GlobalTypeByIndex(vn.Imm32); ok && gt.Type.Kind() == wasm.ValRef && !gt.Type.Ref().Nullable() {
 					isKnownNonNull = true
@@ -2461,6 +2471,8 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			rk := b.fn.Nodes[v].RefKind
 			if rk == 1 {
 				rk = 2
+			} else if rk == 0 {
+				rk = 3
 			}
 			id, err := b.addGVNNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: v, Arg1: NoVal, IsGCRef: b.fn.Nodes[v].IsGCRef, RefKind: rk}, false)
 			if err != nil {
@@ -3319,8 +3331,17 @@ func (b *irBuilder) canInlineCallee(body []byte) (bool, int, int) {
 				return false, 0, 0
 			}
 			switch sub {
-			case 2, 3, 4, 5, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 28, 29, 30:
-			case 0, 1, 6, 7, 8:
+			case 2, 3, 4, 5, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30:
+			case 16, 17:
+				if len(body) > 96 {
+					return false, 0, 0
+				}
+			case 0, 1:
+				if !b.v6AllocMode || len(body) > 192 {
+					return false, 0, 0
+				}
+				hasGCAlloc = true
+			case 6, 7, 8:
 				if !b.v6AllocMode || len(body) > 96 {
 					return false, 0, 0
 				}
@@ -3520,7 +3541,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		// 50-75% of recursive call frames in tree/DFS/quicksort/AST/Scheme/OCaml/C/Rust).
 		allowSelfOnce := isSelfRec && (!b.v6GCMode || !b.v6AllocMode) &&
 			(b.LoopDepth == 0 || (b.inlineDepth == 0 && (b.target.Arch != ArchARM64 || len(ft.Params) <= 3))) &&
-			((b.inlineDepth == 0 && len(c.BodyBytes) <= 320 && len(b.fn.Nodes) < 3072 && (eagerFull || b.inHotCaller || b.LoopDepth > 0 || len(b.m.Code) <= 512)) ||
+			((b.inlineDepth == 0 && len(c.BodyBytes) <= 512 && len(b.fn.Nodes) < 3072 && (eagerFull || b.inHotCaller || b.LoopDepth > 0 || len(b.m.Code) <= 512)) ||
 				(b.inlineDepth == 1 && !b.inTailInline && len(c.BodyBytes) <= 128 && len(b.fn.Nodes) < 1024 && (eagerFull || b.inHotCaller || len(b.m.Code) <= 256)))
 		if allowSelfOnce {
 			isRec = false
@@ -3539,7 +3560,7 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 		if b.inlineDepth >= 3 {
 			maxInlineBytes = 96
 		} else if allowSelfOnce {
-			maxInlineBytes = 320
+			maxInlineBytes = 512
 		} else if b.LoopDepth == 0 && !b.inHotCaller && !eagerFull && len(b.m.Code) >= 32 {
 			if b.inlineDepth == 0 {
 				maxInlineBytes = 64
@@ -3615,10 +3636,10 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 					}
 				}
 			}
-			// Never inline a GC-allocating helper into a caller that has not allocated:
-			// flipping HasGCAlloc on a pure-loop caller disables cross-block GC CSE
-			// and loop register lending.
-			if calleeGCAlloc && !b.fn.HasGCAlloc {
+			// Only inline a GC-allocating helper into a non-allocating caller when
+			// it is a compact loop-body constructor (<= 128B) that escape analysis /
+			// scalar replacement can eliminate without keeping HasGCAlloc set.
+			if calleeGCAlloc && !b.fn.HasGCAlloc && !(b.LoopDepth > 0 && len(c.BodyBytes) <= 128) {
 				okInline = false
 			}
 			allowThis := okInline && ((calleeCalls == 0 && calleeLoops == 0) ||

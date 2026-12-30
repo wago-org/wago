@@ -9,6 +9,8 @@ package t2
 
 import (
 	"math/bits"
+
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 )
 
 func (f *Func) irKnownLZ32(v uint16) int {
@@ -25,6 +27,16 @@ func (f *Func) irKnownLZ32Depth(v uint16, depth int) int {
 		return f.irKnownLZ32Depth(nd.Arg0, depth+1)
 	case OpConstI32:
 		return bits.LeadingZeros32(uint32(nd.Imm64))
+	case OpCall:
+		if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) {
+			rf := f.CalleeReturnFacts[nd.Imm32]
+			if rf.Flags&analysis.ReturnFactKnownBits != 0 {
+				return bits.LeadingZeros32(^uint32(rf.KnownZero))
+			}
+			if rf.Flags&analysis.ReturnFactNonNegI32 != 0 {
+				return 1
+			}
+		}
 	case OpI32And:
 		if int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI32 {
 			return bits.LeadingZeros32(uint32(f.Nodes[nd.Arg1].Imm64))
@@ -655,6 +667,13 @@ func (f *Func) irKnownTZ32(v uint16, depth int) int {
 	switch nd.Op {
 	case OpConstI32:
 		return bits.TrailingZeros32(uint32(nd.Imm64))
+	case OpCall:
+		if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) {
+			rf := f.CalleeReturnFacts[nd.Imm32]
+			if rf.Flags&analysis.ReturnFactKnownBits != 0 {
+				return bits.TrailingZeros32(^uint32(rf.KnownZero))
+			}
+		}
 	case OpI32Shl:
 		if nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI32 {
 			return int(f.Nodes[nd.Arg1].Imm64 & 31)
@@ -2280,28 +2299,38 @@ func (f *Func) foldKnownBoundOffsets() {
 //go:noinline
 func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 	f := zr.Func
-	if len(f.Nodes) > MaxNodes-64 {
+	if f.OpFlags&FlagShift == 0 || len(f.Nodes) > MaxNodes-64 {
 		return false
 	}
 	nNodes := len(f.Nodes)
-	hasByteLoad, hasOr := false, false
+	hasByteLoad, hasHalfLoad, hasI32Load, hasI32Or, hasI64Or := false, false, false, false, false
 	for i := 0; i < nNodes; i++ {
 		nd := &f.Nodes[i]
 		if nd.Dead {
 			continue
 		}
-		if nd.Op == OpLoad && nd.Typ == MtI32 && nd.Sub == MemI8U {
-			hasByteLoad = true
+		if nd.Op == OpLoad && nd.Typ == MtI32 {
+			switch nd.Sub &^ MemFlagMask {
+			case MemI8U:
+				hasByteLoad = true
+			case MemI16U:
+				hasHalfLoad = true
+			case MemI32:
+				hasI32Load = true
+			}
 		} else if nd.Op == OpI32Or {
-			hasOr = true
-		}
-		if hasByteLoad && hasOr {
-			break
+			hasI32Or = true
+		} else if nd.Op == OpI64Or {
+			hasI64Or = true
 		}
 	}
-	if !hasByteLoad || !hasOr {
+	doPhase1 := hasByteLoad && hasI32Or
+	doPhase2 := (hasByteLoad || hasHalfLoad) && hasI32Or
+	doPhase3 := hasI32Load && hasI64Or
+	if !doPhase1 && !doPhase2 && !doPhase3 {
 		return false
 	}
+	tgt := f.target()
 	cMark := f.TmpSlab.Mark()
 	defer f.TmpSlab.Rewind(cMark)
 	useCnt := SlabMake[uint16](f.TmpSlab, nNodes)
@@ -2337,65 +2366,216 @@ func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 			}
 		}
 	}
-	loadEpoch := SlabMake[int32](f.TmpSlab, nNodes)
+	loadEpoch := SlabMake[int32](f.TmpSlab, nNodes+64)
 	var epoch int32
 	changed := false
 	for _, bid := range f.RPO {
 		b := &f.Blocks[bid]
-		if len(b.Nodes) < 4 {
+		if len(b.Nodes) < 3 {
 			continue
 		}
-		epoch++
+		// Phase 1: 4-byte LE/BE combining (before 2-byte combining rewrites sub-trees).
 		var newNodes []uint16
-		for i, nid := range b.Nodes {
-			nd := &f.Nodes[nid]
-			if nd.Dead {
-				if newNodes != nil {
-					newNodes = append(newNodes, nid)
+		if doPhase1 {
+			epoch++
+			for i, nid := range b.Nodes {
+				nd := &f.Nodes[nid]
+				if nd.Dead {
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
 				}
-				continue
-			}
-			if nd.Op == OpLoad {
-				if nd.Typ == MtI32 && nd.Sub == MemI8U && nd.Arg0 != NoVal {
-					loadEpoch[nid] = epoch
+				if nd.Op == OpLoad {
+					raw := nd.Sub &^ MemFlagMask
+					fl := nd.Sub & MemFlagMask
+					if nd.Typ == MtI32 && raw == MemI8U && nd.Arg0 != NoVal &&
+						(fl == 0 || fl == MemHostBaseFlag || fl == MemConstBaseFlag) {
+						loadEpoch[nid] = epoch
+					}
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
 				}
-				if newNodes != nil {
-					newNodes = append(newNodes, nid)
+				if !nd.Op.IsPure() {
+					epoch++
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
 				}
-				continue
-			}
-			if !nd.Op.IsPure() {
-				epoch++
-				if newNodes != nil {
-					newNodes = append(newNodes, nid)
-				}
-				continue
-			}
-			if (nd.Op == OpI32Or || nd.Op == OpI32Add) && nd.Typ == MtI32 &&
-				nd.Arg0 != NoVal && nd.Arg1 != NoVal && len(f.Nodes) < MaxNodes-16 {
-				var shlID, otherID uint16
-				if int(nd.Arg0) < nNodes && f.Nodes[nd.Arg0].Op == OpI32Shl && f.Nodes[nd.Arg0].Block == bid {
-					shlID, otherID = nd.Arg0, nd.Arg1
-				} else if int(nd.Arg1) < nNodes && f.Nodes[nd.Arg1].Op == OpI32Shl && f.Nodes[nd.Arg1].Block == bid {
-					shlID, otherID = nd.Arg1, nd.Arg0
-				}
-				if shlID != 0 && int(otherID) < nNodes {
-					shlNd := &f.Nodes[shlID]
-					if shlNd.Arg0 != NoVal && int(shlNd.Arg0) < nNodes &&
-						shlNd.Arg1 != NoVal && f.Nodes[shlNd.Arg1].Op == OpConstI32 &&
-						(uint32(f.Nodes[shlNd.Arg1].Imm64)&31) == 8 {
-						ldHiShift := shlNd.Arg0
-						ldLoByte := otherID
-						if loadEpoch[ldHiShift] == epoch && loadEpoch[ldLoByte] == epoch {
-							nHi := &f.Nodes[ldHiShift]
-							nLo := &f.Nodes[ldLoByte]
-							if nHi.Arg0 == nLo.Arg0 {
-								if nHi.Imm32 == nLo.Imm32+1 && nLo.Imm32 < 0xFFFFFFFF {
+				if (nd.Op == OpI32Or || nd.Op == OpI32Add) && nd.Typ == MtI32 &&
+					nd.Arg0 != NoVal && nd.Arg1 != NoVal && len(f.Nodes) < MaxNodes-16 {
+					type byteLeaf struct {
+						ldID uint16
+						lane uint8 // 0, 1, 2, 3 (shift / 8)
+					}
+					var leaves [4]byteLeaf
+					nLeaves := 0
+					ok4 := true
+					var collect4 func(v uint16, depth int)
+					collect4 = func(v uint16, depth int) {
+						if !ok4 || v == NoVal || int(v) >= nNodes || depth > 4 {
+							ok4 = false
+							return
+						}
+						vn := &f.Nodes[v]
+						if vn.Dead {
+							ok4 = false
+							return
+						}
+						if (vn.Op == OpI32Or || vn.Op == OpI32Add) && vn.Block == bid && vn.Arg0 != NoVal && vn.Arg1 != NoVal {
+							collect4(vn.Arg0, depth+1)
+							collect4(vn.Arg1, depth+1)
+							return
+						}
+						if nLeaves >= 4 {
+							ok4 = false
+							return
+						}
+						if vn.Op == OpLoad && loadEpoch[v] == epoch && (vn.Sub&^MemFlagMask) == MemI8U {
+							leaves[nLeaves] = byteLeaf{ldID: v, lane: 0}
+							nLeaves++
+							return
+						}
+						if vn.Op == OpI32Shl && vn.Block == bid && vn.Arg0 != NoVal && int(vn.Arg0) < nNodes &&
+							vn.Arg1 != NoVal && f.Nodes[vn.Arg1].Op == OpConstI32 {
+							sh := uint32(f.Nodes[vn.Arg1].Imm64) & 31
+							if (sh == 8 || sh == 16 || sh == 24) && loadEpoch[vn.Arg0] == epoch && (f.Nodes[vn.Arg0].Sub&^MemFlagMask) == MemI8U {
+								leaves[nLeaves] = byteLeaf{ldID: vn.Arg0, lane: uint8(sh / 8)}
+								nLeaves++
+								return
+							}
+						}
+						ok4 = false
+					}
+					collect4(nid, 0)
+					if ok4 && nLeaves == 4 {
+						var byLane [4]uint16
+						var seenMask uint8
+						for k := 0; k < 4; k++ {
+							seenMask |= 1 << leaves[k].lane
+							byLane[leaves[k].lane] = leaves[k].ldID
+						}
+						if seenMask == 0x0F {
+							l0, l1, l2, l3 := &f.Nodes[byLane[0]], &f.Nodes[byLane[1]], &f.Nodes[byLane[2]], &f.Nodes[byLane[3]]
+							fl := l0.Sub & MemFlagMask
+							sameBase := l1.Sub == l0.Sub && l2.Sub == l0.Sub && l3.Sub == l0.Sub &&
+								l1.Arg0 == l0.Arg0 && l2.Arg0 == l0.Arg0 && l3.Arg0 == l0.Arg0 &&
+								(fl != MemConstBaseFlag || (l1.Arg2 == l0.Arg2 && l2.Arg2 == l0.Arg2 && l3.Arg2 == l0.Arg2))
+							if sameBase {
+								isLE := l0.Imm32 <= 0xFFFF_FFFC &&
+									l1.Imm32 == l0.Imm32+1 && l2.Imm32 == l0.Imm32+2 && l3.Imm32 == l0.Imm32+3
+								isBE := l3.Imm32 <= 0xFFFF_FFFC &&
+									l2.Imm32 == l3.Imm32+1 && l1.Imm32 == l3.Imm32+2 && l0.Imm32 == l3.Imm32+3
+								if isLE && (fl != MemHostBaseFlag || tgt.OffEncodable(MemI32, l0.Imm32)) {
 									nd.Op = OpLoad
-									nd.Sub = MemI16U
-									nd.Arg0 = nLo.Arg0
+									nd.Sub = MemI32 | fl
+									nd.Arg0 = l0.Arg0
+									nd.Arg1 = NoVal
+									nd.Arg2 = l0.Arg2
+									nd.Imm32 = l0.Imm32
+									if newNodes != nil {
+										newNodes = append(newNodes, nid)
+									}
+									changed = true
+									continue
+								}
+								if isBE && tgt.Caps.SupportsBswap32 && (fl != MemHostBaseFlag || tgt.OffEncodable(MemI32, l3.Imm32)) {
+									wID := uint16(len(f.Nodes))
+									f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+										Op: OpLoad, Typ: MtI32, Sub: MemI32 | fl,
+										Arg0: l3.Arg0, Arg1: NoVal, Arg2: l3.Arg2,
+										Imm32: l3.Imm32, Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+									})
+									nd = &f.Nodes[nid]
+									nd.Op = OpI32Bswap
+									nd.Arg0 = wID
 									nd.Arg1 = NoVal
 									nd.Arg2 = NoVal
+									if newNodes == nil {
+										newNodes = SlabCap[uint16](f.Slab, len(b.Nodes)+8)
+										newNodes = SlabAppendSlice(f.Slab, newNodes, b.Nodes[:i])
+									}
+									newNodes = SlabAppend(f.Slab, newNodes, wID, nid)
+									changed = true
+									continue
+								}
+							}
+						}
+					}
+				}
+				if newNodes != nil {
+					newNodes = SlabAppendOne(f.Slab, newNodes, nid)
+				}
+			}
+			if newNodes != nil {
+				b.Nodes = SlabOwnU16(f.Slab, newNodes)
+				newNodes = nil
+			}
+		}
+
+		// Phase 2: 2-element combining (2x MemI8U -> MemI16U LE/BE, 2x MemI16U -> MemI32 LE).
+		if doPhase2 {
+			epoch++
+			for i, nid := range b.Nodes {
+				nd := &f.Nodes[nid]
+				if nd.Dead {
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
+				}
+				if nd.Op == OpLoad {
+					raw := nd.Sub &^ MemFlagMask
+					fl := nd.Sub & MemFlagMask
+					if int(nid) < nNodes && nd.Typ == MtI32 && (raw == MemI8U || raw == MemI16U) && nd.Arg0 != NoVal &&
+						(fl == 0 || fl == MemHostBaseFlag || fl == MemConstBaseFlag) {
+						loadEpoch[nid] = epoch
+					}
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
+				}
+				if !nd.Op.IsPure() {
+					epoch++
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
+				}
+				if (nd.Op == OpI32Or || nd.Op == OpI32Add) && nd.Typ == MtI32 &&
+					nd.Arg0 != NoVal && nd.Arg1 != NoVal && len(f.Nodes) < MaxNodes-16 {
+					var shlID, otherID uint16
+					if int(nd.Arg0) < nNodes && f.Nodes[nd.Arg0].Op == OpI32Shl && f.Nodes[nd.Arg0].Block == bid {
+						shlID, otherID = nd.Arg0, nd.Arg1
+					} else if int(nd.Arg1) < nNodes && f.Nodes[nd.Arg1].Op == OpI32Shl && f.Nodes[nd.Arg1].Block == bid {
+						shlID, otherID = nd.Arg1, nd.Arg0
+					}
+					if shlID != 0 && int(otherID) < nNodes {
+						shlNd := &f.Nodes[shlID]
+						if shlNd.Arg0 != NoVal && int(shlNd.Arg0) < nNodes &&
+							shlNd.Arg1 != NoVal && f.Nodes[shlNd.Arg1].Op == OpConstI32 {
+							shAmt := uint32(f.Nodes[shlNd.Arg1].Imm64) & 31
+							ldHiShift := shlNd.Arg0
+							ldLoByte := otherID
+							if (shAmt == 8 || shAmt == 16) && loadEpoch[ldHiShift] == epoch && loadEpoch[ldLoByte] == epoch {
+								nHi := &f.Nodes[ldHiShift]
+								nLo := &f.Nodes[ldLoByte]
+								fl := nLo.Sub & MemFlagMask
+								raw := nLo.Sub &^ MemFlagMask
+								sameBase := nHi.Sub == nLo.Sub && nHi.Arg0 == nLo.Arg0 &&
+									(fl != MemConstBaseFlag || nHi.Arg2 == nLo.Arg2)
+								if sameBase && shAmt == 16 && raw == MemI16U &&
+									nHi.Imm32 == nLo.Imm32+2 && nLo.Imm32 <= 0xFFFF_FFFD &&
+									(fl != MemHostBaseFlag || tgt.OffEncodable(MemI32, nLo.Imm32)) {
+									nd.Op = OpLoad
+									nd.Sub = MemI32 | fl
+									nd.Arg0 = nLo.Arg0
+									nd.Arg1 = NoVal
+									nd.Arg2 = nLo.Arg2
 									nd.Imm32 = nLo.Imm32
 									if useCnt[shlID] == 1 && useCnt[ldHiShift] == 1 {
 										f.Nodes[shlID].Dead = true
@@ -2409,81 +2589,223 @@ func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 									}
 									changed = true
 									continue
-								} else if nLo.Imm32 == nHi.Imm32+1 && nHi.Imm32 < 0xFFFFFFFF {
-									wID := uint16(len(f.Nodes))
-									f.Nodes = SlabAppendOne(f.Slab,
+								}
+								if sameBase && shAmt == 8 && raw == MemI8U {
+									if nHi.Imm32 == nLo.Imm32+1 && nLo.Imm32 < 0xFFFFFFFF &&
+										(fl != MemHostBaseFlag || tgt.OffEncodable(MemI16U, nLo.Imm32)) {
+										nd.Op = OpLoad
+										nd.Sub = MemI16U | fl
+										nd.Arg0 = nLo.Arg0
+										nd.Arg1 = NoVal
+										nd.Arg2 = nLo.Arg2
+										nd.Imm32 = nLo.Imm32
+										if int(nid) < nNodes {
+											loadEpoch[nid] = epoch
+										}
+										if useCnt[shlID] == 1 && useCnt[ldHiShift] == 1 {
+											f.Nodes[shlID].Dead = true
+											f.Nodes[ldHiShift].Dead = true
+										}
+										if useCnt[ldLoByte] == 1 {
+											f.Nodes[ldLoByte].Dead = true
+										}
+										if newNodes != nil {
+											newNodes = append(newNodes, nid)
+										}
+										changed = true
+										continue
+									} else if nLo.Imm32 == nHi.Imm32+1 && nHi.Imm32 < 0xFFFFFFFF && fl == 0 {
+										wID := uint16(len(f.Nodes))
+										f.Nodes = SlabAppendOne(f.Slab,
 
-										f.Nodes, Node{
-											Op: OpLoad, Typ: MtI32, Sub: MemI16U,
-											Arg0: nHi.Arg0, Arg1: NoVal, Arg2: NoVal,
-											Imm32: nHi.Imm32, Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
-										})
-									cFF := uint16(len(f.Nodes))
-									f.Nodes = SlabAppendOne(f.Slab,
+											f.Nodes, Node{
+												Op: OpLoad, Typ: MtI32, Sub: MemI16U,
+												Arg0: nHi.Arg0, Arg1: NoVal, Arg2: NoVal,
+												Imm32: nHi.Imm32, Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+											})
+										cFF := uint16(len(f.Nodes))
+										f.Nodes = SlabAppendOne(f.Slab,
 
-										f.Nodes, Node{
-											Op: OpConstI32, Typ: MtI32, Imm64: 0xFF, Block: bid,
-											PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
-										})
-									c8 := uint16(len(f.Nodes))
-									f.Nodes = SlabAppendOne(f.Slab,
+											f.Nodes, Node{
+												Op: OpConstI32, Typ: MtI32, Imm64: 0xFF, Block: bid,
+												PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+											})
+										c8 := uint16(len(f.Nodes))
+										f.Nodes = SlabAppendOne(f.Slab,
 
-										f.Nodes, Node{
-											Op: OpConstI32, Typ: MtI32, Imm64: 8, Block: bid,
-											PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
-										})
-									loID := uint16(len(f.Nodes))
-									f.Nodes = SlabAppendOne(f.Slab,
+											f.Nodes, Node{
+												Op: OpConstI32, Typ: MtI32, Imm64: 8, Block: bid,
+												PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+											})
+										loID := uint16(len(f.Nodes))
+										f.Nodes = SlabAppendOne(f.Slab,
 
-										f.Nodes, Node{
-											Op: OpI32And, Typ: MtI32, Arg0: wID, Arg1: cFF, Arg2: NoVal,
-											Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
-										})
-									hiID := uint16(len(f.Nodes))
-									f.Nodes = SlabAppendOne(f.Slab,
+											f.Nodes, Node{
+												Op: OpI32And, Typ: MtI32, Arg0: wID, Arg1: cFF, Arg2: NoVal,
+												Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+											})
+										hiID := uint16(len(f.Nodes))
+										f.Nodes = SlabAppendOne(f.Slab,
 
-										f.Nodes, Node{
-											Op: OpI32Shl, Typ: MtI32, Arg0: loID, Arg1: c8, Arg2: NoVal,
-											Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
-										})
-									shrID := uint16(len(f.Nodes))
-									f.Nodes = SlabAppendOne(f.Slab,
+											f.Nodes, Node{
+												Op: OpI32Shl, Typ: MtI32, Arg0: loID, Arg1: c8, Arg2: NoVal,
+												Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+											})
+										shrID := uint16(len(f.Nodes))
+										f.Nodes = SlabAppendOne(f.Slab,
 
-										f.Nodes, Node{
-											Op: OpI32ShrU, Typ: MtI32, Arg0: wID, Arg1: c8, Arg2: NoVal,
-											Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
-										})
-									nd = &f.Nodes[nid]
-									nd.Op = OpI32Or
-									nd.Arg0 = hiID
-									nd.Arg1 = shrID
-									nd.Arg2 = NoVal
-									if useCnt[shlID] == 1 && useCnt[ldHiShift] == 1 {
-										f.Nodes[shlID].Dead = true
-										f.Nodes[ldHiShift].Dead = true
+											f.Nodes, Node{
+												Op: OpI32ShrU, Typ: MtI32, Arg0: wID, Arg1: c8, Arg2: NoVal,
+												Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+											})
+										nd = &f.Nodes[nid]
+										nd.Op = OpI32Or
+										nd.Arg0 = hiID
+										nd.Arg1 = shrID
+										nd.Arg2 = NoVal
+										if useCnt[shlID] == 1 && useCnt[ldHiShift] == 1 {
+											f.Nodes[shlID].Dead = true
+											f.Nodes[ldHiShift].Dead = true
+										}
+										if useCnt[ldLoByte] == 1 {
+											f.Nodes[ldLoByte].Dead = true
+										}
+										if newNodes == nil {
+											newNodes = SlabCap[uint16](f.Slab, len(b.Nodes)+8)
+											newNodes = SlabAppendSlice(f.Slab, newNodes, b.Nodes[:i])
+										}
+										newNodes = SlabAppend(f.Slab, newNodes, wID, cFF, c8, loID, hiID, shrID, nid)
+										changed = true
+										continue
 									}
-									if useCnt[ldLoByte] == 1 {
-										f.Nodes[ldLoByte].Dead = true
-									}
-									if newNodes == nil {
-										newNodes = SlabCap[uint16](f.Slab, len(b.Nodes)+8)
-										newNodes = SlabAppendSlice(f.Slab, newNodes, b.Nodes[:i])
-									}
-									newNodes = SlabAppend(f.Slab, newNodes, wID, cFF, c8, loID, hiID, shrID, nid)
-									changed = true
-									continue
 								}
 							}
 						}
 					}
 				}
+				if newNodes != nil {
+					newNodes = SlabAppendOne(f.Slab, newNodes, nid)
+				}
 			}
 			if newNodes != nil {
-				newNodes = SlabAppendOne(f.Slab, newNodes, nid)
+				b.Nodes = SlabOwnU16(f.Slab, newNodes)
+				newNodes = nil
 			}
 		}
-		if newNodes != nil {
-			b.Nodes = SlabOwnU16(f.Slab, newNodes)
+
+		// Phase 3: 8-byte combining (2x MemI32 -> MemI64 LE, or 2x bswap32(MemI32) -> MemI64 + OpI64Bswap BE).
+		if doPhase3 || (doPhase1 && hasI64Or) {
+			epoch++
+			for i, nid := range b.Nodes {
+				nd := &f.Nodes[nid]
+				if nd.Dead {
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
+				}
+				if nd.Op == OpLoad {
+					raw := nd.Sub &^ MemFlagMask
+					fl := nd.Sub & MemFlagMask
+					if int(nid) < len(loadEpoch) && nd.Typ == MtI32 && raw == MemI32 && nd.Arg0 != NoVal &&
+						(fl == 0 || fl == MemHostBaseFlag || fl == MemConstBaseFlag) {
+						loadEpoch[nid] = epoch
+					}
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
+				}
+				if !nd.Op.IsPure() {
+					epoch++
+					if newNodes != nil {
+						newNodes = append(newNodes, nid)
+					}
+					continue
+				}
+				if (nd.Op == OpI64Or || nd.Op == OpI64Add) && nd.Typ == MtI64 &&
+					nd.Arg0 != NoVal && nd.Arg1 != NoVal && len(f.Nodes) < MaxNodes-8 {
+					var shlID, otherID uint16
+					if int(nd.Arg0) < len(f.Nodes) && f.Nodes[nd.Arg0].Op == OpI64Shl && f.Nodes[nd.Arg0].Block == bid {
+						shlID, otherID = nd.Arg0, nd.Arg1
+					} else if int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpI64Shl && f.Nodes[nd.Arg1].Block == bid {
+						shlID, otherID = nd.Arg1, nd.Arg0
+					}
+					if shlID != 0 && int(otherID) < len(f.Nodes) {
+						shlNd := &f.Nodes[shlID]
+						if shlNd.Arg0 != NoVal && shlNd.Arg1 != NoVal && f.Nodes[shlNd.Arg1].Op == OpConstI64 &&
+							(f.Nodes[shlNd.Arg1].Imm64&63) == 32 {
+							extHi := &f.Nodes[shlNd.Arg0]
+							extLo := &f.Nodes[otherID]
+							if !extHi.Dead && !extLo.Dead && extHi.Op == OpI64ExtendI32U && extLo.Op == OpI64ExtendI32U &&
+								extHi.Arg0 != NoVal && extLo.Arg0 != NoVal {
+								hiSrc, loSrc := extHi.Arg0, extLo.Arg0
+								// Case A: LE 2x MemI32 -> MemI64.
+								if int(hiSrc) < len(loadEpoch) && int(loSrc) < len(loadEpoch) &&
+									loadEpoch[hiSrc] == epoch && loadEpoch[loSrc] == epoch {
+									nHi, nLo := &f.Nodes[hiSrc], &f.Nodes[loSrc]
+									fl := nLo.Sub & MemFlagMask
+									if nHi.Sub == nLo.Sub && nHi.Arg0 == nLo.Arg0 &&
+										(fl != MemConstBaseFlag || nHi.Arg2 == nLo.Arg2) &&
+										nHi.Imm32 == nLo.Imm32+4 && nLo.Imm32 <= 0xFFFF_FFF8 &&
+										(fl != MemHostBaseFlag || tgt.OffEncodable(MemI64, nLo.Imm32)) {
+										nd.Op = OpLoad
+										nd.Sub = MemI64 | fl
+										nd.Arg0 = nLo.Arg0
+										nd.Arg1 = NoVal
+										nd.Arg2 = nLo.Arg2
+										nd.Imm32 = nLo.Imm32
+										if newNodes != nil {
+											newNodes = append(newNodes, nid)
+										}
+										changed = true
+										continue
+									}
+								}
+								// Case B: BE 2x bswap32(MemI32) -> MemI64 + OpI64Bswap.
+								if tgt.Caps.SupportsBswap32 {
+									bsHi, bsLo := &f.Nodes[hiSrc], &f.Nodes[loSrc]
+									if !bsHi.Dead && !bsLo.Dead && bsHi.Op == OpI32Bswap && bsLo.Op == OpI32Bswap &&
+										int(bsHi.Arg0) < len(loadEpoch) && int(bsLo.Arg0) < len(loadEpoch) &&
+										loadEpoch[bsHi.Arg0] == epoch && loadEpoch[bsLo.Arg0] == epoch {
+										nHi, nLo := &f.Nodes[bsHi.Arg0], &f.Nodes[bsLo.Arg0]
+										fl := nHi.Sub & MemFlagMask
+										if nHi.Sub == nLo.Sub && nHi.Arg0 == nLo.Arg0 &&
+											(fl != MemConstBaseFlag || nHi.Arg2 == nLo.Arg2) &&
+											nLo.Imm32 == nHi.Imm32+4 && nHi.Imm32 <= 0xFFFF_FFF8 &&
+											(fl != MemHostBaseFlag || tgt.OffEncodable(MemI64, nHi.Imm32)) {
+											wID := uint16(len(f.Nodes))
+											f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+												Op: OpLoad, Typ: MtI64, Sub: MemI64 | fl,
+												Arg0: nHi.Arg0, Arg1: NoVal, Arg2: nHi.Arg2,
+												Imm32: nHi.Imm32, Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+											})
+											nd = &f.Nodes[nid]
+											nd.Op = OpI64Bswap
+											nd.Arg0 = wID
+											nd.Arg1 = NoVal
+											nd.Arg2 = NoVal
+											if newNodes == nil {
+												newNodes = SlabCap[uint16](f.Slab, len(b.Nodes)+8)
+												newNodes = SlabAppendSlice(f.Slab, newNodes, b.Nodes[:i])
+											}
+											newNodes = SlabAppend(f.Slab, newNodes, wID, nid)
+											changed = true
+											continue
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				if newNodes != nil {
+					newNodes = SlabAppendOne(f.Slab, newNodes, nid)
+				}
+			}
+			if newNodes != nil {
+				b.Nodes = SlabOwnU16(f.Slab, newNodes)
+			}
 		}
 	}
 	return changed
@@ -2496,6 +2818,10 @@ func (zr *zRareFunc) combineAdjacentByteLoads() bool {
 // and constant branch conditions.
 
 func (f *Func) foldSafeLoadOffsets() {
+	f.foldSafeLoadOffsetsMem(false)
+}
+
+func (f *Func) foldSafeLoadOffsetsMem(memBelow4GiB64K bool) {
 	nNodes := len(f.Nodes)
 	if nNodes == 0 {
 		return
@@ -2515,8 +2841,39 @@ func (f *Func) foldSafeLoadOffsets() {
 		}
 		return true
 	}
+	// When memBelow4GiB64K is true (standard 64 KiB pages, max memory <= 4 GiB - 64 KiB),
+	// any executed load/store at (base, off) proves uint32(base) < 0xFFFF_0000, so
+	// i32.add(base, k) with k <= 0xFFFF cannot wrap uint32. Track proven bases across
+	// each basic block so dominated stores also fold cleanly.
+	var provenBuf [16]uint16
 	for _, bid := range f.RPO {
+		if memBelow4GiB64K && f.Blocks[bid].IsLoopHdr && (f.VecPlanFor(bid) != nil || (f.VecLoopMatcher != nil && f.VecLoopMatcher(f, bid))) {
+			continue
+		}
 		nodes := f.Blocks[bid].Nodes
+		nProven := 0
+		recordProven := func(base uint16) {
+			if !memBelow4GiB64K || base == NoVal {
+				return
+			}
+			for i := 0; i < nProven; i++ {
+				if provenBuf[i] == base {
+					return
+				}
+			}
+			if nProven < len(provenBuf) {
+				provenBuf[nProven] = base
+				nProven++
+			}
+		}
+		isProven := func(base uint16) bool {
+			for i := 0; i < nProven; i++ {
+				if provenBuf[i] == base {
+					return true
+				}
+			}
+			return false
+		}
 		segStart := 0
 		for segStart < len(nodes) {
 			segEnd := segStart
@@ -2555,6 +2912,7 @@ func (f *Func) foldSafeLoadOffsets() {
 						maxBuf[nBases] = baseMax{base: nd.Arg0, off: off}
 						nBases++
 					}
+					recordProven(nd.Arg0)
 				}
 				for i := segStart; i < segEnd; i++ {
 					nd := &f.Nodes[nodes[i]]
@@ -2594,14 +2952,75 @@ func (f *Func) foldSafeLoadOffsets() {
 					if comb > 0xFFFFFFFF || !f.target().OffEncodable(nd.Sub, uint32(comb)) {
 						continue
 					}
+					folded := false
 					for bi := 0; bi < nBases; bi++ {
 						if maxBuf[bi].base == base {
-							if comb <= maxBuf[bi].off {
+							if comb <= maxBuf[bi].off || (memBelow4GiB64K && k <= 0xFFFF) {
 								nd.Arg0 = base
 								nd.Imm32 = uint32(comb)
+								folded = true
 							}
 							break
 						}
+					}
+					if !folded && memBelow4GiB64K && k <= 0xFFFF && isProven(base) {
+						nd.Arg0 = base
+						nd.Imm32 = uint32(comb)
+					}
+				}
+			} else if memBelow4GiB64K {
+				for i := segStart; i < segEnd; i++ {
+					nd := &f.Nodes[nodes[i]]
+					if nd.Dead || nd.Op != OpLoad || (nd.Sub&MemFlagMask) != 0 || nd.Arg0 == NoVal || int(nd.Arg0) >= nNodes {
+						continue
+					}
+					an := &f.Nodes[nd.Arg0]
+					if !an.Dead && an.Op == OpI32Add && an.Arg0 != NoVal && an.Arg1 != NoVal {
+						var base uint16
+						var k uint64
+						if f.Nodes[an.Arg1].Op == OpConstI32 && !f.Nodes[an.Arg0].Op.IsConst() {
+							base, k = an.Arg0, uint64(uint32(f.Nodes[an.Arg1].Imm64))
+						} else if f.Nodes[an.Arg0].Op == OpConstI32 && !f.Nodes[an.Arg1].Op.IsConst() {
+							base, k = an.Arg1, uint64(uint32(f.Nodes[an.Arg0].Imm64))
+						}
+						if k > 0 && k <= 0xFFFF && isProven(base) {
+							comb := k + uint64(nd.Imm32)
+							if comb <= 0xFFFFFFFF && f.target().OffEncodable(nd.Sub, uint32(comb)) {
+								nd.Arg0 = base
+								nd.Imm32 = uint32(comb)
+								continue
+							}
+						}
+					}
+					recordProven(nd.Arg0)
+				}
+			}
+			// Check barrier node at segEnd: if it's a Store on an already-proven base,
+			// fold i32.add(base, k) into the store offset, then record its base as proven.
+			if memBelow4GiB64K && segEnd < len(nodes) {
+				nd := &f.Nodes[nodes[segEnd]]
+				if !nd.Dead && nd.Op == OpStore && (nd.Sub&MemFlagMask) == 0 && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
+					an := &f.Nodes[nd.Arg0]
+					folded := false
+					if !an.Dead && an.Op == OpI32Add && an.Arg0 != NoVal && an.Arg1 != NoVal {
+						var base uint16
+						var k uint64
+						if f.Nodes[an.Arg1].Op == OpConstI32 && !f.Nodes[an.Arg0].Op.IsConst() {
+							base, k = an.Arg0, uint64(uint32(f.Nodes[an.Arg1].Imm64))
+						} else if f.Nodes[an.Arg0].Op == OpConstI32 && !f.Nodes[an.Arg1].Op.IsConst() {
+							base, k = an.Arg1, uint64(uint32(f.Nodes[an.Arg0].Imm64))
+						}
+						if k > 0 && k <= 0xFFFF && isProven(base) {
+							comb := k + uint64(nd.Imm32)
+							if comb <= 0xFFFFFFFF && f.target().OffEncodable(nd.Sub, uint32(comb)) {
+								nd.Arg0 = base
+								nd.Imm32 = uint32(comb)
+								folded = true
+							}
+						}
+					}
+					if !folded {
+						recordProven(nd.Arg0)
 					}
 				}
 			}
@@ -3272,15 +3691,316 @@ func (f *Func) foldSafeScaledLoads(memBelow4GiB bool) bool {
 // same base. Runs iteratively up to 3 rounds so 8x zero/const byte stores collapse
 // to a single 64-bit store on both ARM64 and AMD64.
 //
+// combineAdjacentByteStores folds contiguous byte-by-byte integer serialization
+// sequences (e.g. buf[0]=x; buf[1]=x>>8; buf[2]=x>>16; buf[3]=x>>24, or the
+// big-endian / 64-bit / 16-bit equivalents) into a single wide OpStore (plus
+// OpI32Bswap / OpI64Bswap for big-endian).
+//
 //go:noinline
-func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
+func (zr *zRareFunc) combineAdjacentByteStores() bool {
 	f := zr.Func
-	if f.MemAddr64 || len(f.Nodes) >= MaxNodes-64 {
+	if f.MemAddr64 || f.OpFlags&FlagMem == 0 || f.OpFlags&FlagStore == 0 || f.OpFlags&FlagShift == 0 || len(f.Nodes) >= MaxNodes-32 {
 		return false
 	}
 	tgt := f.target()
+	canBswap := tgt.Caps.SupportsBswap32
+
+	extractByteShift := func(v uint16, lowMask uint64) (src uint16, shift uint32, ok bool) {
+		if v == NoVal || int(v) >= len(f.Nodes) {
+			return NoVal, 0, false
+		}
+		for steps := 0; steps < 4; steps++ {
+			nd := &f.Nodes[v]
+			if nd.Dead {
+				return NoVal, 0, false
+			}
+			if nd.Op == OpCopy && nd.Arg0 != NoVal {
+				v = nd.Arg0
+				continue
+			}
+			if nd.Op == OpI32WrapI64 && nd.Arg0 != NoVal {
+				v = nd.Arg0
+				continue
+			}
+			if nd.Op == OpI32And && nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+				if f.Nodes[nd.Arg1].Op == OpConstI32 && (uint64(uint32(f.Nodes[nd.Arg1].Imm64))&lowMask) == lowMask {
+					v = nd.Arg0
+					continue
+				}
+				if f.Nodes[nd.Arg0].Op == OpConstI32 && (uint64(uint32(f.Nodes[nd.Arg0].Imm64))&lowMask) == lowMask {
+					v = nd.Arg1
+					continue
+				}
+			}
+			if nd.Op == OpI64And && nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+				if f.Nodes[nd.Arg1].Op == OpConstI64 && (f.Nodes[nd.Arg1].Imm64&lowMask) == lowMask {
+					v = nd.Arg0
+					continue
+				}
+				if f.Nodes[nd.Arg0].Op == OpConstI64 && (f.Nodes[nd.Arg0].Imm64&lowMask) == lowMask {
+					v = nd.Arg1
+					continue
+				}
+			}
+			break
+		}
+		nd := &f.Nodes[v]
+		if nd.Dead || nd.Op.IsConst() {
+			return NoVal, 0, false
+		}
+		switch nd.Op {
+		case OpI32ShrU, OpI32ShrS:
+			if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 {
+				sh := uint32(f.Nodes[nd.Arg1].Imm64) & 31
+				if sh == 8 || sh == 16 || sh == 24 {
+					s := nd.Arg0
+					for f.Nodes[s].Op == OpCopy && f.Nodes[s].Arg0 != NoVal {
+						s = f.Nodes[s].Arg0
+					}
+					if !f.Nodes[s].Dead && f.Nodes[s].Typ == MtI32 {
+						return s, sh, true
+					}
+				}
+			}
+		case OpI64ShrU, OpI64ShrS:
+			if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI64 {
+				sh := uint32(f.Nodes[nd.Arg1].Imm64 & 63)
+				if sh == 8 || sh == 16 || sh == 24 || sh == 32 || sh == 40 || sh == 48 || sh == 56 {
+					s := nd.Arg0
+					for f.Nodes[s].Op == OpCopy && f.Nodes[s].Arg0 != NoVal {
+						s = f.Nodes[s].Arg0
+					}
+					if !f.Nodes[s].Dead && f.Nodes[s].Typ == MtI64 {
+						return s, sh, true
+					}
+				}
+			}
+		}
+		if nd.Typ == MtI32 || nd.Typ == MtI64 {
+			return v, 0, true
+		}
+		return NoVal, 0, false
+	}
+
 	anyChanged := false
-	for round := 0; round < 3; round++ {
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if len(b.Nodes) < 2 {
+			continue
+		}
+		narrowStoreCnt := 0
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if !nd.Dead && nd.Op == OpStore && nd.Arg1 != NoVal {
+				raw := nd.Sub &^ MemFlagMask
+				if raw == MemI8U || raw == MemI8S || raw == MemI16U || raw == MemI16S ||
+					((raw == MemI32 || raw == MemI32U || raw == MemI32S) && f.Nodes[nd.Arg1].Op == OpI32WrapI64) {
+					narrowStoreCnt++
+				}
+			}
+		}
+		if narrowStoreCnt < 2 {
+			continue
+		}
+		type bStore struct {
+			pos   int
+			nid   uint16
+			off   uint32
+			shift uint32
+		}
+		for ni := 0; ni < len(b.Nodes); ni++ {
+			if len(f.Nodes) >= MaxNodes-8 {
+				break
+			}
+			nid0 := b.Nodes[ni]
+			n0 := &f.Nodes[nid0]
+			if n0.Dead || n0.Op != OpStore || n0.Arg0 == NoVal || n0.Arg1 == NoVal {
+				continue
+			}
+			flags := n0.Sub & MemFlagMask
+			if flags != 0 && flags != MemHostBaseFlag {
+				continue
+			}
+			raw0 := n0.Sub &^ MemFlagMask
+			var elemBytes uint32
+			switch raw0 {
+			case MemI8U, MemI8S:
+				elemBytes = 1
+			case MemI16U, MemI16S:
+				elemBytes = 2
+			case MemI32, MemI32U, MemI32S:
+				if f.Nodes[n0.Arg1].Op != OpI32WrapI64 {
+					continue
+				}
+				elemBytes = 4
+			default:
+				continue
+			}
+			lowMask := (uint64(1) << (elemBytes * 8)) - 1
+			src0, sh0, ok0 := extractByteShift(n0.Arg1, lowMask)
+			if !ok0 {
+				continue
+			}
+			srcTyp := f.Nodes[src0].Typ
+			var maxN int
+			switch elemBytes {
+			case 1:
+				if srcTyp == MtI64 {
+					maxN = 8
+				} else {
+					maxN = 4
+				}
+			case 2:
+				if srcTyp != MtI32 {
+					continue
+				}
+				maxN = 2
+			case 4:
+				if srcTyp != MtI64 {
+					continue
+				}
+				maxN = 2
+			}
+			var grp [8]bStore
+			grp[0] = bStore{pos: ni, nid: nid0, off: n0.Imm32, shift: sh0}
+			nGrp := 1
+			minOff, maxOff := n0.Imm32, n0.Imm32
+			for nj := ni + 1; nj < len(b.Nodes) && nGrp < maxN; nj++ {
+				nidj := b.Nodes[nj]
+				njNode := &f.Nodes[nidj]
+				if njNode.Dead {
+					continue
+				}
+				if njNode.Op == OpStore {
+					rawj := njNode.Sub &^ MemFlagMask
+					var ej uint32
+					switch rawj {
+					case MemI8U, MemI8S:
+						ej = 1
+					case MemI16U, MemI16S:
+						ej = 2
+					case MemI32, MemI32U, MemI32S:
+						ej = 4
+					}
+					if (njNode.Sub&MemFlagMask) != flags || njNode.Arg0 != n0.Arg0 || ej != elemBytes {
+						break
+					}
+					srcj, shj, okj := extractByteShift(njNode.Arg1, lowMask)
+					if !okj || srcj != src0 {
+						break
+					}
+					// Reject duplicate offsets within the group.
+					dup := false
+					for k := 0; k < nGrp; k++ {
+						if grp[k].off == njNode.Imm32 {
+							dup = true
+							break
+						}
+					}
+					if dup {
+						break
+					}
+					grp[nGrp] = bStore{pos: nj, nid: nidj, off: njNode.Imm32, shift: shj}
+					nGrp++
+					if njNode.Imm32 < minOff {
+						minOff = njNode.Imm32
+					}
+					if njNode.Imm32 > maxOff {
+						maxOff = njNode.Imm32
+					}
+					continue
+				}
+				if !njNode.Op.IsPure() {
+					break
+				}
+			}
+			// Check for valid contiguous group: 8x1B/2x4B (MtI64), 4x1B/2x2B (MtI32), or 2x1B (MtI32).
+			var wantN int
+			var wideSub uint8
+			switch {
+			case elemBytes == 1 && nGrp == 8 && srcTyp == MtI64:
+				wantN, wideSub = 8, MemI64
+			case elemBytes == 1 && nGrp == 4 && srcTyp == MtI32:
+				wantN, wideSub = 4, MemI32
+			case elemBytes == 1 && nGrp == 2 && srcTyp == MtI32:
+				wantN, wideSub = 2, MemI16U
+			case elemBytes == 2 && nGrp == 2 && srcTyp == MtI32:
+				wantN, wideSub = 2, MemI32
+			case elemBytes == 4 && nGrp == 2 && srcTyp == MtI64:
+				wantN, wideSub = 2, MemI64
+			default:
+				continue
+			}
+			totalBytes := uint64(wantN) * uint64(elemBytes)
+			if uint64(maxOff)-uint64(minOff) != uint64(wantN-1)*uint64(elemBytes) || uint64(minOff)+totalBytes > 0xFFFF_FFFF {
+				continue
+			}
+			if flags == MemHostBaseFlag && !tgt.OffEncodable(wideSub, minOff) {
+				continue
+			}
+			elemBits := elemBytes * 8
+			isLE, isBE := true, elemBytes == 1
+			for k := 0; k < wantN; k++ {
+				diff := grp[k].off - minOff
+				if diff%elemBytes != 0 {
+					isLE, isBE = false, false
+					break
+				}
+				lane := diff / elemBytes
+				if grp[k].shift != lane*elemBits {
+					isLE = false
+				}
+				if isBE && grp[k].shift != (uint32(wantN-1)-lane)*8 {
+					isBE = false
+				}
+			}
+			if !isLE && !(isBE && canBswap && (wantN == 4 || wantN == 8)) {
+				continue
+			}
+			lastPos := grp[wantN-1].pos
+			lastNID := grp[wantN-1].nid
+			storeVal := src0
+			if isBE {
+				bswapOp := OpI32Bswap
+				if wantN == 8 {
+					bswapOp = OpI64Bswap
+				}
+				bsID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+					Op: bswapOp, Typ: srcTyp, Arg0: src0, Arg1: NoVal, Arg2: NoVal,
+					Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+				})
+				oldLen := len(b.Nodes)
+				b.Nodes = SlabAppendOne(f.Slab, b.Nodes, bsID)
+				copy(b.Nodes[lastPos+1:], b.Nodes[lastPos:oldLen])
+				b.Nodes[lastPos] = bsID
+				lastPos++
+				storeVal = bsID
+			}
+			st := &f.Nodes[lastNID]
+			st.Sub = wideSub | flags
+			st.Imm32 = minOff
+			st.Arg1 = storeVal
+			for k := 0; k < wantN-1; k++ {
+				f.Nodes[grp[k].nid].Dead = true
+			}
+			ni = lastPos
+			anyChanged = true
+		}
+	}
+	return anyChanged
+}
+
+func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
+	f := zr.Func
+	if len(f.Nodes) >= MaxNodes-64 {
+		return false
+	}
+	tgt := f.target()
+	canV128Zero := tgt.Caps.SupportsV128 || tgt.Arch == ArchAMD64
+	zeroV128Idx := ^uint32(0)
+	anyChanged := false
+	for round := 0; round < 4; round++ {
 		roundChanged := false
 		for _, bid := range f.RPO {
 			b := &f.Blocks[bid]
@@ -3308,13 +4028,21 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 					w, wideRaw = 1, MemI16U
 				case MemI16U, MemI16S:
 					w, wideRaw = 2, MemI32
-				case MemI32, MemI32U, MemI32S:
+				case MemI32, MemI32U, MemI32S, MemF32:
 					w, wideRaw = 4, MemI64
+				case MemI64, MemF64:
+					if !canV128Zero {
+						continue
+					}
+					w, wideRaw = 8, MemV128
 				default:
 					continue
 				}
 				v1 := &f.Nodes[n1.Arg1]
-				if v1.Dead || (v1.Op != OpConstI32 && v1.Op != OpConstI64) {
+				if v1.Dead || !v1.Op.IsConst() {
+					continue
+				}
+				if w == 8 && v1.Imm64 != 0 && !f.HasV128 && b.LoopDepth == 0 {
 					continue
 				}
 				type span struct{ off, end uint32 }
@@ -3347,8 +4075,9 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 							break
 						}
 						if cn.Sub == n1.Sub && (cOff == end1 || cEnd == off1) &&
+							(!f.MemAddr64 || nInter == 0) &&
 							cn.Arg1 != NoVal && !f.Nodes[cn.Arg1].Dead &&
-							(f.Nodes[cn.Arg1].Op == OpConstI32 || f.Nodes[cn.Arg1].Op == OpConstI64) {
+							f.Nodes[cn.Arg1].Op.IsConst() && (w != 8 || f.HasV128 || b.LoopDepth > 0 || f.Nodes[cn.Arg1].Imm64 == 0) {
 							// Check cn does not overlap any intervening same-base store.
 							blocked := false
 							for j := 0; j < nInter; j++ {
@@ -3433,7 +4162,29 @@ func (zr *zRareFunc) coalesceAdjacentConstStores() bool {
 								}
 							}
 							var valID uint16
-							if v1.Op == cOp && v1.Imm64 == combined {
+							if w == 8 {
+								var cIdx uint32
+								if cLo == 0 && cHi == 0 {
+									if zeroV128Idx == ^uint32(0) {
+										zeroV128Idx = uint32(len(f.V128Consts))
+										f.V128Consts = append(f.V128Consts, [2]uint64{0, 0})
+									}
+									cIdx = zeroV128Idx
+								} else {
+									cIdx = uint32(len(f.V128Consts))
+									f.V128Consts = append(f.V128Consts, [2]uint64{cLo, cHi})
+								}
+								f.HasV128 = true
+								valID = uint16(len(f.Nodes))
+								f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+									Op: OpConstV128, Typ: MtV128, Imm32: cIdx, Block: bid,
+									PhysReg: RegNone, HomeSlot: NoSlot,
+								})
+								b.Nodes = SlabAppendOne(f.Slab, b.Nodes, 0)
+								copy(b.Nodes[ni+1:], b.Nodes[ni:])
+								b.Nodes[ni] = valID
+								ni++
+							} else if v1.Op == cOp && v1.Imm64 == combined {
 								valID = n1.Arg1
 							} else {
 								valID = uint16(len(f.Nodes))

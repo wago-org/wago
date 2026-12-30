@@ -105,10 +105,40 @@ func (a *Asm) AddExtUXTW(rd, rn, rm Reg) {
 	}
 }
 
+// AddExtSXTW is ADD Xd, Xn, Wm, SXTW — 64-bit add with sign-extended 32-bit Rm.
+func (a *Asm) AddExtSXTW(rd, rn, rm Reg) {
+	a.word(0x8B20C000 | r(rm)<<16 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, true))
+	}
+}
+
+// SubExtUXTW is SUB Xd, Xn, Wm, UXTW — 64-bit sub with zero-extended 32-bit Rm.
+func (a *Asm) SubExtUXTW(rd, rn, rm Reg) {
+	a.word(0xCB204000 | r(rm)<<16 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, true))
+	}
+}
+
+// SubExtSXTW is SUB Xd, Xn, Wm, SXTW — 64-bit sub with sign-extended 32-bit Rm.
+func (a *Asm) SubExtSXTW(rd, rn, rm Reg) {
+	a.word(0xCB20C000 | r(rm)<<16 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, true))
+	}
+}
+
 // CmpExtSXTW is CMP Xn, Wm, SXTW (SUBS XZR, Xn, Wm, SXTW) — compares 64-bit Xn
 // against sign-extended 32-bit Wm. option=SXTW(110), imm3=0.
 func (a *Asm) CmpExtSXTW(rn, rm Reg) {
 	a.word(0xEB20C01F | r(rm)<<16 | r(rn)<<5)
+}
+
+// CmpExtUXTW is CMP Xn, Wm, UXTW (SUBS XZR, Xn, Wm, UXTW) — compares 64-bit Xn
+// against zero-extended 32-bit Wm. option=UXTW(010), imm3=0.
+func (a *Asm) CmpExtUXTW(rn, rm Reg) {
+	a.word(0xEB20401F | r(rm)<<16 | r(rn)<<5)
 }
 
 // AddExtSigned adds a sign-extended byte, halfword or word.
@@ -229,6 +259,10 @@ func (a *Asm) LsrImm32(rd, rn Reg, sh uint8) { a.LsrImm(rd, rn, sh, true) }
 func (a *Asm) AsrImm64(rd, rn Reg, sh uint8) { a.AsrImm(rd, rn, sh, false) }
 func (a *Asm) Ubfx(rd, rn Reg, lsb, width uint8, w bool) {
 	a.bfm(0x53000000, 0xD3400000, rd, rn, uint32(lsb), uint32(lsb+width-1), w)
+}
+
+func (a *Asm) Sbfx(rd, rn Reg, lsb, width uint8, w bool) {
+	a.bfm(0x13000000, 0x93400000, rd, rn, uint32(lsb), uint32(lsb+width-1), w)
 }
 
 // Bfi64 emits BFI Xd, Xn, #lsb, #width (64-bit BFM alias: inserts low `width`
@@ -489,6 +523,12 @@ func (a *Asm) Fsub(rd, rn, rm Reg, f64 bool) {
 }
 func (a *Asm) Fmul(rd, rn, rm Reg, f64 bool) {
 	a.word(fbase(f64, 0x1E200800, 0x1E600800) | r(rm)<<16 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocKillFP(rd)
+	}
+}
+func (a *Asm) Fnmul(rd, rn, rm Reg, f64 bool) {
+	a.word(fbase(f64, 0x1E208800, 0x1E608800) | r(rm)<<16 | r(rn)<<5 | r(rd))
 	if regallocCheckEnabled {
 		a.regallocKillFP(rd)
 	}
@@ -2778,8 +2818,18 @@ func (a *Asm) NeonRev32H(dst, n Reg) {
 }
 
 func (a *Asm) NeonZip1B(dst, n, m Reg) { a.neon3(0x4E003800, 1, dst, n, m) }
+func (a *Asm) NeonUzp1B(dst, n, m Reg) { a.neon3(0x4E001800, 1, dst, n, m) }
+func (a *Asm) NeonUzp2B(dst, n, m Reg) { a.neon3(0x4E005800, 1, dst, n, m) }
+func (a *Asm) NeonUzp1H(dst, n, m Reg) { a.neon3(0x4E001800, 2, dst, n, m) }
+func (a *Asm) NeonUzp2H(dst, n, m Reg) { a.neon3(0x4E005800, 2, dst, n, m) }
 func (a *Asm) NeonUzp1S(dst, n, m Reg) { a.neon3(0x4E001800, 4, dst, n, m) }
 func (a *Asm) NeonUzp2S(dst, n, m Reg) { a.neon3(0x4E005800, 4, dst, n, m) }
+func (a *Asm) NeonTrn1B(dst, n, m Reg) { a.neon3(0x4E002800, 1, dst, n, m) }
+func (a *Asm) NeonTrn2B(dst, n, m Reg) { a.neon3(0x4E006800, 1, dst, n, m) }
+func (a *Asm) NeonTrn1H(dst, n, m Reg) { a.neon3(0x4E002800, 2, dst, n, m) }
+func (a *Asm) NeonTrn2H(dst, n, m Reg) { a.neon3(0x4E006800, 2, dst, n, m) }
+func (a *Asm) NeonTrn1S(dst, n, m Reg) { a.neon3(0x4E002800, 4, dst, n, m) }
+func (a *Asm) NeonTrn2S(dst, n, m Reg) { a.neon3(0x4E006800, 4, dst, n, m) }
 func (a *Asm) NeonZip1H(dst, n, m Reg) { a.neon3(0x4E003800, 2, dst, n, m) }
 func (a *Asm) NeonZip1S(dst, n, m Reg) { a.neon3(0x4E003800, 4, dst, n, m) }
 func (a *Asm) NeonZip1D(dst, n, m Reg) { a.neon3(0x4E003800, 8, dst, n, m) }
@@ -2829,8 +2879,20 @@ func (a *Asm) NeonUmovB(rd, vn Reg, lane byte) {
 		a.regallocGPWrites(regallocGPMask(rd, false))
 	}
 }
+func (a *Asm) NeonSmovB(rd, vn Reg, lane byte) {
+	a.word(0x0E002C00 | neonImm5(1, lane)<<16 | r(vn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
 func (a *Asm) NeonUmovH(rd, vn Reg, lane byte) {
 	a.word(0x0E003C00 | neonImm5(2, lane)<<16 | r(vn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocGPWrites(regallocGPMask(rd, false))
+	}
+}
+func (a *Asm) NeonSmovH(rd, vn Reg, lane byte) {
+	a.word(0x0E002C00 | neonImm5(2, lane)<<16 | r(vn)<<5 | r(rd))
 	if regallocCheckEnabled {
 		a.regallocGPWrites(regallocGPMask(rd, false))
 	}
@@ -2924,6 +2986,22 @@ func (a *Asm) NeonMvniH(dst Reg, imm uint8, lsl8 bool) {
 		base = 0x6F00A400
 	}
 	a.word(base | uint32(imm&0xe0)<<11 | uint32(imm&0x1f)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+
+// NeonMoviS broadcasts an 8-bit immediate shifted left by shiftBytes*8 (0,8,16,24) to all four 32-bit lanes.
+func (a *Asm) NeonMoviS(dst Reg, imm uint8, shiftBytes uint8) {
+	a.word(0x4F000400 | uint32(shiftBytes&3)<<13 | uint32(imm&0xe0)<<11 | uint32(imm&0x1f)<<5 | r(dst))
+	if regallocCheckEnabled {
+		a.regallocFPWrites(uint32(1) << r(dst))
+	}
+}
+
+// NeonMvniS broadcasts the bitwise NOT of an 8-bit immediate shifted left by shiftBytes*8 to all four 32-bit lanes.
+func (a *Asm) NeonMvniS(dst Reg, imm uint8, shiftBytes uint8) {
+	a.word(0x6F000400 | uint32(shiftBytes&3)<<13 | uint32(imm&0xe0)<<11 | uint32(imm&0x1f)<<5 | r(dst))
 	if regallocCheckEnabled {
 		a.regallocFPWrites(uint32(1) << r(dst))
 	}

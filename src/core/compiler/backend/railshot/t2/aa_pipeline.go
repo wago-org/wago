@@ -130,8 +130,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		fastTier = true
 	}
 
-	// Propagate interprocedural constant return facts from earlier SCC waves
-	// (keeping every OpCall alive for side effects) before CSE/GVN/folding.
+	// Propagate interprocedural return facts (constants, GC non-null/concrete/type)
+	// from earlier SCC waves before CSE/GVN/folding.
+	f.CalleeReturnFacts = cfg.CalleeReturnFacts
 	if len(cfg.CalleeReturnFacts) > 0 && f.HasAnyCall {
 		f.ApplyCalleeReturnFacts(cfg.CalleeReturnFacts)
 	}
@@ -307,11 +308,15 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 
 	memBelow4GiB := false
+	memBelow4GiB64K := false
 	memBelow2GiB := false
 	if m != nil {
 		if mt, ok := m.MemoryType(0); ok && cfg.GuardMode && !mt.Limits.Addr64 {
 			if mt.MaxByteLimitBelow4GiB() {
 				memBelow4GiB = true
+				if mt.EffectivePageSizeLog2() == 16 {
+					memBelow4GiB64K = true
+				}
 				if mt.Limits.HasMax {
 					if shift := mt.EffectivePageSizeLog2(); shift <= 31 && mt.Limits.Max <= (uint64(1)<<(31-shift)) {
 						memBelow2GiB = true
@@ -322,6 +327,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 				// (4 GiB - 64 KiB) in compile_metadata.go, making memBelow4GiB sound
 				// even when linear memory is exported or uses memory.grow.
 				memBelow4GiB = true
+				memBelow4GiB64K = true
 			}
 			if !memBelow2GiB && mt.Limits.Min < 65536 && m.ImportedMemCount() == 0 {
 				// Private (unexported, unimported) memory with no memory.grow in module
@@ -342,6 +348,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 					}
 					if !hasGrow {
 						memBelow4GiB = true
+						if mt.EffectivePageSizeLog2() == 16 {
+							memBelow4GiB64K = true
+						}
 						if shift := mt.EffectivePageSizeLog2(); shift <= 31 && mt.Limits.Min <= (uint64(1)<<(31-shift)) {
 							memBelow2GiB = true
 						}
@@ -352,13 +361,21 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 
 	if f.HasAnyLoop && fastTier {
-		(&zColdFunc{f}).optimizeLoopFast(cfg, memBelow4GiB, memMinBytes, idomValid, dceDirty)
+		(&zColdFunc{f}).optimizeLoopFast(cfg, memBelow4GiB, memBelow4GiB64K, memMinBytes, idomValid, dceDirty)
 	} else if f.HasAnyLoop {
-		if err := (&zColdFunc{f}).optimizeLoopT3(cfg, tgt, nCode, memBelow4GiB, memBelow2GiB, memMinBytes, allowCondStore, fastTier, idomValid, dceDirty); err != nil {
+		if err := (&zColdFunc{f}).optimizeLoopT3(cfg, tgt, nCode, memBelow4GiB, memBelow4GiB64K, memBelow2GiB, memMinBytes, allowCondStore, fastTier, idomValid, dceDirty); err != nil {
 			return false, err
 		}
 	} else {
+		if cfg.V6GCMode && f.HasGCAlloc && f.OpFlags&FlagGC != 0 {
+			if ultraColdHook(f, ultraScalarReplaceGCV6Structs) {
+				f.runDCE()
+			}
+		}
 		if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
+			if ultraColdHook(f, ultraForwardGCV6StructLoads) {
+				f.runDCE()
+			}
 			ultraColdHook(f, ultraV6LoopFreeCSE)
 		}
 		if !fastTier && f.OpFlags&FlagDivRem != 0 {
@@ -369,9 +386,12 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		if f.OpFlags&FlagMem != 0 {
 			if !fastTier && f.OpFlags&FlagStore != 0 {
 				(&zRareFunc{f}).coalesceAdjacentConstStores()
+				if f.OpFlags&FlagShift != 0 && (&zRareFunc{f}).combineAdjacentByteStores() {
+					f.runDCE()
+				}
 			}
 			if cfg.GuardMode && !fastTier {
-				f.foldSafeLoadOffsets()
+				f.foldSafeLoadOffsetsMem(memBelow4GiB64K)
 				if f.OpFlags&FlagShift != 0 {
 					f.foldSafeScaledLoads(memBelow4GiB)
 				}
@@ -389,6 +409,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	f.runDCE()
 	if f.OpFlags&FlagDivRem != 0 {
 		(&zRareFunc{f}).markNonTrappingDivs()
+	}
+	if !fastTier && !f.HasAnyLoop && len(f.RPO) >= 3 && f.inlineTrivialReturnBlocks() {
+		f.runDCE()
 	}
 
 	// Unwrap negated/boolean-vs-zero branch conditions on 0/1 compare results.
@@ -441,7 +464,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 }
 
 //go:noinline
-func (zc *zColdFunc) optimizeLoopFast(cfg *OptimizeConfig, memBelow4GiB bool, memMinBytes uint64, idomValid, dceDirty bool) {
+func (zc *zColdFunc) optimizeLoopFast(cfg *OptimizeConfig, memBelow4GiB, memBelow4GiB64K bool, memMinBytes uint64, idomValid, dceDirty bool) {
 	f := zc.Func
 	if f.OpFlags&FlagDivRem != 0 {
 		(&zRareFunc{f}).lowerLoopConstDivRem()
@@ -499,7 +522,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 	cfg *OptimizeConfig,
 	tgt *Target,
 	nCode int,
-	memBelow4GiB, memBelow2GiB bool,
+	memBelow4GiB, memBelow4GiB64K, memBelow2GiB bool,
 	memMinBytes uint64,
 	allowCondStore, fastTier, idomValid, dceDirty bool,
 ) error {
@@ -575,6 +598,11 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if dceDirty {
 		f.runDCE()
 		dceDirty = false
+	}
+	if cfg.V6GCMode && f.HasGCAlloc && f.OpFlags&FlagGC != 0 {
+		if ultraColdHook(f, ultraScalarReplaceGCV6Structs) {
+			f.runDCE()
+		}
 	}
 	f.markConstRemat()
 	promotedDiamond, _ := zc.runLICM(cfg.GuardMode, memBelow4GiB, memMinBytes, cfg.CalleeClobbers, idomValid, cfg.V6ReadOnly, false)
@@ -693,7 +721,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 			unrolled = true
 			zc.foldUnrolledConstants()
 			if cfg.GuardMode && f.OpFlags&FlagMem != 0 {
-				f.foldSafeLoadOffsets()
+				f.foldSafeLoadOffsetsMem(memBelow4GiB64K)
 				if f.OpFlags&FlagShift != 0 {
 					f.foldSafeScaledLoads(memBelow4GiB)
 				}
@@ -709,7 +737,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 			unrolled = true
 			zc.foldUnrolledConstants()
 			if cfg.GuardMode && f.OpFlags&FlagMem != 0 {
-				f.foldSafeLoadOffsets()
+				f.foldSafeLoadOffsetsMem(memBelow4GiB64K)
 				if f.OpFlags&FlagShift != 0 {
 					f.foldSafeScaledLoads(memBelow4GiB)
 				}
@@ -730,6 +758,9 @@ func (zc *zColdFunc) optimizeLoopT3(
 	}
 	postDirty := false
 	if f.OpFlags&FlagMem != 0 {
+		if cfg.GuardMode && memBelow4GiB64K {
+			f.foldSafeLoadOffsetsMem(true)
+		}
 		f.foldKnownBoundOffsets()
 		postDirty = true
 	}
@@ -779,10 +810,18 @@ func (zc *zColdFunc) optimizeLoopT3(
 			if (&zRareFunc{f}).coalesceAdjacentConstStores() {
 				postDirty = true
 			}
+			if f.OpFlags&FlagShift != 0 && (&zRareFunc{f}).combineAdjacentByteStores() {
+				postDirty = true
+			}
 		}
 	}
 	if (cfg.GuardMode || f.MemAddr64) && (tgt.Caps.SupportsV128 || tgt.Arch == ArchAMD64) && f.OpFlags&FlagMem != 0 && (&zRareFunc{f}).runSLPVectorize(cfg.AllowFullSIMD) {
 		postDirty = true
+	}
+	if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
+		if ultraColdHook(f, ultraForwardGCV6StructLoads) {
+			postDirty = true
+		}
 	}
 	if postDirty {
 		f.runDCE()
@@ -797,6 +836,14 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if f.HasAnyCall {
 		rarePassHook(f, rareSplitCallFreeLoopExits, false)
 		rarePassHook(f, rareSplitOuterLoopGaps, false)
+	} else if f.HasAnyLoop && len(f.RPO) >= 4 && len(f.RPO) <= 512 && len(f.Nodes) <= 8192 {
+		minNodes := 96
+		if tgt.Arch == ArchARM64 {
+			minNodes = 192
+		}
+		if len(f.Nodes) >= minNodes {
+			rarePassHook(f, rareSplitOuterLoopGaps, false)
+		}
 	}
 	if unrolled && f.OpFlags&FlagStore != 0 && f.VecLoopMatcher == nil {
 		f.MatchVecPlans()

@@ -143,13 +143,21 @@ func (e *zColdEmitter) emitV6HdrStubs() {
 
 func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 	a := e.f.a
-	switch nd.Op {
-	case irGCV6Decode:
-		rRef := e.loadGP(nd.Arg0, RAX)
+	loadGCRefIdx := func(refID uint16) Reg {
+		rRef := e.loadGP(refID, RAX)
+		rn := &e.ir.Nodes[refID]
+		if rn.Op == irGCV6StructAlloc || rn.Op == irGCV6ArrayAlloc {
+			return rRef
+		}
 		e.raxVal = railIRNoVal
 		a.MovRegReg32(RAX, rRef)
+		return RAX
+	}
+	switch nd.Op {
+	case irGCV6Decode:
+		rIdx := loadGCRefIdx(nd.Arg0)
 		d := e.destGP(nd, RAX)
-		a.LeaScaled(d, gcCageBaseReg, RAX, 2, 0)
+		a.LeaScaled(d, gcCageBaseReg, rIdx, 2, 0)
 		e.commitGP(nd, d)
 
 	case irGCV6AsNonNull:
@@ -165,12 +173,36 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 		e.commitGP(nd, d)
 
 	case irGCV6ArrayLen:
+		if int(nd.Arg0) < len(e.fused) && e.fused[nd.Arg0] && e.ir.Nodes[nd.Arg0].Op == irGCV6Decode {
+			rIdx := loadGCRefIdx(e.ir.Nodes[nd.Arg0].Arg0)
+			d := e.destGP(nd, RAX)
+			a.LoadIdxScaled(d, gcCageBaseReg, rIdx, 2, v6types.ArrayLengthOffset, 4, false, false)
+			e.commitGP(nd, d)
+			return
+		}
 		rAddr := e.loadGP(nd.Arg0, RAX)
 		d := e.destGP(nd, RAX)
 		a.Load32(d, rAddr, v6types.ArrayLengthOffset)
 		e.commitGP(nd, d)
 
 	case irGCV6BoundsCheck:
+		e.zfVal, e.zfSignValid = railIRNoVal, false
+		e.cmpFlagVal = railIRNoVal
+		if idxNd := &e.ir.Nodes[nd.Arg0]; idxNd.Op == irConstI32 {
+			c := uint32(idxNd.Imm64)
+			if c == 0 {
+				rLen := e.loadGP(nd.Arg1, RDX)
+				a.TestSelf(rLen, false)
+				e.f.trapIf(condE, trapCastFailure)
+				return
+			}
+			if c <= 0x7FFF_FFFF {
+				rLen := e.loadGP(nd.Arg1, RDX)
+				a.AluRI(7, rLen, int32(c), false)
+				e.f.trapIf(condBE, trapCastFailure)
+				return
+			}
+		}
 		rIdx := e.loadGP(nd.Arg0, RAX)
 		rLen := e.loadGP(nd.Arg1, RDX)
 		a.Cmp32(rIdx, rLen)
@@ -180,6 +212,20 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 		sub := nd.Sub &^ irMemFlagMask
 		size := irMemSizeBytes(sub)
 		disp := int32(nd.Imm32)
+		if int(nd.Arg0) < len(e.fused) && e.fused[nd.Arg0] && e.ir.Nodes[nd.Arg0].Op == irGCV6Decode {
+			rIdx := loadGCRefIdx(e.ir.Nodes[nd.Arg0].Arg0)
+			if sub == irMemF32 || sub == irMemF64 {
+				d := e.destFP(nd, 0)
+				a.FLoadIdxScaled(d, gcCageBaseReg, rIdx, 2, disp, sub == irMemF64)
+				e.commitFP(nd, d)
+				return
+			}
+			signed, wide := irMemSignedWide(sub)
+			d := e.destGP(nd, RAX)
+			a.LoadIdxScaled(d, gcCageBaseReg, rIdx, 2, disp, size, signed, wide)
+			e.commitGP(nd, d)
+			return
+		}
 		base := e.loadGP(nd.Arg0, RAX)
 		if sub == irMemF32 || sub == irMemF64 {
 			d := e.destFP(nd, 0)
@@ -207,9 +253,9 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			e.rdxVal = railIRNoVal
 			e.rdxGlobalsValid = false
 			e.xmm0Val = railIRNoVal
-			isNullStore := e.ir.Nodes[nd.Arg1].Op.IsConst() && e.ir.Nodes[nd.Arg1].Imm64 == 0
+			isNonHeap := isNonHeapGCRefStore(e.ir, nd.Arg1)
 			barrierOff := int32(v6gc.CtxOffBarrierFlags)
-			if isNullStore {
+			if isNonHeap {
 				barrierOff = int32(v6gc.CtxOffMarkActive)
 			}
 			a.CmpImm32Mem(gcMutatorCtxReg, barrierOff, 0)
@@ -233,6 +279,18 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			e.rdxVal = railIRNoVal
 			e.rdxGlobalsValid = false
 			e.xmm0Val = railIRNoVal
+			return
+		}
+		if int(nd.Arg0) < len(e.fused) && e.fused[nd.Arg0] && e.ir.Nodes[nd.Arg0].Op == irGCV6Decode {
+			if sub == irMemF32 || sub == irMemF64 {
+				v := e.loadFP(nd.Arg1, 0)
+				rIdx := loadGCRefIdx(e.ir.Nodes[nd.Arg0].Arg0)
+				a.FStoreIdxScaled(gcCageBaseReg, rIdx, v, 2, disp, sub == irMemF64)
+				return
+			}
+			rIdx := loadGCRefIdx(e.ir.Nodes[nd.Arg0].Arg0)
+			v := e.loadGP(nd.Arg1, RDX)
+			a.StoreIdxScaled(gcCageBaseReg, rIdx, v, 2, disp, size)
 			return
 		}
 		if sub == irMemF32 || sub == irMemF64 {
@@ -270,29 +328,79 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			scale = 3
 		}
 		base := e.loadGP(nd.Arg0, RAX)
+		idxNd := &e.ir.Nodes[nd.Arg1]
+		if idxNd.Op == irConstI32 {
+			disp64 := uint64(uint32(idxNd.Imm64)) << scale
+			if disp64 <= 0x7FFF_FFFF {
+				disp := int32(disp64)
+				if sub == irMemF32 || sub == irMemF64 {
+					d := e.destFP(nd, 0)
+					a.FLoadDisp(d, base, disp, sub == irMemF64)
+					e.commitFP(nd, d)
+					return
+				}
+				signed, wide := irMemSignedWide(sub)
+				d := e.destGP(nd, RAX)
+				if !signed && size == 4 {
+					a.Load32(d, base, disp)
+				} else if !signed && size == 8 {
+					a.Load64(d, base, disp)
+				} else {
+					a.LoadIdx(d, base, RSP, disp, size, signed, wide)
+				}
+				e.commitGP(nd, d)
+				return
+			}
+		}
 		rIdx := e.loadGP(nd.Arg1, RDX)
-		e.rdxVal = railIRNoVal
-		e.rdxGlobalsValid = false
-		a.MovRegReg32(RDX, rIdx)
+		idxReg := rIdx
+		idxOp := idxNd.Op
+		if idxOp == irParam || idxOp == irPhi || idxOp == irGlobalGet || idxOp == irCall || idxOp == irCallIndirect || idxOp == irCopy || idxOp == irI32Smulh || idxOp == irSelect {
+			e.rdxVal = railIRNoVal
+			e.rdxGlobalsValid = false
+			a.MovRegReg32(RDX, rIdx)
+			idxReg = RDX
+		}
 		if sub == irMemF32 || sub == irMemF64 {
 			d := e.destFP(nd, 0)
-			a.FLoadIdxScaled(d, base, RDX, scale, 0, sub == irMemF64)
+			a.FLoadIdxScaled(d, base, idxReg, scale, 0, sub == irMemF64)
 			e.commitFP(nd, d)
 			return
 		}
 		signed, wide := irMemSignedWide(sub)
 		d := e.destGP(nd, RAX)
-		a.LoadIdxScaled(d, base, RDX, scale, 0, size, signed, wide)
+		a.LoadIdxScaled(d, base, idxReg, scale, 0, size, signed, wide)
 		e.commitGP(nd, d)
 
 	case irGCV6ElemAddr:
 		base := e.loadGP(nd.Arg0, RAX)
+		idxNd := &e.ir.Nodes[nd.Arg1]
+		if idxNd.Op == irConstI32 {
+			disp64 := uint64(uint32(idxNd.Imm64)) << nd.Sub
+			if disp64 <= 0x7FFF_FFFF {
+				d := e.destGP(nd, RAX)
+				if disp64 == 0 {
+					if d != base {
+						a.MovReg64(d, base)
+					}
+				} else {
+					a.LeaDisp(d, base, int32(disp64))
+				}
+				e.commitGP(nd, d)
+				return
+			}
+		}
 		rIdx := e.loadGP(nd.Arg1, RDX)
-		e.rdxVal = railIRNoVal
-		e.rdxGlobalsValid = false
-		a.MovRegReg32(RDX, rIdx)
+		idxReg := rIdx
+		idxOp := idxNd.Op
+		if idxOp == irParam || idxOp == irPhi || idxOp == irGlobalGet || idxOp == irCall || idxOp == irCallIndirect || idxOp == irCopy || idxOp == irI32Smulh || idxOp == irSelect {
+			e.rdxVal = railIRNoVal
+			e.rdxGlobalsValid = false
+			a.MovRegReg32(RDX, rIdx)
+			idxReg = RDX
+		}
 		d := e.destGP(nd, RAX)
-		a.LeaScaled(d, base, RDX, nd.Sub, 0)
+		a.LeaScaled(d, base, idxReg, nd.Sub, 0)
 		e.commitGP(nd, d)
 
 	case irGCV6RefFunc:
@@ -329,18 +437,21 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			a.TestSelf(RAX, true)
 			isNull = a.JccPlaceholder(condE)
 		}
+		skipI31Check := skipTagChecks || (!nonFinal && nd.Sub&4 != 0)
+		skipExternCheck := skipTagChecks || (!nonFinal && nd.Sub&8 != 0)
 		failI31, failExt := -1, -1
-		if !skipTagChecks {
+		if !skipI31Check {
 			a.TestImm(RAX, 1, false)
 			failI31 = a.JccPlaceholder(condNE)
+		}
+		if !skipExternCheck {
 			a.MovRegReg32(RDX, RAX)
 			a.ShiftImm(5, RDX, 28, false)
 			a.AluRI(7, RDX, 15, false)
 			failExt = a.JccPlaceholder(condAE)
 		}
 		a.MovRegReg32(RAX, RAX)
-		a.LeaScaled(RAX, gcCageBaseReg, RAX, 2, 0)
-		a.Load32(RAX, RAX, 0)
+		a.LoadIdxScaled(RAX, gcCageBaseReg, RAX, 2, 0, 4, false, false)
 		e.emitV6LoadExpectedHeaderInline(RDX, typeIdx)
 		a.Cmp32(RAX, RDX)
 		var done int
@@ -348,7 +459,7 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 		if !nonFinal {
 			a.SetccReg8(condE, d)
 			a.Movzx8(d, d, false)
-			if isNull < 0 && failI31 < 0 {
+			if isNull < 0 && failI31 < 0 && failExt < 0 {
 				e.commitGP(nd, d)
 				return
 			}
@@ -375,10 +486,12 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			a.PatchRel32(failOOB, a.Len())
 			a.XorSelf32(d)
 			doneOOB := a.JmpPlaceholder()
-			if failI31 >= 0 || (isNull >= 0 && !nullable) {
+			if failI31 >= 0 || failExt >= 0 || (isNull >= 0 && !nullable) {
 				failLbl := a.Len()
 				if failI31 >= 0 {
 					a.PatchRel32(failI31, failLbl)
+				}
+				if failExt >= 0 {
 					a.PatchRel32(failExt, failLbl)
 				}
 				if isNull >= 0 && !nullable {
@@ -403,10 +516,12 @@ func (e *zColdEmitter) emitGCV6Op(nd *irNode) {
 			e.commitGP(nd, d)
 			return
 		}
-		if failI31 >= 0 || (isNull >= 0 && !nullable) {
+		if failI31 >= 0 || failExt >= 0 || (isNull >= 0 && !nullable) {
 			failLbl := a.Len()
 			if failI31 >= 0 {
 				a.PatchRel32(failI31, failLbl)
+			}
+			if failExt >= 0 {
 				a.PatchRel32(failExt, failLbl)
 			}
 			if isNull >= 0 && !nullable {
@@ -1125,6 +1240,32 @@ func (e *zColdEmitter) emitV6ArrayAllocStubs() error {
 	return nil
 }
 
+func isNonHeapGCRefStore(ir *irFunc, valID uint16) bool {
+	if valID == railIRNoVal || int(valID) >= len(ir.Nodes) {
+		return false
+	}
+	vn := &ir.Nodes[valID]
+	if vn.Op.IsConst() {
+		return vn.Imm64 == 0 || vn.Imm64&1 != 0
+	}
+	if vn.Op == irI64ExtendI32U && vn.Arg0 != railIRNoVal && int(vn.Arg0) < len(ir.Nodes) {
+		inner := &ir.Nodes[vn.Arg0]
+		if inner.Op == irI32Or {
+			if (inner.Arg1 != railIRNoVal && ir.Nodes[inner.Arg1].Op == irConstI32 && ir.Nodes[inner.Arg1].Imm64&1 != 0) ||
+				(inner.Arg0 != railIRNoVal && ir.Nodes[inner.Arg0].Op == irConstI32 && ir.Nodes[inner.Arg0].Imm64&1 != 0) {
+				return true
+			}
+		}
+	}
+	if vn.Op == irI64Or {
+		if (vn.Arg1 != railIRNoVal && ir.Nodes[vn.Arg1].Op == irConstI64 && ir.Nodes[vn.Arg1].Imm64&1 != 0) ||
+			(vn.Arg0 != railIRNoVal && ir.Nodes[vn.Arg0].Op == irConstI64 && ir.Nodes[vn.Arg0].Imm64&1 != 0) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *zColdEmitter) emitV6RefBarrierStubs() {
 	if len(e.refBarrierStubs) == 0 {
 		return
@@ -1136,9 +1277,9 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() {
 		e.raxVal = railIRNoVal
 		e.rdxVal = railIRNoVal
 		e.rdxGlobalsValid = false
-		isNullVal := e.ir.Nodes[st.valID].Op.IsConst() && e.ir.Nodes[st.valID].Imm64 == 0
+		isNonHeap := isNonHeapGCRefStore(e.ir, st.valID)
 		skipSATB := -1
-		if !isNullVal {
+		if !isNonHeap {
 			a.CmpImm32Mem(gcMutatorCtxReg, int32(v6gc.CtxOffMarkActive), 0)
 			skipSATB = a.JccPlaceholder(condE)
 		}
@@ -1178,7 +1319,7 @@ func (e *zColdEmitter) emitV6RefBarrierStubs() {
 		} else {
 			a.Store64(base, st.disp, v)
 		}
-		if !isNullVal {
+		if !isNonHeap {
 			// Compute slotAddr = base + disp in RAX and mark card table.
 			if st.disp != 0 {
 				a.LeaDisp(RAX, base, st.disp)

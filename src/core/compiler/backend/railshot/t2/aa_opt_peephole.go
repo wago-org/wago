@@ -9,6 +9,8 @@ package t2
 
 import (
 	"math/bits"
+
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 )
 
 func (zr *zRareFunc) peepholeUmulh() {
@@ -641,6 +643,135 @@ func (f *Func) peepholeRangeChecks() {
 			wantInside := nd.Op == OpI32And
 			b0, ok0 := parseBound(nd.Arg0, wantInside)
 			if !ok0 {
+				// Fold 2-value equality disjunction / inequality conjunction on same variable:
+				//   (x == c1) | (x == c2)  ->  x <=u 1 (if {0,1}), (x | bit) == (c1 | bit) (if c1^c2 is pow2),
+				//                              or (x - lo) <=u 1 (if adjacent).
+				//   (x != c1) & (x != c2)  ->  x >u 1, (x | bit) != (c1 | bit), or (x - lo) >u 1.
+				parseEqConst := func(cid uint16, wantEq bool) (uint16, uint64, bool, bool) {
+					if cid == NoVal || int(cid) >= len(f.Nodes) {
+						return 0, 0, false, false
+					}
+					cn := &f.Nodes[cid]
+					if cn.Dead {
+						return 0, 0, false, false
+					}
+					if wantEq && cn.Op == OpI32Eqz && cn.Arg0 != NoVal && !f.Nodes[cn.Arg0].Op.IsConst() {
+						return cn.Arg0, 0, false, true
+					}
+					if wantEq && cn.Op == OpI64Eqz && cn.Arg0 != NoVal && !f.Nodes[cn.Arg0].Op.IsConst() {
+						return cn.Arg0, 0, true, true
+					}
+					if cn.Arg0 == NoVal || cn.Arg1 == NoVal {
+						return 0, 0, false, false
+					}
+					a0, a1 := &f.Nodes[cn.Arg0], &f.Nodes[cn.Arg1]
+					if (wantEq && cn.Op == OpI32Eq) || (!wantEq && cn.Op == OpI32Ne) {
+						if a1.Op == OpConstI32 && !a0.Op.IsConst() {
+							return cn.Arg0, uint64(uint32(a1.Imm64)), false, true
+						}
+						if a0.Op == OpConstI32 && !a1.Op.IsConst() {
+							return cn.Arg1, uint64(uint32(a0.Imm64)), false, true
+						}
+					} else if (wantEq && cn.Op == OpI64Eq) || (!wantEq && cn.Op == OpI64Ne) {
+						if a1.Op == OpConstI64 && !a0.Op.IsConst() {
+							return cn.Arg0, a1.Imm64, true, true
+						}
+						if a0.Op == OpConstI64 && !a1.Op.IsConst() {
+							return cn.Arg1, a0.Imm64, true, true
+						}
+					}
+					return 0, 0, false, false
+				}
+				wantEq := nd.Op == OpI32Or
+				x0, c0, is64_0, eok0 := parseEqConst(nd.Arg0, wantEq)
+				x1, c1, is64_1, eok1 := parseEqConst(nd.Arg1, wantEq)
+				if eok0 && eok1 && x0 == x1 && is64_0 == is64_1 && c0 != c1 && len(f.Nodes) < MaxNodes-6 {
+					constOp, typ := OpConstI32, MtI32
+					orOp, subOp := OpI32Or, OpI32Sub
+					eqOp, neOp, leUOp, gtUOp := OpI32Eq, OpI32Ne, OpI32LeU, OpI32GtU
+					if is64_0 {
+						constOp, typ = OpConstI64, MtI64
+						orOp, subOp = OpI64Or, OpI64Sub
+						eqOp, neOp, leUOp, gtUOp = OpI64Eq, OpI64Ne, OpI64LeU, OpI64GtU
+					}
+					lo, hi := c0, c1
+					if lo > hi {
+						lo, hi = hi, lo
+					}
+					diff := c0 ^ c1
+					if lo == 0 && hi == 1 {
+						cOne := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: constOp, Typ: typ, Imm64: 1, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+						})
+						b.Nodes = SlabAppendOne(f.Slab, b.Nodes, 0)
+						copy(b.Nodes[idx+1:], b.Nodes[idx:])
+						b.Nodes[idx] = cOne
+						idx++
+						nd = &f.Nodes[nid]
+						if wantEq {
+							nd.Op = leUOp
+						} else {
+							nd.Op = gtUOp
+						}
+						nd.Arg0, nd.Arg1 = x0, cOne
+					} else if diff != 0 && (diff&(diff-1)) == 0 {
+						cBit := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: constOp, Typ: typ, Imm64: diff, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+						})
+						orID := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: orOp, Typ: typ, Arg0: x0, Arg1: cBit, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+						})
+						cTgt := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: constOp, Typ: typ, Imm64: c0 | diff, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+						})
+						b.Nodes = SlabAppend(f.Slab, b.Nodes, 0, 0, 0)
+						copy(b.Nodes[idx+3:], b.Nodes[idx:])
+						b.Nodes[idx], b.Nodes[idx+1], b.Nodes[idx+2] = cBit, orID, cTgt
+						idx += 3
+						nd = &f.Nodes[nid]
+						if wantEq {
+							nd.Op = eqOp
+						} else {
+							nd.Op = neOp
+						}
+						nd.Arg0, nd.Arg1 = orID, cTgt
+					} else if (!is64_0 && uint32(hi) == uint32(lo)+1) || (is64_0 && hi == lo+1) {
+						cLo := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: constOp, Typ: typ, Imm64: lo, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+						})
+						subID := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: subOp, Typ: typ, Arg0: x0, Arg1: cLo, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot,
+						})
+						cOne := uint16(len(f.Nodes))
+						f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+							Op: constOp, Typ: typ, Imm64: 1, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
+							Block: bid, PhysReg: RegNone, HomeSlot: NoSlot, Remat: true,
+						})
+						b.Nodes = SlabAppend(f.Slab, b.Nodes, 0, 0, 0)
+						copy(b.Nodes[idx+3:], b.Nodes[idx:])
+						b.Nodes[idx], b.Nodes[idx+1], b.Nodes[idx+2] = cLo, subID, cOne
+						idx += 3
+						nd = &f.Nodes[nid]
+						if wantEq {
+							nd.Op = leUOp
+						} else {
+							nd.Op = gtUOp
+						}
+						nd.Arg0, nd.Arg1 = subID, cOne
+					}
+				}
 				continue
 			}
 			b1, ok1 := parseBound(nd.Arg1, wantInside)
@@ -941,6 +1072,310 @@ func (zr *zRareFunc) peepholeBswap32() {
 			}
 		}
 	}
+
+	// 64-bit byte-swap idioms -> single OpI64Bswap (REV Xd, Xn / BSWAP r64).
+	hasI64Or := false
+	for i := 0; i < nNodes; i++ {
+		if !f.Nodes[i].Dead && f.Nodes[i].Op == OpI64Or {
+			hasI64Or = true
+			break
+		}
+	}
+	if !hasI64Or {
+		return
+	}
+	isConst64 := func(id uint16, want uint64) bool {
+		return id != NoVal && int(id) < nNodes && f.Nodes[id].Op == OpConstI64 && f.Nodes[id].Imm64 == want
+	}
+	const64Shift := func(id uint16) (uint64, bool) {
+		if id == NoVal || int(id) >= nNodes || f.Nodes[id].Op != OpConstI64 {
+			return 0, false
+		}
+		return f.Nodes[id].Imm64 & 63, true
+	}
+	const64Mask := func(id uint16) (uint64, bool) {
+		if id == NoVal || int(id) >= nNodes || f.Nodes[id].Op != OpConstI64 {
+			return 0, false
+		}
+		return f.Nodes[id].Imm64, true
+	}
+	// Pattern A: 8-way shift+mask OR-tree.
+	matchByte64 := func(id uint16) (uint16, uint8, bool) {
+		if id == NoVal || int(id) >= nNodes {
+			return NoVal, 0, false
+		}
+		nd := &f.Nodes[id]
+		if nd.Dead || nd.Arg0 == NoVal || nd.Arg1 == NoVal {
+			return NoVal, 0, false
+		}
+		switch nd.Op {
+		case OpI64ShrU:
+			sh, ok := const64Shift(nd.Arg1)
+			if !ok {
+				return NoVal, 0, false
+			}
+			if sh == 56 {
+				return nd.Arg0, 1 << 0, true // src byte 7 -> dst byte 0
+			}
+			an := &f.Nodes[nd.Arg0]
+			if !an.Dead && an.Op == OpI64And && an.Arg0 != NoVal && an.Arg1 != NoVal {
+				var x uint16
+				var m uint64
+				if mv, okM := const64Mask(an.Arg1); okM {
+					x, m = an.Arg0, mv
+				} else if mv, okM := const64Mask(an.Arg0); okM {
+					x, m = an.Arg1, mv
+				} else {
+					return NoVal, 0, false
+				}
+				for dst := uint64(0); dst < 4; dst++ {
+					src := 7 - dst
+					if sh == (src-dst)*8 && m == (uint64(0xFF)<<(src*8)) {
+						return x, uint8(1) << dst, true
+					}
+				}
+			}
+		case OpI64Shl:
+			sh, ok := const64Shift(nd.Arg1)
+			if !ok {
+				return NoVal, 0, false
+			}
+			if sh == 56 {
+				return nd.Arg0, 1 << 7, true // src byte 0 -> dst byte 7
+			}
+			an := &f.Nodes[nd.Arg0]
+			if !an.Dead && an.Op == OpI64And && an.Arg0 != NoVal && an.Arg1 != NoVal {
+				var x uint16
+				var m uint64
+				if mv, okM := const64Mask(an.Arg1); okM {
+					x, m = an.Arg0, mv
+				} else if mv, okM := const64Mask(an.Arg0); okM {
+					x, m = an.Arg1, mv
+				} else {
+					return NoVal, 0, false
+				}
+				for dst := uint64(4); dst < 8; dst++ {
+					src := 7 - dst
+					if sh == (dst-src)*8 && m == (uint64(0xFF)<<(src*8)) {
+						return x, uint8(1) << dst, true
+					}
+				}
+			}
+		case OpI64And:
+			var sID uint16
+			var m uint64
+			if mv, okM := const64Mask(nd.Arg1); okM {
+				sID, m = nd.Arg0, mv
+			} else if mv, okM := const64Mask(nd.Arg0); okM {
+				sID, m = nd.Arg1, mv
+			} else {
+				return NoVal, 0, false
+			}
+			if sID == NoVal || int(sID) >= nNodes {
+				return NoVal, 0, false
+			}
+			sn := &f.Nodes[sID]
+			if sn.Dead || sn.Arg0 == NoVal || sn.Arg1 == NoVal {
+				return NoVal, 0, false
+			}
+			sh, ok := const64Shift(sn.Arg1)
+			if !ok {
+				return NoVal, 0, false
+			}
+			if sn.Op == OpI64ShrU {
+				for dst := uint64(0); dst < 4; dst++ {
+					src := 7 - dst
+					if sh == (src-dst)*8 && m == (uint64(0xFF)<<(dst*8)) {
+						return sn.Arg0, uint8(1) << dst, true
+					}
+				}
+			} else if sn.Op == OpI64Shl {
+				for dst := uint64(4); dst < 8; dst++ {
+					src := 7 - dst
+					if sh == (dst-src)*8 && m == (uint64(0xFF)<<(dst*8)) {
+						return sn.Arg0, uint8(1) << dst, true
+					}
+				}
+			}
+		}
+		return NoVal, 0, false
+	}
+	var collectOrBytes64 func(id uint16, depth int) (uint16, uint8, bool)
+	collectOrBytes64 = func(id uint16, depth int) (uint16, uint8, bool) {
+		if depth > 8 || id == NoVal || int(id) >= nNodes {
+			return NoVal, 0, false
+		}
+		nd := &f.Nodes[id]
+		if nd.Dead {
+			return NoVal, 0, false
+		}
+		if nd.Op == OpI64Or || nd.Op == OpI64Add {
+			x0, m0, ok0 := collectOrBytes64(nd.Arg0, depth+1)
+			if !ok0 {
+				return NoVal, 0, false
+			}
+			x1, m1, ok1 := collectOrBytes64(nd.Arg1, depth+1)
+			if !ok1 || x0 != x1 || (m0&m1) != 0 {
+				return NoVal, 0, false
+			}
+			return x0, m0 | m1, true
+		}
+		return matchByte64(id)
+	}
+	// Pattern C: 3-step butterfly swap helper: ((v & hiMask) >> sh) | ((v & loMask) << sh)
+	matchMaskedSwap := func(id uint16, sh uint64, loMask, hiMask uint64) (uint16, bool) {
+		if id == NoVal || int(id) >= nNodes {
+			return NoVal, false
+		}
+		nd := &f.Nodes[id]
+		if nd.Dead || nd.Op != OpI64Or || nd.Arg0 == NoVal || nd.Arg1 == NoVal {
+			return NoVal, false
+		}
+		matchHalf := func(hid uint16) (uint16, bool, bool) { // (src, isLeft, ok)
+			if hid == NoVal || int(hid) >= nNodes {
+				return NoVal, false, false
+			}
+			hn := &f.Nodes[hid]
+			if hn.Dead || hn.Arg0 == NoVal || hn.Arg1 == NoVal {
+				return NoVal, false, false
+			}
+			if hn.Op == OpI64Shl || hn.Op == OpI64ShrU {
+				s, ok := const64Shift(hn.Arg1)
+				if !ok || s != sh {
+					return NoVal, false, false
+				}
+				an := &f.Nodes[hn.Arg0]
+				if an.Dead || an.Op != OpI64And || an.Arg0 == NoVal || an.Arg1 == NoVal {
+					return NoVal, false, false
+				}
+				want := loMask
+				if hn.Op == OpI64ShrU {
+					want = hiMask
+				}
+				if isConst64(an.Arg1, want) {
+					return an.Arg0, hn.Op == OpI64Shl, true
+				}
+				if isConst64(an.Arg0, want) {
+					return an.Arg1, hn.Op == OpI64Shl, true
+				}
+			} else if hn.Op == OpI64And {
+				var sID uint16
+				var m uint64
+				if mv, ok := const64Mask(hn.Arg1); ok {
+					sID, m = hn.Arg0, mv
+				} else if mv, ok := const64Mask(hn.Arg0); ok {
+					sID, m = hn.Arg1, mv
+				} else {
+					return NoVal, false, false
+				}
+				sn := &f.Nodes[sID]
+				if sn.Dead || (sn.Op != OpI64Shl && sn.Op != OpI64ShrU) || sn.Arg0 == NoVal || sn.Arg1 == NoVal {
+					return NoVal, false, false
+				}
+				s, ok := const64Shift(sn.Arg1)
+				if !ok || s != sh {
+					return NoVal, false, false
+				}
+				if sn.Op == OpI64Shl && m == hiMask {
+					return sn.Arg0, true, true
+				}
+				if sn.Op == OpI64ShrU && m == loMask {
+					return sn.Arg0, false, true
+				}
+			}
+			return NoVal, false, false
+		}
+		x0, l0, ok0 := matchHalf(nd.Arg0)
+		if !ok0 {
+			return NoVal, false
+		}
+		x1, l1, ok1 := matchHalf(nd.Arg1)
+		if !ok1 || x0 != x1 || l0 == l1 {
+			return NoVal, false
+		}
+		return x0, true
+	}
+	matchSwap32 := func(id uint16) (uint16, bool) {
+		if id == NoVal || int(id) >= nNodes {
+			return NoVal, false
+		}
+		nd := &f.Nodes[id]
+		if nd.Dead || nd.Arg0 == NoVal || nd.Arg1 == NoVal {
+			return NoVal, false
+		}
+		if (nd.Op == OpI64Rotl || nd.Op == OpI64Rotr) && isConst64(nd.Arg1, 32) {
+			return nd.Arg0, true
+		}
+		if nd.Op == OpI64Or {
+			a0, a1 := &f.Nodes[nd.Arg0], &f.Nodes[nd.Arg1]
+			if !a0.Dead && !a1.Dead {
+				if a0.Op == OpI64Shl && a1.Op == OpI64ShrU && a0.Arg0 == a1.Arg0 && isConst64(a0.Arg1, 32) && isConst64(a1.Arg1, 32) {
+					return a0.Arg0, true
+				}
+				if a1.Op == OpI64Shl && a0.Op == OpI64ShrU && a0.Arg0 == a1.Arg0 && isConst64(a0.Arg1, 32) && isConst64(a1.Arg1, 32) {
+					return a0.Arg0, true
+				}
+			}
+		}
+		return NoVal, false
+	}
+	// Pattern B: (zext(bswap32(wrap(x))) << 32) | zext(bswap32(wrap(x >>u 32))).
+	matchTwoBswap32 := func(aID, bID uint16) (uint16, bool) {
+		if aID == NoVal || bID == NoVal || int(aID) >= nNodes || int(bID) >= nNodes {
+			return NoVal, false
+		}
+		an, bn := &f.Nodes[aID], &f.Nodes[bID]
+		if an.Dead || bn.Dead || an.Op != OpI64Shl || !isConst64(an.Arg1, 32) || bn.Op != OpI64ExtendI32U {
+			return NoVal, false
+		}
+		if an.Arg0 == NoVal || f.Nodes[an.Arg0].Op != OpI64ExtendI32U {
+			return NoVal, false
+		}
+		bsLo := &f.Nodes[f.Nodes[an.Arg0].Arg0]
+		bsHi := &f.Nodes[bn.Arg0]
+		if bsLo.Dead || bsHi.Dead || bsLo.Op != OpI32Bswap || bsHi.Op != OpI32Bswap {
+			return NoVal, false
+		}
+		wLo := &f.Nodes[bsLo.Arg0]
+		wHi := &f.Nodes[bsHi.Arg0]
+		if wLo.Dead || wHi.Dead || wLo.Op != OpI32WrapI64 || wHi.Op != OpI32WrapI64 {
+			return NoVal, false
+		}
+		shr := &f.Nodes[wHi.Arg0]
+		if !shr.Dead && shr.Op == OpI64ShrU && shr.Arg0 == wLo.Arg0 && isConst64(shr.Arg1, 32) {
+			return wLo.Arg0, true
+		}
+		return NoVal, false
+	}
+
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op != OpI64Or || nd.Arg0 == NoVal || nd.Arg1 == NoVal {
+				continue
+			}
+			if x, ok := matchTwoBswap32(nd.Arg0, nd.Arg1); ok {
+				nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI64Bswap, x, NoVal, NoVal
+				continue
+			}
+			if x, ok := matchTwoBswap32(nd.Arg1, nd.Arg0); ok {
+				nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI64Bswap, x, NoVal, NoVal
+				continue
+			}
+			if mid, ok := matchMaskedSwap(nid, 8, 0x00FF00FF00FF00FF, 0xFF00FF00FF00FF00); ok {
+				if sw32, ok2 := matchMaskedSwap(mid, 16, 0x0000FFFF0000FFFF, 0xFFFF0000FFFF0000); ok2 {
+					if x, ok3 := matchSwap32(sw32); ok3 {
+						nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI64Bswap, x, NoVal, NoVal
+						continue
+					}
+				}
+			}
+			if x, mask, ok := collectOrBytes64(nid, 0); ok && mask == 0xFF {
+				nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI64Bswap, x, NoVal, NoVal
+			}
+		}
+	}
 }
 
 // runLocalCSE eliminates duplicate pure expressions within each basic block
@@ -1050,12 +1485,23 @@ func (zr *zColdFunc) peepholeKnownBits() bool {
 							o, z = ones[nd.Arg0], zeros[nd.Arg0]
 						}
 					}
-				case OpLoad:
+				case OpLoad, OpGCV6StructGet, OpGCV6ArrayLoad:
 					switch nd.Sub &^ MemFlagMask {
 					case MemI8U:
 						z = 0xFFFFFF00
 					case MemI16U:
 						z = 0xFFFF0000
+					}
+				case OpCall:
+					if nd.Sub == 0 && int(nd.Imm32) < len(f.CalleeReturnFacts) {
+						rf := f.CalleeReturnFacts[nd.Imm32]
+						if rf.Flags&analysis.ReturnFactKnownBits != 0 {
+							o = uint32(rf.KnownOne)
+							z = uint32(rf.KnownZero)
+						}
+						if rf.Flags&analysis.ReturnFactNonNegI32 != 0 {
+							z |= 0x80000000
+						}
 					}
 				case OpI32Or:
 					if nd.Arg0 != NoVal && nd.Arg1 != NoVal {
@@ -1084,6 +1530,71 @@ func (zr *zColdFunc) peepholeKnownBits() bool {
 							o1, z1 := ones[nd.Arg1], zeros[nd.Arg1]
 							o = (o0 & z1) | (z0 & o1)
 							z = (o0 & o1) | (z0 & z1)
+						}
+					}
+				case OpI32Rotl, OpI32Rotr:
+					if nd.Arg0 != NoVal && nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 {
+						if vis[nd.Arg0] == 0 {
+							ready = false
+						} else {
+							k := int(uint32(f.Nodes[nd.Arg1].Imm64) & 31)
+							if nd.Op == OpI32Rotr {
+								k = -k
+							}
+							o = bits.RotateLeft32(ones[nd.Arg0], k)
+							z = bits.RotateLeft32(zeros[nd.Arg0], k)
+						}
+					}
+				case OpI32Extend8S:
+					if nd.Arg0 != NoVal {
+						if vis[nd.Arg0] == 0 {
+							ready = false
+						} else {
+							o0, z0 := ones[nd.Arg0], zeros[nd.Arg0]
+							o = o0 & 0xFF
+							z = z0 & 0xFF
+							if o0&0x80 != 0 {
+								o |= 0xFFFFFF00
+							}
+							if z0&0x80 != 0 {
+								z |= 0xFFFFFF00
+							}
+						}
+					}
+				case OpI32Extend16S:
+					if nd.Arg0 != NoVal {
+						if vis[nd.Arg0] == 0 {
+							ready = false
+						} else {
+							o0, z0 := ones[nd.Arg0], zeros[nd.Arg0]
+							o = o0 & 0xFFFF
+							z = z0 & 0xFFFF
+							if o0&0x8000 != 0 {
+								o |= 0xFFFF0000
+							}
+							if z0&0x8000 != 0 {
+								z |= 0xFFFF0000
+							}
+						}
+					}
+				case OpI32RemU:
+					if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 {
+						d := uint32(f.Nodes[nd.Arg1].Imm64)
+						if d > 0 {
+							w := bits.Len32(d - 1)
+							if w < 32 {
+								z = ^uint32(0) << uint(w)
+							}
+						}
+					}
+				case OpI32DivU:
+					if nd.Arg1 != NoVal && f.Nodes[nd.Arg1].Op == OpConstI32 {
+						d := uint32(f.Nodes[nd.Arg1].Imm64)
+						if d > 1 {
+							w := bits.Len32(0xFFFFFFFF / d)
+							if w < 32 {
+								z = ^uint32(0) << uint(w)
+							}
 						}
 					}
 				case OpI32Shl:
@@ -1370,6 +1881,59 @@ func (zr *zColdFunc) peepholeKnownBits() bool {
 						nd.Arg1 = NoVal
 						folded = true
 					}
+				}
+			case OpI32Extend8S:
+				if nd.Arg0 != NoVal && vis[nd.Arg0] != 0 && (ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (zeros[nd.Arg0]&0xFFFFFF80) == 0xFFFFFF80 {
+					nd.Op = OpCopy
+					nd.Arg1 = NoVal
+					folded = true
+				}
+			case OpI32Extend16S:
+				if nd.Arg0 != NoVal && vis[nd.Arg0] != 0 && (ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (zeros[nd.Arg0]&0xFFFF8000) == 0xFFFF8000 {
+					nd.Op = OpCopy
+					nd.Arg1 = NoVal
+					folded = true
+				}
+			case OpI32DivS, OpI32RemS:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal && vis[nd.Arg0] != 0 && vis[nd.Arg1] != 0 &&
+					(ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (ones[nd.Arg1]&zeros[nd.Arg1]) == 0 &&
+					(zeros[nd.Arg0]&0x80000000) != 0 && (zeros[nd.Arg1]&0x80000000) != 0 {
+					if nd.Op == OpI32DivS {
+						nd.Op = OpI32DivU
+					} else {
+						nd.Op = OpI32RemU
+					}
+					folded = true
+				}
+			case OpI64ExtendI32S:
+				// When the i32 operand's sign bit (bit 31) is known 0,
+				// signed extension == zero extension (often 0 instructions!).
+				if nd.Arg0 != NoVal && vis[nd.Arg0] != 0 && (ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (zeros[nd.Arg0]&0x80000000) != 0 {
+					nd.Op = OpI64ExtendI32U
+					folded = true
+				}
+			case OpI32ShrS:
+				// When bit 31 is known 0, arithmetic right shift == logical right shift.
+				if nd.Arg0 != NoVal && vis[nd.Arg0] != 0 && (ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (zeros[nd.Arg0]&0x80000000) != 0 {
+					nd.Op = OpI32ShrU
+					folded = true
+				}
+			case OpI32LtS, OpI32LeS, OpI32GtS, OpI32GeS:
+				// When both operands have bit 31 known 0, signed compare == unsigned compare.
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal && vis[nd.Arg0] != 0 && vis[nd.Arg1] != 0 &&
+					(ones[nd.Arg0]&zeros[nd.Arg0]) == 0 && (ones[nd.Arg1]&zeros[nd.Arg1]) == 0 &&
+					(zeros[nd.Arg0]&0x80000000) != 0 && (zeros[nd.Arg1]&0x80000000) != 0 {
+					switch nd.Op {
+					case OpI32LtS:
+						nd.Op = OpI32LtU
+					case OpI32LeS:
+						nd.Op = OpI32LeU
+					case OpI32GtS:
+						nd.Op = OpI32GtU
+					case OpI32GeS:
+						nd.Op = OpI32GeU
+					}
+					folded = true
 				}
 			}
 		}

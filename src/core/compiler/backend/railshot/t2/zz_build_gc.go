@@ -8,6 +8,8 @@
 package t2
 
 import (
+	"encoding/binary"
+
 	v6types "github.com/wago-org/wago/internal/gc/types"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	"github.com/wago-org/wago/src/core/runtime/abi"
@@ -124,12 +126,114 @@ func (b *zColdBuilder) lowerReturnCallRef(r *wasm.Reader) error {
 			return ErrFallback
 		}
 	}
+	// Direct devirtualization: if the callee ref is a known OpGCV6RefFunc,
+	// lower straight to a direct return_call (enabling tail-inlining/self-loop).
+	if topRef := b.valStack[len(b.valStack)-1]; topRef != NoVal && b.fn.Nodes[topRef].Op == OpGCV6RefFunc {
+		fidx := int(b.fn.Nodes[topRef].Imm32)
+		if _, err := b.popVal(); err != nil {
+			return err
+		}
+		return b.lowerReturnCall(fidx)
+	}
+	// Closed-world monomorphic & bimorphic devirtualization for return_call_ref.
+	if b.allowInline && b.inlineDepth == 0 {
+		if targets, okClosed := b.closedWorldCallRefTargets(typeIdx); okClosed && (len(targets) == 1 || len(targets) == 2) {
+			if len(targets) == 1 {
+				refVal, err := b.popVal()
+				if err != nil {
+					return err
+				}
+				if b.fn.Nodes[refVal].RefKind != 2 && b.fn.Nodes[refVal].RefKind != 3 {
+					if _, err := b.addNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: refVal, Arg1: NoVal, RefKind: 2}); err != nil {
+						return err
+					}
+				}
+				return b.lowerReturnCall(b.importedFuncs + targets[0])
+			}
+			t0, t1 := targets[0], targets[1]
+			c0, c1 := &b.m.Code[t0], &b.m.Code[t1]
+			if p <= 8 && len(c0.BodyBytes) <= 128 && len(c1.BodyBytes) <= 128 &&
+				b.inlineNodes < 4096 && len(b.fn.Nodes) < MaxNodes-512 && len(b.fn.Blocks) < MaxBlocks-16 &&
+				b.canInlineTailCallee(c0.BodyBytes) && b.canInlineTailCallee(c1.BodyBytes) {
+				refVal, err := b.popVal()
+				if err != nil {
+					return err
+				}
+				if b.fn.Nodes[refVal].RefKind != 2 && b.fn.Nodes[refVal].RefKind != 3 {
+					if _, err := b.addNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: refVal, Arg1: NoVal, RefKind: 2}); err != nil {
+						return err
+					}
+				}
+				var argsBuf [8]uint16
+				args := argsBuf[:p]
+				for i := p - 1; i >= 0; i-- {
+					v, err := b.popVal()
+					if err != nil {
+						return err
+					}
+					args[i] = v
+				}
+				fn0Ref, err := b.addGVNNode(Node{Op: OpGCV6RefFunc, Typ: MtI64, Imm32: uint32(t0)}, false)
+				if err != nil {
+					return err
+				}
+				isT0, err := b.addGVNNode(Node{Op: OpI64Eq, Typ: MtI32, Arg0: refVal, Arg1: fn0Ref}, false)
+				if err != nil {
+					return err
+				}
+				blk0, err := b.newBlock(b.LoopDepth)
+				if err != nil {
+					return err
+				}
+				blk1, err := b.newBlock(b.LoopDepth)
+				if err != nil {
+					return err
+				}
+				entryBlk := b.curBlk
+				b.fn.Blocks[entryBlk].Term = TermBranch
+				b.fn.Blocks[entryBlk].TermCond = isT0
+				b.fn.Blocks[entryBlk].Succ0 = blk0
+				b.fn.Blocks[entryBlk].Succ1 = blk1
+				b.addEdge(entryBlk, blk0)
+				b.addEdge(entryBlk, blk1)
+				savedDefs := append([]uint16(nil), b.curDefs...)
+				gvnMark := len(b.gvnUndo)
+
+				// Branch 0: tail-call t0
+				b.curBlk = blk0
+				b.unreachable = false
+				b.carryCaches(entryBlk, blk0)
+				for _, a := range args {
+					b.pushVal(a)
+				}
+				if err := b.lowerReturnCall(b.importedFuncs + t0); err != nil {
+					return err
+				}
+
+				// Branch 1: tail-call t1
+				b.gvnUnwind(gvnMark)
+				copy(b.curDefs, savedDefs)
+				b.curBlk = blk1
+				b.unreachable = false
+				b.carryCaches(entryBlk, blk1)
+				for _, a := range args {
+					b.pushVal(a)
+				}
+				if err := b.lowerReturnCall(b.importedFuncs + t1); err != nil {
+					return err
+				}
+				b.gvnUnwind(gvnMark)
+				b.unreachable = true
+				return nil
+			}
+		}
+	}
 	var sub uint8
 	if b.callerRegABI {
 		if !b.regABIEnabled || len(ft.Results) > 1 {
 			return ErrFallback
 		}
-		calleeRegABI := SigFitsRegABI(b.target, ft) || (len(b.m.Tables) == 0 && !b.v6NoRefRegABI && SigFitsV6RefRegABI(b.target, ft))
+		calleeRegABI := SigFitsRegABI(b.target, ft) || (!b.v6NoRefRegABI && SigFitsV6RefRegABI(b.target, ft))
 		if !calleeRegABI {
 			return ErrFallback
 		}
@@ -190,7 +294,7 @@ func (b *zColdBuilder) lowerCallRef(r *wasm.Reader) error {
 	// Closed-world devirtualization for call_ref when there are no imported
 	// functions/tables and only 1 (monomorphic) or 2 tiny leaf (bimorphic)
 	// local functions in the module match the call_ref signature.
-	if b.allowInline && b.inlineDepth == 0 && b.m.ImportedFuncCount() == 0 && len(b.m.Imports) == 0 && len(b.m.Tables) == 0 {
+	if b.allowInline && b.inlineDepth == 0 {
 		if targets, okClosed := b.closedWorldCallRefTargets(typeIdx); okClosed && (len(targets) == 1 || len(targets) == 2) {
 			if len(targets) == 1 {
 				refVal, err := b.popVal()
@@ -207,7 +311,7 @@ func (b *zColdBuilder) lowerCallRef(r *wasm.Reader) error {
 			// Bimorphic: both targets must be small call-free, loop-free leaves.
 			t0, t1 := targets[0], targets[1]
 			c0, c1 := &b.m.Code[t0], &b.m.Code[t1]
-			if len(c0.BodyBytes) <= 64 && len(c1.BodyBytes) <= 64 &&
+			if p <= 8 && len(c0.BodyBytes) <= 128 && len(c1.BodyBytes) <= 128 &&
 				b.inlineNodes < 4096 && len(b.fn.Nodes) < MaxNodes-512 && len(b.fn.Blocks) < MaxBlocks-16 {
 				ok0, calls0, loops0 := b.canInlineCallee(c0.BodyBytes)
 				ok1, calls1, loops1 := b.canInlineCallee(c1.BodyBytes)
@@ -364,12 +468,12 @@ func (b *zColdBuilder) lowerCallRef(r *wasm.Reader) error {
 			return ErrFallback
 		}
 	}
-	// When len(m.Tables) == 0 && !lazyCompile && moduleOnlyInternalFuncRefs,
-	// instantiate.go publishes FuncRefEntryInternal (direct register ABI) for
-	// sigFitsRegABI functions (and sigFitsV6RefRegABI on arm64); when tables
-	// are present (or on amd64), ref-taking v6 callees use the wrapper entry (Sub == 2).
+	// When !lazyCompile && moduleOnlyInternalFuncRefs, instantiate.go publishes
+	// FuncRefEntryInternal (direct register ABI) for sigFitsRegABI and
+	// sigFitsV6RefRegABI functions; when v6NoRefRegABI is set, ref-taking v6
+	// callees use the wrapper entry (Sub == 2).
 	callRefSub := uint8(1)
-	if len(b.m.Tables) != 0 || (!SigFitsRegABI(b.target, ft) && (b.target.Arch == ArchAMD64 || b.v6NoRefRegABI)) {
+	if !SigFitsRegABI(b.target, ft) && b.v6NoRefRegABI {
 		callRefSub = 2
 	}
 	id, err := b.addNode(Node{
@@ -725,6 +829,153 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		b.pushVal(id)
 		return nil
 
+	case 9: // array.new_data (const passive segment, no data.drop)
+		if !b.v6AllocMode || b.m == nil {
+			return ErrFallback
+		}
+		typeIdx, err := r.U32()
+		if err != nil || int(typeIdx) >= len(b.gcTypeLayouts) {
+			return ErrFallback
+		}
+		dataIdx, err := r.U32()
+		if err != nil || int(dataIdx) >= b.m.NumDataSegments() {
+			return ErrFallback
+		}
+		sk, ok := b.v6ArrayElemLayout(typeIdx)
+		if !ok || v6types.IsTracedRef(sk) {
+			return ErrFallback
+		}
+		memKind, resMT, _, ok := v6StorageToIRMem(sk, false)
+		if !ok {
+			return ErrFallback
+		}
+		elemSize := uint64(MemSizeBytes(memKind))
+		if elemSize == 0 || elemSize > 8 {
+			return ErrFallback
+		}
+		lenVal, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		offVal, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		if b.fn.Nodes[offVal].Op != OpConstI32 || b.fn.Nodes[lenVal].Op != OpConstI32 {
+			return ErrFallback
+		}
+		off := uint64(uint32(b.fn.Nodes[offVal].Imm64))
+		nElems := uint64(uint32(b.fn.Nodes[lenVal].Imm64))
+		if nElems > 64 {
+			return ErrFallback
+		}
+		seg := b.m.DataSegment(int(dataIdx))
+		if seg.Mode.Kind != wasm.DataPassive || off+nElems*elemSize > uint64(len(seg.Init)) {
+			return ErrFallback
+		}
+		// Ensure no function in the module can drop this passive data segment.
+		if !b.noDataDropChecked {
+			b.noDataDropChecked = true
+			b.noDataDrop = true
+			classifier := wasm.NewModuleInstructionClassifier(b.m, true)
+			var imm wasm.InstructionImmediate
+			for fi := range b.m.Code {
+				body := b.m.Code[fi].BodyBytes
+				if len(body) == 0 {
+					continue
+				}
+				rr := wasm.NewReader(body)
+				for rr.HasNext() {
+					op, err := rr.Byte()
+					if err != nil {
+						b.noDataDrop = false
+						break
+					}
+					if err := classifier.ClassifyInto(rr, op, &imm); err != nil {
+						b.noDataDrop = false
+						break
+					}
+					if op == 0xfc && imm.Subopcode == 9 { // data.drop
+						b.noDataDrop = false
+						break
+					}
+				}
+				if !b.noDataDrop {
+					break
+				}
+			}
+		}
+		if !b.noDataDrop {
+			return ErrFallback
+		}
+		objSize := (8 + nElems*elemSize + 7) &^ 7
+		if objSize > 65536 || len(b.fn.Nodes)+int(nElems)*2+8 >= MaxNodes {
+			return ErrFallback
+		}
+		b.memEpoch++
+		b.memCacheLen = 0
+		b.gcEpoch++
+		b.fn.HasGCAlloc = true
+		allocSub := uint8(2) // ptrFree
+		if objSize > 256 {
+			allocSub |= 1
+		}
+		id, err := b.addNode(Node{
+			Op: OpGCV6ArrayAlloc, Typ: MtI64, Sub: allocSub,
+			Arg0: lenVal, Arg1: NoVal,
+			Imm32: typeIdx, Imm64: elemSize,
+			IsGCRef: true,
+		})
+		if err != nil {
+			return err
+		}
+		if nElems > 0 {
+			addr, err := b.addGVNNode(Node{Op: OpGCV6Decode, Typ: MtI64, Arg0: id, Arg1: NoVal}, false)
+			if err != nil {
+				return err
+			}
+			stKind := memKind
+			if stKind == MemI32U {
+				stKind = MemI32
+			}
+			var cop Op
+			switch resMT {
+			case MtI32:
+				cop = OpConstI32
+			case MtI64:
+				cop = OpConstI64
+			case MtF32:
+				cop = OpConstF32
+			case MtF64:
+				cop = OpConstF64
+			default:
+				return ErrFallback
+			}
+			for i := uint64(0); i < nElems; i++ {
+				p := off + i*elemSize
+				var bits uint64
+				switch elemSize {
+				case 1:
+					bits = uint64(seg.Init[p])
+				case 2:
+					bits = uint64(binary.LittleEndian.Uint16(seg.Init[p : p+2]))
+				case 4:
+					bits = uint64(binary.LittleEndian.Uint32(seg.Init[p : p+4]))
+				case 8:
+					bits = binary.LittleEndian.Uint64(seg.Init[p : p+8])
+				}
+				cVal, err := b.addConst(cop, resMT, bits)
+				if err != nil {
+					return err
+				}
+				if _, err := b.addNode(Node{Op: OpGCV6StructSet, Typ: MtNone, Sub: stKind, Flags: FlagGCArrayAccess, Arg0: addr, Arg1: cVal, Imm32: uint32(8 + i*elemSize)}); err != nil {
+					return err
+				}
+			}
+		}
+		b.pushVal(id)
+		return nil
+
 	case 2, 3, 4: // struct.get, struct.get_s, struct.get_u
 		typeIdx, err := r.U32()
 		if err != nil {
@@ -912,11 +1163,23 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 				return err
 			}
 		}
+		var elemRK uint8
+		isImmutArr := false
+		if st, ok := b.m.TypeSubType(typeIdx); ok && st.Comp.Kind == wasm.CompArray {
+			isImmutArr = st.Comp.Array.Mut() == wasm.Const
+			if ef := st.Comp.Array.Storage(); !ef.Packed() {
+				elemRK = b.concreteHeapRefKind(typeIdx, ef.Val())
+			}
+		}
+		getSub := memKind
+		if isImmutArr {
+			getSub |= MemConstBaseFlag
+		}
 		if idxNd := &b.fn.Nodes[idx]; idxNd.Op == OpConstI32 {
 			elemSize := uint64(MemSizeBytes(memKind))
 			off := 8 + uint64(uint32(idxNd.Imm64))*elemSize
 			if off+elemSize <= 65536 {
-				id, err := b.addNode(Node{Op: OpGCV6StructGet, Typ: resMT, Sub: memKind, Flags: FlagGCArrayAccess, Arg0: addr, Arg1: NoVal, Imm32: uint32(off), IsGCRef: v6types.IsTracedRef(sk)})
+				id, err := b.addNode(Node{Op: OpGCV6StructGet, Typ: resMT, Sub: getSub, Flags: FlagGCArrayAccess, Arg0: addr, Arg1: NoVal, Imm32: uint32(off), IsGCRef: v6types.IsTracedRef(sk), RefKind: elemRK})
 				if err != nil {
 					return err
 				}
@@ -932,7 +1195,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		if err != nil {
 			return err
 		}
-		id, err := b.addNode(Node{Op: OpGCV6ArrayLoad, Typ: resMT, Sub: memKind, Arg0: payload, Arg1: idx, IsGCRef: v6types.IsTracedRef(sk)})
+		id, err := b.addNode(Node{Op: OpGCV6ArrayLoad, Typ: resMT, Sub: getSub, Arg0: payload, Arg1: idx, IsGCRef: v6types.IsTracedRef(sk), RefKind: elemRK})
 		if err != nil {
 			return err
 		}
@@ -1038,6 +1301,514 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		b.pushVal(id)
 		return nil
 
+	case 16: // array.fill
+		typeIdx, err := r.U32()
+		if err != nil {
+			return ErrFallback
+		}
+		if len(b.fn.Blocks) >= MaxBlocks-8 || len(b.fn.Nodes) >= MaxNodes-48 {
+			return ErrFallback
+		}
+		sk, ok := b.v6ArrayElemLayout(typeIdx)
+		if !ok {
+			return ErrFallback
+		}
+		memKind, _, shift, ok := v6StorageToIRMem(sk, false)
+		if !ok {
+			return ErrFallback
+		}
+		if memKind == MemI32U {
+			memKind = MemI32
+		}
+		if v6types.IsTracedRef(sk) && !b.v6ArrayElemIsI31(typeIdx) {
+			memKind |= MemRefBarrierFlag
+		}
+		nVal, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		val, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		dVal, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		ref, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		if b.fn.Nodes[ref].RefKind != 2 {
+			ref, err = b.addGVNNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: ref, Arg1: NoVal, IsGCRef: b.fn.Nodes[ref].IsGCRef, RefKind: 2}, false)
+			if err != nil {
+				return err
+			}
+		}
+		addr, err := b.addGVNNode(Node{Op: OpGCV6Decode, Typ: MtI64, Arg0: ref, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		arrLen, err := b.addGVNNode(Node{Op: OpGCV6ArrayLen, Typ: MtI32, Arg0: addr, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		d64, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: dVal, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		n64, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: nVal, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		end64, err := b.addGVNNode(Node{Op: OpI64Add, Typ: MtI64, Arg0: d64, Arg1: n64}, false)
+		if err != nil {
+			return err
+		}
+		len64, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: arrLen, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		oob, err := b.addGVNNode(Node{Op: OpI64GtU, Typ: MtI32, Arg0: end64, Arg1: len64}, false)
+		if err != nil {
+			return err
+		}
+		trapBlk, err := b.newBlock(b.LoopDepth)
+		if err != nil {
+			return err
+		}
+		okBlk, err := b.newBlock(b.LoopDepth)
+		if err != nil {
+			return err
+		}
+		preBlk, err := b.newBlock(b.LoopDepth)
+		if err != nil {
+			return err
+		}
+		loopBlk, err := b.newBlock(b.LoopDepth + 1)
+		if err != nil {
+			return err
+		}
+		doneBlk, err := b.newBlock(b.LoopDepth)
+		if err != nil {
+			return err
+		}
+		cur := b.curBlk
+		b.fn.Blocks[cur].Term = TermBranch
+		b.fn.Blocks[cur].TermCond = oob
+		b.fn.Blocks[cur].Succ0 = trapBlk
+		b.fn.Blocks[cur].Succ1 = okBlk
+		b.addEdge(cur, trapBlk)
+		b.addEdge(cur, okBlk)
+		b.fn.Blocks[trapBlk].Term = TermTrap
+		b.fn.Blocks[trapBlk].TermTrapCode = TrapCastFailure
+
+		b.curBlk = okBlk
+		b.fn.Blocks[okBlk].Term = TermBranch
+		b.fn.Blocks[okBlk].TermCond = nVal
+		b.fn.Blocks[okBlk].Succ0 = preBlk
+		b.fn.Blocks[okBlk].Succ1 = doneBlk
+		b.addEdge(okBlk, preBlk)
+		b.addEdge(okBlk, doneBlk)
+
+		b.curBlk = preBlk
+		eight, err := b.addConst(OpConstI64, MtI64, 8)
+		if err != nil {
+			return err
+		}
+		payload, err := b.addNode(Node{Op: OpI64Add, Typ: MtI64, Arg0: addr, Arg1: eight})
+		if err != nil {
+			return err
+		}
+		one, err := b.addConst(OpConstI32, MtI32, 1)
+		if err != nil {
+			return err
+		}
+		b.fn.Blocks[preBlk].Term = TermJump
+		b.fn.Blocks[preBlk].Succ0 = loopBlk
+		b.addEdge(preBlk, loopBlk)
+
+		b.curBlk = loopBlk
+		b.fn.Blocks[loopBlk].IsLoopHdr = true
+		b.fn.HasAnyLoop = true
+		idxPhiIdx, idxPhi, err := b.createPhi(loopBlk, 0xffff, MtI32, 2)
+		if err != nil {
+			return err
+		}
+		remPhiIdx, remPhi, err := b.createPhi(loopBlk, 0xffff, MtI32, 2)
+		if err != nil {
+			return err
+		}
+		elemAddr, err := b.addNode(Node{Op: OpGCV6ElemAddr, Typ: MtI64, Sub: shift, Arg0: payload, Arg1: idxPhi})
+		if err != nil {
+			return err
+		}
+		if _, err := b.addNode(Node{Op: OpGCV6StructSet, Typ: MtNone, Sub: memKind, Flags: FlagGCArrayAccess, Arg0: elemAddr, Arg1: val, Imm32: 0}); err != nil {
+			return err
+		}
+		idxNext, err := b.addNode(Node{Op: OpI32Add, Typ: MtI32, Arg0: idxPhi, Arg1: one})
+		if err != nil {
+			return err
+		}
+		remNext, err := b.addNode(Node{Op: OpI32Sub, Typ: MtI32, Arg0: remPhi, Arg1: one})
+		if err != nil {
+			return err
+		}
+		b.appendPhiInput(idxPhiIdx, preBlk, dVal)
+		b.appendPhiInput(idxPhiIdx, loopBlk, idxNext)
+		b.appendPhiInput(remPhiIdx, preBlk, nVal)
+		b.appendPhiInput(remPhiIdx, loopBlk, remNext)
+		b.fn.Blocks[loopBlk].Term = TermBranch
+		b.fn.Blocks[loopBlk].TermCond = remNext
+		b.fn.Blocks[loopBlk].Succ0 = loopBlk
+		b.fn.Blocks[loopBlk].Succ1 = doneBlk
+		b.addEdge(loopBlk, loopBlk)
+		b.addEdge(loopBlk, doneBlk)
+
+		b.curBlk = doneBlk
+		b.memEpoch++
+		b.memCacheLen = 0
+		return nil
+
+	case 17: // array.copy
+		dstType, err := r.U32()
+		if err != nil {
+			return ErrFallback
+		}
+		srcType, err := r.U32()
+		if err != nil {
+			return ErrFallback
+		}
+		if len(b.fn.Blocks) >= MaxBlocks-12 || len(b.fn.Nodes) >= MaxNodes-64 {
+			return ErrFallback
+		}
+		dstSK, ok := b.v6ArrayElemLayout(dstType)
+		if !ok {
+			return ErrFallback
+		}
+		srcSK, ok := b.v6ArrayElemLayout(srcType)
+		if !ok {
+			return ErrFallback
+		}
+		dstMemKind, _, dstShift, ok := v6StorageToIRMem(dstSK, false)
+		if !ok {
+			return ErrFallback
+		}
+		srcMemKind, srcResMT, _, ok := v6StorageToIRMem(srcSK, false)
+		if !ok || MemSizeBytes(dstMemKind) != MemSizeBytes(srcMemKind) {
+			return ErrFallback
+		}
+		if dstMemKind == MemI32U {
+			dstMemKind = MemI32
+		}
+		isTraced := v6types.IsTracedRef(dstSK)
+		if isTraced && !b.v6ArrayElemIsI31(dstType) {
+			dstMemKind |= MemRefBarrierFlag
+		}
+		nVal, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		sVal, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		srcRef, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		dVal, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		dstRef, err := b.popVal()
+		if err != nil {
+			return err
+		}
+		if b.fn.Nodes[dstRef].RefKind != 2 {
+			dstRef, err = b.addGVNNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: dstRef, Arg1: NoVal, IsGCRef: b.fn.Nodes[dstRef].IsGCRef, RefKind: 2}, false)
+			if err != nil {
+				return err
+			}
+		}
+		if b.fn.Nodes[srcRef].RefKind != 2 {
+			srcRef, err = b.addGVNNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: srcRef, Arg1: NoVal, IsGCRef: b.fn.Nodes[srcRef].IsGCRef, RefKind: 2}, false)
+			if err != nil {
+				return err
+			}
+		}
+		dstAddr, err := b.addGVNNode(Node{Op: OpGCV6Decode, Typ: MtI64, Arg0: dstRef, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		srcAddr, err := b.addGVNNode(Node{Op: OpGCV6Decode, Typ: MtI64, Arg0: srcRef, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		dstLen, err := b.addGVNNode(Node{Op: OpGCV6ArrayLen, Typ: MtI32, Arg0: dstAddr, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		srcLen, err := b.addGVNNode(Node{Op: OpGCV6ArrayLen, Typ: MtI32, Arg0: srcAddr, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		n64, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: nVal, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		d64, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: dVal, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		s64, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: sVal, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		dEnd64, err := b.addGVNNode(Node{Op: OpI64Add, Typ: MtI64, Arg0: d64, Arg1: n64}, false)
+		if err != nil {
+			return err
+		}
+		sEnd64, err := b.addGVNNode(Node{Op: OpI64Add, Typ: MtI64, Arg0: s64, Arg1: n64}, false)
+		if err != nil {
+			return err
+		}
+		dLen64, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: dstLen, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		sLen64, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: srcLen, Arg1: NoVal}, false)
+		if err != nil {
+			return err
+		}
+		oob1, err := b.addGVNNode(Node{Op: OpI64GtU, Typ: MtI32, Arg0: dEnd64, Arg1: dLen64}, false)
+		if err != nil {
+			return err
+		}
+		oob2, err := b.addGVNNode(Node{Op: OpI64GtU, Typ: MtI32, Arg0: sEnd64, Arg1: sLen64}, false)
+		if err != nil {
+			return err
+		}
+		oob, err := b.addGVNNode(Node{Op: OpI32Or, Typ: MtI32, Arg0: oob1, Arg1: oob2}, false)
+		if err != nil {
+			return err
+		}
+
+		trapBlk, err := b.newBlock(b.LoopDepth)
+		if err != nil {
+			return err
+		}
+		okBlk, err := b.newBlock(b.LoopDepth)
+		if err != nil {
+			return err
+		}
+		dirBlk, err := b.newBlock(b.LoopDepth)
+		if err != nil {
+			return err
+		}
+		fwdPre, err := b.newBlock(b.LoopDepth)
+		if err != nil {
+			return err
+		}
+		fwdLoop, err := b.newBlock(b.LoopDepth + 1)
+		if err != nil {
+			return err
+		}
+		bwdPre, err := b.newBlock(b.LoopDepth)
+		if err != nil {
+			return err
+		}
+		bwdLoop, err := b.newBlock(b.LoopDepth + 1)
+		if err != nil {
+			return err
+		}
+		doneBlk, err := b.newBlock(b.LoopDepth)
+		if err != nil {
+			return err
+		}
+
+		cur := b.curBlk
+		b.fn.Blocks[cur].Term = TermBranch
+		b.fn.Blocks[cur].TermCond = oob
+		b.fn.Blocks[cur].Succ0 = trapBlk
+		b.fn.Blocks[cur].Succ1 = okBlk
+		b.addEdge(cur, trapBlk)
+		b.addEdge(cur, okBlk)
+		b.fn.Blocks[trapBlk].Term = TermTrap
+		b.fn.Blocks[trapBlk].TermTrapCode = TrapCastFailure
+
+		b.curBlk = okBlk
+		b.fn.Blocks[okBlk].Term = TermBranch
+		b.fn.Blocks[okBlk].TermCond = nVal
+		b.fn.Blocks[okBlk].Succ0 = dirBlk
+		b.fn.Blocks[okBlk].Succ1 = doneBlk
+		b.addEdge(okBlk, dirBlk)
+		b.addEdge(okBlk, doneBlk)
+
+		b.curBlk = dirBlk
+		eight, err := b.addConst(OpConstI64, MtI64, 8)
+		if err != nil {
+			return err
+		}
+		dstPayload, err := b.addNode(Node{Op: OpI64Add, Typ: MtI64, Arg0: dstAddr, Arg1: eight})
+		if err != nil {
+			return err
+		}
+		srcPayload, err := b.addNode(Node{Op: OpI64Add, Typ: MtI64, Arg0: srcAddr, Arg1: eight})
+		if err != nil {
+			return err
+		}
+		one, err := b.addConst(OpConstI32, MtI32, 1)
+		if err != nil {
+			return err
+		}
+		sameArr, err := b.addNode(Node{Op: OpI64Eq, Typ: MtI32, Arg0: dstRef, Arg1: srcRef})
+		if err != nil {
+			return err
+		}
+		dGtS, err := b.addNode(Node{Op: OpI32GtU, Typ: MtI32, Arg0: dVal, Arg1: sVal})
+		if err != nil {
+			return err
+		}
+		goBwd, err := b.addNode(Node{Op: OpI32And, Typ: MtI32, Arg0: sameArr, Arg1: dGtS})
+		if err != nil {
+			return err
+		}
+		b.fn.Blocks[dirBlk].Term = TermBranch
+		b.fn.Blocks[dirBlk].TermCond = goBwd
+		b.fn.Blocks[dirBlk].Succ0 = bwdPre
+		b.fn.Blocks[dirBlk].Succ1 = fwdPre
+		b.addEdge(dirBlk, bwdPre)
+		b.addEdge(dirBlk, fwdPre)
+
+		b.curBlk = fwdPre
+		b.fn.Blocks[fwdPre].Term = TermJump
+		b.fn.Blocks[fwdPre].Succ0 = fwdLoop
+		b.addEdge(fwdPre, fwdLoop)
+
+		b.curBlk = fwdLoop
+		b.fn.Blocks[fwdLoop].IsLoopHdr = true
+		b.fn.HasAnyLoop = true
+		fdPhiIdx, fdPhi, err := b.createPhi(fwdLoop, 0xffff, MtI32, 2)
+		if err != nil {
+			return err
+		}
+		fsPhiIdx, fsPhi, err := b.createPhi(fwdLoop, 0xffff, MtI32, 2)
+		if err != nil {
+			return err
+		}
+		frPhiIdx, frPhi, err := b.createPhi(fwdLoop, 0xffff, MtI32, 2)
+		if err != nil {
+			return err
+		}
+		fVal, err := b.addNode(Node{Op: OpGCV6ArrayLoad, Typ: srcResMT, Sub: srcMemKind, Arg0: srcPayload, Arg1: fsPhi, IsGCRef: isTraced})
+		if err != nil {
+			return err
+		}
+		fDstElem, err := b.addNode(Node{Op: OpGCV6ElemAddr, Typ: MtI64, Sub: dstShift, Arg0: dstPayload, Arg1: fdPhi})
+		if err != nil {
+			return err
+		}
+		if _, err := b.addNode(Node{Op: OpGCV6StructSet, Typ: MtNone, Sub: dstMemKind, Flags: FlagGCArrayAccess, Arg0: fDstElem, Arg1: fVal, Imm32: 0}); err != nil {
+			return err
+		}
+		fdNext, err := b.addNode(Node{Op: OpI32Add, Typ: MtI32, Arg0: fdPhi, Arg1: one})
+		if err != nil {
+			return err
+		}
+		fsNext, err := b.addNode(Node{Op: OpI32Add, Typ: MtI32, Arg0: fsPhi, Arg1: one})
+		if err != nil {
+			return err
+		}
+		frNext, err := b.addNode(Node{Op: OpI32Sub, Typ: MtI32, Arg0: frPhi, Arg1: one})
+		if err != nil {
+			return err
+		}
+		b.appendPhiInput(fdPhiIdx, fwdPre, dVal)
+		b.appendPhiInput(fdPhiIdx, fwdLoop, fdNext)
+		b.appendPhiInput(fsPhiIdx, fwdPre, sVal)
+		b.appendPhiInput(fsPhiIdx, fwdLoop, fsNext)
+		b.appendPhiInput(frPhiIdx, fwdPre, nVal)
+		b.appendPhiInput(frPhiIdx, fwdLoop, frNext)
+		b.fn.Blocks[fwdLoop].Term = TermBranch
+		b.fn.Blocks[fwdLoop].TermCond = frNext
+		b.fn.Blocks[fwdLoop].Succ0 = fwdLoop
+		b.fn.Blocks[fwdLoop].Succ1 = doneBlk
+		b.addEdge(fwdLoop, fwdLoop)
+		b.addEdge(fwdLoop, doneBlk)
+
+		b.curBlk = bwdPre
+		nMinus1, err := b.addNode(Node{Op: OpI32Sub, Typ: MtI32, Arg0: nVal, Arg1: one})
+		if err != nil {
+			return err
+		}
+		dLast, err := b.addNode(Node{Op: OpI32Add, Typ: MtI32, Arg0: dVal, Arg1: nMinus1})
+		if err != nil {
+			return err
+		}
+		sLast, err := b.addNode(Node{Op: OpI32Add, Typ: MtI32, Arg0: sVal, Arg1: nMinus1})
+		if err != nil {
+			return err
+		}
+		b.fn.Blocks[bwdPre].Term = TermJump
+		b.fn.Blocks[bwdPre].Succ0 = bwdLoop
+		b.addEdge(bwdPre, bwdLoop)
+
+		b.curBlk = bwdLoop
+		b.fn.Blocks[bwdLoop].IsLoopHdr = true
+		bdPhiIdx, bdPhi, err := b.createPhi(bwdLoop, 0xffff, MtI32, 2)
+		if err != nil {
+			return err
+		}
+		bsPhiIdx, bsPhi, err := b.createPhi(bwdLoop, 0xffff, MtI32, 2)
+		if err != nil {
+			return err
+		}
+		brPhiIdx, brPhi, err := b.createPhi(bwdLoop, 0xffff, MtI32, 2)
+		if err != nil {
+			return err
+		}
+		bVal, err := b.addNode(Node{Op: OpGCV6ArrayLoad, Typ: srcResMT, Sub: srcMemKind, Arg0: srcPayload, Arg1: bsPhi, IsGCRef: isTraced})
+		if err != nil {
+			return err
+		}
+		bDstElem, err := b.addNode(Node{Op: OpGCV6ElemAddr, Typ: MtI64, Sub: dstShift, Arg0: dstPayload, Arg1: bdPhi})
+		if err != nil {
+			return err
+		}
+		if _, err := b.addNode(Node{Op: OpGCV6StructSet, Typ: MtNone, Sub: dstMemKind, Flags: FlagGCArrayAccess, Arg0: bDstElem, Arg1: bVal, Imm32: 0}); err != nil {
+			return err
+		}
+		bdNext, err := b.addNode(Node{Op: OpI32Sub, Typ: MtI32, Arg0: bdPhi, Arg1: one})
+		if err != nil {
+			return err
+		}
+		bsNext, err := b.addNode(Node{Op: OpI32Sub, Typ: MtI32, Arg0: bsPhi, Arg1: one})
+		if err != nil {
+			return err
+		}
+		brNext, err := b.addNode(Node{Op: OpI32Sub, Typ: MtI32, Arg0: brPhi, Arg1: one})
+		if err != nil {
+			return err
+		}
+		b.appendPhiInput(bdPhiIdx, bwdPre, dLast)
+		b.appendPhiInput(bdPhiIdx, bwdLoop, bdNext)
+		b.appendPhiInput(bsPhiIdx, bwdPre, sLast)
+		b.appendPhiInput(bsPhiIdx, bwdLoop, bsNext)
+		b.appendPhiInput(brPhiIdx, bwdPre, nVal)
+		b.appendPhiInput(brPhiIdx, bwdLoop, brNext)
+		b.fn.Blocks[bwdLoop].Term = TermBranch
+		b.fn.Blocks[bwdLoop].TermCond = brNext
+		b.fn.Blocks[bwdLoop].Succ0 = bwdLoop
+		b.fn.Blocks[bwdLoop].Succ1 = doneBlk
+		b.addEdge(bwdLoop, bwdLoop)
+		b.addEdge(bwdLoop, doneBlk)
+
+		b.curBlk = doneBlk
+		b.memEpoch++
+		b.memCacheLen = 0
+		return nil
+
 	case 20, 21: // ref.test, ref.test_null
 		exactTarget, heap, err := r.RefHeapType()
 		if err != nil {
@@ -1078,13 +1849,41 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			if rk == 2 {
 				flags |= 128 // skip null check (statically non-null)
 			}
-		} else if !nonFinal {
-			if b.curBlk == b.nonI31Blk && ref == b.nonI31Val {
-				flags |= 4 // skip i31 tag check (proven non-i31 on br_on_cast i31 fallthrough)
+		} else {
+			if rk == 3 {
+				flags |= 128 // statically non-null abstract ref
 			}
-			if b.moduleHasNoExternRef() {
-				flags |= 8 // skip externref tag check (module cannot produce externrefs)
+			if !nonFinal {
+				if b.curBlk == b.nonI31Blk && ref == b.nonI31Val {
+					flags |= 4 // skip i31 tag check (proven non-i31 on br_on_cast i31 fallthrough)
+				}
+				if b.moduleHasNoExternRef() {
+					flags |= 8 // skip externref tag check (module cannot produce externrefs)
+				}
+				if flags&(4|8) == (4 | 8) {
+					flags |= 64
+				}
 			}
+		}
+		if !nonFinal && flags&(64|128) == (64|128) {
+			addr, err := b.addGVNNode(Node{Op: OpGCV6Decode, Typ: MtI64, Arg0: ref, Arg1: NoVal}, false)
+			if err != nil {
+				return err
+			}
+			objHdr, err := b.addGVNNode(Node{Op: OpGCV6StructGet, Typ: MtI32, Sub: MemI32 | MemConstBaseFlag, Arg0: addr, Arg1: NoVal, Imm32: 0}, false)
+			if err != nil {
+				return err
+			}
+			expHdr, err := b.addGVNNode(Node{Op: OpGCV6TypeHeader, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Imm32: typeIdx}, false)
+			if err != nil {
+				return err
+			}
+			id, err := b.addGVNNode(Node{Op: OpI32Eq, Typ: MtI32, Arg0: objHdr, Arg1: expHdr}, false)
+			if err != nil {
+				return err
+			}
+			b.pushVal(id)
+			return nil
 		}
 		id, err := b.addGVNNode(Node{Op: OpGCV6RefTest, Typ: MtI32, Sub: flags, Arg0: ref, Arg1: NoVal, Imm32: typeIdx}, false)
 		if err != nil {
@@ -1135,12 +1934,20 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			if rk == 2 {
 				flags |= 128 // skip null check (statically non-null)
 			}
-		} else if !nonFinal {
-			if b.curBlk == b.nonI31Blk && ref == b.nonI31Val {
-				flags |= 4 // skip i31 tag check (proven non-i31 on br_on_cast i31 fallthrough)
+		} else {
+			if rk == 3 {
+				flags |= 128 // statically non-null abstract ref
 			}
-			if b.moduleHasNoExternRef() {
-				flags |= 8 // skip externref tag check (module cannot produce externrefs)
+			if !nonFinal {
+				if b.curBlk == b.nonI31Blk && ref == b.nonI31Val {
+					flags |= 4 // skip i31 tag check (proven non-i31 on br_on_cast i31 fallthrough)
+				}
+				if b.moduleHasNoExternRef() {
+					flags |= 8 // skip externref tag check (module cannot produce externrefs)
+				}
+				if flags&(4|8) == (4 | 8) {
+					flags |= 64
+				}
 			}
 		}
 		resRK := uint8(2)
@@ -1258,11 +2065,23 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 				if rk == 2 {
 					testFlags |= 128 // skip null check (statically non-null)
 				}
+			} else if rk == 3 {
+				testFlags |= 128 // statically non-null abstract ref
 			}
-			if heap1 >= 0 {
-				// Source heap type in br_on_cast is a concrete struct/array type:
-				// value cannot be i31 or externref!
+			if heap1 >= 0 || heap1 == -21 || heap1 == -22 {
+				// Source heap type in br_on_cast is a concrete struct/array type
+				// (or abstract struct/array): value cannot be i31 or externref!
 				testFlags |= 64
+			} else if !nonFinal && testFlags&64 == 0 {
+				if b.curBlk == b.nonI31Blk && ref == b.nonI31Val {
+					testFlags |= 4
+				}
+				if b.moduleHasNoExternRef() {
+					testFlags |= 8
+				}
+				if testFlags&(4|8) == (4 | 8) {
+					testFlags |= 64
+				}
 			}
 			if castFlags&0x01 == 0 {
 				testFlags |= 128 // source ref type is statically non-null
@@ -1320,7 +2139,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		b.pushVal(ref)
 		return nil
 
-	case 28: // ref.i31: zero-extended 32-bit ((uint32(v) << 1) | 1)
+	case 28: // ref.i31: zero-extended 32-bit ((uint32(v) << 1) | 1), always non-null (bit 0 == 1)
 		v, err := b.popVal()
 		if err != nil {
 			return err
@@ -1330,6 +2149,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 			if err != nil {
 				return err
 			}
+			b.fn.Nodes[res].RefKind = 3
 			b.pushVal(res)
 			return nil
 		}
@@ -1345,7 +2165,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		if err != nil {
 			return err
 		}
-		res, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: tagged, Arg1: NoVal}, false)
+		res, err := b.addGVNNode(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: tagged, Arg1: NoVal, RefKind: 3}, false)
 		if err != nil {
 			return err
 		}
@@ -1368,6 +2188,49 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		v, err := b.popVal()
 		if err != nil {
 			return err
+		}
+		if vn := &b.fn.Nodes[v]; vn.Op == OpConstI64 && vn.Imm64 != 0 {
+			var c uint32
+			if sub == 29 {
+				c = uint32(int32(uint32(vn.Imm64)) >> 1)
+			} else {
+				c = uint32(vn.Imm64) >> 1
+			}
+			res, err := b.addConst(OpConstI32, MtI32, uint64(c))
+			if err != nil {
+				return err
+			}
+			b.pushVal(res)
+			return nil
+		} else if vn.Op == OpI64ExtendI32U && vn.Arg0 != NoVal {
+			if orN := &b.fn.Nodes[vn.Arg0]; orN.Op == OpI32Or && orN.Arg0 != NoVal && orN.Arg1 != NoVal &&
+				b.fn.Nodes[orN.Arg1].Op == OpConstI32 && b.fn.Nodes[orN.Arg1].Imm64 == 1 {
+				if shlN := &b.fn.Nodes[orN.Arg0]; shlN.Op == OpI32Shl && shlN.Arg0 != NoVal && shlN.Arg1 != NoVal &&
+					b.fn.Nodes[shlN.Arg1].Op == OpConstI32 && b.fn.Nodes[shlN.Arg1].Imm64 == 1 {
+					if sub == 30 {
+						mask, err := b.addConst(OpConstI32, MtI32, 0x7fffffff)
+						if err != nil {
+							return err
+						}
+						res, err := b.addGVNNode(Node{Op: OpI32And, Typ: MtI32, Arg0: shlN.Arg0, Arg1: mask}, false)
+						if err != nil {
+							return err
+						}
+						b.pushVal(res)
+						return nil
+					}
+					one, err := b.addConst(OpConstI32, MtI32, 1)
+					if err != nil {
+						return err
+					}
+					res, err := b.addGVNNode(Node{Op: OpI32ShrS, Typ: MtI32, Arg0: orN.Arg0, Arg1: one}, false)
+					if err != nil {
+						return err
+					}
+					b.pushVal(res)
+					return nil
+				}
+			}
 		}
 		nv := v
 		if b.fn.Nodes[v].RefKind != 2 && b.fn.Nodes[v].RefKind != 3 {
@@ -1401,7 +2264,7 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 }
 
 func (b *zColdBuilder) closedWorldCallRefTargets(typeIdx uint32) ([]int, bool) {
-	if b.m == nil || b.m.ImportedFuncCount() != 0 || len(b.m.Imports) != 0 || len(b.m.Tables) != 0 {
+	if !b.moduleOnlyInternalFuncRefs() {
 		return nil, false
 	}
 	reqRef := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIdx}), false)

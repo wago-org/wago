@@ -243,8 +243,10 @@ func (*zT1Fn) compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeL
 	f.stagedTailDescriptors = hints.flags.has(hintHasTailCall)
 	f.stats, f.policy, f.gcFrameRoots = stats, policy, gcFrameRoots
 	f.gcV6ABI = sc.v6GCABI
+	f.sharedTailAdapterReturn = sc.sharedTailAdapterReturn
 	f.calleeSavedGPMask = sc.calleeSavedGP
 	f.calleeSavedFPMask = sc.calleeSavedFP
+	f.calleeSaveFP16 = sc.calleeSaveFP16
 	f.calleeSavedABI = sc.calleeSavedGP != 0
 	f.moduleEH, f.threadedMemory0 = moduleEH, mt0.Shared
 	f.hasLoop, f.moduleHasSIMD = hints.flags.has(hintHasLoop), moduleHasSIMD
@@ -410,7 +412,7 @@ func (*zT1Fn) compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeL
 		}
 	}
 	directReferenceABI := f.opt(optRegABI) && f.directReferenceRegABI(funcIdx, ft)
-	regABI := f.opt(optRegABI) && (directReferenceABI || sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m)))
+	regABI := f.opt(optRegABI) && (directReferenceABI || sigFitsRegABI(ft) || (f.stagedTailDescriptors && sigFitsReferenceResultRegABI(ft, f.m)) || (f.gcV6ABI && sigFitsV6RefRegABI(ft)))
 	if directReferenceABI && !hostAdapter {
 		return nil, nil, 0, fmt.Errorf("amd64: direct reference target %d has no wrapper adapter", funcIdx)
 	}
@@ -1559,6 +1561,23 @@ func (f *zT1Body) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD b
 		if rdiArgOff >= 0 {
 			a.Load64(RDI, RDI, rdiArgOff)
 		}
+		if f.sharedTailAdapterReturn {
+			if shape := sharedTailAdapterShape(f.ft); shape >= 0 {
+				leaSite := a.LeaRipPlaceholder(RSI)
+				f.relocs = append(f.relocs, callReloc{
+					at:     f.compactCallRelocField(leaSite),
+					gcStub: sharedTailAdapterStubKind(shape),
+				})
+				a.Push(RSI)
+				adapterCall = a.JmpPlaceholder()
+				f.adapterReturnOff = 0
+				f.adapterEndOff = a.Len()
+				if diagnosticsEnabled && f.stats != nil {
+					f.stats.NativeSize.HostAdapterBytes = a.Len()
+				}
+				goto adapterDone
+			}
+		}
 		adapterCall = a.CallRel32()
 		f.adapterReturnOff = adapterCall + 4
 		if preparedDirectFloatSupported && rN > 2 && sigIsFloatOnly(f.ft) {
@@ -1616,6 +1635,7 @@ func (f *zT1Body) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD b
 		if diagnosticsEnabled && f.stats != nil {
 			f.stats.NativeSize.HostAdapterBytes = a.Len()
 		}
+	adapterDone:
 	}
 
 	// Internal entry (frameless): RBX (linMem) is inherited from the caller —
@@ -1625,7 +1645,7 @@ func (f *zT1Body) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD b
 	if hostAdapter {
 		beforeAlign := a.Len()
 		align := internalEntryShouldAlign(a.Len(), len(c.BodyBytes), f.policy)
-		if f.stagedTailDescriptors {
+		if f.stagedTailDescriptors || f.gcV6ABI {
 			// Tail-call modules place a 4-byte backlink directly below the internal
 			// entry: its distance from this function's offset-0 adapter. An internal
 			// funcref descriptor names only the internal entry, and a wrapper-ABI

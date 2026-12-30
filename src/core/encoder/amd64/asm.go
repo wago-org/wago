@@ -1965,3 +1965,11 @@ func (a *Asm) Bswap32(r Reg) {
 	}
 	a.emit(0x0F, 0xC8|byte(r&7))
 }
+
+// Bswap64 reverses all eight bytes in a 64-bit register.
+func (a *Asm) Bswap64(r Reg) {
+	if regallocCheckEnabled {
+		a.regallocGPWrite(regallocGPRegMask(r))
+	}
+	a.emit(a.rex(true, false, false, r >= 8), 0x0F, 0xC8|byte(r&7))
+}
