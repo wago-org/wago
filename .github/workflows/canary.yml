@@ -187,7 +187,7 @@ jobs:
             goarch: amd64
             target: windows-amd64
             best_effort: false
-          - runner: blacksmith-2vcpu-windows-2025
+          - runner: windows-11-vs2026-arm
             goos: windows
             goarch: arm64
             target: windows-arm64
