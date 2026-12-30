@@ -1701,6 +1701,53 @@ func isBool01Op(op Op) bool {
 		(op >= OpF32Eq && op <= OpF64Ge)
 }
 
+func (f *Func) isBool01Node(id uint16, depth int) bool {
+	if id == NoVal || int(id) >= len(f.Nodes) {
+		return false
+	}
+	nd := &f.Nodes[id]
+	if nd.Dead {
+		return false
+	}
+	if isBool01Op(nd.Op) {
+		return true
+	}
+	if nd.Op == OpConstI32 {
+		return uint32(nd.Imm64) <= 1
+	}
+	if depth <= 0 {
+		return false
+	}
+	switch nd.Op {
+	case OpI32And:
+		return f.isBool01Node(nd.Arg0, depth-1) || f.isBool01Node(nd.Arg1, depth-1)
+	case OpI32Or, OpI32Xor:
+		return f.isBool01Node(nd.Arg0, depth-1) && f.isBool01Node(nd.Arg1, depth-1)
+	case OpSelect:
+		return nd.Typ == MtI32 && !nd.IsGCRef &&
+			f.isBool01Node(nd.Arg0, depth-1) && f.isBool01Node(nd.Arg1, depth-1)
+	case OpPhi:
+		if nd.Typ != MtI32 || nd.IsGCRef || int(nd.Arg0) >= len(f.Phis) {
+			return false
+		}
+		p := &f.Phis[nd.Arg0]
+		if p.InCount == 0 {
+			return false
+		}
+		for k := uint16(0); k < p.InCount; k++ {
+			iv := f.PhiInputs[p.InStart+uint32(k)].Val
+			if iv == id {
+				continue
+			}
+			if !f.isBool01Node(iv, depth-1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // foldAlgebraicIdentity folds zero-allocation algebraic identities on node nid
 // in-place (either remapping/killing nid, turning it into a constant, or
 // rewriting add(x, 0-y) <-> sub(x, y)). Returns (skipCSE, changed).
@@ -2342,7 +2389,7 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					return false, true
 				}
 			}
-			if nd.Typ == MtI32 && !nd.IsGCRef && !n2.Dead && isBool01Op(n2.Op) {
+			if nd.Typ == MtI32 && !nd.IsGCRef && !n2.Dead && f.isBool01Node(a2, 2) {
 				n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
 				if n0.Op == OpConstI32 && uint32(n0.Imm64) == 1 && n1.Op == OpConstI32 && uint32(n1.Imm64) == 0 {
 					return remapTo(a2)
@@ -2350,6 +2397,9 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				if n0.Op == OpConstI32 && uint32(n0.Imm64) == 0 && n1.Op == OpConstI32 && uint32(n1.Imm64) == 1 {
 					nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI32Eqz, a2, NoVal, NoVal
 					return false, true
+				}
+				if a0 == a2 && n1.Op == OpConstI32 && uint32(n1.Imm64) == 1 {
+					return foldConst32(1)
 				}
 			}
 			// Redundant select on equality/inequality or self-zero:
