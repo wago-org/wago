@@ -148,8 +148,7 @@ settings. Use `--global` for defaults across projects. The release can be
 Proposal overrides apply after the release. The Core 2.0 build includes fixed
 SIMD, and the Core 3.0 build adds relaxed SIMD. The `relaxed-simd` build setting
 can override that selection. Runtime settings still control which compiled
-features a particular runtime accepts. For example, threads remain opt-in
-when the build includes them.
+features a particular runtime accepts.
 
 From a Wago source checkout, `just build runtime` reads the build profile and
 produces `wago-runtime-standard-normal`. Use

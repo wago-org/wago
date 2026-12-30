@@ -6,18 +6,31 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
 
 ## [Unreleased]
 
+## [v0.1.0-beta.20] - 2026-12-30
+
 ### Added
 
 - Support signal-based guard-page bounds checks (`BoundsChecksSignalsBased`) for WebAssembly Threads and shared linear memories across Darwin, Linux, and Windows (`arm64` & `amd64`, Big Go & TinyGo), eliding software bounds checks on guarded 64 KiB shared memory 0.
+  ([#1130](https://github.com/wago-org/wago/pull/1130))
+- Add unified Railshot SSA core (`t2/`), 100% eager deterministic T1/T2/T3 tier routing, and RISC-V64 RVV auto-vectorization + `Zba`/`Zbb` bitmanip lowering.
+  ([#1135](https://github.com/wago-org/wago/pull/1135), [#1138](https://github.com/wago-org/wago/pull/1138))
 
 ### Changed
 
+- Major Railshot steady-state execution, compile latency, and RSS overhaul across ARM64, AMD64, and RISC-V 64:
+  - Multi-versioned SLP auto-vectorization, closed-world IPO & RTA `call_ref` devirtualization, auto-TCO, interprocedural register partitioning, threaded `br_table` dispatch, SWAR byte-scan lowering, `.rodata` constant folding, shadow-stack promotion, inner-loop scheduling, loop micro-extraction, and GC barrier elision.
+    ([#1132](https://github.com/wago-org/wago/pull/1132), [#1137](https://github.com/wago-org/wago/pull/1137), [#1138](https://github.com/wago-org/wago/pull/1138), [#1139](https://github.com/wago-org/wago/pull/1139))
+  - Closed-table hot-loop inline PIC devirtualization for `call_indirect`, inline constant-size `memory.copy`/`memory.fill` in guarded memory, boolean `select`-to-bitwise & bit-range merging, guarded variable-stride IV bounds-check elimination, compact non-loop constant `div`/`rem` strength reduction, static `KnownMaxU64` Memory64 bounds-check elision, extended WasmGC/`div_u`/`rem_u` zero-extension elision, and improved router hotness propagation & TinyGo lean passes.
+    ([#1141](https://github.com/wago-org/wago/pull/1141), [#1142](https://github.com/wago-org/wago/pull/1142), [#1143](https://github.com/wago-org/wago/pull/1143), [#1144](https://github.com/wago-org/wago/pull/1144), [#1145](https://github.com/wago-org/wago/pull/1145), [#1146](https://github.com/wago-org/wago/pull/1146), [#1147](https://github.com/wago-org/wago/pull/1147), [#1148](https://github.com/wago-org/wago/pull/1148))
+- Speed up `f32`, `f64`, and 16-byte `v128` WasmGC array and struct field accesses on ARM64 with in-place operands, loop-hoisted index checks, and scaled inline fast paths.
+  ([#1131](https://github.com/wago-org/wago/pull/1131), [#1133](https://github.com/wago-org/wago/pull/1133))
 - Update APE standalone compilation and universal `wago-installer.com` packing from `gape` to `go-ape` (`v0.5.1`), defaulting to `cape` compression, adding `lzma` compression and native `windows/arm64` APE targets, and updating runtime cache lookup (`GOAPE_CACHE_DIR` / `~/.go-ape/bin`).
-- Speed up `f32` and `f64` WasmGC `array.get` and `array.set` on ARM64 by reading local operands in place, checking each index once in loops, and using scaled loads and stores.
+  ([#1136](https://github.com/wago-org/wago/pull/1136))
 
 ### Fixed
 
-- Fix Railshot ARM64, AMD64, RISC-V 64, and shared compiler codegen, RailIR optimizer, and SIMD/NEON auto-vectorizer bugs (custom page sizes bounds checks, ARM64 `div_s`/`rem_s` by `-1` and negative powers of 2, `ALT_HOME` Tier C loop guard, `LICM` conditional-branch preheader hoisting, `foldDominatedBranches` float-compare negation, `threadConstBranchEdges` constants and dead predecessors, `promoteLoopGlobals` transitive remaps, `foldSafeLoadOffsets` scaled indices and barriers, `memarg.offset` 32-bit wraparound in auto-vectorizers, baseline `spillFloor`/register-pressure/`localBase`/WasmGC/trap-order/tail-ABI bugs).
+- Fix Railshot ARM64, AMD64, RISC-V 64, and shared compiler codegen, RailIR optimizer, and SIMD/NEON auto-vectorizer bugs (custom page sizes bounds checks, ARM64 `div_s`/`rem_s` by `-1` and negative powers of 2, `ALT_HOME` Tier C loop guard, `LICM` conditional-branch preheader hoisting, `foldDominatedBranches` float-compare negation, `threadConstBranchEdges` constants and dead predecessors, `promoteLoopGlobals` transitive remaps, `foldSafeLoadOffsets` scaled indices and barriers, `memarg.offset` 32-bit wraparound in auto-vectorizers, `elimLoopBoundsChecks` dominator-index lookup, baseline `spillFloor`/register-pressure/`localBase`/WasmGC/trap-order/tail-ABI bugs).
+  ([#1134](https://github.com/wago-org/wago/pull/1134), [#1145](https://github.com/wago-org/wago/pull/1145))
 - Fix machine-code encoder soundness bugs across ARM64, AMD64, and RISC-V 64 (`IndexedReuseAcceptsTarget` window ordering, `NeonFmulElemS` register range, `NeonHadd*` ADDP encoding, `PatchBranch14/19/26` validation, `FLdpOffset64` regalloc tracking, `pairImm7` and NEON shift/lane bounds, `StoreImmIdx` 8-byte sign extension, `BindRel32Tail`/`BindLocalRefTail` pointer alignment, and RV64 `Lhu`/`Sh`/`Fsw`/`Fsd` regalloc metadata).
 - Fix WebAssembly 2.0/3.0 decoder, validator, frontend, IR, and optimization catalog bugs (Stack Switching `switch`/`on switch`/`CompCont` rec-groups & subtyping, Custom Descriptors `struct.new_desc`/`ref.cast_desc_eq`/`ref.get_desc`, exception result-bearing tags, `ValidatedFuncUsesSIMD` for `v128` globals/calls, `ApplyValidatedBodyEdits` feature/limit revalidation, frontend GC fast-path bypass & custom page size limits, `lowerGCValType` validation, polymorphic `br_table` & `bareBit` IR verification, and `Selection.Enabled` / `buildfeatures.Custom`).
 - Fix `SLUICE`/`DREDGE` GC, core runtime, and `src/wago` lifecycle/concurrency bugs (multi-store SATB nursery recycling isolation, `ModeDredge` warm-pool/evacuation races and `ObjectType`/`*Typed`/checked-handle synchronization, `referenceLifetime.finalize` close race, `HostFuncRef` cross-module WasmGC type confusion, `Snapshot`/`Restore`/`Fork`/`Preinit`/`Codec` custom page sizes, `funcref` globals, passive elements/data, fuel bytecode instrumentation for WasmGC/EH/Stack Switching/Tag section ordering, Stack Switching `cont.bind`/`br`/`call_indirect`, sharded futex wait/notify wakeups, hardware dirty-page tracking on host writes and Linux RV64, DWARF/perf refcounting and symbolization, and `-tags=wagodebug`/`wago_profile`/`wago_no_guardpage`/`wago_standalone` build/runtime bugs).
@@ -1231,7 +1244,8 @@ with `v0.1.0-beta.8`; earlier prereleases remain available in the
   incomplete typed-select immediate decoding.
 - Fixed Beta discovery and retracted legacy tagged Canary module versions.
 
-[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.19...HEAD
+[Unreleased]: https://github.com/wago-org/wago/compare/v0.1.0-beta.20...HEAD
+[v0.1.0-beta.20]: https://github.com/wago-org/wago/compare/v0.1.0-beta.19...v0.1.0-beta.20
 [v0.1.0-beta.19]: https://github.com/wago-org/wago/compare/v0.1.0-beta.18...v0.1.0-beta.19
 [v0.1.0-beta.18]: https://github.com/wago-org/wago/compare/v0.1.0-beta.17...v0.1.0-beta.18
 [v0.1.0-beta.17]: https://github.com/wago-org/wago/compare/v0.1.0-beta.16...v0.1.0-beta.17
