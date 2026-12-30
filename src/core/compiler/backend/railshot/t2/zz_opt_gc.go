@@ -2619,7 +2619,20 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 					}
 				}
 				nEnt = dst
-			case OpCall, OpCallIndirect, OpTailCall:
+			case OpCall:
+				// If callee never mutates GC fields, preserve all non-GC-ref scalar entries;
+				// otherwise preserve only immutable scalar GC fields. Never extend GC-ref
+				// live ranges across calls (potential GC safepoints).
+				noGCWrite := int(nd.Imm32) < len(f.CalleeClobbers) && f.CalleeClobbers[nd.Imm32].NoGCWrite
+				dst := 0
+				for i := 0; i < nEnt; i++ {
+					if (noGCWrite || tbl[i].immut) && !f.Nodes[tbl[i].val].IsGCRef {
+						tbl[dst] = tbl[i]
+						dst++
+					}
+				}
+				nEnt = dst
+			case OpCallIndirect, OpTailCall:
 				// Immutable scalar GC fields cannot be mutated by callees.
 				dst := 0
 				for i := 0; i < nEnt; i++ {

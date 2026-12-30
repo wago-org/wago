@@ -1364,14 +1364,16 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 		loopHasGCAlloc := false
 		loopHasGCOps := false
 		loopHasCall := false
+		loopHasMemClobberCall := false
+		loopHasGCClobberCall := false
 		gcStructGetUnaliased := func(nd *Node) bool {
 			if v6ReadOnly {
 				return true
 			}
 			if nd.Flags&FlagGCArrayAccess != 0 {
-				return !loopHasCall && !loopHasArrayStore
+				return !loopHasGCClobberCall && !loopHasArrayStore
 			}
-			return nd.Sub&MemConstBaseFlag != 0 || (!loopHasCall && !loopHasGCStore)
+			return nd.Sub&MemConstBaseFlag != 0 || (!loopHasGCClobberCall && !loopHasGCStore)
 		}
 		var loopWrittenGlobals uint64 // bitmask for globals 0..63
 		loopWritesHighGlobal := false
@@ -1396,12 +1398,22 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 						if calleeClobbers[tgt].WritesHighGlobal {
 							loopWritesHighGlobal = true
 						}
+						if !calleeClobbers[tgt].NoMemWrite {
+							loopHasMemClobberCall = true
+						}
+						if !calleeClobbers[tgt].NoGCWrite {
+							loopHasGCClobberCall = true
+						}
 					} else {
 						loopWrittenGlobals = ^uint64(0)
 						loopWritesHighGlobal = true
+						loopHasMemClobberCall = true
+						loopHasGCClobberCall = true
 					}
 				} else if nd.Op == OpCallIndirect {
 					loopHasCall = true
+					loopHasMemClobberCall = true
+					loopHasGCClobberCall = true
 					if f.HasAllocCall {
 						loopHasGCAlloc = true
 					}
@@ -1424,6 +1436,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 					}
 				} else if nd.Op == OpMemGrow {
 					loopHasCall = true
+					loopHasMemClobberCall = true
 					loopHasUnknownStore = true
 				} else if nd.Op == OpMemCopy || nd.Op == OpMemFill {
 					loopHasUnknownStore = true
@@ -1648,7 +1661,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 			return cur, constOff, iv, scale, false
 		}
 		loadUnaliased := func(ld *Node) bool {
-			if loopHasCall || loopHasUnknownStore {
+			if loopHasMemClobberCall || loopHasUnknownStore {
 				return false
 			}
 			if loopStoreCount == 0 {
@@ -2142,7 +2155,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 			} else if nd.Op == OpGCV6StructGet && preUncond && !sawEffectOrTrap && gcStructGetUnaliased(nd) {
 				canHoist = isInvariant(nd.Arg0) || (nd.Flags&FlagGCArrayAccess == 0 && nd.Sub&MemConstBaseFlag != 0 && hoistImmutableGCOverDecode(nid))
 				nd = &f.Nodes[nid]
-			} else if nd.Op == OpMemSize && !loopHasCall {
+			} else if nd.Op == OpMemSize && !loopHasMemClobberCall {
 				canHoist = true
 			} else if nd.Op == OpGlobalGet {
 				if nd.Sub == 1 {
@@ -2349,7 +2362,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 					if isHoistablePure(nd) {
 						canHoist = true
 					} else if bodyHoisted < 8 {
-						if nd.Op == OpMemSize && !loopHasCall {
+						if nd.Op == OpMemSize && !loopHasMemClobberCall {
 							canHoist = true
 						} else if nd.Op == OpGlobalGet {
 							if nd.Sub == 1 {

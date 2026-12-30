@@ -1909,6 +1909,8 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 					if initClobbers[idx].GlobalsValid && !sc.calleeClobbers[idx].GlobalsValid {
 						sc.calleeClobbers[idx].WrittenGlobals = initClobbers[idx].WrittenGlobals
 						sc.calleeClobbers[idx].WritesHighGlobal = initClobbers[idx].WritesHighGlobal
+						sc.calleeClobbers[idx].NoMemWrite = initClobbers[idx].NoMemWrite
+						sc.calleeClobbers[idx].NoGCWrite = initClobbers[idx].NoGCWrite
 						sc.calleeClobbers[idx].GlobalsValid = true
 					}
 				}

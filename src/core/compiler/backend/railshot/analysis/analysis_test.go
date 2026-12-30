@@ -47,6 +47,56 @@ func TestBuildSCCWavesAndGlobalWrites(t *testing.T) {
 	if !plan.GlobalWrites[1].Valid || plan.GlobalWrites[1].WrittenGlobals != 1 {
 		t.Fatalf("expected transitive f1 WrittenGlobals=1, got %+v", plan.GlobalWrites[1])
 	}
+	if !plan.GlobalWrites[0].NoMemWrite || !plan.GlobalWrites[0].NoGCWrite {
+		t.Fatalf("expected f0 NoMemWrite=true NoGCWrite=true, got %+v", plan.GlobalWrites[0])
+	}
+	if !plan.GlobalWrites[1].NoMemWrite || !plan.GlobalWrites[1].NoGCWrite {
+		t.Fatalf("expected transitive f1 NoMemWrite=true NoGCWrite=true, got %+v", plan.GlobalWrites[1])
+	}
+}
+
+func TestBuildSCCWavesTransitiveMemWrite(t *testing.T) {
+	// f0 (leaf): i32.store (writes linear memory)
+	// f1 (leaf): nop (read-only)
+	// f2 (caller): call 0 (transitively writes linear memory)
+	// f3 (caller): call 1 (transitively read-only)
+	raw := []byte{
+		0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00,
+		0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type 0: ()->()
+		0x03, 0x05, 0x04, 0x00, 0x00, 0x00, 0x00, // f0..f3: type 0
+		0x05, 0x03, 0x01, 0x00, 0x01, // memory 0: min 1 page
+		0x0a, 0x19, 0x04,
+		0x09, 0x00, 0x41, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, 0x0b, // f0: i32.store 0, 1
+		0x03, 0x00, 0x01, 0x0b, // f1: nop
+		0x04, 0x00, 0x10, 0x00, 0x0b, // f2: call 0
+		0x04, 0x00, 0x10, 0x01, 0x0b, // f3: call 1
+	}
+	m, err := wasm.DecodeModule(raw)
+	if err != nil {
+		t.Fatalf("DecodeModule: %v", err)
+	}
+	infos := []SCCFuncInfo{
+		{IsWave0Leaf: true},
+		{IsWave0Leaf: true},
+		{HasDirectCall: true},
+		{HasDirectCall: true},
+	}
+	plan := BuildSCCWaves(m, infos, false)
+	if len(plan.WaveGroups) != 2 {
+		t.Fatalf("expected 2 SCC waves, got %d", len(plan.WaveGroups))
+	}
+	if plan.GlobalWrites[0].NoMemWrite {
+		t.Fatalf("f0 writes memory, expected NoMemWrite=false")
+	}
+	if !plan.GlobalWrites[1].NoMemWrite {
+		t.Fatalf("f1 is pure nop, expected NoMemWrite=true")
+	}
+	if plan.GlobalWrites[2].NoMemWrite {
+		t.Fatalf("f2 calls f0, expected transitive NoMemWrite=false")
+	}
+	if !plan.GlobalWrites[3].NoMemWrite {
+		t.Fatalf("f3 calls f1, expected transitive NoMemWrite=true")
+	}
 }
 
 func TestMergeReturnFacts(t *testing.T) {

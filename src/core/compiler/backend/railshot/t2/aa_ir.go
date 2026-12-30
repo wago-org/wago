@@ -866,6 +866,8 @@ type CalleeClobber struct {
 	Valid            bool
 	GlobalsValid     bool
 	WritesHighGlobal bool
+	NoMemWrite       bool // true iff callee (and transitive callees) never write/grow linear memory
+	NoGCWrite        bool // true iff callee (and transitive callees) never write WasmGC heap fields/elements
 }
 
 type AltHomeKind uint8
@@ -1391,6 +1393,7 @@ type Func struct {
 	VecLoopMatcher    func(f *Func, hdrID uint16) bool
 	VecPlans          map[uint16]*VecPlan
 	CalleeReturnFacts []analysis.ReturnFact
+	CalleeClobbers    []CalleeClobber
 
 	// Pooled geometric slabs reused across compilations.
 	Slab    *Slab
@@ -1735,6 +1738,7 @@ func ResetFunc(f *Func) *Func {
 	f.RegAllocated = false
 	f.VecLoopMatcher = nil
 	f.CalleeReturnFacts = nil
+	f.CalleeClobbers = nil
 	if f.VecPlans != nil {
 		clear(f.VecPlans)
 	}
@@ -1784,6 +1788,7 @@ func ReleaseFunc(f *Func) {
 	f.Target = nil
 	f.VecLoopMatcher = nil
 	f.CalleeReturnFacts = nil
+	f.CalleeClobbers = nil
 	f.VecPlans = nil
 	if f.builder != nil {
 		*f.builder = irBuilder{}
