@@ -499,14 +499,10 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 
 	f.markConstRemat()
-	if !fastTier {
-		if f.OpFlags&(FlagI64Mul|FlagShift) != 0 || len(f.RPO) >= 6 {
-			f.fuseOverflowChecks()
-		}
-		f.markPreRegAllocFusions()
-	} else {
-		f.Fused = f.Fused[:0]
+	if !fastTier && (f.OpFlags&(FlagI64Mul|FlagShift) != 0 || len(f.RPO) >= 6) {
+		f.fuseOverflowChecks()
 	}
+	f.markPreRegAllocFusions()
 	f.TmpSlab.ReclaimIfLarge(slabReclaimThreshold)
 	raFast := (fastTier || (!cfg.ForceAll && len(f.RPO) > 256 && len(f.Nodes) > 4096)) && !(f.HasAnyLoop && nCode < 32 && len(f.RPO) <= 512 && len(f.Nodes) <= 6144)
 	return raFast, nil

@@ -3142,7 +3142,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 	var gepBaseMaxEnd []int32
 	var gepBaseWeight []uint64
 	hasHighFanout := false
-	for v := 0; v < nNodes; v++ {
+	for v := 0; !fastTier && v < nNodes; v++ {
 		if ivStart[v] < 0 || ivEnd[v]-ivStart[v] < 32 {
 			continue
 		}

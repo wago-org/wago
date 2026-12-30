@@ -362,12 +362,10 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 					plan.T1Bytes += bl
 					continue
 				}
-				if bl > 128 {
-					plan.Tiers[i] = TierT2
-					plan.T2Funcs++
-					plan.T2Bytes += bl
-					continue
-				}
+				plan.Tiers[i] = TierT2
+				plan.T2Funcs++
+				plan.T2Bytes += bl
+				continue
 			}
 			plan.Tiers[i] = TierT3
 			plan.T3Funcs++
