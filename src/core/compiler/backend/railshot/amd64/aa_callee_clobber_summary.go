@@ -58,6 +58,8 @@ func buildModuleSCCWavesAMD64(m *wasm.Module, allHints []funcHints, hostAdapters
 		if gw.Valid {
 			initClobbers[i].WrittenGlobals = gw.WrittenGlobals
 			initClobbers[i].WritesHighGlobal = gw.WritesHighGlobal
+			initClobbers[i].NoMemWrite = gw.NoMemWrite
+			initClobbers[i].NoGCWrite = gw.NoGCWrite
 			initClobbers[i].GlobalsValid = true
 		}
 	}
@@ -163,6 +165,8 @@ func recordAMD64ClobberSummaryInto(i int, rl []callReloc, h funcHints, hasImport
 			if readFrom[i].GlobalsValid {
 				writeTo[i].WrittenGlobals = readFrom[i].WrittenGlobals
 				writeTo[i].WritesHighGlobal = readFrom[i].WritesHighGlobal
+				writeTo[i].NoMemWrite = readFrom[i].NoMemWrite
+				writeTo[i].NoGCWrite = readFrom[i].NoGCWrite
 				writeTo[i].GlobalsValid = true
 			}
 			return
@@ -172,6 +176,8 @@ func recordAMD64ClobberSummaryInto(i int, rl []callReloc, h funcHints, hasImport
 			if readFrom[i].GlobalsValid {
 				writeTo[i].WrittenGlobals = readFrom[i].WrittenGlobals
 				writeTo[i].WritesHighGlobal = readFrom[i].WritesHighGlobal
+				writeTo[i].NoMemWrite = readFrom[i].NoMemWrite
+				writeTo[i].NoGCWrite = readFrom[i].NoGCWrite
 				writeTo[i].GlobalsValid = true
 			}
 			return
@@ -201,5 +207,7 @@ func recordAMD64ClobberSummaryInto(i int, rl []callReloc, h funcHints, hasImport
 		Valid:            true,
 		GlobalsValid:     gValid,
 		WritesHighGlobal: wh,
+		NoMemWrite:       readFrom[i].NoMemWrite,
+		NoGCWrite:        readFrom[i].NoGCWrite,
 	}
 }

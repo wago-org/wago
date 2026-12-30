@@ -1523,7 +1523,8 @@ func (f *zRareFunc) promoteLoopStructFields() {
 					default:
 						ok = false
 					}
-					if !ok {
+					if !ok || nd.Arg1 == NoVal || int(nd.Arg1) >= len(f.Nodes) || f.Nodes[nd.Arg1].Typ != ftyp || f.Nodes[nd.Arg1].IsGCRef {
+						ok = false
 						break
 					}
 					if baseAddr == NoVal {
@@ -2618,7 +2619,20 @@ func (f *zRareFunc) forwardGCV6StructLoads() bool {
 					}
 				}
 				nEnt = dst
-			case OpCall, OpCallIndirect, OpTailCall:
+			case OpCall:
+				// If callee never mutates GC fields, preserve all non-GC-ref scalar entries;
+				// otherwise preserve only immutable scalar GC fields. Never extend GC-ref
+				// live ranges across calls (potential GC safepoints).
+				noGCWrite := int(nd.Imm32) < len(f.CalleeClobbers) && f.CalleeClobbers[nd.Imm32].NoGCWrite
+				dst := 0
+				for i := 0; i < nEnt; i++ {
+					if (noGCWrite || tbl[i].immut) && !f.Nodes[tbl[i].val].IsGCRef {
+						tbl[dst] = tbl[i]
+						dst++
+					}
+				}
+				nEnt = dst
+			case OpCallIndirect, OpTailCall:
 				// Immutable scalar GC fields cannot be mutated by callees.
 				dst := 0
 				for i := 0; i < nEnt; i++ {
@@ -3021,4 +3035,291 @@ func FuncCallsCanGCAlloc(m *wasm.Module, f *Func) bool {
 		}
 	}
 	return false
+}
+
+// isGCSafepoint reports whether op can trigger a GC cycle (minor or major),
+// promoting nursery objects to tenured space or starting an SATB mark cycle.
+func isGCSafepoint(op Op) bool {
+	switch op {
+	case OpCall, OpCallIndirect, OpTailCall, OpGCV6StructAlloc, OpGCV6ArrayAlloc, OpMemGrow, OpThrow:
+		return true
+	}
+	return false
+}
+
+// elideFreshGCWriteBarriers clears MemRefBarrierFlag on OpGCV6StructSet stores
+// targeting freshly allocated guaranteed-nursery objects when NO CFG path from
+// the allocation to the store crosses any GC safepoint (including safepoint-free
+// initializer loops and diamonds).
+//
+// Soundness against SLUICE (v6 GC):
+//   - Guaranteed-nursery allocations (struct/array <= 4096B <= MaxSmallObject)
+//     are never placed in LOS or tenured space during normal execution, and
+//     cannot be promoted before the next safepoint, so generational remembered-set
+//     card marks are unnecessary.
+//   - Because no safepoint occurred since allocation, the object was not part of
+//     any pre-existing SATB snapshot, so overwriting its slots requires no SATB
+//     old-value logging.
+//
+//go:noinline
+func (f *zRareFunc) elideFreshGCWriteBarriers() bool {
+	if !f.HasGCAlloc || len(f.Nodes) == 0 || len(f.RPO) == 0 {
+		return false
+	}
+	const maxTrackedAllocs = 64
+	const maxNurseryObjBytes = 4096 // strictly <= cage.MaxSmallObject (8192)
+	nNodes := len(f.Nodes)
+	nBlocks := len(f.Blocks)
+
+	mark := f.TmpSlab.Mark()
+	defer f.TmpSlab.Rewind(mark)
+
+	originBit := SlabMakeNoZero[uint8](f.TmpSlab, nNodes)
+	for i := range originBit {
+		originBit[i] = 0xFF
+	}
+
+	hasBarrierSet := false
+	hasZeroDefault := false
+	nAllocs := uint8(0)
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			switch nd.Op {
+			case OpGCV6StructSet:
+				if nd.Sub&MemRefBarrierFlag != 0 {
+					hasBarrierSet = true
+				}
+			case OpGCV6StructAlloc:
+				if nAllocs < maxTrackedAllocs && nd.Imm64 > 0 && nd.Imm64 <= maxNurseryObjBytes {
+					originBit[nid] = nAllocs
+					nAllocs++
+					if nd.Sub&1 != 0 && nd.Imm64 > 4 && nd.Imm64 <= 64 {
+						hasZeroDefault = true
+					}
+				}
+			case OpGCV6ArrayAlloc:
+				if nAllocs < maxTrackedAllocs && nd.Imm64 > 0 && nd.Imm64 <= 16 &&
+					nd.Arg0 != NoVal && int(nd.Arg0) < nNodes && f.Nodes[nd.Arg0].Op == OpConstI32 {
+					nElems := uint64(uint32(f.Nodes[nd.Arg0].Imm64))
+					if nElems <= maxNurseryObjBytes {
+						objSize := (8 + nElems*nd.Imm64 + 7) &^ 7
+						if objSize <= maxNurseryObjBytes {
+							originBit[nid] = nAllocs
+							nAllocs++
+						}
+					}
+				}
+			}
+		}
+	}
+	if nAllocs == 0 || (!hasBarrierSet && !hasZeroDefault) {
+		return false
+	}
+
+	// Propagate allocation origin through address-deriving ops and single-origin Phis in RPO.
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		for _, pnid := range b.Phis {
+			pnd := &f.Nodes[pnid]
+			if pnd.Dead || pnd.Op != OpPhi || originBit[pnid] != 0xFF {
+				continue
+			}
+			pd := &f.Phis[pnd.Arg0]
+			if pd.InCount == 0 {
+				continue
+			}
+			common := uint8(0xFF)
+			allMatch := true
+			for k := uint16(0); k < pd.InCount; k++ {
+				v := f.PhiInputs[pd.InStart+uint32(k)].Val
+				if v == NoVal || int(v) >= nNodes {
+					allMatch = false
+					break
+				}
+				ob := originBit[v]
+				if ob == 0xFF {
+					allMatch = false
+					break
+				}
+				if common == 0xFF {
+					common = ob
+				} else if common != ob {
+					allMatch = false
+					break
+				}
+			}
+			if allMatch && common != 0xFF {
+				originBit[pnid] = common
+			}
+		}
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || originBit[nid] != 0xFF {
+				continue
+			}
+			switch nd.Op {
+			case OpGCV6AsNonNull, OpCopy, OpGCV6RefCast, OpGCV6Decode, OpGCV6ElemAddr:
+				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
+					originBit[nid] = originBit[nd.Arg0]
+				}
+			case OpI64Add:
+				if nd.Arg0 != NoVal && nd.Arg1 != NoVal && int(nd.Arg0) < nNodes && int(nd.Arg1) < nNodes {
+					if b0 := originBit[nd.Arg0]; b0 != 0xFF && f.Nodes[nd.Arg1].Op.IsConst() {
+						originBit[nid] = b0
+					} else if b1 := originBit[nd.Arg1]; b1 != 0xFF && f.Nodes[nd.Arg0].Op.IsConst() {
+						originBit[nid] = b1
+					}
+				}
+			}
+		}
+	}
+
+	elided := false
+	if hasBarrierSet {
+		inRPO := SlabMake[bool](f.TmpSlab, nBlocks)
+		for _, bid := range f.RPO {
+			inRPO[bid] = true
+		}
+
+		inFresh := SlabMake[uint64](f.TmpSlab, nBlocks)
+		outFresh := SlabMakeNoZero[uint64](f.TmpSlab, nBlocks)
+		for i := range outFresh {
+			outFresh[i] = ^uint64(0)
+		}
+
+		entry := f.RPO[0]
+		for iter := 0; iter < 16; iter++ {
+			changed := false
+			for _, bid := range f.RPO {
+				b := &f.Blocks[bid]
+				var inMask uint64
+				if bid == entry {
+					inMask = 0
+				} else {
+					inMask = ^uint64(0)
+					hasPred := false
+					for _, p := range b.Preds {
+						if int(p) < nBlocks && inRPO[p] {
+							inMask &= outFresh[p]
+							hasPred = true
+						}
+					}
+					if !hasPred {
+						inMask = 0
+					}
+				}
+				inFresh[bid] = inMask
+				cur := inMask
+				for _, nid := range b.Nodes {
+					nd := &f.Nodes[nid]
+					if nd.Dead {
+						continue
+					}
+					if nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc {
+						cur = 0
+						if bit := originBit[nid]; bit < maxTrackedAllocs {
+							cur = uint64(1) << bit
+						}
+					} else if isGCSafepoint(nd.Op) {
+						cur = 0
+					}
+				}
+				if cur != outFresh[bid] {
+					outFresh[bid] = cur
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+
+		for _, bid := range f.RPO {
+			b := &f.Blocks[bid]
+			cur := inFresh[bid]
+			for _, nid := range b.Nodes {
+				nd := &f.Nodes[nid]
+				if nd.Dead {
+					continue
+				}
+				if nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc {
+					cur = 0
+					if bit := originBit[nid]; bit < maxTrackedAllocs {
+						cur = uint64(1) << bit
+					}
+				} else if isGCSafepoint(nd.Op) {
+					cur = 0
+				} else if nd.Op == OpGCV6StructSet && nd.Sub&MemRefBarrierFlag != 0 {
+					if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
+						if bit := originBit[nd.Arg0]; bit < maxTrackedAllocs && cur&(uint64(1)<<bit) != 0 {
+							nd.Sub &^= MemRefBarrierFlag
+							elided = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !hasZeroDefault {
+		return elided
+	}
+	// Redundant zero-init elision: for small struct.new_default (OpGCV6StructAlloc
+	// with Sub&1 != 0, Imm64 <= 64), if every 4-byte payload word [4..objSize) is
+	// overwritten in the same block before any read or safepoint, clear Sub&1.
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		for idx, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op != OpGCV6StructAlloc || nd.Sub&1 == 0 || nd.Imm64 <= 4 || nd.Imm64 > 64 || nd.Imm64&3 != 0 {
+				continue
+			}
+			allocBit := originBit[nid]
+			if allocBit >= maxTrackedAllocs {
+				continue
+			}
+			nWords := uint32((nd.Imm64 - 4) / 4)
+			fullMask := uint16((uint32(1) << nWords) - 1)
+			var covered uint16
+			for j := idx + 1; j < len(b.Nodes); j++ {
+				jn := &f.Nodes[b.Nodes[j]]
+				if jn.Dead {
+					continue
+				}
+				if isGCSafepoint(jn.Op) {
+					break
+				}
+				if jn.Op == OpGCV6StructGet && jn.Arg0 != NoVal && int(jn.Arg0) < nNodes && originBit[jn.Arg0] == allocBit {
+					break
+				}
+				if jn.Op == OpGCV6StructSet && jn.Flags&FlagGCArrayAccess == 0 &&
+					jn.Arg0 != NoVal && int(jn.Arg0) < nNodes && originBit[jn.Arg0] == allocBit {
+					sz := uint32(MemSizeBytes(jn.Sub &^ MemFlagMask))
+					if jn.Imm32 >= 4 && jn.Imm32&3 == 0 && (sz == 4 || sz == 8) && uint64(jn.Imm32)+uint64(sz) <= nd.Imm64 {
+						w0 := (jn.Imm32 - 4) / 4
+						covered |= 1 << w0
+						if sz == 8 {
+							covered |= 1 << (w0 + 1)
+						}
+						if covered == fullMask {
+							nd.Sub &^= 1
+							elided = true
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	return elided
+}
+
+// ElideFreshGCWriteBarriers exports fresh-object write-barrier elision for unit tests.
+func (f *Func) ElideFreshGCWriteBarriers() bool {
+	return (&zRareFunc{f}).elideFreshGCWriteBarriers()
 }

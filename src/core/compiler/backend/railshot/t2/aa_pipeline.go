@@ -131,8 +131,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 
 	// Propagate interprocedural return facts (constants, GC non-null/concrete/type)
-	// from earlier SCC waves before CSE/GVN/folding.
+	// and whole-module callee clobber/memory-effect summaries before CSE/GVN/LICM.
 	f.CalleeReturnFacts = cfg.CalleeReturnFacts
+	f.CalleeClobbers = cfg.CalleeClobbers
 	if len(cfg.CalleeReturnFacts) > 0 && f.HasAnyCall {
 		f.ApplyCalleeReturnFacts(cfg.CalleeReturnFacts)
 	}
@@ -371,6 +372,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			if ultraColdHook(f, ultraScalarReplaceGCV6Structs) {
 				f.runDCE()
 			}
+			ultraColdHook(f, ultraElideFreshGCWriteBarriers)
 		}
 		if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
 			if ultraColdHook(f, ultraForwardGCV6StructLoads) {
@@ -488,6 +490,9 @@ func (zc *zColdFunc) optimizeLoopFast(cfg *OptimizeConfig, memBelow4GiB, memBelo
 	}
 	zc.runLICM(cfg.GuardMode, memBelow4GiB, memMinBytes, cfg.CalleeClobbers, idomValid, cfg.V6ReadOnly, true)
 	if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
+		if f.HasGCAlloc {
+			ultraColdHook(f, ultraElideFreshGCWriteBarriers)
+		}
 		ultraColdHook(f, ultraElimGCV6BoundsChecks)
 		ultraColdHook(f, ultraPromoteLoopStructFields)
 	}
@@ -648,6 +653,9 @@ func (zc *zColdFunc) optimizeLoopT3(
 		zc.runLICM(cfg.GuardMode, memBelow4GiB, memMinBytes, cfg.CalleeClobbers, idomValid, cfg.V6ReadOnly, false)
 	}
 	if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
+		if f.HasGCAlloc {
+			ultraColdHook(f, ultraElideFreshGCWriteBarriers)
+		}
 		ultraColdHook(f, ultraElimGCV6BoundsChecks)
 		ultraColdHook(f, ultraPromoteLoopStructFields)
 	}
@@ -819,6 +827,12 @@ func (zc *zColdFunc) optimizeLoopT3(
 		postDirty = true
 	}
 	if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
+		if f.HasGCAlloc && (unrolled || postDirty) {
+			if ultraColdHook(f, ultraScalarReplaceGCV6Structs) {
+				postDirty = true
+			}
+			ultraColdHook(f, ultraElideFreshGCWriteBarriers)
+		}
 		if ultraColdHook(f, ultraForwardGCV6StructLoads) {
 			postDirty = true
 		}
@@ -828,6 +842,9 @@ func (zc *zColdFunc) optimizeLoopT3(
 	}
 	if unrolled {
 		zc.reassociateUnrolledReductions()
+	}
+	if !fastTier && !t2LeanTinyGo && f.targetArch() != ArchAMD64 {
+		f.scheduleInnerLoops()
 	}
 	if cfg.GuardMode && f.OpFlags&FlagMem != 0 {
 		f.clusterAdjacentMemOps()

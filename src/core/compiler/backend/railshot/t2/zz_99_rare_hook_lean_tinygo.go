@@ -24,6 +24,7 @@ const (
 	ultraPromoteLoopStructFields
 	ultraScalarReplaceGCV6Structs
 	ultraForwardGCV6StructLoads
+	ultraElideFreshGCWriteBarriers
 	ultraHoistMem64LoopBounds
 )
 

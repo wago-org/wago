@@ -70,6 +70,8 @@ func buildModuleSCCWaves(m *wasm.Module, allHints []funcHints, hostAdapters []bo
 		if gw.Valid {
 			initClobbers[i].WrittenGlobals = gw.WrittenGlobals
 			initClobbers[i].WritesHighGlobal = gw.WritesHighGlobal
+			initClobbers[i].NoMemWrite = gw.NoMemWrite
+			initClobbers[i].NoGCWrite = gw.NoGCWrite
 			initClobbers[i].GlobalsValid = true
 		}
 	}

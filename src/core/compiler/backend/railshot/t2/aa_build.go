@@ -3816,8 +3816,10 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 
 		b.fn.ExtraArgs, b.valStack[len(b.valStack)-p:])
 	b.valStack = b.valStack[:len(b.valStack)-p]
-	b.memEpoch++
-	b.memCacheLen = 0
+	if !(localIdx >= 0 && localIdx < len(b.calleeClobbers) && b.calleeClobbers[localIdx].NoMemWrite) {
+		b.memEpoch++
+		b.memCacheLen = 0
+	}
 	b.globalEpoch++
 	b.globalCacheLen = 0
 	b.fn.HasAnyCall = true

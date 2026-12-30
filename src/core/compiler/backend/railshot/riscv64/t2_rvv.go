@@ -38,7 +38,7 @@ func (e *t2RV64Emitter) emitRVVCopyLoop(hdrID uint16, cp *t2.VecCopyPlan) bool {
 	if !e.rvv || cp == nil || cp.IsCountDn || cp.Step <= 0 || cp.ElemSz <= 0 {
 		return false
 	}
-	if cp.TwoBlock || cp.HasSeparatePtrs || cp.Step != cp.ElemSz {
+	if cp.HasSeparatePtrs || cp.Step != cp.ElemSz {
 		return false
 	}
 	if cp.CmpOp != t2.OpI32LtU && cp.CmpOp != t2.OpI32LtS && cp.CmpOp != t2.OpI32Ne {
@@ -202,7 +202,7 @@ func (e *t2RV64Emitter) emitRVVCopyLoop(hdrID uint16, cp *t2.VecCopyPlan) bool {
 // emitRVVFillLoop emits a VLEN-agnostic RVV 1.0 strip-mined fill (memset)
 // pre-loop for a recognized t2.VecFillPlan.
 func (e *t2RV64Emitter) emitRVVFillLoop(hdrID uint16, fp *t2.VecFillPlan) bool {
-	if !e.rvv || fp == nil || fp.TwoBlock || fp.IsCountDn || fp.Step <= 0 || fp.ElemSz <= 0 {
+	if !e.rvv || fp == nil || fp.IsCountDn || fp.Step <= 0 || fp.ElemSz <= 0 {
 		return false
 	}
 	if fp.Step != fp.ElemSz || fp.IterBytes != fp.ElemSz {
