@@ -829,6 +829,9 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if unrolled {
 		zc.reassociateUnrolledReductions()
 	}
+	if !fastTier && !t2LeanTinyGo {
+		f.scheduleInnerLoops()
+	}
 	if cfg.GuardMode && f.OpFlags&FlagMem != 0 {
 		f.clusterAdjacentMemOps()
 	}
