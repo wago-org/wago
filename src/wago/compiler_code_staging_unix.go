@@ -47,7 +47,13 @@ func (c *Compiled) releaseCodeStagingLocked() error {
 	}
 	var err error
 	if indexes.codeStaging != nil {
-		if e := coreruntime.Unmap(indexes.codeStaging); e != nil {
+		var e error
+		if indexes.stagingFile == nil {
+			e = coreruntime.ReleaseStagingCodeMem(indexes.codeStaging)
+		} else {
+			e = coreruntime.Unmap(indexes.codeStaging)
+		}
+		if e != nil {
 			err = errors.Join(err, e)
 		} else {
 			indexes.codeStaging = nil

@@ -12,8 +12,74 @@ package runtime
 import (
 	"fmt"
 	goruntime "runtime"
+	"sync"
 	"unsafe"
 )
+
+const maxCachedScratchArenaBytes = 8 << 20
+
+type cachedScratchSlot struct {
+	mem        []byte
+	dirtyWater int
+}
+
+var scratchArenaCache struct {
+	mu    sync.Mutex
+	slots [2]cachedScratchSlot
+}
+
+func acquireScratchArenaMem(capacity int) ([]byte, int, error) {
+	need := roundUpPage(capacity)
+	if need <= maxCachedScratchArenaBytes {
+		scratchArenaCache.mu.Lock()
+		bestIdx := -1
+		for i := range scratchArenaCache.slots {
+			m := scratchArenaCache.slots[i].mem
+			if len(m) >= need && (bestIdx < 0 || len(m) < len(scratchArenaCache.slots[bestIdx].mem)) {
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			slot := scratchArenaCache.slots[bestIdx]
+			scratchArenaCache.slots[bestIdx] = cachedScratchSlot{}
+			scratchArenaCache.mu.Unlock()
+			return slot.mem, slot.dirtyWater, nil
+		}
+		scratchArenaCache.mu.Unlock()
+	}
+	mem, err := mmapRW(capacity)
+	return mem, 0, err
+}
+
+func releaseScratchArenaMem(mem []byte, dirtyWater int) error {
+	if len(mem) == 0 {
+		return nil
+	}
+	if len(mem) <= maxCachedScratchArenaBytes {
+		scratchArenaCache.mu.Lock()
+		replaceIdx := -1
+		for i := range scratchArenaCache.slots {
+			if scratchArenaCache.slots[i].mem == nil {
+				replaceIdx = i
+				break
+			}
+			if len(mem) > len(scratchArenaCache.slots[i].mem) && (replaceIdx < 0 || len(scratchArenaCache.slots[i].mem) < len(scratchArenaCache.slots[replaceIdx].mem)) {
+				replaceIdx = i
+			}
+		}
+		if replaceIdx >= 0 {
+			prev := scratchArenaCache.slots[replaceIdx].mem
+			scratchArenaCache.slots[replaceIdx] = cachedScratchSlot{mem: mem, dirtyWater: dirtyWater}
+			scratchArenaCache.mu.Unlock()
+			if prev != nil {
+				return munmap(prev)
+			}
+			return nil
+		}
+		scratchArenaCache.mu.Unlock()
+	}
+	return munmap(mem)
+}
 
 // ScratchArena is Railshot v2's off-heap Arena A: a zero-Go-pointer bump
 // allocator over anonymous mmap memory. Reset is O(1) between functions and
@@ -31,11 +97,11 @@ func NewScratchArena(capacity int) (*ScratchArena, error) {
 	if capacity <= 0 {
 		return nil, fmt.Errorf("jit: non-positive scratch arena capacity %d", capacity)
 	}
-	mem, err := mmapRW(capacity)
+	mem, dirtyWater, err := acquireScratchArenaMem(capacity)
 	if err != nil {
 		return nil, err
 	}
-	return &ScratchArena{mem: mem}, nil
+	return &ScratchArena{mem: mem, dirtyWater: dirtyWater}, nil
 }
 
 // Alloc reserves n bytes aligned to 8 bytes. Returns nil if capacity is exceeded.
@@ -221,9 +287,10 @@ func (a *ScratchArena) Close() error {
 		return nil
 	}
 	mem := a.mem
+	dirty := a.dirtyWater
 	a.mem = nil
 	a.off = 0
 	a.highWater = 0
 	a.dirtyWater = 0
-	return munmap(mem)
+	return releaseScratchArenaMem(mem, dirty)
 }

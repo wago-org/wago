@@ -1862,11 +1862,11 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		f.Nodes[i].HomeSlot = NoSlot
 	}
 	// Ultra-fast O(N) allocator for trivial single-block call-free leaf functions
-	// (no loops, no calls, no GC/V128, <= 64 nodes): assign caller-saved GP/FP
+	// (no loops, no calls, no GC/V128, <= 256 nodes): assign caller-saved GP/FP
 	// registers directly in one pass without Intervals, sorting, or liveness.
 	if !f.HasAnyLoop && !f.HasAnyCall && !f.HasGCAlloc && !f.HasV128 &&
-		len(f.RPO) == 1 && len(f.Nodes) <= 64 && len(roModGlobals) == 0 &&
-		f.OpFlags&FlagDivRem == 0 && (guardMode || f.OpFlags&FlagMem == 0) {
+		len(f.RPO) == 1 && len(f.Nodes) <= 256 && len(roModGlobals) == 0 &&
+		(tgt.Arch == ArchARM64 || f.OpFlags&FlagDivRem == 0) && (guardMode || f.OpFlags&FlagMem == 0) {
 		b0 := &f.Blocks[f.RPO[0]]
 		if len(b0.Phis) == 0 {
 			var gpAvail, fpAvail RegMask
@@ -1878,24 +1878,31 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 			for _, r := range tgt.Regs.FPCallerOrder {
 				fpAvail = fpAvail.Add(r)
 			}
-			var lastUse [64]int16
+			var lastUse [256]int16
+			okFast := true
 			for idx, nid := range b0.Nodes {
 				nd := &f.Nodes[nid]
 				if nd.Dead || nd.Op.IsConst() {
 					continue
 				}
+				if nd.Op == OpMemCopy || nd.Op == OpMemFill || nd.Op == OpMemGrow {
+					okFast = false
+					break
+				}
 				f.forEachNodeUse(nd, func(u uint16) {
-					if int(u) < 64 {
+					if int(u) < 256 {
 						lastUse[u] = int16(idx + 1)
 					}
 				})
 			}
-			if b0.TermCond != NoVal && int(b0.TermCond) < 64 {
+			if okFast && b0.TermCond != NoVal && int(b0.TermCond) < 256 {
 				lastUse[b0.TermCond] = int16(len(b0.Nodes) + 1)
 			}
 			var gpFree, fpFree = gpAvail, fpAvail
-			okFast := true
 			for idx, nid := range b0.Nodes {
+				if !okFast {
+					break
+				}
 				nd := &f.Nodes[nid]
 				nd.Pos = int32(idx * 2)
 				if nd.Dead || !nd.Op.HasResult() || (nd.Op.IsConst() && nd.Remat) || (int(nid) < len(f.Fused) && f.Fused[nid]) {
@@ -1921,7 +1928,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 				// Free operands whose last use is at this node (after assigning dst so
 				// 2-address architectures never alias dst with a non-commutative src).
 				f.forEachNodeUse(nd, func(u uint16) {
-					if int(u) < 64 && lastUse[u] == int16(idx+1) {
+					if int(u) < 256 && lastUse[u] == int16(idx+1) {
 						un := &f.Nodes[u]
 						if un.PhysReg != RegNone && un.PhysReg != nd.PhysReg {
 							if un.Typ.IsFPBank() {
@@ -2473,14 +2480,12 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 	}
 	lastRealUse := f.RALastUse // stores pos+1 (0 == unused) to avoid O(N) -1 fill loop
 	if cap(f.RAHintReg) < nNodes {
-		f.RAHintReg = SlabMakeNoZero[Reg](f.TmpSlab, nNodes)
+		f.RAHintReg = SlabMake[Reg](f.TmpSlab, nNodes)
 	} else {
 		f.RAHintReg = f.RAHintReg[:nNodes]
+		clear(f.RAHintReg)
 	}
-	hintRegOf := f.RAHintReg
-	for i := range hintRegOf {
-		hintRegOf[i] = RegNone
-	}
+	hintRegOf := f.RAHintReg // stores reg+1 (0 == RegNone)
 	gpP, fpP := 0, 0
 	for i := 0; i < nNodes && i < f.NParams; i++ {
 		nd := &f.Nodes[i]
@@ -2489,12 +2494,12 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		}
 		if (nd.Typ).IsFPBank() {
 			if (fpP >= 2 || (tgt.Arch != ArchAMD64 && fpP == 0 && !hasBulkOrGrow)) && fpP < len(fpArgRegs) {
-				hintRegOf[i] = fpArgRegs[fpP]
+				hintRegOf[i] = fpArgRegs[fpP] + 1
 			}
 			fpP++
 		} else {
 			if ((tgt.Arch == ArchAMD64 && gpP >= 3) || (tgt.Arch != ArchAMD64 && (gpP >= 2 || (gpP == 0 && !hasBulkOrGrow)))) && gpP < len(intArgRegs) {
-				hintRegOf[i] = intArgRegs[gpP]
+				hintRegOf[i] = intArgRegs[gpP] + 1
 			}
 			gpP++
 		}
@@ -2770,11 +2775,11 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 			useOp(b.TermCond, b.EndPos, w)
 			if tgt.Arch != ArchAMD64 && !hasBulkOrGrow && b.Term == TermReturn && int(b.TermCond) < nNodes {
 				rn := &f.Nodes[b.TermCond]
-				if !rn.Dead && !rn.Op.IsConst() && hintRegOf[b.TermCond] == RegNone {
+				if !rn.Dead && !rn.Op.IsConst() && hintRegOf[b.TermCond] == 0 {
 					if (rn.Typ).IsFPBank() {
-						hintRegOf[b.TermCond] = fpRetReg
+						hintRegOf[b.TermCond] = fpRetReg + 1
 					} else {
-						hintRegOf[b.TermCond] = intRetReg
+						hintRegOf[b.TermCond] = intRetReg + 1
 					}
 				}
 			}
@@ -2803,11 +2808,11 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 				for i := uint16(0); i < nd.Arg1; i++ {
 					useOp(f.ExtraArgs[nd.Arg0+i], usePos, useW)
 				}
-				if tgt.Arch != ArchAMD64 && !hasBulkOrGrow && nd.Typ != MtNone && hintRegOf[nid] == RegNone {
+				if tgt.Arch != ArchAMD64 && !hasBulkOrGrow && nd.Typ != MtNone && hintRegOf[nid] == 0 {
 					if (nd.Typ).IsFPBank() {
-						hintRegOf[nid] = fpRetReg
+						hintRegOf[nid] = fpRetReg + 1
 					} else {
-						hintRegOf[nid] = intRetReg
+						hintRegOf[nid] = intRetReg + 1
 					}
 				}
 				if !isTrimmedCold && !(nd.Op == OpCall && nd.Sub == 1) {
@@ -2827,13 +2832,13 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 							continue
 						}
 						if (f.Nodes[av].Typ).IsFPBank() {
-							if (fpA >= 2 || (tgt.Arch != ArchAMD64 && fpA == 0 && !hasBulkOrGrow)) && fpA < len(fpArgRegs) && hintRegOf[av] == RegNone {
-								hintRegOf[av] = fpArgRegs[fpA]
+							if (fpA >= 2 || (tgt.Arch != ArchAMD64 && fpA == 0 && !hasBulkOrGrow)) && fpA < len(fpArgRegs) && hintRegOf[av] == 0 {
+								hintRegOf[av] = fpArgRegs[fpA] + 1
 							}
 							fpA++
 						} else {
-							if ((tgt.Arch == ArchAMD64 && gpA >= 3) || (tgt.Arch != ArchAMD64 && (gpA >= 2 || (gpA == 0 && !hasBulkOrGrow)))) && gpA < len(intArgRegs) && hintRegOf[av] == RegNone {
-								hintRegOf[av] = intArgRegs[gpA]
+							if ((tgt.Arch == ArchAMD64 && gpA >= 3) || (tgt.Arch != ArchAMD64 && (gpA >= 2 || (gpA == 0 && !hasBulkOrGrow)))) && gpA < len(intArgRegs) && hintRegOf[av] == 0 {
+								hintRegOf[av] = intArgRegs[gpA] + 1
 							}
 							gpA++
 						}
@@ -3361,6 +3366,10 @@ nextLiveIv:
 		if density == 0 {
 			density = 1
 		}
+		hr := RegNone
+		if h := hintRegOf[v]; h != 0 {
+			hr = h - 1
+		}
 		iv := Interval{
 			Val:     uint16(v),
 			Start:   ivStart[v],
@@ -3368,7 +3377,7 @@ nextLiveIv:
 			Weight:  density,
 			IsFloat: (nd.Typ).IsFPBank(),
 			IsConst: nd.Op.IsConst(),
-			HintReg: hintRegOf[v],
+			HintReg: hr,
 		}
 		if len(valCrossCall) > 0 && valCrossCall[v] {
 			iv.CrossCall = true

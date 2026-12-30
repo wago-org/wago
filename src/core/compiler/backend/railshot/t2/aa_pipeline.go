@@ -500,7 +500,15 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		return false, err
 	}
 
-	f.markConstRemat()
+	if fastTier && !f.HasAnyLoop {
+		for i := range f.Nodes {
+			if f.Nodes[i].Op.IsConst() {
+				f.Nodes[i].Remat = true
+			}
+		}
+	} else {
+		f.markConstRemat()
+	}
 	if !fastTier && (f.OpFlags&(FlagI64Mul|FlagShift) != 0 || len(f.RPO) >= 6) {
 		f.fuseOverflowChecks()
 	}
@@ -630,7 +638,15 @@ func (zc *zColdFunc) optimizeLoopT3(
 			f.runDCE()
 		}
 	}
-	f.markConstRemat()
+	if fastTier && !f.HasAnyLoop {
+		for i := range f.Nodes {
+			if f.Nodes[i].Op.IsConst() {
+				f.Nodes[i].Remat = true
+			}
+		}
+	} else {
+		f.markConstRemat()
+	}
 	promotedDiamond, _ := zc.runLICM(cfg.GuardMode, memBelow4GiB, memMinBytes, cfg.CalleeClobbers, idomValid, cfg.V6ReadOnly, false)
 	if len(f.RAIdom) != len(f.Blocks) {
 		idomValid = false

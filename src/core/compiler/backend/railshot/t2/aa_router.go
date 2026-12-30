@@ -392,33 +392,33 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 		// Medium-small modules (64 KiB .. 256 KiB with > 96 funcs, e.g. Rust/C
 		// parsers & image codecs): keep hot compute & parser loops on T3
 		// and give remaining loops a lean O(N) T2 budget.
-		maxT3 = 48 << 10
-		maxT2 = 56 << 10
-		t3Div = 5
-		t2Div = 4
+		maxT3 = 36 << 10
+		maxT2 = 40 << 10
+		t3Div = 6
+		t2Div = 5
 	} else if totalBytes < 1024<<10 {
 		// Sub-1 MiB modules (256 KiB .. 1024 KiB): laser-focus T3 on the hottest
 		// compute loops, lean T2 on remaining loops, and T1 on cold glue.
-		maxT3 = 112 << 10
-		maxT2 = 128 << 10
-		t3Div = 8
-		t2Div = 6
+		maxT3 = 88 << 10
+		maxT2 = 96 << 10
+		t3Div = 9
+		t2Div = 7
 	} else if totalBytes <= 2500<<10 {
 		if nExportRoots > 0 && nExportRoots <= 4 {
 			// Single-entry 1..2.5 MiB app/kernel (e.g. WasmGC/Rust/Zig/Go binary):
 			// allow a wider T3 budget while keeping multi-export C libraries like
 			// sqlite3 (60+ exports) tightly capped.
-			maxT3 = 256 << 10
-			maxT2 = 128 << 10
-			t3Div = 4
-			t2Div = 8
+			maxT3 = 192 << 10
+			maxT2 = 96 << 10
+			t3Div = 5
+			t2Div = 10
 		} else {
 			// Compact C/C++/GC libraries (e.g. sqlite3 ~1.2 MiB, < 2000 funcs): keep T3 focused
 			// on the hottest compute loops while keeping compile latency and RSS tight.
-			maxT3 = 144 << 10
-			maxT2 = 80 << 10
-			t3Div = 10
-			t2Div = 18
+			maxT3 = 96 << 10
+			maxT2 = 64 << 10
+			t3Div = 12
+			t2Div = 20
 		}
 	} else if totalBytes > 8<<20 {
 		maxT3 = 96 << 10
@@ -554,7 +554,7 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 				if in.has(RouteExportHot) && totalBytes <= 1024<<10 {
 					floor := 96 << 10
 					if totalBytes < 256<<10 {
-						floor = 48 << 10
+						floor = 28 << 10
 					}
 					if t3Limit < floor {
 						t3Limit = floor
