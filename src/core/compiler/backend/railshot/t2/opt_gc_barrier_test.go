@@ -135,4 +135,26 @@ func TestElideFreshGCWriteBarriers(t *testing.T) {
 			t.Fatal("MemRefBarrierFlag was unsoundly cleared on dynamic array")
 		}
 	})
+
+	t.Run("redundant_zero_init_elided_on_full_overwrite", func(t *testing.T) {
+		f := &Func{
+			HasGCAlloc: true,
+			Blocks:     []Block{{ID: 0, Term: TermReturn}},
+		}
+		v0 := addTestNode(f, 0, Node{Op: OpParam, Typ: MtI32, Imm32: 0})
+		v1 := addTestNode(f, 0, Node{Op: OpParam, Typ: MtI64, Imm32: 1})
+		// 16-byte struct: header [0..4), field0 [4..8) i32, field1 [8..16) i64.
+		alloc := addTestNode(f, 0, Node{Op: OpGCV6StructAlloc, Typ: MtI64, Sub: 1, Imm32: 0, Imm64: 16, IsGCRef: true})
+		addr := addTestNode(f, 0, Node{Op: OpGCV6Decode, Typ: MtI64, Arg0: alloc, Arg1: NoVal})
+		addTestNode(f, 0, Node{Op: OpGCV6StructSet, Typ: MtNone, Sub: MemI32 | MemRefBarrierFlag, Arg0: addr, Arg1: v0, Imm32: 4})
+		addTestNode(f, 0, Node{Op: OpGCV6StructSet, Typ: MtNone, Sub: MemI64, Arg0: addr, Arg1: v1, Imm32: 8})
+		f.ComputeRPO()
+
+		if !f.ElideFreshGCWriteBarriers() {
+			t.Fatal("expected barrier + zero-init elision")
+		}
+		if f.Nodes[alloc].Sub&1 != 0 {
+			t.Fatal("expected redundant zeroFields bit (Sub&1) to be cleared after full payload overwrite")
+		}
+	})
 }

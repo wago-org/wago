@@ -111,8 +111,9 @@ func t2RV64SupportsFunc(f *t2.Func) bool {
 				t2.OpI64Eq, t2.OpI64Ne, t2.OpI64LtS, t2.OpI64LtU, t2.OpI64GtS, t2.OpI64GtU, t2.OpI64LeS, t2.OpI64LeU, t2.OpI64GeS, t2.OpI64GeU,
 				t2.OpF32Abs, t2.OpF32Neg, t2.OpF32Sqrt,
 				t2.OpF64Abs, t2.OpF64Neg, t2.OpF64Sqrt,
-				t2.OpF32Add, t2.OpF32Sub, t2.OpF32Mul, t2.OpF32Div, t2.OpF32Copysign,
-				t2.OpF64Add, t2.OpF64Sub, t2.OpF64Mul, t2.OpF64Div, t2.OpF64Copysign,
+				t2.OpF32Add, t2.OpF32Sub, t2.OpF32Mul, t2.OpF32Div, t2.OpF32Copysign, t2.OpF32Min, t2.OpF32Max,
+				t2.OpF64Add, t2.OpF64Sub, t2.OpF64Mul, t2.OpF64Div, t2.OpF64Copysign, t2.OpF64Min, t2.OpF64Max,
+				t2.OpI32Bswap, t2.OpI64Bswap, t2.OpMemSize,
 				t2.OpF32Eq, t2.OpF32Ne, t2.OpF32Lt, t2.OpF32Gt, t2.OpF32Le, t2.OpF32Ge,
 				t2.OpF64Eq, t2.OpF64Ne, t2.OpF64Lt, t2.OpF64Gt, t2.OpF64Le, t2.OpF64Ge,
 				t2.OpI32WrapI64, t2.OpI64ExtendI32S, t2.OpI64ExtendI32U,
@@ -122,7 +123,7 @@ func t2RV64SupportsFunc(f *t2.Func) bool {
 				t2.OpI32ReinterpretF32, t2.OpI64ReinterpretF64, t2.OpF32ReinterpretI32, t2.OpF64ReinterpretI64,
 				t2.OpSelect:
 			case t2.OpLoad, t2.OpStore:
-				if nd.MemScale() != 0 {
+				if nd.MemScale() > 3 {
 					return false
 				}
 				mk := nd.MemKind()
@@ -992,6 +993,110 @@ func (e *t2RV64Emitter) emitNode(_ uint16, nd *t2.Node) {
 			e.storeNodeGP(nd, dst)
 		}
 
+	case t2.OpI32Bswap, t2.OpI64Bswap:
+		src := e.readValGP(nd.Arg0, enc.Scratch0)
+		dst := e.destGP(nd)
+		if e.zbb {
+			e.a.Rev8(dst, src)
+			if nd.Op == t2.OpI32Bswap {
+				e.a.Srli(dst, dst, 32)
+			}
+		} else {
+			// Software byte-swap fallback on base RV64GC.
+			if src != enc.Scratch0 {
+				e.a.Addi(enc.Scratch0, src, 0)
+			}
+			if nd.Op == t2.OpI32Bswap {
+				e.a.Slli(dst, enc.Scratch0, 24)
+				e.a.Srli(enc.Scratch1, enc.Scratch0, 8)
+				e.a.Andi(enc.Scratch1, enc.Scratch1, 0xff)
+				e.a.Slli(enc.Scratch1, enc.Scratch1, 16)
+				e.a.Or(dst, dst, enc.Scratch1)
+				e.a.Srli(enc.Scratch1, enc.Scratch0, 16)
+				e.a.Andi(enc.Scratch1, enc.Scratch1, 0xff)
+				e.a.Slli(enc.Scratch1, enc.Scratch1, 8)
+				e.a.Or(dst, dst, enc.Scratch1)
+				e.a.Srli(enc.Scratch1, enc.Scratch0, 24)
+				e.a.Andi(enc.Scratch1, enc.Scratch1, 0xff)
+				e.a.Or(dst, dst, enc.Scratch1)
+				e.a.ZeroExtend32(dst, dst)
+			} else {
+				e.a.Addi(dst, enc.Zero, 0)
+				for b := 0; b < 8; b++ {
+					e.a.Srli(enc.Scratch1, enc.Scratch0, uint8(b*8))
+					e.a.Andi(enc.Scratch1, enc.Scratch1, 0xff)
+					if shift := uint8((7 - b) * 8); shift > 0 {
+						e.a.Slli(enc.Scratch1, enc.Scratch1, shift)
+					}
+					e.a.Or(dst, dst, enc.Scratch1)
+				}
+			}
+		}
+		e.storeNodeGP(nd, dst)
+
+	case t2.OpMemSize:
+		dst := e.destGP(nd)
+		shift := uint8(16)
+		if e.m != nil {
+			if mt, ok := e.m.MemoryType(0); ok {
+				shift = uint8(mt.EffectivePageSizeLog2())
+			}
+		}
+		e.a.Srli(dst, rvMemSizeReg, shift)
+		e.storeNodeGP(nd, dst)
+
+	case t2.OpF32Min, t2.OpF32Max, t2.OpF64Min, t2.OpF64Max:
+		lhs := e.readValFP(nd.Arg0, rvFPScratch0)
+		rhs := e.readValFP(nd.Arg1, rvFPScratch1)
+		if lhs == rhs {
+			dst := e.destFP(nd)
+			if nd.Op == t2.OpF32Min || nd.Op == t2.OpF32Max {
+				e.a.FminS(dst, lhs, lhs)
+			} else {
+				e.a.FminD(dst, lhs, lhs)
+			}
+			e.storeNodeFP(nd, dst)
+			return
+		}
+		dst := e.destFP(nd)
+		is32 := nd.Op == t2.OpF32Min || nd.Op == t2.OpF32Max
+		// Save NaN check before overwriting dst (which may alias lhs or rhs).
+		if is32 {
+			e.a.FeqS(enc.Scratch0, lhs, lhs)
+			e.a.FeqS(enc.Scratch1, rhs, rhs)
+		} else {
+			e.a.FeqD(enc.Scratch0, lhs, lhs)
+			e.a.FeqD(enc.Scratch1, rhs, rhs)
+		}
+		e.a.And(enc.Scratch0, enc.Scratch0, enc.Scratch1)
+		isNan := e.a.Len()
+		e.a.Branch(enc.EQ, enc.Scratch0, enc.Zero, 0)
+		switch nd.Op {
+		case t2.OpF32Min:
+			e.a.FminS(dst, lhs, rhs)
+		case t2.OpF32Max:
+			e.a.FmaxS(dst, lhs, rhs)
+		case t2.OpF64Min:
+			e.a.FminD(dst, lhs, rhs)
+		case t2.OpF64Max:
+			e.a.FmaxD(dst, lhs, rhs)
+		}
+		done := e.a.Len()
+		e.a.Branch(enc.EQ, enc.Zero, enc.Zero, 0)
+		if err := e.a.PatchBranch(isNan, e.a.Len()); err != nil {
+			e.err = err
+		}
+		// Wasm requires NaN propagation if either operand is NaN: fadd(lhs, rhs) yields qNaN.
+		if is32 {
+			e.a.FaddS(dst, lhs, rhs, enc.RNE)
+		} else {
+			e.a.FaddD(dst, lhs, rhs, enc.RNE)
+		}
+		if err := e.a.PatchBranch(done, e.a.Len()); err != nil {
+			e.err = err
+		}
+		e.storeNodeFP(nd, dst)
+
 	case t2.OpLoad:
 		e.emitLoad(nd)
 
@@ -1227,6 +1332,29 @@ func (e *t2RV64Emitter) resolveMemAddr(nd *t2.Node, accessBytes int) (enc.Reg, i
 	}
 	// Ordinary guest i32 address in Arg0 + uint64(Imm32).
 	idx := e.readValGP(nd.Arg0, enc.Scratch0)
+	if scale := nd.MemScale(); scale > 0 {
+		// Scaled guest address: base (Arg0) + (index (Arg2) << scale).
+		// Note: Arg0 holds base, Arg2 holds scaled index.
+		base := idx
+		if base != enc.Scratch0 {
+			e.a.Addi(enc.Scratch0, base, 0)
+		}
+		sidx := e.readValGP(nd.Arg2, enc.Scratch1)
+		if e.zba {
+			switch scale {
+			case 1:
+				e.a.Sh1add(enc.Scratch0, sidx, enc.Scratch0)
+			case 2:
+				e.a.Sh2add(enc.Scratch0, sidx, enc.Scratch0)
+			case 3:
+				e.a.Sh3add(enc.Scratch0, sidx, enc.Scratch0)
+			}
+		} else {
+			e.a.Slli(enc.Scratch1, sidx, uint8(scale))
+			e.a.Add(enc.Scratch0, enc.Scratch0, enc.Scratch1)
+		}
+		idx = enc.Scratch0
+	}
 	if e.elideBounds && nd.Imm32 <= 2047 {
 		if e.zba {
 			e.a.AddUW(enc.Scratch0, idx, rvMemBaseReg)

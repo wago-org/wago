@@ -3080,6 +3080,7 @@ func (f *zRareFunc) elideFreshGCWriteBarriers() bool {
 	}
 
 	hasBarrierSet := false
+	hasZeroDefault := false
 	nAllocs := uint8(0)
 	for _, bid := range f.RPO {
 		b := &f.Blocks[bid]
@@ -3097,6 +3098,9 @@ func (f *zRareFunc) elideFreshGCWriteBarriers() bool {
 				if nAllocs < maxTrackedAllocs && nd.Imm64 > 0 && nd.Imm64 <= maxNurseryObjBytes {
 					originBit[nid] = nAllocs
 					nAllocs++
+					if nd.Sub&1 != 0 && nd.Imm64 > 4 && nd.Imm64 <= 64 {
+						hasZeroDefault = true
+					}
 				}
 			case OpGCV6ArrayAlloc:
 				if nAllocs < maxTrackedAllocs && nd.Imm64 > 0 && nd.Imm64 <= 16 &&
@@ -3113,13 +3117,46 @@ func (f *zRareFunc) elideFreshGCWriteBarriers() bool {
 			}
 		}
 	}
-	if nAllocs == 0 || !hasBarrierSet {
+	if nAllocs == 0 || (!hasBarrierSet && !hasZeroDefault) {
 		return false
 	}
 
-	// Propagate allocation origin through address-deriving ops in RPO.
+	// Propagate allocation origin through address-deriving ops and single-origin Phis in RPO.
 	for _, bid := range f.RPO {
 		b := &f.Blocks[bid]
+		for _, pnid := range b.Phis {
+			pnd := &f.Nodes[pnid]
+			if pnd.Dead || pnd.Op != OpPhi || originBit[pnid] != 0xFF {
+				continue
+			}
+			pd := &f.Phis[pnd.Arg0]
+			if pd.InCount == 0 {
+				continue
+			}
+			common := uint8(0xFF)
+			allMatch := true
+			for k := uint16(0); k < pd.InCount; k++ {
+				v := f.PhiInputs[pd.InStart+uint32(k)].Val
+				if v == NoVal || int(v) >= nNodes {
+					allMatch = false
+					break
+				}
+				ob := originBit[v]
+				if ob == 0xFF {
+					allMatch = false
+					break
+				}
+				if common == 0xFF {
+					common = ob
+				} else if common != ob {
+					allMatch = false
+					break
+				}
+			}
+			if allMatch && common != 0xFF {
+				originBit[pnid] = common
+			}
+		}
 		for _, nid := range b.Nodes {
 			nd := &f.Nodes[nid]
 			if nd.Dead || originBit[nid] != 0xFF {
@@ -3142,40 +3179,69 @@ func (f *zRareFunc) elideFreshGCWriteBarriers() bool {
 		}
 	}
 
-	inRPO := SlabMake[bool](f.TmpSlab, nBlocks)
-	for _, bid := range f.RPO {
-		inRPO[bid] = true
-	}
-
-	inFresh := SlabMake[uint64](f.TmpSlab, nBlocks)
-	outFresh := SlabMakeNoZero[uint64](f.TmpSlab, nBlocks)
-	for i := range outFresh {
-		outFresh[i] = ^uint64(0)
-	}
-
-	entry := f.RPO[0]
-	for iter := 0; iter < 16; iter++ {
-		changed := false
+	elided := false
+	if hasBarrierSet {
+		inRPO := SlabMake[bool](f.TmpSlab, nBlocks)
 		for _, bid := range f.RPO {
-			b := &f.Blocks[bid]
-			var inMask uint64
-			if bid == entry {
-				inMask = 0
-			} else {
-				inMask = ^uint64(0)
-				hasPred := false
-				for _, p := range b.Preds {
-					if int(p) < nBlocks && inRPO[p] {
-						inMask &= outFresh[p]
-						hasPred = true
+			inRPO[bid] = true
+		}
+
+		inFresh := SlabMake[uint64](f.TmpSlab, nBlocks)
+		outFresh := SlabMakeNoZero[uint64](f.TmpSlab, nBlocks)
+		for i := range outFresh {
+			outFresh[i] = ^uint64(0)
+		}
+
+		entry := f.RPO[0]
+		for iter := 0; iter < 16; iter++ {
+			changed := false
+			for _, bid := range f.RPO {
+				b := &f.Blocks[bid]
+				var inMask uint64
+				if bid == entry {
+					inMask = 0
+				} else {
+					inMask = ^uint64(0)
+					hasPred := false
+					for _, p := range b.Preds {
+						if int(p) < nBlocks && inRPO[p] {
+							inMask &= outFresh[p]
+							hasPred = true
+						}
+					}
+					if !hasPred {
+						inMask = 0
 					}
 				}
-				if !hasPred {
-					inMask = 0
+				inFresh[bid] = inMask
+				cur := inMask
+				for _, nid := range b.Nodes {
+					nd := &f.Nodes[nid]
+					if nd.Dead {
+						continue
+					}
+					if nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc {
+						cur = 0
+						if bit := originBit[nid]; bit < maxTrackedAllocs {
+							cur = uint64(1) << bit
+						}
+					} else if isGCSafepoint(nd.Op) {
+						cur = 0
+					}
+				}
+				if cur != outFresh[bid] {
+					outFresh[bid] = cur
+					changed = true
 				}
 			}
-			inFresh[bid] = inMask
-			cur := inMask
+			if !changed {
+				break
+			}
+		}
+
+		for _, bid := range f.RPO {
+			b := &f.Blocks[bid]
+			cur := inFresh[bid]
 			for _, nid := range b.Nodes {
 				nd := &f.Nodes[nid]
 				if nd.Dead {
@@ -3188,39 +3254,63 @@ func (f *zRareFunc) elideFreshGCWriteBarriers() bool {
 					}
 				} else if isGCSafepoint(nd.Op) {
 					cur = 0
+				} else if nd.Op == OpGCV6StructSet && nd.Sub&MemRefBarrierFlag != 0 {
+					if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
+						if bit := originBit[nd.Arg0]; bit < maxTrackedAllocs && cur&(uint64(1)<<bit) != 0 {
+							nd.Sub &^= MemRefBarrierFlag
+							elided = true
+						}
+					}
 				}
 			}
-			if cur != outFresh[bid] {
-				outFresh[bid] = cur
-				changed = true
-			}
-		}
-		if !changed {
-			break
 		}
 	}
 
-	elided := false
+	if !hasZeroDefault {
+		return elided
+	}
+	// Redundant zero-init elision: for small struct.new_default (OpGCV6StructAlloc
+	// with Sub&1 != 0, Imm64 <= 64), if every 4-byte payload word [4..objSize) is
+	// overwritten in the same block before any read or safepoint, clear Sub&1.
 	for _, bid := range f.RPO {
 		b := &f.Blocks[bid]
-		cur := inFresh[bid]
-		for _, nid := range b.Nodes {
+		for idx, nid := range b.Nodes {
 			nd := &f.Nodes[nid]
-			if nd.Dead {
+			if nd.Dead || nd.Op != OpGCV6StructAlloc || nd.Sub&1 == 0 || nd.Imm64 <= 4 || nd.Imm64 > 64 || nd.Imm64&3 != 0 {
 				continue
 			}
-			if nd.Op == OpGCV6StructAlloc || nd.Op == OpGCV6ArrayAlloc {
-				cur = 0
-				if bit := originBit[nid]; bit < maxTrackedAllocs {
-					cur = uint64(1) << bit
+			allocBit := originBit[nid]
+			if allocBit >= maxTrackedAllocs {
+				continue
+			}
+			nWords := uint32((nd.Imm64 - 4) / 4)
+			fullMask := uint16((uint32(1) << nWords) - 1)
+			var covered uint16
+			for j := idx + 1; j < len(b.Nodes); j++ {
+				jn := &f.Nodes[b.Nodes[j]]
+				if jn.Dead {
+					continue
 				}
-			} else if isGCSafepoint(nd.Op) {
-				cur = 0
-			} else if nd.Op == OpGCV6StructSet && nd.Sub&MemRefBarrierFlag != 0 {
-				if nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
-					if bit := originBit[nd.Arg0]; bit < maxTrackedAllocs && cur&(uint64(1)<<bit) != 0 {
-						nd.Sub &^= MemRefBarrierFlag
-						elided = true
+				if isGCSafepoint(jn.Op) {
+					break
+				}
+				if jn.Op == OpGCV6StructGet && jn.Arg0 != NoVal && int(jn.Arg0) < nNodes && originBit[jn.Arg0] == allocBit {
+					break
+				}
+				if jn.Op == OpGCV6StructSet && jn.Flags&FlagGCArrayAccess == 0 &&
+					jn.Arg0 != NoVal && int(jn.Arg0) < nNodes && originBit[jn.Arg0] == allocBit {
+					sz := uint32(MemSizeBytes(jn.Sub &^ MemFlagMask))
+					if jn.Imm32 >= 4 && jn.Imm32&3 == 0 && (sz == 4 || sz == 8) && uint64(jn.Imm32)+uint64(sz) <= nd.Imm64 {
+						w0 := (jn.Imm32 - 4) / 4
+						covered |= 1 << w0
+						if sz == 8 {
+							covered |= 1 << (w0 + 1)
+						}
+						if covered == fullMask {
+							nd.Sub &^= 1
+							elided = true
+							break
+						}
 					}
 				}
 			}

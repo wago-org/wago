@@ -203,10 +203,52 @@ func (f *Func) scheduleInnerLoops() bool {
 			})
 		}
 
-		// 2. Build sound memory, GC, and side-effect ordering edges.
+		// 2. Build sound memory, GC, and side-effect ordering edges, disambiguating
+		// same-base disjoint WasmGC struct field accesses (which never trap OOB)
+		// and trap-safe same-base disjoint linear loads/stores so independent
+		// memory streams can software-pipeline across unrolled iterations.
+		gcStructFieldsDisjoint := func(a, b *Node) bool {
+			if a.Flags&FlagGCArrayAccess != 0 || b.Flags&FlagGCArrayAccess != 0 {
+				return false
+			}
+			if a.Arg0 == NoVal || a.Arg0 != b.Arg0 {
+				return false
+			}
+			szA := uint64(MemSizeBytes(a.Sub &^ MemFlagMask))
+			szB := uint64(MemSizeBytes(b.Sub &^ MemFlagMask))
+			if szA == 0 || szB == 0 {
+				return false
+			}
+			sA, eA := uint64(a.Imm32), uint64(a.Imm32)+szA
+			sB, eB := uint64(b.Imm32), uint64(b.Imm32)+szB
+			return eA <= sB || eB <= sA
+		}
+		linLoadDisjointBeforeStore := func(st, ld *Node) bool {
+			if st.Sub&MemFlagMask != ld.Sub&MemFlagMask || st.Flags != ld.Flags {
+				return false
+			}
+			if st.Arg0 == NoVal || st.Arg0 != ld.Arg0 {
+				return false
+			}
+			if st.Sub&MemConstBaseFlag != 0 && st.Arg2 != ld.Arg2 {
+				return false
+			}
+			szSt := uint64(MemSizeBytes(st.Sub &^ MemFlagMask))
+			szLd := uint64(MemSizeBytes(ld.Sub &^ MemFlagMask))
+			if szSt == 0 || szLd == 0 {
+				return false
+			}
+			sSt, eSt := uint64(st.Imm32), uint64(st.Imm32)+szSt
+			sLd, eLd := uint64(ld.Imm32), uint64(ld.Imm32)+szLd
+			// Require eLd <= eSt so hoisting ld ahead of st is also 100% trap-exact.
+			return eLd <= eSt && (eLd <= sSt || eSt <= sLd)
+		}
+
 		lastBarrier := -1
-		lastStore := -1
-		lastGCStore := -1
+		var recentStores [maxSchedNodes]int
+		nStores := 0
+		var recentGCStores [maxSchedNodes]int
+		nGCStores := 0
 		var lastLoads [maxSchedNodes]int
 		nLoads := 0
 		var lastGCLoads [maxSchedNodes]int
@@ -214,13 +256,16 @@ func (f *Func) scheduleInnerLoops() bool {
 
 		for i := 0; i < n; i++ {
 			ek := effectKind[i]
+			ndI := &f.Nodes[nids[i]]
 			switch ek {
 			case 1: // linear memory load
 				if lastBarrier >= 0 {
 					addEdge(lastBarrier, i)
 				}
-				if lastStore >= 0 {
-					addEdge(lastStore, i)
+				for k := 0; k < nStores; k++ {
+					if !linLoadDisjointBeforeStore(&f.Nodes[nids[recentStores[k]]], ndI) {
+						addEdge(recentStores[k], i)
+					}
 				}
 				lastLoads[nLoads] = i
 				nLoads++
@@ -228,20 +273,22 @@ func (f *Func) scheduleInnerLoops() bool {
 				if lastBarrier >= 0 {
 					addEdge(lastBarrier, i)
 				}
-				if lastStore >= 0 {
-					addEdge(lastStore, i)
+				for k := 0; k < nStores; k++ {
+					addEdge(recentStores[k], i)
 				}
 				for k := 0; k < nLoads; k++ {
 					addEdge(lastLoads[k], i)
 				}
-				nLoads = 0
-				lastStore = i
+				recentStores[nStores] = i
+				nStores++
 			case 3: // GC heap read
 				if lastBarrier >= 0 {
 					addEdge(lastBarrier, i)
 				}
-				if lastGCStore >= 0 {
-					addEdge(lastGCStore, i)
+				for k := 0; k < nGCStores; k++ {
+					if !gcStructFieldsDisjoint(&f.Nodes[nids[recentGCStores[k]]], ndI) {
+						addEdge(recentGCStores[k], i)
+					}
 				}
 				lastGCLoads[nGCLoads] = i
 				nGCLoads++
@@ -249,23 +296,27 @@ func (f *Func) scheduleInnerLoops() bool {
 				if lastBarrier >= 0 {
 					addEdge(lastBarrier, i)
 				}
-				if lastGCStore >= 0 {
-					addEdge(lastGCStore, i)
+				for k := 0; k < nGCStores; k++ {
+					if !gcStructFieldsDisjoint(&f.Nodes[nids[recentGCStores[k]]], ndI) {
+						addEdge(recentGCStores[k], i)
+					}
 				}
 				for k := 0; k < nGCLoads; k++ {
-					addEdge(lastGCLoads[k], i)
+					if !gcStructFieldsDisjoint(&f.Nodes[nids[lastGCLoads[k]]], ndI) {
+						addEdge(lastGCLoads[k], i)
+					}
 				}
-				nGCLoads = 0
-				lastGCStore = i
+				recentGCStores[nGCStores] = i
+				nGCStores++
 			case 5: // full barrier
 				if lastBarrier >= 0 {
 					addEdge(lastBarrier, i)
 				}
-				if lastStore >= 0 {
-					addEdge(lastStore, i)
+				for k := 0; k < nStores; k++ {
+					addEdge(recentStores[k], i)
 				}
-				if lastGCStore >= 0 {
-					addEdge(lastGCStore, i)
+				for k := 0; k < nGCStores; k++ {
+					addEdge(recentGCStores[k], i)
 				}
 				for k := 0; k < nLoads; k++ {
 					addEdge(lastLoads[k], i)
@@ -275,8 +326,8 @@ func (f *Func) scheduleInnerLoops() bool {
 				}
 				nLoads = 0
 				nGCLoads = 0
-				lastStore = -1
-				lastGCStore = -1
+				nStores = 0
+				nGCStores = 0
 				lastBarrier = i
 			}
 		}

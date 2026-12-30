@@ -827,6 +827,12 @@ func (zc *zColdFunc) optimizeLoopT3(
 		postDirty = true
 	}
 	if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
+		if f.HasGCAlloc && (unrolled || postDirty) {
+			if ultraColdHook(f, ultraScalarReplaceGCV6Structs) {
+				postDirty = true
+			}
+			ultraColdHook(f, ultraElideFreshGCWriteBarriers)
+		}
 		if ultraColdHook(f, ultraForwardGCV6StructLoads) {
 			postDirty = true
 		}

@@ -105,7 +105,7 @@ func (f *zRareFunc) runSLPVectorize(allowFullSIMD bool) bool {
 
 	type aliasLoopCand struct {
 		bid    uint16
-		pairs  [2]slpAliasPair
+		pairs  [4]slpAliasPair
 		nPairs int
 	}
 	var aliasCands []aliasLoopCand
@@ -153,7 +153,7 @@ func (f *zRareFunc) runSLPVectorize(allowFullSIMD bool) bool {
 			}
 			if f.slpVectorizeBlock(bid, uses, posInBlk, allowFullSIMD, nil, collectPtr) {
 				blkChanged = true
-			} else if len(blocked) > 0 && len(blocked) <= 2 {
+			} else if len(blocked) > 0 && len(blocked) <= 4 {
 				var c aliasLoopCand
 				c.bid = bid
 				c.nPairs = len(blocked)
@@ -208,11 +208,12 @@ func (f *zRareFunc) runSLPVectorize(allowFullSIMD bool) bool {
 }
 
 type slpAliasPair struct {
-	dstBase uint16
-	dstOff  uint32
-	srcBase uint16
-	srcOff  uint32
-	width   uint32
+	dstBase      uint16
+	dstOff       uint32
+	srcBase      uint16
+	srcOff       uint32
+	width        uint32
+	allowInPlace bool
 }
 
 type slpLaneKind uint8
@@ -1368,7 +1369,9 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 							if uint32(ldPackBytes) > reqW {
 								reqW = uint32(ldPackBytes)
 							}
-							if dst0.flags == 0 && ld0Addr.flags == 0 && !dst0.isConst && !ld0Addr.isConst &&
+							if (dst0.flags == 0 || dst0.flags == MemHostBaseFlag) &&
+								(ld0Addr.flags == 0 || ld0Addr.flags == MemHostBaseFlag) &&
+								!dst0.isConst && !ld0Addr.isConst &&
 								dst0.base != NoVal && ld0Addr.base != NoVal &&
 								dst0.off <= math.MaxUint32 && ld0Addr.off <= math.MaxUint32 {
 								for _, np := range noAlias {
@@ -1379,17 +1382,29 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 										break
 									}
 								}
-								if !provenDisjoint && collectBlocked != nil && len(*collectBlocked) < 2 {
+								if !provenDisjoint && collectBlocked != nil && len(*collectBlocked) < 4 {
+									inPlaceOK := ldPackBytes == packBytes
+									if inPlaceOK {
+										for i := 0; i < w; i++ {
+											if posInBlk[lanes[i]] >= candPos[i] {
+												inPlaceOK = false
+												break
+											}
+										}
+									}
 									cand := slpAliasPair{
-										dstBase: dst0.base,
-										dstOff:  uint32(dst0.off),
-										srcBase: ld0Addr.base,
-										srcOff:  uint32(ld0Addr.off),
-										width:   reqW,
+										dstBase:      dst0.base,
+										dstOff:       uint32(dst0.off),
+										srcBase:      ld0Addr.base,
+										srcOff:       uint32(ld0Addr.off),
+										width:        reqW,
+										allowInPlace: inPlaceOK,
 									}
 									dup := false
 									for _, prev := range *collectBlocked {
-										if prev == cand {
+										if prev.dstBase == cand.dstBase && prev.dstOff == cand.dstOff &&
+											prev.srcBase == cand.srcBase && prev.srcOff == cand.srcOff &&
+											prev.width == cand.width {
 											dup = true
 											break
 										}
@@ -2897,7 +2912,7 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 //
 //go:noinline
 func (f *zRareFunc) tryVersionAliasGuardedSLPLoop(bid uint16, pairs []slpAliasPair, allowFullSIMD bool) bool {
-	if f.MemAddr64 || len(pairs) == 0 || len(pairs) > 2 ||
+	if f.MemAddr64 || len(pairs) == 0 || len(pairs) > 4 ||
 		len(f.Blocks) >= MaxBlocks-4 || len(f.Nodes) >= MaxNodes-160 ||
 		int(bid) >= len(f.Blocks) {
 		return false
@@ -2997,6 +3012,9 @@ func (f *zRareFunc) tryVersionAliasGuardedSLPLoop(bid uint16, pairs []slpAliasPa
 		if v == NoVal || int(v) >= nOrigNodes {
 			return baseKey{}, false
 		}
+		if f.Nodes[v].Op == OpHostBase && f.Nodes[v].Arg0 != NoVal && int(f.Nodes[v].Arg0) < nOrigNodes {
+			v = f.Nodes[v].Arg0
+		}
 		nd := &f.Nodes[v]
 		if nd.Typ != MtI32 {
 			return baseKey{}, false
@@ -3057,13 +3075,14 @@ func (f *zRareFunc) tryVersionAliasGuardedSLPLoop(bid uint16, pairs []slpAliasPa
 	}
 
 	type guardSpec struct {
-		dstInit uint16
-		dstOff  uint32
-		srcInit uint16
-		srcOff  uint32
-		width   uint32
+		dstInit      uint16
+		dstOff       uint32
+		srcInit      uint16
+		srcOff       uint32
+		width        uint32
+		allowInPlace bool
 	}
-	var guards [2]guardSpec
+	var guards [4]guardSpec
 	for i, p := range pairs {
 		if p.width != 8 && p.width != 16 {
 			return false
@@ -3080,11 +3099,12 @@ func (f *zRareFunc) tryVersionAliasGuardedSLPLoop(bid uint16, pairs []slpAliasPa
 			return false
 		}
 		guards[i] = guardSpec{
-			dstInit: dk.initVal,
-			dstOff:  p.dstOff,
-			srcInit: sk.initVal,
-			srcOff:  p.srcOff,
-			width:   p.width,
+			dstInit:      dk.initVal,
+			dstOff:       p.dstOff,
+			srcInit:      sk.initVal,
+			srcOff:       p.srcOff,
+			width:        p.width,
+			allowInPlace: p.allowInPlace,
 		}
 	}
 
@@ -3178,14 +3198,15 @@ func (f *zRareFunc) tryVersionAliasGuardedSLPLoop(bid uint16, pairs []slpAliasPa
 	f.Blocks[vecBlkID].TermCond = mapVal(b.TermCond)
 
 	// 4. Run SLP vectorization on vecBlkID with proven-disjoint alias pairs.
-	var mappedPairs [2]slpAliasPair
+	var mappedPairs [4]slpAliasPair
 	for i, p := range pairs {
 		mappedPairs[i] = slpAliasPair{
-			dstBase: mapVal(p.dstBase),
-			dstOff:  p.dstOff,
-			srcBase: mapVal(p.srcBase),
-			srcOff:  p.srcOff,
-			width:   p.width,
+			dstBase:      mapVal(p.dstBase),
+			dstOff:       p.dstOff,
+			srcBase:      mapVal(p.srcBase),
+			srcOff:       p.srcOff,
+			width:        p.width,
+			allowInPlace: p.allowInPlace,
 		}
 	}
 	nCurNodes := len(f.Nodes)
@@ -3298,6 +3319,10 @@ func (f *zRareFunc) tryVersionAliasGuardedSLPLoop(bid uint16, pairs []slpAliasPa
 		limit := uint32(0xFFFFFFFF) - 2*g.width + 1
 		cLim := emitPreNode(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(limit)})
 		okID := emitPreNode(Node{Op: OpI32LeU, Typ: MtI32, Arg0: shifted, Arg1: cLim})
+		if g.allowInPlace {
+			eqZero := emitPreNode(Node{Op: OpI32Eqz, Typ: MtI32, Arg0: diff, Arg1: NoVal})
+			okID = emitPreNode(Node{Op: OpI32Or, Typ: MtI32, Arg0: okID, Arg1: eqZero})
+		}
 		if condID == NoVal {
 			condID = okID
 		} else {
