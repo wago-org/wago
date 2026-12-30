@@ -371,6 +371,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			if ultraColdHook(f, ultraScalarReplaceGCV6Structs) {
 				f.runDCE()
 			}
+			ultraColdHook(f, ultraElideFreshGCWriteBarriers)
 		}
 		if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
 			if ultraColdHook(f, ultraForwardGCV6StructLoads) {
@@ -488,6 +489,9 @@ func (zc *zColdFunc) optimizeLoopFast(cfg *OptimizeConfig, memBelow4GiB, memBelo
 	}
 	zc.runLICM(cfg.GuardMode, memBelow4GiB, memMinBytes, cfg.CalleeClobbers, idomValid, cfg.V6ReadOnly, true)
 	if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
+		if f.HasGCAlloc {
+			ultraColdHook(f, ultraElideFreshGCWriteBarriers)
+		}
 		ultraColdHook(f, ultraElimGCV6BoundsChecks)
 		ultraColdHook(f, ultraPromoteLoopStructFields)
 	}
@@ -648,6 +652,9 @@ func (zc *zColdFunc) optimizeLoopT3(
 		zc.runLICM(cfg.GuardMode, memBelow4GiB, memMinBytes, cfg.CalleeClobbers, idomValid, cfg.V6ReadOnly, false)
 	}
 	if cfg.V6GCMode && f.OpFlags&FlagGC != 0 {
+		if f.HasGCAlloc {
+			ultraColdHook(f, ultraElideFreshGCWriteBarriers)
+		}
 		ultraColdHook(f, ultraElimGCV6BoundsChecks)
 		ultraColdHook(f, ultraPromoteLoopStructFields)
 	}

@@ -24,6 +24,7 @@ const (
 	ultraPromoteLoopStructFields
 	ultraScalarReplaceGCV6Structs
 	ultraForwardGCV6StructLoads
+	ultraElideFreshGCWriteBarriers
 	ultraHoistMem64LoopBounds
 )
 
@@ -123,6 +124,8 @@ func dispatchUltraColdPass(f *Func, id ultraColdPassID) bool {
 		return changed
 	case ultraForwardGCV6StructLoads:
 		return zr.forwardGCV6StructLoads()
+	case ultraElideFreshGCWriteBarriers:
+		return zr.elideFreshGCWriteBarriers()
 	case ultraHoistMem64LoopBounds:
 		return zr.hoistMem64LoopBounds()
 	}
