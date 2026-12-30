@@ -709,10 +709,17 @@ func (f *zRareFunc) lowerLoopConstDivRem() bool {
 			}
 		}
 	}
+	compactNonLoopDiv := len(f.Nodes) <= 256 && nNonLoopDiv > 0
+	if compactNonLoopDiv {
+		hasRepeatedNonLoopDiv = true
+	}
 	if !f.HasAnyLoop && !hasRepeatedNonLoopDiv {
 		return changed
 	}
 	isRepeatedNonLoopDiv := func(d uint64) bool {
+		if compactNonLoopDiv {
+			return true
+		}
 		for i := 0; i < nNonLoopDiv; i++ {
 			if nonLoopDivK[i] == d {
 				return nonLoopDivC[i] >= 2
