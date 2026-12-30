@@ -890,6 +890,222 @@ func (f *Func) peepholeRangeChecks() {
 	}
 }
 
+// peepholeMergeBitRanges merges pairs of equal-width unsigned range or equality
+// tests OR'd together whose base constants differ by a single power-of-2 bit
+// without carrying into that bit:
+//
+//	((x - A) <=u W) | ((x - (A^bit)) <=u W)  ->  ((x | bit) - (A | bit)) <=u W
+//	(x == A) | (x == (A^bit))                ->  (x | bit) == (A | bit)
+//
+// Also matches 3-way OR chains `r0 | (r1 | r2)` and `(r0 | r1) | r2`, catching
+// ASCII letter/hex checks like `('A'..'Z') || ('a'..'z') || ('0'..'9')` after
+// if-conversion and boolean-select lowering.
+func (f *Func) peepholeMergeBitRanges() bool {
+	if len(f.Nodes) < 6 || len(f.Nodes) >= MaxNodes-16 {
+		return false
+	}
+	hasOr := false
+	for _, bid := range f.RPO {
+		for _, nid := range f.Blocks[bid].Nodes {
+			nd := &f.Nodes[nid]
+			if !nd.Dead && nd.Op == OpI32Or {
+				hasOr = true
+				break
+			}
+		}
+		if hasOr {
+			break
+		}
+	}
+	if !hasOr {
+		return false
+	}
+
+	matchRange := func(id uint16) (x uint16, base, width uint32, ok bool) {
+		if id == NoVal || int(id) >= len(f.Nodes) {
+			return NoVal, 0, 0, false
+		}
+		n := &f.Nodes[id]
+		if n.Dead || n.Arg0 == NoVal || n.Arg1 == NoVal {
+			return NoVal, 0, 0, false
+		}
+		switch n.Op {
+		case OpI32Eq:
+			a0, a1 := &f.Nodes[n.Arg0], &f.Nodes[n.Arg1]
+			if a1.Op == OpConstI32 && a0.Op != OpConstI32 {
+				return n.Arg0, uint32(a1.Imm64), 0, true
+			}
+			if a0.Op == OpConstI32 && a1.Op != OpConstI32 {
+				return n.Arg1, uint32(a0.Imm64), 0, true
+			}
+		case OpI32LeU, OpI32LtU:
+			rn := &f.Nodes[n.Arg1]
+			if rn.Op != OpConstI32 {
+				return NoVal, 0, 0, false
+			}
+			w := uint32(rn.Imm64)
+			if n.Op == OpI32LtU {
+				if w == 0 {
+					return NoVal, 0, 0, false
+				}
+				w--
+			}
+			if w == 0xFFFFFFFF {
+				return NoVal, 0, 0, false
+			}
+			ln := &f.Nodes[n.Arg0]
+			if ln.Dead {
+				return NoVal, 0, 0, false
+			}
+			if ln.Op == OpI32Sub && ln.Arg0 != NoVal && ln.Arg1 != NoVal && f.Nodes[ln.Arg1].Op == OpConstI32 {
+				return ln.Arg0, uint32(f.Nodes[ln.Arg1].Imm64), w, true
+			}
+			if ln.Op == OpI32Add && ln.Arg0 != NoVal && ln.Arg1 != NoVal {
+				if f.Nodes[ln.Arg1].Op == OpConstI32 {
+					return ln.Arg0, uint32(-int32(f.Nodes[ln.Arg1].Imm64)), w, true
+				}
+				if f.Nodes[ln.Arg0].Op == OpConstI32 {
+					return ln.Arg1, uint32(-int32(f.Nodes[ln.Arg0].Imm64)), w, true
+				}
+			}
+			return n.Arg0, 0, w, true
+		}
+		return NoVal, 0, 0, false
+	}
+
+	canMerge := func(x0 uint16, a0, w0 uint32, x1 uint16, a1, w1 uint32) (diff, hi uint32, ok bool) {
+		if x0 != x1 || w0 != w1 {
+			return 0, 0, false
+		}
+		diff = a0 ^ a1
+		if diff == 0 || diff&(diff-1) != 0 {
+			return 0, 0, false
+		}
+		lo := a0 &^ diff
+		hi = a0 | diff
+		if uint64(lo&(diff-1))+uint64(w0) >= uint64(diff) {
+			return 0, 0, false
+		}
+		return diff, hi, true
+	}
+
+	changed := false
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if len(f.Nodes) >= MaxNodes-16 {
+			break
+		}
+		for idx := 0; idx < len(b.Nodes); idx++ {
+			if len(f.Nodes) >= MaxNodes-16 {
+				break
+			}
+			nid := b.Nodes[idx]
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op != OpI32Or || nd.Arg0 == NoVal || nd.Arg1 == NoVal {
+				continue
+			}
+
+			var x uint16
+			var diff, hi, w uint32
+			var other uint16 = NoVal
+			matched := false
+
+			x0, a0, w0, ok0 := matchRange(nd.Arg0)
+			x1, a1, w1, ok1 := matchRange(nd.Arg1)
+			if ok0 && ok1 {
+				if d, h, ok := canMerge(x0, a0, w0, x1, a1, w1); ok {
+					x, diff, hi, w, matched = x0, d, h, w0, true
+				}
+			}
+			if !matched && ok0 {
+				rn := &f.Nodes[nd.Arg1]
+				if !rn.Dead && rn.Op == OpI32Or && rn.Arg0 != NoVal && rn.Arg1 != NoVal {
+					if rx, ra, rw, rok := matchRange(rn.Arg0); rok {
+						if d, h, ok := canMerge(x0, a0, w0, rx, ra, rw); ok {
+							x, diff, hi, w, other, matched = x0, d, h, w0, rn.Arg1, true
+						}
+					}
+					if !matched {
+						if rx, ra, rw, rok := matchRange(rn.Arg1); rok {
+							if d, h, ok := canMerge(x0, a0, w0, rx, ra, rw); ok {
+								x, diff, hi, w, other, matched = x0, d, h, w0, rn.Arg0, true
+							}
+						}
+					}
+				}
+			}
+			if !matched && ok1 {
+				ln := &f.Nodes[nd.Arg0]
+				if !ln.Dead && ln.Op == OpI32Or && ln.Arg0 != NoVal && ln.Arg1 != NoVal {
+					if lx, la, lw, lok := matchRange(ln.Arg0); lok {
+						if d, h, ok := canMerge(x1, a1, w1, lx, la, lw); ok {
+							x, diff, hi, w, other, matched = x1, d, h, w1, ln.Arg1, true
+						}
+					}
+					if !matched {
+						if lx, la, lw, lok := matchRange(ln.Arg1); lok {
+							if d, h, ok := canMerge(x1, a1, w1, lx, la, lw); ok {
+								x, diff, hi, w, other, matched = x1, d, h, w1, ln.Arg0, true
+							}
+						}
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+
+			var ins [6]uint16
+			nIns := 0
+			emit := func(n Node) uint16 {
+				id := uint16(len(f.Nodes))
+				n.Block = bid
+				n.PhysReg = RegNone
+				n.HomeSlot = NoSlot
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, n)
+				ins[nIns] = id
+				nIns++
+				return id
+			}
+
+			cDiff := emit(Node{Op: OpConstI32, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: uint64(diff), Remat: true})
+			orX := emit(Node{Op: OpI32Or, Typ: MtI32, Arg0: x, Arg1: cDiff, Arg2: NoVal})
+			cHi := emit(Node{Op: OpConstI32, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: uint64(hi), Remat: true})
+
+			var cmpOp Op
+			var cmpA0, cmpA1 uint16
+			if w == 0 {
+				cmpOp, cmpA0, cmpA1 = OpI32Eq, orX, cHi
+			} else {
+				subX := emit(Node{Op: OpI32Sub, Typ: MtI32, Arg0: orX, Arg1: cHi, Arg2: NoVal})
+				cW := emit(Node{Op: OpConstI32, Typ: MtI32, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Imm64: uint64(w), Remat: true})
+				cmpOp, cmpA0, cmpA1 = OpI32LeU, subX, cW
+			}
+
+			if other == NoVal {
+				oldLen := len(b.Nodes)
+				b.Nodes = SlabAppendSlice(f.Slab, b.Nodes, ins[:nIns])
+				copy(b.Nodes[idx+nIns:], b.Nodes[idx:oldLen])
+				copy(b.Nodes[idx:idx+nIns], ins[:nIns])
+				idx += nIns
+				nd = &f.Nodes[nid]
+				nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = cmpOp, cmpA0, cmpA1, NoVal
+			} else {
+				merged := emit(Node{Op: cmpOp, Typ: MtI32, Arg0: cmpA0, Arg1: cmpA1, Arg2: NoVal})
+				oldLen := len(b.Nodes)
+				b.Nodes = SlabAppendSlice(f.Slab, b.Nodes, ins[:nIns])
+				copy(b.Nodes[idx+nIns:], b.Nodes[idx:oldLen])
+				copy(b.Nodes[idx:idx+nIns], ins[:nIns])
+				idx += nIns
+				nd = &f.Nodes[nid]
+				nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI32Or, merged, other, NoVal
+			}
+			changed = true
+		}
+	}
+	return changed
+}
+
 // foldKnownBoundOffsets folds `load/store(i32.add(idx, K), off)` into
 // `load/store(idx, off+K)` when `idx` has a statically proved upper bound
 // (from leading zeros of `and`/`shr_u`/`load8_u`/`load16_u`/`wrap_i64`, or
