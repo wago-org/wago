@@ -112,6 +112,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	if len(f.RPO) == 0 {
 		f.ComputeRPO()
 	}
+	if f.OpFlags&FlagMem != 0 && cfg.GuardMode && !f.MemAddr64 && f.inlineConstBulkMem(cfg) {
+		f.runDCE()
+	}
 	if err := f.verifyStage(cfg); err != nil {
 		return false, err
 	}
