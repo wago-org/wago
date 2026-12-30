@@ -30,6 +30,8 @@ const (
 var (
 	t2RV64Enabled = os.Getenv("WAGO_RV64_T2") != "0"
 	t2RVVEnabled  = os.Getenv("WAGO_RV64_RVV") == "1"
+	t2RV64Zba     = os.Getenv("WAGO_RV64_ZBA") == "1"
+	t2RV64Zbb     = os.Getenv("WAGO_RV64_ZBB") == "1"
 )
 
 type t2RV64Patch struct {
@@ -44,6 +46,8 @@ type t2RV64Emitter struct {
 	ft              *wasm.CompType
 	elideBounds     bool
 	rvv             bool
+	zba             bool
+	zbb             bool
 	usesMem         bool
 	nParams         int
 	spillBaseOff    int32 // SP offset of spill slot 0
@@ -256,6 +260,8 @@ func emitT2RV64Function(
 		ft:             ft,
 		elideBounds:    mode.elideBounds,
 		rvv:            rvv,
+		zba:            t2RV64Zba,
+		zbb:            t2RV64Zbb,
 		usesMem:        usesMem,
 		nParams:        nParams,
 		spillBaseOff:   int32(callFrameHeader + 8*nParams),
@@ -711,6 +717,20 @@ func (e *t2RV64Emitter) emitNode(_ uint16, nd *t2.Node) {
 		}
 		rhs := e.readValGP(nd.Arg1, enc.Scratch1)
 		dst := e.destGP(nd)
+		if e.zbb {
+			switch nd.Op {
+			case t2.OpI32Rotl:
+				e.a.Rolw(dst, enc.Scratch0, rhs)
+			case t2.OpI32Rotr:
+				e.a.Rorw(dst, enc.Scratch0, rhs)
+			case t2.OpI64Rotl:
+				e.a.Rol(dst, enc.Scratch0, rhs)
+			case t2.OpI64Rotr:
+				e.a.Ror(dst, enc.Scratch0, rhs)
+			}
+			e.storeNodeGP(nd, dst)
+			return
+		}
 		if nd.Op == t2.OpI32Rotl || nd.Op == t2.OpI32Rotr {
 			e.a.Subw(enc.Scratch1, enc.Zero, rhs)
 			if nd.Op == t2.OpI32Rotl {
@@ -745,10 +765,14 @@ func (e *t2RV64Emitter) emitNode(_ uint16, nd *t2.Node) {
 		t2.OpI64Eq, t2.OpI64Ne, t2.OpI64LtS, t2.OpI64LtU, t2.OpI64GtS, t2.OpI64GtU, t2.OpI64LeS, t2.OpI64LeU, t2.OpI64GeS, t2.OpI64GeU:
 		e.emitIntCmp(nd)
 
-	case t2.OpI32WrapI64:
+	case t2.OpI32WrapI64, t2.OpI64ExtendI32U:
 		src := e.readValGP(nd.Arg0, enc.Scratch0)
 		dst := e.destGP(nd)
-		e.a.ZeroExtend32(dst, src)
+		if e.zba {
+			e.a.AddUW(dst, src, enc.Zero)
+		} else {
+			e.a.ZeroExtend32(dst, src)
+		}
 		e.storeNodeGP(nd, dst)
 
 	case t2.OpI64ExtendI32S, t2.OpI64Extend32S:
@@ -757,24 +781,26 @@ func (e *t2RV64Emitter) emitNode(_ uint16, nd *t2.Node) {
 		e.a.Addiw(dst, src, 0)
 		e.storeNodeGP(nd, dst)
 
-	case t2.OpI64ExtendI32U:
-		src := e.readValGP(nd.Arg0, enc.Scratch0)
-		dst := e.destGP(nd)
-		e.a.ZeroExtend32(dst, src)
-		e.storeNodeGP(nd, dst)
-
 	case t2.OpI32Extend8S, t2.OpI64Extend8S:
 		src := e.readValGP(nd.Arg0, enc.Scratch0)
 		dst := e.destGP(nd)
-		e.a.Slli(dst, src, 56)
-		e.a.Srai(dst, dst, 56)
+		if e.zbb {
+			e.a.SextB(dst, src)
+		} else {
+			e.a.Slli(dst, src, 56)
+			e.a.Srai(dst, dst, 56)
+		}
 		e.storeNodeGP(nd, dst)
 
 	case t2.OpI32Extend16S, t2.OpI64Extend16S:
 		src := e.readValGP(nd.Arg0, enc.Scratch0)
 		dst := e.destGP(nd)
-		e.a.Slli(dst, src, 48)
-		e.a.Srai(dst, dst, 48)
+		if e.zbb {
+			e.a.SextH(dst, src)
+		} else {
+			e.a.Slli(dst, src, 48)
+			e.a.Srai(dst, dst, 48)
+		}
 		e.storeNodeGP(nd, dst)
 
 	case t2.OpF32Abs, t2.OpF32Neg, t2.OpF32Sqrt,
@@ -1048,6 +1074,25 @@ func (e *t2RV64Emitter) emitDivRem(nd *t2.Node) {
 
 func (e *t2RV64Emitter) emitBitCount(nd *t2.Node) {
 	src := e.readValGP(nd.Arg0, enc.Scratch0)
+	dst := e.destGP(nd)
+	if e.zbb {
+		switch nd.Op {
+		case t2.OpI32Clz:
+			e.a.Clzw(dst, src)
+		case t2.OpI64Clz:
+			e.a.Clz(dst, src)
+		case t2.OpI32Ctz:
+			e.a.Ctzw(dst, src)
+		case t2.OpI64Ctz:
+			e.a.Ctz(dst, src)
+		case t2.OpI32Popcnt:
+			e.a.Cpopw(dst, src)
+		case t2.OpI64Popcnt:
+			e.a.Cpop(dst, src)
+		}
+		e.storeNodeGP(nd, dst)
+		return
+	}
 	if src != enc.Scratch0 {
 		e.a.Addi(enc.Scratch0, src, 0)
 	}
@@ -1055,7 +1100,6 @@ func (e *t2RV64Emitter) emitBitCount(nd *t2.Node) {
 	if !is64 {
 		e.a.ZeroExtend32(enc.Scratch0, enc.Scratch0)
 	}
-	dst := e.destGP(nd)
 	switch nd.Op {
 	case t2.OpI32Popcnt, t2.OpI64Popcnt:
 		// Simple loop over set bits using Brian Kernighan's algorithm: x &= x-1.
@@ -1183,7 +1227,20 @@ func (e *t2RV64Emitter) resolveMemAddr(nd *t2.Node, accessBytes int) (enc.Reg, i
 	}
 	// Ordinary guest i32 address in Arg0 + uint64(Imm32).
 	idx := e.readValGP(nd.Arg0, enc.Scratch0)
-	e.a.ZeroExtend32(enc.Scratch0, idx)
+	if e.elideBounds && nd.Imm32 <= 2047 {
+		if e.zba {
+			e.a.AddUW(enc.Scratch0, idx, rvMemBaseReg)
+		} else {
+			e.a.ZeroExtend32(enc.Scratch0, idx)
+			e.a.Add(enc.Scratch0, rvMemBaseReg, enc.Scratch0)
+		}
+		return enc.Scratch0, int32(nd.Imm32)
+	}
+	if e.zba {
+		e.a.AddUW(enc.Scratch0, idx, enc.Zero)
+	} else {
+		e.a.ZeroExtend32(enc.Scratch0, idx)
+	}
 	if nd.Imm32 != 0 {
 		e.a.Constant64(enc.Scratch1, int64(uint64(nd.Imm32)))
 		e.a.Add(enc.Scratch0, enc.Scratch0, enc.Scratch1)
