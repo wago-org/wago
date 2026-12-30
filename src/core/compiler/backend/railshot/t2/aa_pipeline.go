@@ -131,8 +131,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 
 	// Propagate interprocedural return facts (constants, GC non-null/concrete/type)
-	// from earlier SCC waves before CSE/GVN/folding.
+	// and whole-module callee clobber/memory-effect summaries before CSE/GVN/LICM.
 	f.CalleeReturnFacts = cfg.CalleeReturnFacts
+	f.CalleeClobbers = cfg.CalleeClobbers
 	if len(cfg.CalleeReturnFacts) > 0 && f.HasAnyCall {
 		f.ApplyCalleeReturnFacts(cfg.CalleeReturnFacts)
 	}

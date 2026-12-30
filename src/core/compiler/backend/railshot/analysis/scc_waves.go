@@ -23,10 +23,13 @@ type SCCFuncInfo struct {
 }
 
 // GlobalWriteSummary records the exact transitive set of globals written by a
-// local function (computed purely from the Wasm call graph across SCC waves).
+// local function (computed purely from the Wasm call graph across SCC waves),
+// along with whole-module memory and WasmGC write-effect summaries.
 type GlobalWriteSummary struct {
 	WrittenGlobals   uint64
 	WritesHighGlobal bool
+	NoMemWrite       bool // true iff function and all transitive callees never write linear memory or grow memory
+	NoGCWrite        bool // true iff function and all transitive callees never mutate WasmGC struct/array fields
 	Valid            bool
 }
 
@@ -39,22 +42,55 @@ type SCCWavePlan struct {
 	IncludeOmit2W bool
 }
 
+// opWritesMemOrGC reports whether a decoded Wasm instruction may mutate linear
+// memory (stores, memory.grow, bulk memory writes, SIMD/atomic stores) or
+// WasmGC heap objects (struct.set, array.set, array.fill, array.copy, array.init_*).
+func opWritesMemOrGC(op byte, imm wasm.InstructionImmediate) (writesMem, writesGC bool) {
+	switch {
+	case op >= 0x36 && op <= 0x3e: // i32.store .. i64.store32
+		return true, false
+	case op == 0x40: // memory.grow
+		return true, false
+	case op == 0xfc:
+		if imm.Subopcode == 8 || imm.Subopcode == 10 || imm.Subopcode == 11 { // memory.init, memory.copy, memory.fill
+			return true, false
+		}
+	case op == 0xfd:
+		if imm.Subopcode == 0x0b || (imm.Subopcode >= 0x58 && imm.Subopcode <= 0x5b) { // v128.store, v128.store*_lane
+			return true, false
+		}
+	case op == 0xfe: // atomics (conservative: treat all atomic ops as memory-writing/fencing)
+		return true, false
+	case op == 0xfb:
+		switch imm.Subopcode {
+		case 5, 14, 16, 17, 18, 19: // struct.set, array.set, array.fill, array.copy, array.init_data, array.init_elem
+			return false, true
+		}
+	}
+	return false, false
+}
+
 // ScanLeafWrittenGlobals scans a call-free Wasm body for `global.set` opcodes.
 func ScanLeafWrittenGlobals(body []byte, classifier *wasm.ModuleInstructionClassifier) (mask uint64, high bool, ok bool) {
-	if len(body) == 0 || bytes.IndexByte(body, 0x24) < 0 {
-		return 0, false, true
+	mask, high, _, _, ok = scanLeafEffects(body, classifier)
+	return mask, high, ok
+}
+
+func scanLeafEffects(body []byte, classifier *wasm.ModuleInstructionClassifier) (mask uint64, high, writesMem, writesGC, ok bool) {
+	if len(body) == 0 {
+		return 0, false, false, false, true
 	}
 	r := wasm.NewReader(body)
 	var imm wasm.InstructionImmediate
 	for r.HasNext() {
 		op, err := r.Byte()
 		if err != nil {
-			return 0, false, false
+			return 0, false, false, false, false
 		}
 		if op == 0x24 { // global.set
 			g, err := r.U32()
 			if err != nil {
-				return 0, false, false
+				return 0, false, false, false, false
 			}
 			if g < 64 {
 				mask |= 1 << g
@@ -64,10 +100,17 @@ func ScanLeafWrittenGlobals(body []byte, classifier *wasm.ModuleInstructionClass
 			continue
 		}
 		if classifier.ClassifyInto(r, op, &imm) != nil {
-			return 0, false, false
+			return 0, false, false, false, false
+		}
+		wm, wgc := opWritesMemOrGC(op, imm)
+		if wm {
+			writesMem = true
+		}
+		if wgc {
+			writesGC = true
 		}
 	}
-	return mask, high, true
+	return mask, high, writesMem, writesGC, true
 }
 
 // BuildSCCWaves partitions module functions into deterministic topological
@@ -130,7 +173,13 @@ func BuildSCCWaves(m *wasm.Module, infos []SCCFuncInfo, skipOmittedInTwoWave boo
 			classifierInit := false
 			for _, i := range w0 {
 				body := m.Code[i].BodyBytes
-				if len(body) == 0 || bytes.IndexByte(body, 0x24) < 0 {
+				if len(body) == 0 {
+					gWrites[i] = GlobalWriteSummary{NoMemWrite: true, NoGCWrite: true, Valid: true}
+					continue
+				}
+				if len(body) > 1024 && bytes.IndexByte(body, 0x24) < 0 {
+					// Large leaf without global.set: keep Valid=true for globals,
+					// conservative NoMemWrite=false/NoGCWrite=false to avoid scanning huge leaves.
 					gWrites[i].Valid = true
 					continue
 				}
@@ -138,8 +187,14 @@ func BuildSCCWaves(m *wasm.Module, infos []SCCFuncInfo, skipOmittedInTwoWave boo
 					classifier = wasm.NewModuleInstructionClassifier(m, true)
 					classifierInit = true
 				}
-				if wg, wh, ok := ScanLeafWrittenGlobals(body, &classifier); ok {
-					gWrites[i] = GlobalWriteSummary{WrittenGlobals: wg, WritesHighGlobal: wh, Valid: true}
+				if wg, wh, wm, wgc, ok := scanLeafEffects(body, &classifier); ok {
+					gWrites[i] = GlobalWriteSummary{
+						WrittenGlobals:   wg,
+						WritesHighGlobal: wh,
+						NoMemWrite:       !wm,
+						NoGCWrite:        !wgc,
+						Valid:            true,
+					}
 				}
 			}
 		}
@@ -201,6 +256,8 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 	edgePool := make([]int, 0, n*3)
 	ownWG := make([]uint64, n)
 	ownWH := make([]bool, n)
+	ownWM := make([]bool, n)
+	ownWGC := make([]bool, n)
 	failed := make([]bool, n)
 	for i := 0; i < n; i++ {
 		info := infos[i]
@@ -213,10 +270,6 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 			continue
 		}
 		needCalls := info.HasDirectCall && (!recordCallsImport || !info.OpaqueGlobals)
-		needGlobals := bytes.IndexByte(body, 0x24) >= 0
-		if !needCalls && !needGlobals {
-			continue
-		}
 		r := wasm.NewReader(body)
 		var imm wasm.InstructionImmediate
 		edgeStart := len(edgePool)
@@ -271,6 +324,13 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 				failed[i] = true
 				break
 			}
+			wm, wgc := opWritesMemOrGC(op, imm)
+			if wm {
+				ownWM[i] = true
+			}
+			if wgc {
+				ownWGC[i] = true
+			}
 		}
 		if !failed[i] && (!recordCallsImport || !callsImport[i]) && needCalls && len(edgePool) > edgeStart {
 			edges[i] = edgePool[edgeStart:len(edgePool):len(edgePool)]
@@ -301,6 +361,8 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 	}
 	wgArr := make([]uint64, n)
 	whArr := make([]bool, n)
+	wmArr := make([]bool, n)
+	wgcArr := make([]bool, n)
 	okArr := make([]bool, n)
 	for w := uint32(0); w < numWaves; w++ {
 		wl := waveFlat[waveOff[w] : waveOff[w]+waveCounts[w]]
@@ -309,7 +371,7 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 			if failed[i] || infos[i].OpaqueGlobals || (recordCallsImport && callsImport[i]) {
 				continue
 			}
-			wg, wh, ok := ownWG[i], ownWH[i], true
+			wg, wh, wm, wgc, ok := ownWG[i], ownWH[i], ownWM[i], ownWGC[i], true
 			for _, tgt := range edges[i] {
 				if waves[tgt] > w {
 					ok = false
@@ -325,9 +387,11 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 				}
 				wg |= out[tgt].WrittenGlobals
 				wh = wh || out[tgt].WritesHighGlobal
+				wm = wm || !out[tgt].NoMemWrite
+				wgc = wgc || !out[tgt].NoGCWrite
 			}
 			if ok {
-				wgArr[i], whArr[i], okArr[i] = wg, wh, true
+				wgArr[i], whArr[i], wmArr[i], wgcArr[i], okArr[i] = wg, wh, wm, wgc, true
 			}
 		}
 		if hasIntra {
@@ -348,8 +412,9 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 							break
 						}
 						nwg, nwh := wgArr[i]|wgArr[tgt], whArr[i] || whArr[tgt]
-						if nwg != wgArr[i] || nwh != whArr[i] {
-							wgArr[i], whArr[i], changed = nwg, nwh, true
+						nwm, nwgc := wmArr[i] || wmArr[tgt], wgcArr[i] || wgcArr[tgt]
+						if nwg != wgArr[i] || nwh != whArr[i] || nwm != wmArr[i] || nwgc != wgcArr[i] {
+							wgArr[i], whArr[i], wmArr[i], wgcArr[i], changed = nwg, nwh, nwm, nwgc, true
 						}
 					}
 				}
@@ -369,6 +434,8 @@ func computeTransitiveGlobalWrites(m *wasm.Module, imported int, infos []SCCFunc
 				out[i] = GlobalWriteSummary{
 					WrittenGlobals:   wgArr[i],
 					WritesHighGlobal: whArr[i],
+					NoMemWrite:       !wmArr[i],
+					NoGCWrite:        !wgcArr[i],
 					Valid:            true,
 				}
 			}

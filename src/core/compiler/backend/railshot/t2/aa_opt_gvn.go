@@ -1173,9 +1173,15 @@ func (f *Func) forwardDominatedLoads() {
 	if len(f.Nodes) < 4 || len(f.Nodes) >= MaxNodes-16 {
 		return
 	}
-	isMemBarrier := func(op Op) bool {
-		switch op {
-		case OpCall, OpCallIndirect, OpMemCopy, OpMemFill, OpMemGrow:
+	isMemBarrier := func(nd *Node) bool {
+		switch nd.Op {
+		case OpCall:
+			tgt := int(nd.Imm32)
+			if tgt >= 0 && tgt < len(f.CalleeClobbers) && f.CalleeClobbers[tgt].NoMemWrite {
+				return false
+			}
+			return true
+		case OpCallIndirect, OpMemCopy, OpMemFill, OpMemGrow:
 			return true
 		}
 		return false
@@ -1350,7 +1356,7 @@ func (f *Func) forwardDominatedLoads() {
 					if pn.Dead {
 						continue
 					}
-					if isMemBarrier(pn.Op) {
+					if isMemBarrier(pn) {
 						return false
 					}
 					if pn.Op == OpStore {
@@ -1376,7 +1382,7 @@ func (f *Func) forwardDominatedLoads() {
 					if pn.Dead {
 						continue
 					}
-					if isMemBarrier(pn.Op) {
+					if isMemBarrier(pn) {
 						stopped = true
 						break
 					}
@@ -1491,7 +1497,7 @@ func (f *Func) forwardDominatedLoads() {
 							if pn.Dead {
 								continue
 							}
-							if isMemBarrier(pn.Op) || pn.Op == OpStore {
+							if isMemBarrier(pn) || pn.Op == OpStore {
 								break
 							}
 							if pn.Op == OpLoad && (pn.Sub&MemFlagMask) == 0 && pn.Arg0 != NoVal {
