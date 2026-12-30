@@ -265,7 +265,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			dceDirty = true
 		}
 	}
-	if ifConverted && !fastTier && f.runLocalCSE() {
+	if ifConverted && !fastTier && !f.HasAnyLoop && f.runLocalCSE() {
 		dceDirty = true
 	}
 	if fastTier && ifConverted && !f.recheckFastTier(cfg, fastRPOCap, nCode) {
