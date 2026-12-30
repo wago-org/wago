@@ -3363,6 +3363,26 @@ nextLiveIv:
 		rawGPCaller = append(rawGPCaller, intRetReg)
 		fpCallerRegs = append(fpCallerRegs, fpRetReg)
 	}
+	// Interprocedural register partitioning (32-reg targets): bias compact
+	// call-free Wave-0 leaf functions toward the upper end of the caller-saved
+	// temporary banks so Wave-1+ callers (which allocate from the lower end)
+	// keep hot loop values live across leaf calls with fewer caller-save spills.
+	// Gated to ARM64 (where X9..X15 / V16..V30 are pure non-arg temporaries);
+	// on 16-reg AMD64, R8..R11 overlap IntArgRegs and R11/XMM8..11 incur REX
+	// overhead and scratch pressure.
+	if tgt.Arch == ArchARM64 && !f.HasAnyCall && !f.HasTailCall && len(f.Nodes) <= 128 {
+		revSlice := func(s []Reg) {
+			for l, r := 0, len(s)-1; l < r; l, r = l+1, r-1 {
+				s[l], s[r] = s[r], s[l]
+			}
+		}
+		if len(rawGPCaller) >= 7 {
+			revSlice(rawGPCaller[:7]) // X9..X15 -> X15..X9
+		}
+		if len(fpCallerRegs) >= 15 {
+			revSlice(fpCallerRegs[:15]) // V16..V30 -> V30..V16
+		}
+	}
 	fpCalleeRegs := tgt.Regs.FPCalleeOrder
 
 	var gpCallerBuf [32]Reg

@@ -137,7 +137,7 @@ func (b *zColdBuilder) lowerReturnCallRef(r *wasm.Reader) error {
 	}
 	// Closed-world monomorphic & bimorphic devirtualization for return_call_ref.
 	if b.allowInline && b.inlineDepth == 0 {
-		if targets, okClosed := b.closedWorldCallRefTargets(typeIdx); okClosed && (len(targets) == 1 || len(targets) == 2) {
+		if targets, okClosed := b.closedWorldCallRefTargets(typeIdx, 2); okClosed && (len(targets) == 1 || len(targets) == 2) {
 			if len(targets) == 1 {
 				refVal, err := b.popVal()
 				if err != nil {
@@ -291,11 +291,11 @@ func (b *zColdBuilder) lowerCallRef(r *wasm.Reader) error {
 		}
 		return b.lowerCallDirect(fidx, false)
 	}
-	// Closed-world devirtualization for call_ref when there are no imported
-	// functions/tables and only 1 (monomorphic) or 2 tiny leaf (bimorphic)
-	// local functions in the module match the call_ref signature.
+	// Closed-world RTA devirtualization for call_ref when there are no imported
+	// functions/tables and only 1 (monomorphic) or 2..4 (N-way guarded direct
+	// call / inline PIC) declared ref.func targets match the call_ref signature.
 	if b.allowInline && b.inlineDepth == 0 {
-		if targets, okClosed := b.closedWorldCallRefTargets(typeIdx); okClosed && (len(targets) == 1 || len(targets) == 2) {
+		if targets, okClosed := b.closedWorldCallRefTargets(typeIdx, 4); okClosed && len(targets) >= 1 && len(targets) <= 4 {
 			if len(targets) == 1 {
 				refVal, err := b.popVal()
 				if err != nil {
@@ -308,136 +308,163 @@ func (b *zColdBuilder) lowerCallRef(r *wasm.Reader) error {
 				}
 				return b.lowerCallDirect(b.importedFuncs+targets[0], false)
 			}
-			// Bimorphic: both targets must be small call-free, loop-free leaves.
-			t0, t1 := targets[0], targets[1]
-			c0, c1 := &b.m.Code[t0], &b.m.Code[t1]
-			if p <= 8 && len(c0.BodyBytes) <= 128 && len(c1.BodyBytes) <= 128 &&
-				b.inlineNodes < 4096 && len(b.fn.Nodes) < MaxNodes-512 && len(b.fn.Blocks) < MaxBlocks-16 {
-				ok0, calls0, loops0 := b.canInlineCallee(c0.BodyBytes)
-				ok1, calls1, loops1 := b.canInlineCallee(c1.BodyBytes)
-				if ok0 && ok1 && calls0 == 0 && loops0 == 0 && calls1 == 0 && loops1 == 0 {
-					refVal, err := b.popVal()
+			// N-way guarded direct-call / inline PIC (2..4 targets):
+			// Every target is lowered via lowerCallDirect (which inlines tiny leaves
+			// and emits fast reg-ABI direct OpCall with full clobber summaries otherwise).
+			if p <= 8 && len(ft.Results) <= 1 &&
+				b.inlineNodes < 4096 && len(b.fn.Nodes) < MaxNodes-512 && len(b.fn.Blocks) < MaxBlocks-24 {
+				refVal, err := b.popVal()
+				if err != nil {
+					return err
+				}
+				if b.fn.Nodes[refVal].RefKind != 2 && b.fn.Nodes[refVal].RefKind != 3 {
+					if _, err := b.addNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: refVal, Arg1: NoVal, RefKind: 2}); err != nil {
+						return err
+					}
+				}
+				var argsBuf [8]uint16
+				args := argsBuf[:p]
+				for i := p - 1; i >= 0; i-- {
+					v, err := b.popVal()
 					if err != nil {
 						return err
 					}
-					if b.fn.Nodes[refVal].RefKind != 2 && b.fn.Nodes[refVal].RefKind != 3 {
-						if _, err := b.addNode(Node{Op: OpGCV6AsNonNull, Typ: MtI64, Arg0: refVal, Arg1: NoVal, RefKind: 2}); err != nil {
-							return err
-						}
-					}
-					var argsBuf [8]uint16
-					args := argsBuf[:p]
-					for i := p - 1; i >= 0; i-- {
-						v, err := b.popVal()
+					args[i] = v
+				}
+				mergeBlk, err := b.newBlock(b.LoopDepth)
+				if err != nil {
+					return err
+				}
+				savedDefs := append([]uint16(nil), b.curDefs...)
+				gvnMark := len(b.gvnUndo)
+				var armEndBlks [4]uint16
+				var armDefs [4][]uint16
+				var armRes [4]uint16
+				nArms := 0
+				hasRes := len(ft.Results) == 1
+
+				for ti, tgt := range targets {
+					isLast := ti == len(targets)-1
+					var armBlk, nextCheckBlk uint16
+					if !isLast {
+						fnRef, err := b.addGVNNode(Node{Op: OpGCV6RefFunc, Typ: MtI64, Imm32: uint32(tgt)}, false)
 						if err != nil {
 							return err
 						}
-						args[i] = v
+						isTgt, err := b.addGVNNode(Node{Op: OpI64Eq, Typ: MtI32, Arg0: refVal, Arg1: fnRef}, false)
+						if err != nil {
+							return err
+						}
+						armBlk, err = b.newBlock(b.LoopDepth)
+						if err != nil {
+							return err
+						}
+						nextCheckBlk, err = b.newBlock(b.LoopDepth)
+						if err != nil {
+							return err
+						}
+						chkBlk := b.curBlk
+						b.fn.Blocks[chkBlk].Term = TermBranch
+						b.fn.Blocks[chkBlk].TermCond = isTgt
+						b.fn.Blocks[chkBlk].Succ0 = armBlk
+						b.fn.Blocks[chkBlk].Succ1 = nextCheckBlk
+						b.addEdge(chkBlk, armBlk)
+						b.addEdge(chkBlk, nextCheckBlk)
+						b.curBlk = armBlk
+						b.unreachable = false
+						b.carryCaches(chkBlk, armBlk)
+					} else {
+						b.unreachable = false
 					}
-					fn0Ref, err := b.addGVNNode(Node{Op: OpGCV6RefFunc, Typ: MtI64, Imm32: uint32(t0)}, false)
-					if err != nil {
-						return err
-					}
-					isT0, err := b.addGVNNode(Node{Op: OpI64Eq, Typ: MtI32, Arg0: refVal, Arg1: fn0Ref}, false)
-					if err != nil {
-						return err
-					}
-					blk0, err := b.newBlock(b.LoopDepth)
-					if err != nil {
-						return err
-					}
-					blk1, err := b.newBlock(b.LoopDepth)
-					if err != nil {
-						return err
-					}
-					mergeBlk, err := b.newBlock(b.LoopDepth)
-					if err != nil {
-						return err
-					}
-					entryBlk := b.curBlk
-					b.fn.Blocks[entryBlk].Term = TermBranch
-					b.fn.Blocks[entryBlk].TermCond = isT0
-					b.fn.Blocks[entryBlk].Succ0 = blk0
-					b.fn.Blocks[entryBlk].Succ1 = blk1
-					b.addEdge(entryBlk, blk0)
-					b.addEdge(entryBlk, blk1)
-					savedDefs := append([]uint16(nil), b.curDefs...)
-					gvnMark := len(b.gvnUndo)
-
-					// Branch 0: inline t0
-					b.curBlk = blk0
-					b.unreachable = false
-					b.carryCaches(entryBlk, blk0)
+					copy(b.curDefs, savedDefs)
 					for _, a := range args {
 						b.pushVal(a)
 					}
-					if err := b.lowerCallDirect(b.importedFuncs+t0, false); err != nil {
+					if err := b.lowerCallDirect(b.importedFuncs+tgt, false); err != nil {
 						return err
 					}
-					var res0 uint16 = NoVal
-					if len(ft.Results) == 1 {
-						res0, err = b.popVal()
-						if err != nil {
-							return err
-						}
-					}
-					end0 := b.curBlk
 					if !b.unreachable {
-						b.fn.Blocks[end0].Term = TermJump
-						b.fn.Blocks[end0].Succ0 = mergeBlk
-						b.addEdge(end0, mergeBlk)
+						var rv uint16 = NoVal
+						if hasRes {
+							rv, err = b.popVal()
+							if err != nil {
+								return err
+							}
+						}
+						endBlk := b.curBlk
+						b.fn.Blocks[endBlk].Term = TermJump
+						b.fn.Blocks[endBlk].Succ0 = mergeBlk
+						b.addEdge(endBlk, mergeBlk)
+						armEndBlks[nArms] = endBlk
+						armDefs[nArms] = append([]uint16(nil), b.curDefs...)
+						armRes[nArms] = rv
+						nArms++
 					}
-
-					// Branch 1: inline t1
 					b.gvnUnwind(gvnMark)
-					copy(b.curDefs, savedDefs)
-					b.curBlk = blk1
-					b.unreachable = false
-					b.carryCaches(entryBlk, blk1)
-					for _, a := range args {
-						b.pushVal(a)
+					if !isLast {
+						b.curBlk = nextCheckBlk
+						b.unreachable = false
+						copy(b.curDefs, savedDefs)
+						b.memCacheLen = 0
+						b.globalCacheLen = 0
 					}
-					if err := b.lowerCallDirect(b.importedFuncs+t1, false); err != nil {
-						return err
+				}
+				b.curBlk = mergeBlk
+				b.memEpoch++
+				b.memCacheLen = 0
+				b.globalEpoch++
+				b.globalCacheLen = 0
+				if nArms == 0 {
+					b.unreachable = true
+					return nil
+				}
+				b.unreachable = false
+				for li := range b.curDefs {
+					first := armDefs[0][li]
+					same := true
+					for k := 1; k < nArms; k++ {
+						if armDefs[k][li] != first {
+							same = false
+							break
+						}
 					}
-					var res1 uint16 = NoVal
-					if len(ft.Results) == 1 {
-						res1, err = b.popVal()
+					if same {
+						b.curDefs[li] = first
+					} else {
+						phiIdx, phiVal, err := b.createPhi(mergeBlk, uint16(li), b.localTypes[li], uint16(nArms))
 						if err != nil {
 							return err
 						}
+						for k := 0; k < nArms; k++ {
+							b.appendPhiInput(phiIdx, armEndBlks[k], armDefs[k][li])
+						}
+						b.curDefs[li] = phiVal
 					}
-					end1 := b.curBlk
-					if !b.unreachable {
-						b.fn.Blocks[end1].Term = TermJump
-						b.fn.Blocks[end1].Succ0 = mergeBlk
-						b.addEdge(end1, mergeBlk)
+				}
+				if hasRes {
+					first := armRes[0]
+					same := true
+					for k := 1; k < nArms; k++ {
+						if armRes[k] != first {
+							same = false
+							break
+						}
 					}
-
-					b.gvnUnwind(gvnMark)
-					copy(b.curDefs, savedDefs)
-					b.curBlk = mergeBlk
-					b.unreachable = false
-					b.memEpoch++
-					b.memCacheLen = 0
-					b.globalEpoch++
-					b.globalCacheLen = 0
-					if len(ft.Results) == 1 {
-						resT := MachineTypeOf(ft.Results[0])
-						phiIdx, phiVal, err := b.createPhi(mergeBlk, 0xFFFF, resT, 2)
+					if same {
+						b.pushVal(first)
+					} else {
+						resMT := MachineTypeOf(ft.Results[0])
+						phiIdx, phiVal, err := b.createPhi(mergeBlk, 0xFFFF, resMT, uint16(nArms))
 						if err != nil {
 							return err
 						}
-						if res0 != NoVal {
-							b.appendPhiInput(phiIdx, end0, res0)
-						}
-						if res1 != NoVal {
-							b.appendPhiInput(phiIdx, end1, res1)
+						for k := 0; k < nArms; k++ {
+							b.appendPhiInput(phiIdx, armEndBlks[k], armRes[k])
 						}
 						b.pushVal(phiVal)
 					}
-					return nil
 				}
+				return nil
 			}
 		}
 	}
@@ -2263,13 +2290,97 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 	}
 }
 
-func (b *zColdBuilder) closedWorldCallRefTargets(typeIdx uint32) ([]int, bool) {
-	if !b.moduleOnlyInternalFuncRefs() {
+// collectDeclaredLocalFuncRefs returns a boolean slice indexed by local function
+// index reporting which local functions appear in Wasm's C.refs set (element
+// segments, global/table init expressions, or exports). By Wasm validation rules,
+// no other function can ever be materialized as a funcref / typed ref $t value.
+func collectDeclaredLocalFuncRefs(m *wasm.Module) []bool {
+	n := len(m.Code)
+	declared := make([]bool, n)
+	if n == 0 {
+		return declared
+	}
+	imported := m.ImportedFuncCount()
+	mark := func(fidx uint32) {
+		li := int(fidx) - imported
+		if li >= 0 && li < n {
+			declared[li] = true
+		}
+	}
+	var classifier wasm.ModuleInstructionClassifier
+	classifierInit := false
+	scanExpr := func(e *wasm.Expr) {
+		if e == nil {
+			return
+		}
+		if len(e.BodyBytes) > 0 {
+			if !classifierInit {
+				classifier = wasm.NewModuleInstructionClassifier(m, true)
+				classifierInit = true
+			}
+			r := wasm.NewReader(e.BodyBytes)
+			var imm wasm.InstructionImmediate
+			for r.HasNext() {
+				op, err := r.Byte()
+				if err != nil {
+					break
+				}
+				if op == 0xd2 { // ref.func
+					idx, err := r.U32()
+					if err != nil {
+						break
+					}
+					mark(idx)
+					continue
+				}
+				if classifier.ClassifyInto(r, op, &imm) != nil {
+					break
+				}
+			}
+			return
+		}
+		for _, ins := range e.Instrs {
+			if ins.Kind == wasm.InstrRefFunc {
+				mark(ins.Index)
+			}
+		}
+	}
+	for i := range m.Elements {
+		el := &m.Elements[i]
+		for _, fi := range el.Kind.Funcs {
+			mark(uint32(fi))
+		}
+		for j := range el.Kind.Exprs {
+			scanExpr(&el.Kind.Exprs[j])
+		}
+	}
+	for i := range m.Globals {
+		scanExpr(&m.Globals[i].Init)
+	}
+	for i := range m.Tables {
+		if m.Tables[i].Init != nil {
+			scanExpr(m.Tables[i].Init)
+		}
+	}
+	for _, exp := range m.Exports {
+		if exp.Index.Kind == wasm.ExternFunc {
+			mark(exp.Index.Index)
+		}
+	}
+	return declared
+}
+
+func (b *zColdBuilder) closedWorldCallRefTargets(typeIdx uint32, maxTargets int) ([]int, bool) {
+	if !b.moduleOnlyInternalFuncRefs() || maxTargets <= 0 {
 		return nil, false
 	}
+	declared := collectDeclaredLocalFuncRefs(b.m)
 	reqRef := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: typeIdx}), false)
 	var targets []int
 	for i := range b.m.Code {
+		if !declared[i] {
+			continue
+		}
 		if i >= len(b.m.FuncTypes) {
 			return nil, false
 		}
@@ -2277,7 +2388,7 @@ func (b *zColdBuilder) closedWorldCallRefTargets(typeIdx uint32) ([]int, bool) {
 		actRef := wasm.Ref(false, wasm.IndexedHeap(wasm.TypeIdx{Index: ftIdx}), false)
 		if b.m.ReferenceTypeSubtype(actRef, reqRef) {
 			targets = append(targets, i)
-			if len(targets) > 2 {
+			if len(targets) > maxTargets {
 				return nil, false
 			}
 		}
