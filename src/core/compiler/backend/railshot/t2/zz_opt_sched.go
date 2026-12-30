@@ -168,8 +168,13 @@ func (f *Func) scheduleInnerLoops() bool {
 
 		// Reset per-block arrays.
 		hasHighLat := false
+		hasMultiValResult := false
 		for i := 0; i < n; i++ {
 			nd := &f.Nodes[nids[i]]
+			if nd.Op == OpResult {
+				hasMultiValResult = true
+				break
+			}
 			l := opLatency(nd.Op)
 			lat[i] = l
 			if l >= 3 {
@@ -188,7 +193,7 @@ func (f *Func) scheduleInnerLoops() bool {
 			predHi[i] = 0
 			effectKind[i] = schedEffect(nd)
 		}
-		if !hasHighLat {
+		if !hasHighLat || hasMultiValResult {
 			for i := 0; i < n; i++ {
 				localIdx[nids[i]] = -1
 			}

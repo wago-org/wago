@@ -158,4 +158,44 @@ func TestScheduleInnerLoopsCriticalPathAndMemOrder(t *testing.T) {
 			t.Fatalf("OpGCV6Decode hoisted across GC alloc safepoint: allocPos=%d decPos=%d", allocPos, decPos)
 		}
 	})
+
+	t.Run("never_splits_multivalue_call_from_opresult", func(t *testing.T) {
+		f := &Func{
+			Target:     &TargetARM64,
+			HasAnyLoop: true,
+			HasAnyCall: true,
+			Blocks: []Block{
+				{ID: 0, Term: TermJump, Succ0: 1},
+				{ID: 1, IsLoopHdr: true, LoopDepth: 1, Term: TermBranch, Succ0: 1, Succ1: 2, Preds: []uint16{0, 1}},
+				{ID: 2, Term: TermReturn, Preds: []uint16{1}},
+			},
+		}
+		addN := func(bid uint16, n Node) uint16 {
+			n.Block = bid
+			n.PhysReg = RegNone
+			n.HomeSlot = NoSlot
+			id := uint16(len(f.Nodes))
+			f.Nodes = append(f.Nodes, n)
+			f.Blocks[bid].Nodes = append(f.Blocks[bid].Nodes, id)
+			return id
+		}
+		x := addN(0, Node{Op: OpParam, Typ: MtI32, Imm32: 0})
+		call := addN(1, Node{Op: OpCall, Typ: MtI32, Imm32: 0})
+		res1 := addN(1, Node{Op: OpResult, Typ: MtI32, Sub: 1, Arg0: call, Arg1: NoVal})
+		m1 := addN(1, Node{Op: OpI32Mul, Typ: MtI32, Arg0: call, Arg1: x})
+		m2 := addN(1, Node{Op: OpI32Mul, Typ: MtI32, Arg0: m1, Arg1: x})
+		m3 := addN(1, Node{Op: OpI32Add, Typ: MtI32, Arg0: m2, Arg1: res1})
+		m4 := addN(1, Node{Op: OpI32Xor, Typ: MtI32, Arg0: m3, Arg1: x})
+		m5 := addN(1, Node{Op: OpI32Sub, Typ: MtI32, Arg0: m4, Arg1: x})
+		m6 := addN(1, Node{Op: OpI32Eqz, Typ: MtI32, Arg0: m5, Arg1: NoVal})
+		f.Blocks[1].TermCond = m6
+		f.ComputeRPO()
+
+		if f.scheduleInnerLoops() {
+			t.Fatal("expected scheduleInnerLoops to skip blocks containing OpResult")
+		}
+		if f.Blocks[1].Nodes[0] != call || f.Blocks[1].Nodes[1] != res1 {
+			t.Fatalf("OpCall/OpResult adjacency broken: %v", f.Blocks[1].Nodes)
+		}
+	})
 }
