@@ -10,6 +10,7 @@ package wago_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/wago-org/wago/src/wago"
@@ -67,6 +68,9 @@ func TestOfflinePGOProfileCompileAndRun(t *testing.T) {
 }
 
 func TestPrecompiledCodeCacheMissHitAndTamperRecovery(t *testing.T) {
+	if runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64" {
+		t.Skip("precompiled .wago code cache is enabled on arm64/amd64")
+	}
 	cacheDir := t.TempDir()
 	cfg := wago.NewRuntimeConfig().WithFunctionWorkers(1).WithCodeCacheDir(cacheDir)
 

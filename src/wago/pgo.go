@@ -55,6 +55,9 @@ func ParsePGOProfile(data []byte) (*PGOProfile, error) {
 				if err != nil {
 					return nil, fmt.Errorf("pgo: invalid version: %w", err)
 				}
+				if v > 1 {
+					return nil, fmt.Errorf("pgo: unsupported profile version %d", v)
+				}
 				p.Version = uint32(v)
 			case "module_sha256":
 				v, err := sc.readString()
