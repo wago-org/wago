@@ -118,7 +118,7 @@ func codeCacheEligible(
 	exactNativeGCRoots, gcStructHelpers, gcArrayHelpers, usesGCHelpers bool,
 	opts *railshotCompileOptions,
 ) bool {
-	if cfg == nil || cfg.codeCacheDir == "" || useLazy || customInstructions != 0 ||
+	if cfg == nil || cfg.codeCacheDir == "" || cfg.pgoCollector != nil || useLazy || customInstructions != 0 ||
 		exactNativeGCRoots || gcStructHelpers || gcArrayHelpers || usesGCHelpers ||
 		opts.Profile || opts.SourceMaps || opts.UnwindMaps ||
 		len(cfg.optimizations) != 0 || len(cfg.optimizationDeltas) != 0 || len(cfg.cpuFeatures) != 0 {

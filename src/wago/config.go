@@ -248,6 +248,7 @@ type RuntimeConfig struct {
 	railshotState            railshotRuntimeConfigState
 	codeProfile              *CodeProfile
 	pgoProfile               *PGOProfile
+	pgoCollector             *PGOCollector
 	codeCacheDir             string
 	features                 CoreFeatures
 	cpuBaseline              bool

@@ -770,6 +770,8 @@ type BuildConfig struct {
 	HasTailCall          bool
 	LazyCompile          bool
 	SmallModule          bool
+	PGOWeights           []uint64
+	PGOMaxWeight         uint64
 	Reuse                *Func
 }
 

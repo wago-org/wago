@@ -835,6 +835,14 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc.startReachable = hintSidecar.startReachable
 		sc.startFuncIdx = hintSidecar.startFuncIdx
 		sc.tierPlan = &tierPlan
+		sc.pgoWeights = opts.PGOWeights
+		sc.pgoMaxWeight = 0
+		for _, w := range opts.PGOWeights {
+			if w > sc.pgoMaxWeight {
+				sc.pgoMaxWeight = w
+			}
+		}
+		sc.pgoCollectCounters = opts.PGOCollectCounters
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -999,6 +1007,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			}
 			sc.asm.B = tail
 			sc.lastReturnFact = analysis.ReturnFact{}
+			sc.pgoFuncIdx = i
 			hints := hintSidecar.viewAt(allHints[i], i)
 			var fnCode []byte
 			var rl []callReloc
@@ -1183,6 +1192,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			fnScratchArena = nil
 		}
 		sc.tierPlan = nil
+		sc.pgoWeights = nil
+		sc.pgoMaxWeight = 0
+		sc.pgoCollectCounters = nil
 		sc.memNoGrowMod = nil
 		sc.calleeClobbers = nil
 		sc.calleeReturnFacts = nil
@@ -3023,6 +3035,10 @@ type scratch struct {
 	memNoGrowMod          *wasm.Module
 	memNoGrow             bool
 	tierPlan              *moduleTierPlan
+	pgoWeights            []uint64
+	pgoMaxWeight          uint64
+	pgoCollectCounters    []uint64
+	pgoFuncIdx            int
 	classifier            wasm.ModuleInstructionClassifier
 	moduleTypes           moduleTypeCache
 	hostSegmentProofs     *shared.HostSegmentProofs
@@ -3355,8 +3371,11 @@ type CompileOptions struct {
 	// the scheduler's available parallelism and the module's local-function count.
 	Workers int
 	// PGOWeights optionally supplies per-local-function hotness weights for
-	// offline profile-guided T1/T2/T3 tier routing.
+	// offline profile-guided T1/T2/T3 tier routing, inlining, and loop unrolling.
 	PGOWeights []uint64
+	// PGOCollectCounters optionally supplies a per-local-function counter slice
+	// incremented on every function entry for runtime PGO profile collection.
+	PGOCollectCounters []uint64
 	// DeferCodeMapping retains native bytes on the Go heap until the first
 	// instance needs executable code. Public compilation uses this to avoid an
 	// executable mapping for modules that are cached, serialized, or discarded.

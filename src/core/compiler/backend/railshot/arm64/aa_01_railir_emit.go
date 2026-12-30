@@ -8377,6 +8377,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 
 	emitStandardEntry := func() {
 		emitStandardPrologue()
+		f.emitPGOEntryCounter()
 		f.entryTrapEnd = a.Len()
 		if e.wrapperABI {
 			if len(e.modGlobals) > 0 {
@@ -8874,6 +8875,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 		}
 	}
 	if usePrefixSW {
+		f.emitPGOEntryCounter()
 		f.entryTrapEnd = a.Len()
 		emitRegParamMoves()
 		e.inPrefixFast = true
@@ -9524,6 +9526,14 @@ func tryCompileRailIR(
 	for i, mt := range localTypes {
 		t2Locals[i] = t2.MachineType(mt)
 	}
+	var pgoWeights []uint64
+	var pgoMaxWeight uint64
+	pgoCollecting := false
+	if sc != nil {
+		pgoWeights = sc.pgoWeights
+		pgoMaxWeight = sc.pgoMaxWeight
+		pgoCollecting = len(sc.pgoCollectCounters) > 0
+	}
 	ir, err := t2.Build(&t2.BuildConfig{
 		Target:               &t2.TargetARM64,
 		Module:               m,
@@ -9531,7 +9541,7 @@ func tryCompileRailIR(
 		FuncType:             ft,
 		LocalTypes:           t2Locals,
 		Body:                 body,
-		AllowInline:          policy.EnabledOption(optInline) && !(hasRoute && routedTier == t2.TierT2 && !hints.flags.has(hintHasLoop)),
+		AllowInline:          !pgoCollecting && policy.EnabledOption(optInline) && !(hasRoute && routedTier == t2.TierT2 && !hints.flags.has(hintHasLoop)),
 		RegABIEnabled:        policy.EnabledOption(optRegABI),
 		InHotCaller:          inHotCaller,
 		CalleeClobbers:       calleeClobbers,
@@ -9556,6 +9566,8 @@ func tryCompileRailIR(
 		HasTailCall:       hints.hasTailTransfer(),
 		LazyCompile:       lazyCompile,
 		SmallModule:       smallMod,
+		PGOWeights:        pgoWeights,
+		PGOMaxWeight:      pgoMaxWeight,
 		Reuse:             reuseIR,
 	})
 	if err != nil {
@@ -9720,6 +9732,8 @@ func tryCompileRailIR(
 		ForceAll:             forceAll,
 		LazyCompile:          lazyCompile,
 		SmallModule:          smallMod,
+		PGOActive:            len(pgoWeights) > 0 && pgoMaxWeight > 0,
+		PGOHot:               len(pgoWeights) > 0 && pgoMaxWeight > 0 && funcIdx >= 0 && funcIdx < len(pgoWeights) && pgoWeights[funcIdx]*20 >= pgoMaxWeight,
 		MemNoGrowKnown:       memNoGrowKnown,
 		MemNoGrow:            memNoGrow,
 		AllowPMULL:           allowPMULL,

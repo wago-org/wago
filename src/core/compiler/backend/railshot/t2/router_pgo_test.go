@@ -57,3 +57,26 @@ func TestPlanModuleTiersWithPGOEmptyFallsBackToStatic(t *testing.T) {
 		t.Fatalf("expected all 4 small-module funcs on TierT3, got T3=%d", plan.T3Funcs)
 	}
 }
+
+func TestPlanModuleTiersWithPGOWarmTailGoesToT2(t *testing.T) {
+	// In a large module (!smallModule), hot core gets T3; 1-shot loopless warm
+	// tail gets fast T2; zero-weight cold functions stay on T1.
+	const n = 300
+	infos := make([]FuncRouteInfo, n)
+	for i := range infos {
+		infos[i] = FuncRouteInfo{BodyLen: 2500}
+	}
+	weights := make([]uint64, n)
+	weights[0] = 10000 // hot core
+	weights[1] = 1     // warm tail (0.01% of weight, 1-shot, no loop) -> T2
+	plan := PlanModuleTiersWithPGO(infos, false, nil, weights)
+	if plan.Tiers[0] != TierT3 {
+		t.Fatalf("expected hot func 0 on TierT3, got %v", plan.Tiers[0])
+	}
+	if plan.Tiers[1] != TierT2 {
+		t.Fatalf("expected warm 1-shot func 1 on TierT2, got %v", plan.Tiers[1])
+	}
+	if plan.Tiers[2] != TierT1 {
+		t.Fatalf("expected cold func 2 on TierT1, got %v", plan.Tiers[2])
+	}
+}

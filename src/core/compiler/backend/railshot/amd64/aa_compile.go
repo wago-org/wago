@@ -600,6 +600,10 @@ type scratch struct {
 	railLocalTypes          []machineType
 	railT2Locals            []irMachineType
 	tierPlan                *moduleTierPlan
+	pgoWeights              []uint64
+	pgoMaxWeight            uint64
+	pgoCollectCounters      []uint64
+	pgoFuncIdx              int
 	calleeSavedGP           regMask
 	calleeSavedFP           regMask
 	calleeSaveFP16          bool
@@ -1424,8 +1428,11 @@ type CompileOptions struct {
 	// runtime.GOMAXPROCS(0) and the module's local-function count.
 	Workers int
 	// PGOWeights optionally supplies per-local-function hotness weights for
-	// offline profile-guided T1/T2/T3 tier routing.
+	// offline profile-guided T1/T2/T3 tier routing, inlining, and loop unrolling.
 	PGOWeights []uint64
+	// PGOCollectCounters optionally supplies a per-local-function counter slice
+	// incremented on every function entry for runtime PGO profile collection.
+	PGOCollectCounters []uint64
 	// DeferCodeMapping defers executable code mapping until the first instance.
 	DeferCodeMapping bool
 	// MapDeferredCode permits non-executable staging with an owning runtime.
@@ -1820,6 +1827,14 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		tierPlan := planAMD64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0, opts.PGOWeights)
 		needT1Setup := !railIREnabled || tierPlan.T1Funcs > 0
 		sc.tierPlan = &tierPlan
+		sc.pgoWeights = opts.PGOWeights
+		sc.pgoMaxWeight = 0
+		for _, w := range opts.PGOWeights {
+			if w > sc.pgoMaxWeight {
+				sc.pgoMaxWeight = w
+			}
+		}
+		sc.pgoCollectCounters = opts.PGOCollectCounters
 		sc.amd64Features = opts.AMD64Features
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
 		sc.policy = policy
@@ -1952,6 +1967,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			sc.localRefs.Sites = nil
 			sc.localRefTailBound = false
 			sc.lastReturnFact = analysis.ReturnFact{}
+			sc.pgoFuncIdx = i
 			hints = hintSidecar.viewAt(allHints[i], i)
 			var fnCode []byte
 			var rl []callReloc
@@ -2096,6 +2112,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			}
 		}
 		sc.tierPlan = nil
+		sc.pgoWeights = nil
+		sc.pgoMaxWeight = 0
+		sc.pgoCollectCounters = nil
 		sc.memNoGrowMod = nil
 		sc.calleeClobbers = nil
 		sc.calleeReturnFacts = nil

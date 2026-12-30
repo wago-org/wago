@@ -342,6 +342,9 @@ func PlanModuleTiersWithPGO(infos []FuncRouteInfo, forceAll bool, scratch *corer
 		return plan
 	}
 
+	smallModule := totalBytes <= routerSmallModuleBytes || n <= routerSmallModuleFuncs
+	plan.SmallModule = smallModule
+
 	// Offline PGO path: when the caller supplies non-empty per-function hotness
 	// weights, prioritize profiled hot functions for T3/T2 and keep cold
 	// (zero-weight) functions on T1 for minimal compile latency and RSS.
@@ -377,13 +380,37 @@ func PlanModuleTiersWithPGO(infos []FuncRouteInfo, forceAll bool, scratch *corer
 					t3Budget = 512 << 10
 				}
 			}
+			if smallModule && totalBytes > t3Budget {
+				t3Budget = totalBytes
+			}
+			maxFuncBytes := 65536
+			if smallModule {
+				maxFuncBytes = totalBytes + 1
+			}
+			var totalWeight uint64
+			maxWeight := cands[0].w
+			for _, c := range cands {
+				totalWeight += c.w
+			}
+			var cumWeight uint64
 			t3Used, t2Used := 0, 0
 			for _, c := range cands {
 				bl := int(infos[c.idx].BodyLen)
-				if bl <= 24576 && t3Used+bl <= t3Budget {
+				// Reserve full T3 for all executed functions in small modules, and in
+				// large modules for the hot execution core (top ~97% of cumulative
+				// weight, >= 1% of peak weight, any executed loop function, or any
+				// multi-hit/unrolled compute kernel). Only demote 1-shot loopless
+				// warm-tail functions to fast O(N) T2.
+				hotForT3 := smallModule ||
+					infos[c.idx].has(RouteHasLoop) ||
+					cumWeight*100 < totalWeight*97 ||
+					c.w*100 >= maxWeight ||
+					c.w >= 2
+				cumWeight += c.w
+				if hotForT3 && bl <= maxFuncBytes && t3Used+bl <= t3Budget {
 					plan.Tiers[c.idx] = TierT3
 					t3Used += bl
-				} else if bl <= 24576 && t2Used+bl <= t2Budget {
+				} else if bl <= maxFuncBytes && t2Used+bl <= t2Budget {
 					plan.Tiers[c.idx] = TierT2
 					t2Used += bl
 				}
@@ -408,9 +435,6 @@ func PlanModuleTiersWithPGO(infos []FuncRouteInfo, forceAll bool, scratch *corer
 			return plan
 		}
 	}
-
-	smallModule := totalBytes <= routerSmallModuleBytes || n <= routerSmallModuleFuncs
-	plan.SmallModule = smallModule
 
 	if smallModule {
 		for i := range infos {

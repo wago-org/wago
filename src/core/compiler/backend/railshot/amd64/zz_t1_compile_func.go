@@ -1390,6 +1390,7 @@ func (f *zT1Body) prologue(localScores []uint32) {
 	}
 	f.emitStackFenceCheck(RBX, RAX)
 	f.emitInterruptCheck(RAX) // RAX still free: params load below
+	f.emitPGOEntryCounter(RAX)
 	f.entryTrapEnd = a.Len()
 	// Copy v128 params through XMM0 before loading any pinned scalar float params.
 	// XMM0 is only a prologue scratch here; keeping these copies first prevents a
@@ -1500,6 +1501,20 @@ func (f *zT1Body) zeroEHGCRootLanes() {
 			f.a.Store64(RSP, f.ehRootOff(root)+8+int32(lane)*8, RAX)
 		}
 	}
+}
+
+// emitPGOEntryCounter emits a lightweight 64-bit entry counter increment using
+// a single free scratch register (RAX in wrapper-ABI, RSI in reg-ABI) via
+// `movabs scratch, &counters[funcIdx]; inc qword ptr [scratch]`.
+func (f *zT1Fn) emitPGOEntryCounter(scratch Reg) {
+	if f.sc == nil || f.sc.pgoFuncIdx < 0 || f.sc.pgoFuncIdx >= len(f.sc.pgoCollectCounters) {
+		return
+	}
+	addr := uint64(uintptr(unsafe.Pointer(&f.sc.pgoCollectCounters[f.sc.pgoFuncIdx])))
+	f.a.MovImm64(scratch, addr)
+	// REX.W (0x48) + 0xFF /0 (INC r/m64) + ModRM(mod=00, reg=0, rm=scratch&7).
+	// Valid for RAX (0) and RSI (6) (neither requires SIB or disp8).
+	f.a.EmitBytes([]byte{0x48, 0xFF, byte(scratch) & 7})
 }
 
 // emitStackFenceCheck traps (StackFence → "call stack exhausted") when RSP has
@@ -1690,6 +1705,7 @@ func (f *zT1Body) emitRegABI(c *wasm.Func, hostAdapter, hasFloatConst, hasSIMD b
 	if !splitPoll {
 		f.emitInterruptCheck(RSI) // RSI is not an int-arg reg: free before args are homed
 	}
+	f.emitPGOEntryCounter(RSI)
 	f.entryTrapEnd = a.Len()
 	if f.nativeImportTargetCached {
 		f.emitCacheNativeImportTarget()

@@ -23,6 +23,7 @@ import (
 	"github.com/wago-org/wago/src/core/runtime/abi"
 	"os"
 	"time"
+	"unsafe"
 )
 
 type zT1Body struct{ *zT1Fn }
@@ -1675,6 +1676,20 @@ func (f *zT1Fn) flushDeclaredZeroSlot(pending int32) int32 {
 	return -1
 }
 
+// emitPGOEntryCounter emits a lightweight non-atomic 64-bit entry counter
+// increment using backend scratch registers X16 and X17 when PGO collection is
+// active. Safe before param homing in both reg-ABI and wrapper-ABI prologues.
+func (f *zT1Fn) emitPGOEntryCounter() {
+	if f.sc == nil || f.sc.pgoFuncIdx < 0 || f.sc.pgoFuncIdx >= len(f.sc.pgoCollectCounters) {
+		return
+	}
+	addr := uint64(uintptr(unsafe.Pointer(&f.sc.pgoCollectCounters[f.sc.pgoFuncIdx])))
+	f.a.MovImm64(X16, addr)
+	f.ld64(X17, X16, 0)
+	f.a.AddImm64(X17, X17, 1)
+	f.st64(X16, 0, X17)
+}
+
 // emitStackFenceCheck traps (StackFence → "call stack exhausted") when SP has
 // dropped below the fence stored at [linMem-72], turning unbounded recursion into
 // a clean trap instead of a fault. A zero fence disables the check (SP > 0).
@@ -1882,6 +1897,7 @@ func (f *zT1Body) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint3
 		f.ld64(f.trapCellReg, linMemReg, -int32(offTrapCellPtr))
 	}
 	f.emitInterruptCheck(false)
+	f.emitPGOEntryCounter()
 	f.entryTrapEnd = a.Len()
 	if f.cacheImportDispatch {
 		f.ld64(X25, linMemReg, -int32(offImportDispatchPtr))
