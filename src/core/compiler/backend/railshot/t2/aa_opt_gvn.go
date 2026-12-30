@@ -2398,16 +2398,6 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI32Eqz, a2, NoVal, NoVal
 					return false, true
 				}
-				if n0.Op == OpConstI32 && uint32(n0.Imm64) == 1 && f.isBool01Node(a1, 2) {
-					nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI32Or, a2, a1, NoVal
-					f.OpFlags |= FlagBitwise
-					return false, true
-				}
-				if n1.Op == OpConstI32 && uint32(n1.Imm64) == 0 && f.isBool01Node(a0, 2) {
-					nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI32And, a2, a0, NoVal
-					f.OpFlags |= FlagBitwise
-					return false, true
-				}
 				if a0 == a2 && n1.Op == OpConstI32 && uint32(n1.Imm64) == 1 {
 					return foldConst32(1)
 				}

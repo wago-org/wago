@@ -904,11 +904,24 @@ func (f *Func) peepholeMergeBitRanges() bool {
 	if len(f.Nodes) < 6 || len(f.Nodes) >= MaxNodes-16 {
 		return false
 	}
+	isOrLike := func(nd *Node) (uint16, uint16, bool) {
+		if nd.Dead {
+			return NoVal, NoVal, false
+		}
+		if nd.Op == OpI32Or && nd.Arg0 != NoVal && nd.Arg1 != NoVal {
+			return nd.Arg0, nd.Arg1, true
+		}
+		if nd.Op == OpSelect && nd.Typ == MtI32 && !nd.IsGCRef &&
+			nd.Arg0 != NoVal && nd.Arg1 != NoVal && nd.Arg2 != NoVal &&
+			f.Nodes[nd.Arg0].Op == OpConstI32 && uint32(f.Nodes[nd.Arg0].Imm64) == 1 {
+			return nd.Arg2, nd.Arg1, true
+		}
+		return NoVal, NoVal, false
+	}
 	hasOr := false
 	for _, bid := range f.RPO {
 		for _, nid := range f.Blocks[bid].Nodes {
-			nd := &f.Nodes[nid]
-			if !nd.Dead && nd.Op == OpI32Or {
+			if _, _, ok := isOrLike(&f.Nodes[nid]); ok {
 				hasOr = true
 				break
 			}
@@ -1001,7 +1014,8 @@ func (f *Func) peepholeMergeBitRanges() bool {
 			}
 			nid := b.Nodes[idx]
 			nd := &f.Nodes[nid]
-			if nd.Dead || nd.Op != OpI32Or || nd.Arg0 == NoVal || nd.Arg1 == NoVal {
+			lhs, rhs, okOr := isOrLike(nd)
+			if !okOr {
 				continue
 			}
 
@@ -1010,42 +1024,40 @@ func (f *Func) peepholeMergeBitRanges() bool {
 			var other uint16 = NoVal
 			matched := false
 
-			x0, a0, w0, ok0 := matchRange(nd.Arg0)
-			x1, a1, w1, ok1 := matchRange(nd.Arg1)
+			x0, a0, w0, ok0 := matchRange(lhs)
+			x1, a1, w1, ok1 := matchRange(rhs)
 			if ok0 && ok1 {
 				if d, h, ok := canMerge(x0, a0, w0, x1, a1, w1); ok {
 					x, diff, hi, w, matched = x0, d, h, w0, true
 				}
 			}
 			if !matched && ok0 {
-				rn := &f.Nodes[nd.Arg1]
-				if !rn.Dead && rn.Op == OpI32Or && rn.Arg0 != NoVal && rn.Arg1 != NoVal {
-					if rx, ra, rw, rok := matchRange(rn.Arg0); rok {
+				if r0, r1, okR := isOrLike(&f.Nodes[rhs]); okR {
+					if rx, ra, rw, rok := matchRange(r0); rok {
 						if d, h, ok := canMerge(x0, a0, w0, rx, ra, rw); ok {
-							x, diff, hi, w, other, matched = x0, d, h, w0, rn.Arg1, true
+							x, diff, hi, w, other, matched = x0, d, h, w0, r1, true
 						}
 					}
 					if !matched {
-						if rx, ra, rw, rok := matchRange(rn.Arg1); rok {
+						if rx, ra, rw, rok := matchRange(r1); rok {
 							if d, h, ok := canMerge(x0, a0, w0, rx, ra, rw); ok {
-								x, diff, hi, w, other, matched = x0, d, h, w0, rn.Arg0, true
+								x, diff, hi, w, other, matched = x0, d, h, w0, r0, true
 							}
 						}
 					}
 				}
 			}
 			if !matched && ok1 {
-				ln := &f.Nodes[nd.Arg0]
-				if !ln.Dead && ln.Op == OpI32Or && ln.Arg0 != NoVal && ln.Arg1 != NoVal {
-					if lx, la, lw, lok := matchRange(ln.Arg0); lok {
+				if l0, l1, okL := isOrLike(&f.Nodes[lhs]); okL {
+					if lx, la, lw, lok := matchRange(l0); lok {
 						if d, h, ok := canMerge(x1, a1, w1, lx, la, lw); ok {
-							x, diff, hi, w, other, matched = x1, d, h, w1, ln.Arg1, true
+							x, diff, hi, w, other, matched = x1, d, h, w1, l1, true
 						}
 					}
 					if !matched {
-						if lx, la, lw, lok := matchRange(ln.Arg1); lok {
+						if lx, la, lw, lok := matchRange(l1); lok {
 							if d, h, ok := canMerge(x1, a1, w1, lx, la, lw); ok {
-								x, diff, hi, w, other, matched = x1, d, h, w1, ln.Arg0, true
+								x, diff, hi, w, other, matched = x1, d, h, w1, l0, true
 							}
 						}
 					}
@@ -1098,8 +1110,13 @@ func (f *Func) peepholeMergeBitRanges() bool {
 				copy(b.Nodes[idx:idx+nIns], ins[:nIns])
 				idx += nIns
 				nd = &f.Nodes[nid]
-				nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI32Or, merged, other, NoVal
+				if nd.Op == OpSelect {
+					nd.Arg1, nd.Arg2 = other, merged
+				} else {
+					nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI32Or, merged, other, NoVal
+				}
 			}
+			f.OpFlags |= FlagBitwise
 			changed = true
 		}
 	}

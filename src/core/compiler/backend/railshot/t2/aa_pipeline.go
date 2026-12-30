@@ -406,7 +406,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 				f.promoteBlockHostBases(cfg.GuardMode)
 			}
 		}
-		if !fastTier && f.OpFlags&FlagBitwise != 0 && f.peepholeMergeBitRanges() {
+		if !fastTier && f.OpFlags&(FlagBitwise|FlagSelect) != 0 && f.peepholeMergeBitRanges() {
 			f.runDCE()
 		}
 		if f.dedupConstants() {
@@ -804,7 +804,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if f.runDomGVN() {
 		postDirty = true
 	}
-	if f.OpFlags&FlagBitwise != 0 && f.peepholeMergeBitRanges() {
+	if f.OpFlags&(FlagBitwise|FlagSelect) != 0 && f.peepholeMergeBitRanges() {
 		postDirty = true
 	}
 	if postDirty {
