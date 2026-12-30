@@ -7206,6 +7206,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 				f.skipFence = true
 			}
 			f.emitStackFenceCheck(RBX, RAX)
+			f.emitPGOEntryCounter(RAX)
 			f.entryTrapEnd = a.Len()
 			rdiParamIdx := -1
 			for i := 0; i < np; i++ {
@@ -7257,6 +7258,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 				f.skipFence = true
 			}
 			f.emitStackFenceCheck(RBX, RAX)
+			f.emitPGOEntryCounter(RAX)
 			f.entryTrapEnd = a.Len()
 		}
 	}
@@ -7724,6 +7726,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool) (int, error) {
 		}
 	}
 	if usePrefixSW {
+		f.emitPGOEntryCounter(RSI)
 		emitRegParamMoves()
 		f.entryTrapEnd = a.Len()
 		e.inPrefixFast = true
@@ -8290,6 +8293,14 @@ func tryCompileRailIR(
 	for i, mt := range localTypes {
 		t2Locals[i] = t2.MachineType(mt)
 	}
+	var pgoWeights []uint64
+	var pgoMaxWeight uint64
+	pgoCollecting := false
+	if sc != nil {
+		pgoWeights = sc.pgoWeights
+		pgoMaxWeight = sc.pgoMaxWeight
+		pgoCollecting = len(sc.pgoCollectCounters) > 0
+	}
 	ir, err := t2.Build(&t2.BuildConfig{
 		Target:               &t2.TargetAMD64,
 		Module:               m,
@@ -8297,7 +8308,7 @@ func tryCompileRailIR(
 		FuncType:             ft,
 		LocalTypes:           t2Locals,
 		Body:                 body,
-		AllowInline:          allowInline,
+		AllowInline:          !pgoCollecting && allowInline,
 		RegABIEnabled:        true,
 		HasTailCall:          hints.hasFuncTailCall(),
 		InHotCaller:          inHotCaller,
@@ -8320,6 +8331,8 @@ func tryCompileRailIR(
 		ModuleNoExternRef: scV6NoExternRefAMD64(sc, m, v6GCMode),
 		LazyCompile:       lazyCompile,
 		SmallModule:       smallMod,
+		PGOWeights:        pgoWeights,
+		PGOMaxWeight:      pgoMaxWeight,
 		Reuse:             reuseIR,
 	})
 	if err != nil {
@@ -8411,6 +8424,8 @@ func tryCompileRailIR(
 		ForceAll:             forceAll,
 		LazyCompile:          lazyCompile,
 		SmallModule:          smallMod,
+		PGOActive:            len(pgoWeights) > 0 && pgoMaxWeight > 0,
+		PGOHot:               len(pgoWeights) > 0 && pgoMaxWeight > 0 && funcIdx >= 0 && funcIdx < len(pgoWeights) && pgoWeights[funcIdx]*20 >= pgoMaxWeight,
 		MemNoGrowKnown:       memNoGrowKnown,
 		MemNoGrow:            memNoGrow,
 		AllowFullSIMD:        features.Has(amd64FullSIMDFeatures),

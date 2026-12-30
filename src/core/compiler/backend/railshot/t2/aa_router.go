@@ -292,10 +292,19 @@ var logTierStats = os.Getenv("WAGO_TIER_STATS") == "1"
 // deterministic T3 and T2 byte budgets in O(N) via 64-bucket counting sort,
 // routing cold dispatch/error/glue functions directly to T1 Valent Blocks.
 func PlanModuleTiers(infos []FuncRouteInfo, forceAll bool) ModuleTierPlan {
-	return PlanModuleTiersWithScratch(infos, forceAll, nil)
+	return PlanModuleTiersWithPGO(infos, forceAll, nil, nil)
 }
 
 func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *coreruntime.ScratchArena) ModuleTierPlan {
+	return PlanModuleTiersWithPGO(infos, forceAll, scratch, nil)
+}
+
+// PlanModuleTiersWithPGO computes a deterministic T1/T2/T3 routing plan,
+// optionally guided by offline PGO per-local-function hotness weights.
+// When pgoWeights contains at least one non-zero entry (and !forceAll),
+// profiled hot functions are admitted into TierT3/TierT2 in descending weight
+// order while cold functions (weight == 0) remain on fast TierT1.
+func PlanModuleTiersWithPGO(infos []FuncRouteInfo, forceAll bool, scratch *coreruntime.ScratchArena, pgoWeights []uint64) ModuleTierPlan {
 	n := len(infos)
 	plan := ModuleTierPlan{
 		Tiers: make([]Tier, n),
@@ -335,6 +344,97 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 
 	smallModule := totalBytes <= routerSmallModuleBytes || n <= routerSmallModuleFuncs
 	plan.SmallModule = smallModule
+
+	// Offline PGO path: when the caller supplies non-empty per-function hotness
+	// weights, prioritize profiled hot functions for T3/T2 and keep cold
+	// (zero-weight) functions on T1 for minimal compile latency and RSS.
+	if len(pgoWeights) > 0 {
+		type pgoCand struct {
+			idx int
+			w   uint64
+		}
+		var cands []pgoCand
+		limit := n
+		if len(pgoWeights) < limit {
+			limit = len(pgoWeights)
+		}
+		for i := 0; i < limit; i++ {
+			if pgoWeights[i] > 0 && !infos[i].has(RouteDisqualified) {
+				cands = append(cands, pgoCand{idx: i, w: pgoWeights[i]})
+			}
+		}
+		if len(cands) > 0 {
+			// Deterministic descending weight sort (tie-break by lower func index).
+			sortInPlace(len(cands), func(i, j int) bool {
+				if cands[i].w != cands[j].w {
+					return cands[i].w > cands[j].w
+				}
+				return cands[i].idx < cands[j].idx
+			}, func(i, j int) { cands[i], cands[j] = cands[j], cands[i] })
+
+			t3Budget := 256 << 10
+			t2Budget := 128 << 10
+			if totalBytes/4 > t3Budget {
+				t3Budget = totalBytes / 4
+				if t3Budget > 512<<10 {
+					t3Budget = 512 << 10
+				}
+			}
+			if smallModule && totalBytes > t3Budget {
+				t3Budget = totalBytes
+			}
+			maxFuncBytes := 65536
+			if smallModule {
+				maxFuncBytes = totalBytes + 1
+			}
+			var totalWeight uint64
+			maxWeight := cands[0].w
+			for _, c := range cands {
+				totalWeight += c.w
+			}
+			var cumWeight uint64
+			t3Used, t2Used := 0, 0
+			for _, c := range cands {
+				bl := int(infos[c.idx].BodyLen)
+				// Reserve full T3 for all executed functions in small modules, and in
+				// large modules for the hot execution core (top ~97% of cumulative
+				// weight, >= 1% of peak weight, any executed loop function, or any
+				// multi-hit/unrolled compute kernel). Only demote 1-shot loopless
+				// warm-tail functions to fast O(N) T2.
+				hotForT3 := smallModule ||
+					infos[c.idx].has(RouteHasLoop) ||
+					cumWeight*100 < totalWeight*97 ||
+					c.w*100 >= maxWeight ||
+					c.w >= 2
+				cumWeight += c.w
+				if hotForT3 && bl <= maxFuncBytes && t3Used+bl <= t3Budget {
+					plan.Tiers[c.idx] = TierT3
+					t3Used += bl
+				} else if bl <= maxFuncBytes && t2Used+bl <= t2Budget {
+					plan.Tiers[c.idx] = TierT2
+					t2Used += bl
+				}
+			}
+			for i := range infos {
+				bl := int(infos[i].BodyLen)
+				switch plan.Tiers[i] {
+				case TierT3:
+					plan.T3Funcs++
+					plan.T3Bytes += bl
+				case TierT2:
+					plan.T2Funcs++
+					plan.T2Bytes += bl
+				default:
+					plan.T1Funcs++
+					plan.T1Bytes += bl
+				}
+			}
+			if logTierStats {
+				plan.logStats()
+			}
+			return plan
+		}
+	}
 
 	if smallModule {
 		for i := range infos {

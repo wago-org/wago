@@ -97,7 +97,7 @@ type moduleTierPlan = t2.ModuleTierPlan
 
 const tierT1 = t2.TierT1
 
-func planAMD64ModuleTiers(m *wasm.Module, allHints []funcHints, hostAdapters []bool, hasStartConsts bool) moduleTierPlan {
+func planAMD64ModuleTiers(m *wasm.Module, allHints []funcHints, hostAdapters []bool, hasStartConsts bool, pgoWeights []uint64) moduleTierPlan {
 	n := len(m.Code)
 	infos, routeArena := t2.NewRouteInfos(n)
 	if routeArena != nil {
@@ -158,7 +158,7 @@ func planAMD64ModuleTiers(m *wasm.Module, allHints []funcHints, hostAdapters []b
 	if !forceAll && n > 128 {
 		t2.MarkExportHot(m, infos)
 	}
-	return t2.PlanModuleTiersWithScratch(infos, forceAll, routeArena)
+	return t2.PlanModuleTiersWithPGO(infos, forceAll, routeArena, pgoWeights)
 }
 
 const (

@@ -23,6 +23,8 @@ type OptimizeConfig struct {
 	ForceAll             bool // disable size/fast-tier cutoffs (tests/fuzzing)
 	LazyCompile          bool
 	SmallModule          bool // module fits in eager small-module T3 budget
+	PGOActive            bool // offline PGO profile is active for this module
+	PGOHot               bool // function is PGO-hot (>= 5% of peak module weight)
 	MemNoGrowKnown       bool // caller precomputed whether module contains memory.grow
 	MemNoGrow            bool // valid when MemNoGrowKnown: module contains no memory.grow
 	AllowPMULL           bool
@@ -736,7 +738,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if f.MemAddr64 && f.OpFlags&FlagMem != 0 && ultraColdHook(f, ultraHoistMem64LoopBounds) {
 		f.runDCE()
 	}
-	eagerHeavyOK := cfg.LazyCompile || cfg.SmallModule || nCode < 32 || len(f.RPO) <= 64
+	eagerHeavyOK := cfg.LazyCompile || cfg.SmallModule || cfg.PGOHot || (cfg.PGOActive && !fastTier) || nCode < 32 || len(f.RPO) <= 64
 	unrolled := false
 	if zc.unrollCountedLoops() {
 		unrolled = true

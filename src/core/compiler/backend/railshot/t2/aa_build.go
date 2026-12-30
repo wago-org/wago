@@ -152,6 +152,9 @@ type irBuilder struct {
 	v6NoRefRegABI        bool
 	LazyCompile          bool
 	smallModule          bool
+	pgoWeights           []uint64
+	pgoMaxWeight         uint64
+	pgoHot               bool
 	nonNullParams        uint64
 	nonI31Blk            uint16
 	nonI31Val            uint16
@@ -308,6 +311,81 @@ func (b *irBuilder) cachedMonoIndirectTarget(canon uint64) int64 {
 		return int64(v)
 	}
 	return -1
+}
+
+// findPGOHotIndirectTarget scans immutable local table 0's active element
+// segments and returns a single dominant (slot, absFuncIdx) matching canon
+// when its PGO weight accounts for >= 70% of all compatible table targets.
+func (b *irBuilder) findPGOHotIndirectTarget(canon uint64) (uint32, int, bool) {
+	if len(b.pgoWeights) == 0 || b.m == nil {
+		return 0, 0, false
+	}
+	tt, ok := b.m.TableType(0)
+	if !ok || tt.Limits.Min == 0 || tt.Limits.Min > 4096 {
+		return 0, 0, false
+	}
+	slotMap := make(map[uint32]uint32)
+	for _, elem := range b.m.Elements {
+		if elem.Mode.Kind != wasm.ElemActive || elem.Mode.Table != 0 {
+			continue
+		}
+		if elem.Kind.Kind != wasm.ElemFuncs || len(elem.Mode.Offset.Instrs) != 0 {
+			return 0, 0, false
+		}
+		ob := elem.Mode.Offset.BodyBytes
+		if len(ob) < 2 || ob[0] != 0x41 {
+			return 0, 0, false
+		}
+		or := wasm.NewReader(ob[1:])
+		off, err := or.I32()
+		if err != nil {
+			return 0, 0, false
+		}
+		endOp, err := or.Byte()
+		if err != nil || endOp != 0x0b || or.Offset() != len(ob)-1 {
+			return 0, 0, false
+		}
+		uoff := uint64(uint32(off))
+		for j, fIdx := range elem.Kind.Funcs {
+			s := uoff + uint64(j)
+			if s < tt.Limits.Min {
+				slotMap[uint32(s)] = uint32(fIdx)
+			}
+		}
+	}
+	var totalW, bestW uint64
+	var bestSlot uint32
+	bestAbs := -1
+	bestDup := false
+	for slot, fIdx := range slotMap {
+		abs := int(fIdx)
+		local := abs - b.importedFuncs
+		if local < 0 || local >= len(b.pgoWeights) {
+			continue
+		}
+		dt, okDT := b.m.FuncTypeIndex(fIdx)
+		if !okDT {
+			continue
+		}
+		tk, okTK := b.cachedTypeKey(dt.Index)
+		if !okTK || tk != canon {
+			continue
+		}
+		w := b.pgoWeights[local]
+		totalW += w
+		if w > bestW {
+			bestW = w
+			bestSlot = slot
+			bestAbs = abs
+			bestDup = false
+		} else if w == bestW && w > 0 && abs == bestAbs {
+			bestDup = true
+		}
+	}
+	if bestAbs < 0 || bestW == 0 || bestDup || bestW*10 < totalW*7 {
+		return 0, 0, false
+	}
+	return bestSlot, bestAbs, true
 }
 
 // resolveImmutableTableSlot resolves a constant slot index in immutable local
@@ -1242,6 +1320,9 @@ func (*irBuilder) build(cfg *BuildConfig) (*Func, error) {
 		noExternRef:          cfg.ModuleNoExternRef == 2,
 		LazyCompile:          lazyCompile,
 		smallModule:          smallModule,
+		pgoWeights:           cfg.PGOWeights,
+		pgoMaxWeight:         cfg.PGOMaxWeight,
+		pgoHot:               len(cfg.PGOWeights) > 0 && cfg.PGOMaxWeight > 0 && funcIdx >= 0 && funcIdx < len(cfg.PGOWeights) && cfg.PGOWeights[funcIdx]*20 >= cfg.PGOMaxWeight,
 		importedFuncs:        m.ImportedFuncCount(),
 		localTypes:           localTypes,
 		curDefs:              irf.RACurDefs,
@@ -3576,7 +3657,12 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// Reserve inlining budget for hot loops: cold top-level setup code (loopDepth == 0)
 	// caps out at 2048..3072 inline nodes so it cannot starve hot inner loops later in
 	// the same function (which get up to 10240 inline nodes).
-	eagerFull := b.LazyCompile || b.smallModule || (b.inHotCaller && len(b.m.Code) >= 10000)
+	eagerFull := b.LazyCompile || b.smallModule || b.pgoHot || (b.inHotCaller && len(b.m.Code) >= 10000)
+	// PGO-guided cold callee suppression: when a profile is active and a callee
+	// was never executed (weight == 0), avoid inlining non-trivial bodies so cold
+	// error/formatting/setup helpers don't bloat hot callers or compile time.
+	pgoColdCallee := len(b.pgoWeights) > 0 && localIdx < len(b.pgoWeights) && b.pgoWeights[localIdx] == 0
+	pgoHotCallee := len(b.pgoWeights) > 0 && b.pgoMaxWeight > 0 && localIdx < len(b.pgoWeights) && b.pgoWeights[localIdx]*20 >= b.pgoMaxWeight
 	callerLen := len(b.m.Code[b.funcIdx].BodyBytes)
 	maxInlineNodes := 3072
 	if b.LoopDepth > 0 {
@@ -3660,6 +3746,12 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 			}
 		} else if hasConstArg {
 			maxInlineBytes = 1024
+		}
+		if pgoHotCallee && b.inlineDepth <= 1 && maxInlineBytes < 512 {
+			maxInlineBytes = 512
+		}
+		if pgoColdCallee && len(c.BodyBytes) > 24 {
+			maxInlineBytes = 0
 		}
 		if !isRec && len(c.BodyBytes) <= maxInlineBytes {
 			var okInline bool
@@ -4708,6 +4800,125 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 					return nil
 				}
 			}
+		}
+	}
+	// PGO-guided speculative 1-way inline PIC for call_indirect on immutable
+	// local table 0: when a single compatible table slot dominates the PGO weight
+	// (>= 70% of compatible targets), emit `if idx == hotSlot { call hotTarget }
+	// else { call_indirect }`, enabling direct call + inlining on the hot path
+	// while preserving exact indirect-call/trap semantics on misses.
+	if len(b.pgoWeights) > 0 && monoLocal < 0 && useRegABI && b.immutableTable.Local &&
+		len(b.m.Tables) > 0 && b.m.Tables[0].Init == nil && !tt.Limits.Addr64 &&
+		b.inlineDepth == 0 && len(b.fn.Blocks)+4 < MaxBlocks {
+		if hotSlot, hotAbs, okHot := b.findPGOHotIndirectTarget(canon); okHot {
+			resT := MtNone
+			if len(ft.Results) == 1 {
+				resT = MachineTypeOf(ft.Results[0])
+				if resT != MtI32 && resT != MtI64 && resT != MtF32 && resT != MtF64 {
+					return ErrFallback
+				}
+			}
+			savedArgs := make([]uint16, p)
+			copy(savedArgs, b.valStack[len(b.valStack)-p:])
+			b.valStack = b.valStack[:len(b.valStack)-p]
+
+			slotConst, err := b.addConst(OpConstI32, MtI32, uint64(hotSlot))
+			if err != nil {
+				return err
+			}
+			cmpID, err := b.addNode(Node{Op: OpI32Eq, Typ: MtI32, Arg0: idxVal, Arg1: slotConst, Arg2: NoVal})
+			if err != nil {
+				return err
+			}
+			fastBlk, err := b.newBlock(b.LoopDepth)
+			if err != nil {
+				return err
+			}
+			slowBlk, err := b.newBlock(b.LoopDepth)
+			if err != nil {
+				return err
+			}
+			joinBlk, err := b.newBlock(b.LoopDepth)
+			if err != nil {
+				return err
+			}
+			srcBlk := b.curBlk
+			b.fn.Blocks[srcBlk].Term = TermBranch
+			b.fn.Blocks[srcBlk].TermCond = cmpID
+			b.fn.Blocks[srcBlk].Succ0 = fastBlk
+			b.fn.Blocks[srcBlk].Succ1 = slowBlk
+			b.addEdge(srcBlk, fastBlk)
+			b.addEdge(srcBlk, slowBlk)
+
+			gvnMark := len(b.gvnUndo)
+			b.curBlk = fastBlk
+			for _, a := range savedArgs {
+				b.pushVal(a)
+			}
+			if err := b.lowerCall(hotAbs, false); err != nil {
+				return err
+			}
+			fastExit := b.curBlk
+			fastDead := fastExit == NoBlock || b.fn.Blocks[fastExit].Term != TermNone
+			var fastRes uint16 = NoVal
+			if !fastDead && resT != MtNone {
+				fastRes, err = b.popVal()
+				if err != nil {
+					return err
+				}
+			}
+			if !fastDead {
+				b.fn.Blocks[fastExit].Term = TermJump
+				b.fn.Blocks[fastExit].Succ0 = joinBlk
+				b.addEdge(fastExit, joinBlk)
+			}
+
+			b.gvnUnwind(gvnMark)
+			b.curBlk = slowBlk
+			argStart := len(b.fn.ExtraArgs)
+			b.fn.ExtraArgs = SlabAppendSlice(b.fn.Slab, b.fn.ExtraArgs, savedArgs)
+			b.fn.ExtraArgs = SlabAppendOne(b.fn.Slab, b.fn.ExtraArgs, idxVal)
+			b.fn.HasAnyCall = true
+			if b.v6AllocMode {
+				b.gcEpoch++
+			}
+			slowRes, err := b.addNode(Node{
+				Op: OpCallIndirect, Typ: resT, Sub: callSub, Arg0: uint16(argStart), Arg1: uint16(p + 1), Imm32: typeIdx, Imm64: uint64(monoLocal),
+				IsGCRef: b.v6AllocMode && len(ft.Results) == 1 && b.isTracedWasmRef(typeIdx, ft.Results[0]),
+				RefKind: func() uint8 {
+					if len(ft.Results) == 1 {
+						return b.concreteHeapRefKind(typeIdx, ft.Results[0])
+					}
+					return 0
+				}(),
+			})
+			if err != nil {
+				return err
+			}
+			b.fn.Blocks[slowBlk].Term = TermJump
+			b.fn.Blocks[slowBlk].Succ0 = joinBlk
+			b.addEdge(slowBlk, joinBlk)
+
+			b.gvnUnwind(gvnMark)
+			b.curBlk = joinBlk
+			b.memEpoch++
+			b.memCacheLen = 0
+			b.globalEpoch++
+			b.globalCacheLen = 0
+			if resT != MtNone {
+				if fastDead {
+					b.pushVal(slowRes)
+				} else {
+					phiIdx, phiVal, err := b.createPhi(joinBlk, 0xFFFF, resT, 2)
+					if err != nil {
+						return err
+					}
+					b.appendPhiInput(phiIdx, fastExit, fastRes)
+					b.appendPhiInput(phiIdx, slowBlk, slowRes)
+					b.pushVal(phiVal)
+				}
+			}
+			return nil
 		}
 	}
 	argStart := len(b.fn.ExtraArgs)

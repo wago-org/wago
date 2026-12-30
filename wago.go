@@ -170,6 +170,8 @@ type (
 	OffsetInit                      = impl.OffsetInit
 	OperationIdentity               = impl.OperationIdentity
 	OptKnobInfo                     = impl.OptKnobInfo
+	PGOCollector                    = impl.PGOCollector
+	PGOProfile                      = impl.PGOProfile
 	PackedType                      = impl.PackedType
 	PassiveDataInit                 = impl.PassiveDataInit
 	Plugin                          = impl.Plugin
@@ -523,6 +525,8 @@ func NewMemoryWithPageSize(minPages uint32, maxPages uint32, pageSize uint64) (*
 	return impl.NewMemoryWithPageSize(minPages, maxPages, pageSize)
 }
 
+func NewPGOCollector() *PGOCollector { return impl.NewPGOCollector() }
+
 func NewRuntime(opts ...RuntimeOption) *Runtime { return impl.NewRuntime(opts...) }
 
 func NewRuntimeConfig() *RuntimeConfig { return impl.NewRuntimeConfig() }
@@ -564,6 +568,8 @@ func OptKnobs() []OptKnobInfo { return impl.OptKnobs() }
 func OptimizationInfos() []OptKnobInfo { return impl.OptimizationInfos() }
 
 func OptimizationInfosForArch(arch string) []OptKnobInfo { return impl.OptimizationInfosForArch(arch) }
+
+func ParsePGOProfile(data []byte) (*PGOProfile, error) { return impl.ParsePGOProfile(data) }
 
 func Preinit(wasmBytes []byte, initExport string, opts ...InstantiateOption) ([]byte, error) {
 	return impl.Preinit(wasmBytes, initExport, opts...)

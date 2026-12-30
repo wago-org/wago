@@ -371,7 +371,11 @@ func compileWithValidatedModuleInner(
 			syncHostSlots = max(syncHostSlots, rv64GenericArrayFixedSlots)
 		}
 	}
-	compileOptions := railshotCompileOptions{BitCountFeatures: bitCountHostFeaturesSupported(), Workers: workers, DeferCodeMapping: deferCodeMappingDefault, Optimizations: cfg.optimizations, OptimizationSnapshot: cfg.optimizationSnapshot, OptimizationDeltas: cfg.optimizationDeltas, ElideBoundsChecks: elide, NoBoundsFacts: cfg.noDeferBounds, ImportBindings: dynamicBindings, SyncHostCalls: atomicWaitHelpers || ownedExceptionReferences || foreignFunctionSubtypeHelpers, SyncHostSlots: syncHostSlots, GCTypeSubtypingRefTest: gcFunctionRefTest, GCStructHelpers: gcStructHelpers, GCArrayHelpers: gcArrayHelpers, GCV6ABI: v6FastGC, GCFrameRoots: gcFrameRoots, Interruptible: !wruntime.HostInterruptSupported(), MemoryPressureAt: pressureAt, MemoryPressure: pressure, CustomInstructions: customInstructions, Codegen: codegen.Options{Module: codegen.ModuleInfo{GCTypeDescs: gcMetadata.Descs, GCTypeLayouts: gcMetadata.Layouts}}, Stats: gcCodeStats, SourceMaps: codeProfileEnabled && cfg.codeProfile.IncludeSources(), UnwindMaps: codeProfileEnabled && cfg.codeProfile.IncludeUnwind(), Profile: codeProfileEnabled && cfg.codeProfile != nil}
+	var pgoCollectCounters []uint64
+	if cfg.pgoCollector != nil {
+		pgoCollectCounters = cfg.pgoCollector.attach(m, wasmBytes)
+	}
+	compileOptions := railshotCompileOptions{BitCountFeatures: bitCountHostFeaturesSupported(), Workers: workers, PGOWeights: resolvePGOWeights(m, wasmBytes, cfg.pgoProfile), PGOCollectCounters: pgoCollectCounters, DeferCodeMapping: deferCodeMappingDefault, Optimizations: cfg.optimizations, OptimizationSnapshot: cfg.optimizationSnapshot, OptimizationDeltas: cfg.optimizationDeltas, ElideBoundsChecks: elide, NoBoundsFacts: cfg.noDeferBounds, ImportBindings: dynamicBindings, SyncHostCalls: atomicWaitHelpers || ownedExceptionReferences || foreignFunctionSubtypeHelpers, SyncHostSlots: syncHostSlots, GCTypeSubtypingRefTest: gcFunctionRefTest, GCStructHelpers: gcStructHelpers, GCArrayHelpers: gcArrayHelpers, GCV6ABI: v6FastGC, GCFrameRoots: gcFrameRoots, Interruptible: !wruntime.HostInterruptSupported(), MemoryPressureAt: pressureAt, MemoryPressure: pressure, CustomInstructions: customInstructions, Codegen: codegen.Options{Module: codegen.ModuleInfo{GCTypeDescs: gcMetadata.Descs, GCTypeLayouts: gcMetadata.Layouts}}, Stats: gcCodeStats, SourceMaps: codeProfileEnabled && cfg.codeProfile.IncludeSources(), UnwindMaps: codeProfileEnabled && cfg.codeProfile.IncludeUnwind(), Profile: codeProfileEnabled && cfg.codeProfile != nil}
 	setCapturedOptimizationSelection(&compileOptions, cfg)
 	if err := railshotConfigureCPUFeatures(cfg, &compileOptions); err != nil {
 		return nil, wrapContextError("compile", err)
@@ -417,11 +421,25 @@ func compileWithValidatedModuleInner(
 		}
 	}
 	if !useLazy {
-		maybeTinyGoCompileGC(len(wasmBytes))
-		railshotEnableStaging(&compileOptions)
-		cm, err = compileValidatedModuleEager(m, compileOptions, validationAnalysis, validationFeatures)
-		if err != nil {
-			return nil, wrapContextError("compile", err)
+		cacheOK := codeCacheEligible(cfg, useLazy, len(customInstructions), exactNativeGCRoots, gcStructHelpers, gcArrayHelpers, usesGCHelpers, &compileOptions)
+		var cacheKey [32]byte
+		var cachePath string
+		cacheHit := false
+		if cacheOK {
+			cacheKey = computeCodeCacheKey(wasmBytes, cfg, boundsMode, elide, compileOptions.Interruptible, compileOptions.PGOWeights)
+			cachePath = codeCacheFilePath(cfg.codeCacheDir, cacheKey)
+			cm, cacheHit = tryLoadPrecompiledCode(cachePath, cacheKey)
+		}
+		if !cacheHit {
+			maybeTinyGoCompileGC(len(wasmBytes))
+			railshotEnableStaging(&compileOptions)
+			cm, err = compileValidatedModuleEager(m, compileOptions, validationAnalysis, validationFeatures)
+			if err != nil {
+				return nil, wrapContextError("compile", err)
+			}
+			if cacheOK {
+				tryStorePrecompiledCode(cachePath, cacheKey, cm)
+			}
 		}
 	}
 	keepCodeImage := false
@@ -635,6 +653,11 @@ func compileWithValidatedModuleInner(
 		}
 		if image, ok := cm.CodeImage.(*wruntime.CodeBuffer); compilerCodeStaging && ok && image.IsStaging() {
 			compiled.retainCodeStaging(mapping)
+		} else if _, ok := cm.CodeImage.(*sealedCodeImage); ok {
+			compiled.codeCache.mem = mapping
+			compiled.codeCache.base = base
+			compiled.codeCache.sealed = true
+			railshotRecordMappedCodeBytes(compiled, len(compiled.code))
 		} else {
 			compiled.codeCache.mem = mapping
 			compiled.codeCache.base = base
@@ -747,6 +770,7 @@ func compileWithValidatedModuleInner(
 		lazyState.compactCode(wasmBytes)
 	}
 	compiled.gcV6ABI = v6FastGC
+	compiled.pgoCollectCounters = pgoCollectCounters
 	if !v6FastGC && buildfeatures.GC != 0 && requiredByModule.IsEnabled(CoreFeatureGC) && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
 		compiled.v6SourceBytes = append([]byte(nil), wasmBytes...)
 		cfgCopy := *cfg
@@ -792,6 +816,7 @@ func lazyCompilationEligible(
 	exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers bool,
 ) bool {
 	if !lazyCompilationSupported || !cfg.lazyCompilation || cfg.functionWorkers > 1 ||
+		cfg.pgoProfile != nil || cfg.pgoCollector != nil ||
 		codeProfileEnabled || customInstructionCount != 0 || codegen.SourceChecks ||
 		exactNativeGCRoots || gcAllocationSites || gcStructHelpers || gcArrayHelpers || atomicWaitHelpers ||
 		required.IsEnabled(CoreFeatureGC) || required.IsEnabled(CoreFeatureTypedFunctionReferences) || required.IsEnabled(CoreFeatureThreads) ||

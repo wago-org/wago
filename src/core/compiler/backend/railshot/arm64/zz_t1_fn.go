@@ -289,6 +289,7 @@ func (f *zT1Fn) prologue(localScores []uint32) {
 	}
 	f.emitStackFenceCheck(linMemReg, X16)
 	f.emitInterruptCheck(false)
+	f.emitPGOEntryCounter()
 	f.entryTrapEnd = a.Len()
 	if f.cacheImportDispatch {
 		f.ld64(X25, linMemReg, -int32(offImportDispatchPtr))

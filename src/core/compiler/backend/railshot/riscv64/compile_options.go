@@ -36,6 +36,8 @@ type CompileOptions struct {
 	OptimizationDeltas              map[string]bool
 	CompactNative                   bool
 	Workers                         int
+	PGOWeights                      []uint64
+	PGOCollectCounters              []uint64
 	// MaxFunctionLocals is the public frontend's configured validation ceiling.
 	// Zero uses the common validator default. Native frame bounds still apply.
 	MaxFunctionLocals        uint32
