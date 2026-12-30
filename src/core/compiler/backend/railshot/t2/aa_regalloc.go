@@ -1861,6 +1861,94 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		f.Nodes[i].PhysReg = RegNone
 		f.Nodes[i].HomeSlot = NoSlot
 	}
+	// Ultra-fast O(N) allocator for trivial single-block call-free leaf functions
+	// (no loops, no calls, no GC/V128, <= 64 nodes): assign caller-saved GP/FP
+	// registers directly in one pass without Intervals, sorting, or liveness.
+	if !f.HasAnyLoop && !f.HasAnyCall && !f.HasGCAlloc && !f.HasV128 &&
+		len(f.RPO) == 1 && len(f.Nodes) <= 64 && len(roModGlobals) == 0 &&
+		f.OpFlags&FlagDivRem == 0 && (guardMode || f.OpFlags&FlagMem == 0) {
+		b0 := &f.Blocks[f.RPO[0]]
+		if len(b0.Phis) == 0 {
+			var gpAvail, fpAvail RegMask
+			for _, r := range tgt.Regs.GPCallerOrder {
+				if !excludeGP.Has(r) {
+					gpAvail = gpAvail.Add(r)
+				}
+			}
+			for _, r := range tgt.Regs.FPCallerOrder {
+				fpAvail = fpAvail.Add(r)
+			}
+			var lastUse [64]int16
+			for idx, nid := range b0.Nodes {
+				nd := &f.Nodes[nid]
+				if nd.Dead || nd.Op.IsConst() {
+					continue
+				}
+				f.forEachNodeUse(nd, func(u uint16) {
+					if int(u) < 64 {
+						lastUse[u] = int16(idx + 1)
+					}
+				})
+			}
+			if b0.TermCond != NoVal && int(b0.TermCond) < 64 {
+				lastUse[b0.TermCond] = int16(len(b0.Nodes) + 1)
+			}
+			var gpFree, fpFree = gpAvail, fpAvail
+			okFast := true
+			for idx, nid := range b0.Nodes {
+				nd := &f.Nodes[nid]
+				nd.Pos = int32(idx * 2)
+				if nd.Dead || !nd.Op.HasResult() || (nd.Op.IsConst() && nd.Remat) || (int(nid) < len(f.Fused) && f.Fused[nid]) {
+					continue
+				}
+				if nd.Typ.IsFPBank() {
+					if fpFree == 0 {
+						okFast = false
+						break
+					}
+					r := Reg(bits.TrailingZeros64(uint64(fpFree)))
+					fpFree = fpFree.Remove(r)
+					nd.PhysReg = r
+				} else {
+					if gpFree == 0 {
+						okFast = false
+						break
+					}
+					r := Reg(bits.TrailingZeros64(uint64(gpFree)))
+					gpFree = gpFree.Remove(r)
+					nd.PhysReg = r
+				}
+				// Free operands whose last use is at this node (after assigning dst so
+				// 2-address architectures never alias dst with a non-commutative src).
+				f.forEachNodeUse(nd, func(u uint16) {
+					if int(u) < 64 && lastUse[u] == int16(idx+1) {
+						un := &f.Nodes[u]
+						if un.PhysReg != RegNone && un.PhysReg != nd.PhysReg {
+							if un.Typ.IsFPBank() {
+								fpFree = fpFree.Add(un.PhysReg)
+							} else {
+								gpFree = gpFree.Add(un.PhysReg)
+							}
+						}
+					}
+				})
+			}
+			if okFast {
+				b0.StartPos = 0
+				b0.EndPos = int32(len(b0.Nodes) * 2)
+				f.UsedCSGP = 0
+				f.UsedCSFP = 0
+				f.NumSpillGP = 0
+				f.NumSpillFP = 0
+				f.CallSaveSlots = 0
+				return nil
+			}
+			for i := range f.Nodes {
+				f.Nodes[i].PhysReg = RegNone
+				f.Nodes[i].HomeSlot = NoSlot
+			}
+		}
+	}
 	// 1. Assign linear program positions in RPO order.
 	if cap(f.RARPOIdx) < len(f.Blocks) {
 		f.RARPOIdx = SlabMakeNoZero[int](f.Slab, len(f.Blocks))
@@ -2378,14 +2466,12 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 	}
 	valWeight := f.RAWeight
 	if cap(f.RALastUse) < nNodes {
-		f.RALastUse = SlabMakeNoZero[int32](f.TmpSlab, nNodes)
+		f.RALastUse = SlabMake[int32](f.TmpSlab, nNodes)
 	} else {
 		f.RALastUse = f.RALastUse[:nNodes]
+		clear(f.RALastUse)
 	}
-	lastRealUse := f.RALastUse
-	for i := range lastRealUse {
-		lastRealUse[i] = -1
-	}
+	lastRealUse := f.RALastUse // stores pos+1 (0 == unused) to avoid O(N) -1 fill loop
 	if cap(f.RAHintReg) < nNodes {
 		f.RAHintReg = SlabMakeNoZero[Reg](f.TmpSlab, nNodes)
 	} else {
@@ -2419,36 +2505,42 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 	// (or their enclosing loop's depth) instead of inflating cold error values.
 	effDepth := SlabMake[uint8](f.TmpSlab, nBlocks)
 	if f.HasAnyLoop {
-		var stack []uint16
-		for _, hdrID := range f.RPO {
-			hdr := &f.Blocks[hdrID]
-			if !hdr.IsLoopHdr {
-				continue
+		if fastTier {
+			for _, bid := range f.RPO {
+				effDepth[bid] = f.Blocks[bid].LoopDepth
 			}
-			d := hdr.LoopDepth
-			hdrRPO := rpoIdx[hdrID]
-			stack = stack[:0]
-			for _, p := range hdr.Preds {
-				if rpoIdx[p] >= hdrRPO && f.Blocks[p].LoopDepth >= d {
-					if effDepth[p] < d {
-						effDepth[p] = d
-						stack = append(stack, p)
-					}
-				}
-			}
-			if len(stack) > 0 && effDepth[hdrID] < d {
-				effDepth[hdrID] = d
-			}
-			for len(stack) > 0 {
-				cur := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if cur == hdrID {
+		} else {
+			var stack []uint16
+			for _, hdrID := range f.RPO {
+				hdr := &f.Blocks[hdrID]
+				if !hdr.IsLoopHdr {
 					continue
 				}
-				for _, p := range f.Blocks[cur].Preds {
-					if rpoIdx[p] >= hdrRPO && f.Blocks[p].LoopDepth >= d && effDepth[p] < d {
-						effDepth[p] = d
-						stack = append(stack, p)
+				d := hdr.LoopDepth
+				hdrRPO := rpoIdx[hdrID]
+				stack = stack[:0]
+				for _, p := range hdr.Preds {
+					if rpoIdx[p] >= hdrRPO && f.Blocks[p].LoopDepth >= d {
+						if effDepth[p] < d {
+							effDepth[p] = d
+							stack = append(stack, p)
+						}
+					}
+				}
+				if len(stack) > 0 && effDepth[hdrID] < d {
+					effDepth[hdrID] = d
+				}
+				for len(stack) > 0 {
+					cur := stack[len(stack)-1]
+					stack = stack[:len(stack)-1]
+					if cur == hdrID {
+						continue
+					}
+					for _, p := range f.Blocks[cur].Preds {
+						if rpoIdx[p] >= hdrRPO && f.Blocks[p].LoopDepth >= d && effDepth[p] < d {
+							effDepth[p] = d
+							stack = append(stack, p)
+						}
 					}
 				}
 			}
@@ -2475,8 +2567,8 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 			return
 		}
 		valWeight[v] += w
-		if p > lastRealUse[v] {
-			lastRealUse[v] = p
+		if p+1 > lastRealUse[v] {
+			lastRealUse[v] = p + 1
 		}
 		if ivStart[v] >= 0 && p > ivEnd[v] {
 			ivEnd[v] = p
@@ -2791,8 +2883,8 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		// and recorded pred.EndPos in lastRealUse[backVal] but not ivEnd[backVal].
 		// Merge lastRealUse into ivEnd before sparse loop-lifetime extension.
 		for v := 0; v < nNodes; v++ {
-			if ivStart[v] >= 0 && lastRealUse[v] > ivEnd[v] {
-				ivEnd[v] = lastRealUse[v]
+			if ivStart[v] >= 0 && lastRealUse[v]-1 > ivEnd[v] {
+				ivEnd[v] = lastRealUse[v] - 1
 			}
 		}
 	}
@@ -3685,7 +3777,7 @@ nextLiveIv:
 			}
 		}
 		var swWeight []uint32
-		if f.OpFlags&FlagBrTable != 0 {
+		if !fastTier && f.OpFlags&FlagBrTable != 0 {
 			swWeight = SlabMake[uint32](f.TmpSlab, nBlocks)
 			armTag := SlabMake[uint32](f.TmpSlab, nBlocks)
 			seenTgt := SlabMake[uint32](f.TmpSlab, nBlocks)
@@ -3996,7 +4088,7 @@ nextLiveIv:
 						for ai := range active {
 							if active[ai].reg == hr && active[ai].holePhiPlus1 == tgt+1 && active[ai].pinnedUntil >= iv.End {
 								prevH := active[ai].holeCurVal
-								if prevH != NoVal && lastRealUse[prevH] <= iv.Start && denseLiveness {
+								if prevH != NoVal && lastRealUse[prevH]-1 <= iv.Start && denseLiveness {
 									prevC := valToCross[prevH]
 									if prevC == NoVal || (liveOut[int(ivBlk)*crossWords+int(prevC>>6)]&(uint64(1)<<(prevC&63))) == 0 {
 										f.Nodes[iv.Val].PhysReg = hr
@@ -4011,7 +4103,7 @@ nextLiveIv:
 						if pick != RegNone {
 							continue
 						}
-						if lastRealUse[tgt] <= iv.Start {
+						if lastRealUse[tgt]-1 <= iv.Start {
 							// Zero-move loop backedge Phi coalescing: tgt's last real use is at or
 							// before iv.start (e.g. i_next = phi_i + 1) and tgt is not live-out of
 							// iv's block. Reuse tgt's register directly!
@@ -4851,14 +4943,16 @@ nextLiveIv:
 	// constant-address loads ([X26, #ea]) in guardMode.
 	hasRematCand := false
 	hasConstLoadCand := false
-	for _, v := range gpSpillVals {
-		op := f.Nodes[v].Op
-		if op == OpI32Add || op == OpI32Sub || op == OpI64Add || op == OpI64Sub {
-			hasRematCand = true
-		} else if guardMode && op == OpLoad && (f.Nodes[v].Sub == MemI32 || f.Nodes[v].Sub == MemI64) &&
-			f.Nodes[v].Arg0 != NoVal && int(f.Nodes[v].Arg0) < nNodes && f.Nodes[f.Nodes[v].Arg0].Op == OpConstI32 {
-			hasRematCand = true
-			hasConstLoadCand = true
+	if !fastTier || f.HasAnyLoop {
+		for _, v := range gpSpillVals {
+			op := f.Nodes[v].Op
+			if op == OpI32Add || op == OpI32Sub || op == OpI64Add || op == OpI64Sub {
+				hasRematCand = true
+			} else if guardMode && op == OpLoad && (f.Nodes[v].Sub == MemI32 || f.Nodes[v].Sub == MemI64) &&
+				f.Nodes[v].Arg0 != NoVal && int(f.Nodes[v].Arg0) < nNodes && f.Nodes[f.Nodes[v].Arg0].Op == OpConstI32 {
+				hasRematCand = true
+				hasConstLoadCand = true
+			}
 		}
 	}
 	if hasRematCand {
@@ -5747,8 +5841,8 @@ nextLiveIv:
 		// flat [ivStart, ivEnd] spans without holes, so long-lived outer values can
 		// starve unrelated blocks/loops where they are not even live. Reclaim free
 		// hole registers inside every block with zero spills and zero reloads.
-		holeCap := 128
-		lendCap := 96
+		holeCap := 64
+		lendCap := 48
 		if tgt.Arch == ArchAMD64 {
 			holeCap = 256
 			lendCap = 256

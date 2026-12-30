@@ -168,6 +168,7 @@ type irEmitter struct {
 	f                *zT1Fn
 	ir               *irFunc
 	wrapperABI       bool
+	fastTier         bool
 	shrinkWrapCalls  bool
 	inPrefixFast     bool
 	prefixBlockMask  []bool
@@ -1549,6 +1550,9 @@ func (e *irEmitter) computeUsesAndFusions() {
 	}
 	e.useCount = e.ir.RAUseCount
 	e.fused = e.ir.Fused
+	if e.fastTier && !e.ir.HasAnyLoop {
+		return
+	}
 	// Mark immediately-preceding single-use producers fused into their consumers:
 	// 1) compare -> irTermBranch (CMP+B.cond / CBZ / CBNZ)
 	// 2) compare -> irSelect (CMP+CSEL / FCMP+FCSEL)
@@ -8967,7 +8971,7 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 			e.checked64Len = 0
 		}
 		scalarLoopOff := -1
-		if !b.IsLoopHdr || ir.OpFlags&irFlagMem == 0 {
+		if !b.IsLoopHdr || ir.OpFlags&irFlagMem == 0 || (e.fastTier && b.VecMatchState != 2) {
 			e.emitBlockNodes(b)
 		} else {
 			if hasLoad, hasStore := ir.LoopVecEligible(bid); hasLoad || hasStore {
@@ -9856,6 +9860,7 @@ func tryCompileRailIR(
 		f:             f,
 		ir:            ir,
 		wrapperABI:    !regABI,
+		fastTier:      fastTier,
 		mem64MinBytes: mem64MinBytes,
 		modGlobals:    modGlobals,
 		x16DecodeVal:  railIRNoVal,

@@ -355,16 +355,10 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 			// go straight to T1 (or lean T2 if nested loop); loopless non-export
 			// non-loop-called helpers > 256B go to T1/T2; all export-reachable
 			// loops & hot helpers stay at full T3.
-			if totalBytes > 8<<10 && n >= 16 && !in.has(RouteHasLoop) && !in.has(RouteExportRoot) && !in.has(RouteCalledInLoop) {
-				if in.has(RouteHasCall) {
-					plan.Tiers[i] = TierT1
-					plan.T1Funcs++
-					plan.T1Bytes += bl
-					continue
-				}
-				plan.Tiers[i] = TierT2
-				plan.T2Funcs++
-				plan.T2Bytes += bl
+			if totalBytes > 8<<10 && n >= 16 && !in.has(RouteHasLoop) && !in.has(RouteExportRoot) && !in.has(RouteCallsSelf) && (!in.has(RouteCalledInLoop) || bl <= 96) {
+				plan.Tiers[i] = TierT1
+				plan.T1Funcs++
+				plan.T1Bytes += bl
 				continue
 			}
 			plan.Tiers[i] = TierT3
@@ -397,18 +391,18 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 	} else if totalBytes < 256<<10 {
 		// Medium-small modules (64 KiB .. 256 KiB with > 96 funcs, e.g. Rust/C
 		// parsers & image codecs): keep hot compute & parser loops on T3
-		// and give remaining helpers a generous ultra-lean O(N) T2 budget.
-		maxT3 = 88 << 10
-		maxT2 = 96 << 10
-		t3Div = 3
-		t2Div = 3
-	} else if totalBytes < 1024<<10 {
-		// Sub-1 MiB modules (256 KiB .. 1024 KiB): laser-focus T3 on the hottest
-		// compute loops and give parsers/evaluators a generous ultra-lean T2 budget.
-		maxT3 = 176 << 10
-		maxT2 = 224 << 10
+		// and give remaining loops a lean O(N) T2 budget.
+		maxT3 = 48 << 10
+		maxT2 = 56 << 10
 		t3Div = 5
 		t2Div = 4
+	} else if totalBytes < 1024<<10 {
+		// Sub-1 MiB modules (256 KiB .. 1024 KiB): laser-focus T3 on the hottest
+		// compute loops, lean T2 on remaining loops, and T1 on cold glue.
+		maxT3 = 112 << 10
+		maxT2 = 128 << 10
+		t3Div = 8
+		t2Div = 6
 	} else if totalBytes <= 2500<<10 {
 		if nExportRoots > 0 && nExportRoots <= 4 {
 			// Single-entry 1..2.5 MiB app/kernel (e.g. WasmGC/Rust/Zig/Go binary):
@@ -557,13 +551,19 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 					t3Eligible = true
 				}
 				t3Limit := t3Budget
-				if in.has(RouteExportHot) && totalBytes <= 1024<<10 && t3Limit < 128<<10 {
-					t3Limit = 128 << 10
+				if in.has(RouteExportHot) && totalBytes <= 1024<<10 {
+					floor := 96 << 10
+					if totalBytes < 256<<10 {
+						floor = 48 << 10
+					}
+					if t3Limit < floor {
+						t3Limit = floor
+					}
 				}
 				if t3Eligible && t3Used+bl <= t3Limit {
 					plan.Tiers[idx] = TierT3
 					t3Used += bl
-				} else if t2Used+bl <= t2Budget && (bl <= 12288 || (in.has(RouteNestedLoop) && bl <= 24576) || (totalBytes < 256<<10 && bl <= 49152)) {
+				} else if (pass <= 4 || totalBytes < 256<<10 || in.has(RouteHasLoop)) && t2Used+bl <= t2Budget && (bl <= 12288 || (in.has(RouteNestedLoop) && bl <= 24576) || (totalBytes < 256<<10 && bl <= 49152)) {
 					plan.Tiers[idx] = TierT2
 					t2Used += bl
 				}

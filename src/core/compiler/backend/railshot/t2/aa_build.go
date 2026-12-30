@@ -675,7 +675,7 @@ func (b *irBuilder) newBlock(loopDepth uint8) (uint16, error) {
 	}
 	id := uint16(len(b.fn.Blocks))
 	preds := SlabCap[uint16](b.fn.Slab, 2)
-	nodes := SlabCap[uint16](b.fn.Slab, 8)
+	nodes := SlabCap[uint16](b.fn.Slab, 16)
 	b.fn.AppendBlock(Block{
 		ID:         id,
 		Preds:      preds,
@@ -1141,7 +1141,7 @@ func (*irBuilder) build(cfg *BuildConfig) (*Func, error) {
 
 	maybeCollectTinyGo(len(body))
 	a := irf.Slab
-	estNodes := max(64, len(body)/4+64)
+	estNodes := max(64, len(body)/2+64)
 	if estNodes > MaxNodes {
 		estNodes = MaxNodes
 	}
@@ -3580,26 +3580,24 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 	// the same function (which get up to 10240 inline nodes).
 	eagerFull := b.LazyCompile || b.smallModule || (b.inHotCaller && len(b.m.Code) >= 10000)
 	callerLen := len(b.m.Code[b.funcIdx].BodyBytes)
-	maxInlineNodes := 1024
+	maxInlineNodes := 256
 	if len(b.m.Code) <= 64 {
 		maxInlineNodes = 3072
 	}
 	if b.LoopDepth > 0 {
 		if !eagerFull && len(b.m.Code) >= 512 && callerLen > 8192 {
-			maxInlineNodes = 3072
+			maxInlineNodes = 1024
 		} else if callerLen > 8192 {
-			maxInlineNodes = 4096
+			maxInlineNodes = 1536
 		} else if callerLen > 4096 {
-			maxInlineNodes = 6144
+			maxInlineNodes = 2048
 		} else if len(b.m.Code) <= 64 {
 			maxInlineNodes = 16384
-		} else if len(b.m.Code) <= 512 || eagerFull {
-			maxInlineNodes = 8192
 		} else {
-			maxInlineNodes = 6144
+			maxInlineNodes = 2048
 		}
 	} else if !eagerFull && (callerLen > 16384 || len(b.m.Code) >= 32) {
-		maxInlineNodes = 512
+		maxInlineNodes = 256
 	}
 	maxInlineBlocks := MaxBlocks - 16
 	if !b.v6GCMode && !eagerFull {
@@ -3662,24 +3660,28 @@ func (b *irBuilder) lowerCall(globalIdx int, coldSite bool) error {
 				maxInlineBytes = 0
 			}
 		} else if !regABI && b.LoopDepth > 0 && b.inlineDepth == 0 {
-			maxInlineBytes = 2048
+			if len(b.m.Code) <= 64 {
+				maxInlineBytes = 2048
+			} else {
+				maxInlineBytes = 768
+			}
 		} else if b.LoopDepth >= 2 {
-			if len(b.m.Code) <= 256 || eagerFull {
+			if len(b.m.Code) <= 64 {
 				maxInlineBytes = 1536
 			} else {
 				maxInlineBytes = 640
 			}
 		} else if b.LoopDepth > 0 {
-			if len(b.m.Code) <= 256 || eagerFull {
+			if len(b.m.Code) <= 64 {
 				maxInlineBytes = 1280
 			} else {
-				maxInlineBytes = 512
+				maxInlineBytes = 448
 			}
 		} else if b.inHotCaller {
-			if len(b.m.Code) <= 256 || eagerFull {
+			if len(b.m.Code) <= 64 {
 				maxInlineBytes = 1024
 			} else {
-				maxInlineBytes = 512
+				maxInlineBytes = 256
 			}
 		} else if hasConstArg {
 			if len(b.m.Code) <= 64 {
