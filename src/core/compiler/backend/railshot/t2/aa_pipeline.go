@@ -184,9 +184,36 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 	f.MemMinBytes = memMinBytes
 
+	// Fold constant-address loads from proven read-only private linear memory (.rodata).
+	if m != nil && !f.MemAddr64 && f.OpFlags&FlagLoad != 0 && len(m.Memories) == 1 && len(m.Data) > 0 &&
+		m.ImportedMemCount() == 0 && len(cfg.CalleeClobbers) == len(m.Code) && len(m.Code) > 0 {
+		memExp := false
+		for _, exp := range m.Exports {
+			if exp.Index.Kind == wasm.ExternMem && exp.Index.Index == 0 {
+				memExp = true
+				break
+			}
+		}
+		if !memExp {
+			allRO := true
+			for i := range cfg.CalleeClobbers {
+				if !cfg.CalleeClobbers[i].GlobalsValid || !cfg.CalleeClobbers[i].NoMemWrite {
+					allRO = false
+					break
+				}
+			}
+			if allRO {
+				f.foldReadOnlyDataLoads(m, true)
+			}
+		}
+	}
+
 	f.runDCE()
 	if err := f.verifyStage(cfg); err != nil {
 		return false, err
+	}
+	if !fastTier && f.HasAnyCall && cfg.FuncIdx >= 0 && f.synthesizeTailRecursionLoop(cfg.FuncIdx) {
+		f.runDCE()
 	}
 
 	dceDirty := false
@@ -676,9 +703,12 @@ func (zc *zColdFunc) optimizeLoopT3(
 		return err
 	}
 
-	// Recognize single-block memset / memcpy / memmove scalar loops before
-	// unrolling shatters them into multi-block chains.
+	// Recognize single-block memset / memcpy / memmove and SWAR strlen/memchr
+	// scalar loops before unrolling shatters them into multi-block chains.
 	if f.OpFlags&FlagStore != 0 && tgt.Arch != ArchRISCV64 && (&zRareFunc{f}).recognizeLoopIdioms() {
+		f.runDCE()
+	}
+	if cfg.GuardMode && f.OpFlags&FlagLoad != 0 && !t2LeanTinyGo && f.recognizeSWARByteScan(cfg.GuardMode) {
 		f.runDCE()
 	}
 
@@ -811,6 +841,11 @@ func (zc *zColdFunc) optimizeLoopT3(
 	}
 	if f.OpFlags&FlagMem != 0 {
 		f.forwardDominatedLoads()
+		if !f.HasAnyCall && f.OpFlags&(FlagGlobal|FlagStore) == (FlagGlobal|FlagStore) {
+			if f.promotePrivateShadowStack() {
+				postDirty = true
+			}
+		}
 		if f.OpFlags&FlagStore != 0 {
 			if f.elimDeadStores() {
 				postDirty = true
@@ -842,6 +877,9 @@ func (zc *zColdFunc) optimizeLoopT3(
 	}
 	if unrolled {
 		zc.reassociateUnrolledReductions()
+	}
+	if f.OpFlags&FlagBrTable != 0 && !fastTier && !t2LeanTinyGo && f.threadBrTableDispatchLoops() {
+		f.runDCE()
 	}
 	if !fastTier && !t2LeanTinyGo && f.targetArch() != ArchAMD64 {
 		f.scheduleInnerLoops()
