@@ -180,7 +180,7 @@ func MarkExportHot(m *wasm.Module, infos []FuncRouteInfo) {
 				if err != nil {
 					break
 				}
-				if op == 0x10 || op == 0x12 { // call / return_call
+				if op == 0x10 || op == 0x12 || op == 0xd2 { // call / return_call / ref.func
 					fidx, err := r.U32()
 					if err != nil {
 						break
@@ -392,10 +392,10 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 		} else {
 			// Compact C/C++/GC libraries (e.g. sqlite3 ~1.2 MiB, < 2000 funcs): keep T3 focused
 			// on the hottest compute loops while keeping compile latency and RSS tight.
-			maxT3 = 80 << 10
-			maxT2 = 48 << 10
-			t3Div = 14
-			t2Div = 24
+			maxT3 = 144 << 10
+			maxT2 = 80 << 10
+			t3Div = 10
+			t2Div = 18
 		}
 	} else if totalBytes > 8<<20 {
 		maxT3 = 96 << 10
@@ -493,11 +493,13 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 						continue
 					}
 				case 3:
-					// High-density nested compute loops or pure call-free compute loops
-					// reachable via indirect / vtable / delegate / closure dispatch
-					// (e.g. .NET AOT, Haskell, Go, Rust) run ahead of low-score
-					// single-loop export glue.
-					if !((in.has(RouteNestedLoop) && sc >= 54) || (!in.has(RouteHasCall|RouteHasNonDirectCall) && in.has(RouteHasLoop) && sc >= 56)) {
+					// High-density nested compute loops, pure call-free compute loops,
+					// or call-sparse FP/SIMD compute loops reachable via indirect /
+					// vtable / delegate / closure dispatch (e.g. .NET AOT, Haskell,
+					// Go, Rust) run ahead of low-score single-loop export glue.
+					if !((in.has(RouteNestedLoop) && sc >= 54) ||
+						(!in.has(RouteHasCall|RouteHasNonDirectCall) && in.has(RouteHasLoop) && sc >= 56) ||
+						(in.has(RouteHasLoop) && in.has(RouteHasSIMD|RouteHasFloat) && !in.has(RouteHasNonDirectCall) && int(in.CallSites)*128 < int(in.BodyLen) && sc >= 54)) {
 						continue
 					}
 				case 4:

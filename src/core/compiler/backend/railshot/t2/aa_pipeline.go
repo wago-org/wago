@@ -263,7 +263,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	if fastTier && switched && !f.recheckFastTier(cfg, fastRPOCap, nCode) {
 		fastTier = false
 	}
-	if !t2LeanTinyGo && !fastTier && f.OpFlags&(FlagBitwise|FlagShift) != 0 && (&zColdFunc{f}).peepholeKnownBits() {
+	if !fastTier && f.OpFlags&(FlagBitwise|FlagShift) != 0 && (&zColdFunc{f}).peepholeKnownBits() {
 		dceDirty = true
 		if f.threadConstBranchEdges(false) {
 			idomValid = false
@@ -502,7 +502,7 @@ func (zc *zColdFunc) optimizeLoopFast(cfg *OptimizeConfig, memBelow4GiB, memBelo
 	if dceDirty {
 		f.runDCE()
 	}
-	if !t2LeanTinyGo && len(f.Nodes) <= 1536 && len(f.RPO) <= 96 && zc.rotateTopTestedLoops(idomValid) {
+	if len(f.Nodes) <= 1536 && len(f.RPO) <= 96 && zc.rotateTopTestedLoops(idomValid) {
 		idomValid = false
 		if f.foldConstCmpSelectAndBranches() {
 			f.rebuildPredsAndPrunePhis()
@@ -579,7 +579,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 		}
 		return false
 	}
-	if !t2LeanTinyGo && hasMultiBlockLoop() && zc.rotateTopTestedLoops(idomValid) {
+	if hasMultiBlockLoop() && zc.rotateTopTestedLoops(idomValid) {
 		idomValid = false
 		if f.foldConstCmpSelectAndBranches() {
 			f.rebuildPredsAndPrunePhis()
@@ -590,7 +590,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 		f.runDCE()
 		dceDirty = false
 	}
-	if !t2LeanTinyGo && zc.rebiaseNegativeLoopIVs() {
+	if zc.rebiaseNegativeLoopIVs() {
 		dceDirty = true
 	}
 	if hasMultiBlockLoop() && hasTrapBlock() && rarePassHook(f, rareElimLoopBoundsChecks, false) {
@@ -618,7 +618,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 		if cfg.GuardMode && f.canonicalizeStackFrameSubOffsets() {
 			dceDirty = true
 		}
-		if !t2LeanTinyGo && zc.promoteLoopDerivedStepPhis() {
+		if zc.promoteLoopDerivedStepPhis() {
 			dceDirty = true
 		}
 		f.foldKnownBoundOffsets()
