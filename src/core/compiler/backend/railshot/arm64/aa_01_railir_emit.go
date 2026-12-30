@@ -5886,7 +5886,14 @@ func (e *irEmitter) emitMemBase(addrVal uint16, offset uint32, size int, sub uin
 		}
 		rA := e.loadGP(addrVal, X1)
 		alreadyChecked := false
-		for ci := uint8(0); ci < e.checked64Len; ci++ {
+		if e.mem64MinBytes > 0 {
+			if maxAddr, ok := e.ir.KnownMaxU64(addrVal, 6); ok {
+				if maxEnd, carry := bits.Add64(maxAddr, endOff, 0); carry == 0 && maxEnd <= e.mem64MinBytes {
+					alreadyChecked = true
+				}
+			}
+		}
+		for ci := uint8(0); !alreadyChecked && ci < e.checked64Len; ci++ {
 			if e.checked64[ci].addr == addrVal && endOff <= e.checked64[ci].maxEnd {
 				alreadyChecked = true
 				break
