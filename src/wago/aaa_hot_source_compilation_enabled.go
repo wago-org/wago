@@ -422,7 +422,7 @@ func compileWithValidatedModuleInner(
 		var cachePath string
 		cacheHit := false
 		if cacheOK {
-			cacheKey = computeCodeCacheKey(wasmBytes, cfg, boundsMode, elide, compileOptions.PGOWeights)
+			cacheKey = computeCodeCacheKey(wasmBytes, cfg, boundsMode, elide, compileOptions.Interruptible, compileOptions.PGOWeights)
 			cachePath = codeCacheFilePath(cfg.codeCacheDir, cacheKey)
 			cm, cacheHit = tryLoadPrecompiledCode(cachePath, cacheKey)
 		}

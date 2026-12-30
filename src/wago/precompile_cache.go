@@ -68,7 +68,7 @@ func (s *sealedCodeImage) Close() error {
 	return wruntime.Unmap(mem)
 }
 
-func computeCodeCacheKey(wasmBytes []byte, cfg *RuntimeConfig, boundsMode BoundsCheckMode, elide bool, pgoWeights []uint64) [32]byte {
+func computeCodeCacheKey(wasmBytes []byte, cfg *RuntimeConfig, boundsMode BoundsCheckMode, elide, interruptible bool, pgoWeights []uint64) [32]byte {
 	var buf []byte
 	buf = append(buf, precompileCacheABIVersion...)
 	buf = append(buf, 0)
@@ -88,6 +88,11 @@ func computeCodeCacheKey(wasmBytes []byte, cfg *RuntimeConfig, boundsMode Bounds
 		buf = append(buf, 0)
 	}
 	if cfg.noDeferBounds {
+		buf = append(buf, 1)
+	} else {
+		buf = append(buf, 0)
+	}
+	if interruptible {
 		buf = append(buf, 1)
 	} else {
 		buf = append(buf, 0)
@@ -115,7 +120,7 @@ func codeCacheEligible(
 ) bool {
 	if cfg == nil || cfg.codeCacheDir == "" || useLazy || customInstructions != 0 ||
 		exactNativeGCRoots || gcStructHelpers || gcArrayHelpers || usesGCHelpers ||
-		opts.Profile || opts.SourceMaps || opts.UnwindMaps || opts.Interruptible ||
+		opts.Profile || opts.SourceMaps || opts.UnwindMaps ||
 		len(cfg.optimizations) != 0 || len(cfg.optimizationDeltas) != 0 || len(cfg.cpuFeatures) != 0 {
 		return false
 	}
