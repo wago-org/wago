@@ -8,7 +8,6 @@
 package t2
 
 import (
-	"bytes"
 	"encoding/binary"
 
 	v6types "github.com/wago-org/wago/internal/gc/types"
@@ -878,9 +877,30 @@ func (b *zColdBuilder) lowerV6GCOp(r *wasm.Reader) error {
 		if !b.noDataDropChecked {
 			b.noDataDropChecked = true
 			b.noDataDrop = true
+			classifier := wasm.NewModuleInstructionClassifier(b.m, true)
+			var imm wasm.InstructionImmediate
 			for fi := range b.m.Code {
-				if bytes.Contains(b.m.Code[fi].BodyBytes, []byte{0xfc, 0x09}) {
-					b.noDataDrop = false
+				body := b.m.Code[fi].BodyBytes
+				if len(body) == 0 {
+					continue
+				}
+				rr := wasm.NewReader(body)
+				for rr.HasNext() {
+					op, err := rr.Byte()
+					if err != nil {
+						b.noDataDrop = false
+						break
+					}
+					if err := classifier.ClassifyInto(rr, op, &imm); err != nil {
+						b.noDataDrop = false
+						break
+					}
+					if op == 0xfc && imm.Subopcode == 9 { // data.drop
+						b.noDataDrop = false
+						break
+					}
+				}
+				if !b.noDataDrop {
 					break
 				}
 			}

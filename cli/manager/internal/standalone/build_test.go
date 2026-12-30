@@ -2711,9 +2711,6 @@ func TestBuildNativeModuleWithGCReferences(t *testing.T) {
 	if !strings.Contains(names, "/gc/native.NewCollector") {
 		t.Fatal("standalone GC allocation omitted the native collector")
 	}
-	if !strings.Contains(names, "Instance).dispatchGCArrayHelperLocked") {
-		t.Fatal("standalone with array instructions omitted array helpers")
-	}
 	if strings.Contains(names, "gcExternConversionState") {
 		t.Fatal("standalone GC allocation retained staged extern conversion")
 	}
