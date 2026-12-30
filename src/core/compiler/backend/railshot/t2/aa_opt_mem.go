@@ -17,6 +17,188 @@ func (f *Func) irKnownLZ32(v uint16) int {
 	return f.irKnownLZ32Depth(v, 0)
 }
 
+// KnownMaxU64 returns a sound static upper bound on the unsigned value of SSA
+// node v (for both i32 zero-extended and i64 values), using overflow-checked
+// interval arithmetic up to depth. Used by ARM64/AMD64 Memory64 emitters to
+// elide bounds checks when maxAddr + offset + size <= mem64MinBytes.
+func (f *Func) KnownMaxU64(v uint16, depth int) (uint64, bool) {
+	if depth < 0 || v == NoVal || int(v) >= len(f.Nodes) {
+		return 0, false
+	}
+	nd := &f.Nodes[v]
+	if nd.Dead {
+		return 0, false
+	}
+	switch nd.Op {
+	case OpCopy:
+		return f.KnownMaxU64(nd.Arg0, depth-1)
+	case OpConstI64:
+		return nd.Imm64, true
+	case OpConstI32:
+		return uint64(uint32(nd.Imm64)), true
+	case OpLoad, OpGCV6StructGet, OpGCV6ArrayLoad:
+		switch nd.Sub &^ MemFlagMask {
+		case MemI8U:
+			return 0xFF, true
+		case MemI16U:
+			return 0xFFFF, true
+		case MemI32U:
+			return 0xFFFF_FFFF, true
+		}
+	case OpI64And:
+		m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1)
+		m1, ok1 := f.KnownMaxU64(nd.Arg1, depth-1)
+		if ok0 && ok1 {
+			if m0 < m1 {
+				return m0, true
+			}
+			return m1, true
+		}
+		if ok0 {
+			return m0, true
+		}
+		if ok1 {
+			return m1, true
+		}
+	case OpI32And:
+		m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1)
+		m1, ok1 := f.KnownMaxU64(nd.Arg1, depth-1)
+		if ok0 {
+			m0 &= 0xFFFF_FFFF
+		}
+		if ok1 {
+			m1 &= 0xFFFF_FFFF
+		}
+		if ok0 && ok1 {
+			if m0 < m1 {
+				return m0, true
+			}
+			return m1, true
+		}
+		if ok0 {
+			return m0, true
+		}
+		if ok1 {
+			return m1, true
+		}
+	case OpI64ShrU:
+		if nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI64 {
+			sh := uint(f.Nodes[nd.Arg1].Imm64 & 63)
+			if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+				return m0 >> sh, true
+			}
+			return ^uint64(0) >> sh, true
+		}
+	case OpI32ShrU:
+		if nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI32 {
+			sh := uint(f.Nodes[nd.Arg1].Imm64 & 31)
+			if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+				return (m0 & 0xFFFF_FFFF) >> sh, true
+			}
+			return uint64(uint32(0xFFFF_FFFF) >> sh), true
+		}
+	case OpI64Shl:
+		if nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI64 {
+			sh := uint(f.Nodes[nd.Arg1].Imm64 & 63)
+			if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+				if sh == 0 || m0 <= (^uint64(0)>>sh) {
+					return m0 << sh, true
+				}
+			}
+		}
+	case OpI32Shl:
+		if nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI32 {
+			sh := uint(f.Nodes[nd.Arg1].Imm64 & 31)
+			if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+				m0 &= 0xFFFF_FFFF
+				if sh == 0 || m0 <= uint64(uint32(0xFFFF_FFFF)>>sh) {
+					return m0 << sh, true
+				}
+			}
+		}
+	case OpI64Add:
+		if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+			if m1, ok1 := f.KnownMaxU64(nd.Arg1, depth-1); ok1 {
+				if sum, carry := bits.Add64(m0, m1, 0); carry == 0 {
+					return sum, true
+				}
+			}
+		}
+	case OpI32Add:
+		if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+			if m1, ok1 := f.KnownMaxU64(nd.Arg1, depth-1); ok1 {
+				sum := (m0 & 0xFFFF_FFFF) + (m1 & 0xFFFF_FFFF)
+				if sum <= 0xFFFF_FFFF {
+					return sum, true
+				}
+			}
+		}
+	case OpI64Or, OpI64Xor:
+		if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+			if m1, ok1 := f.KnownMaxU64(nd.Arg1, depth-1); ok1 {
+				l := bits.Len64(m0 | m1)
+				if l == 0 {
+					return 0, true
+				}
+				if l < 64 {
+					return (uint64(1) << uint(l)) - 1, true
+				}
+			}
+		}
+	case OpI32Or, OpI32Xor:
+		if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+			if m1, ok1 := f.KnownMaxU64(nd.Arg1, depth-1); ok1 {
+				l := bits.Len32(uint32(m0) | uint32(m1))
+				if l == 0 {
+					return 0, true
+				}
+				return (uint64(1) << uint(l)) - 1, true
+			}
+		}
+	case OpI64Mul:
+		if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+			if m1, ok1 := f.KnownMaxU64(nd.Arg1, depth-1); ok1 {
+				if hi, lo := bits.Mul64(m0, m1); hi == 0 {
+					return lo, true
+				}
+			}
+		}
+	case OpI64RemU:
+		if nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI64 && f.Nodes[nd.Arg1].Imm64 > 0 {
+			return f.Nodes[nd.Arg1].Imm64 - 1, true
+		}
+	case OpI32RemU:
+		if nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI32 && uint32(f.Nodes[nd.Arg1].Imm64) > 0 {
+			return uint64(uint32(f.Nodes[nd.Arg1].Imm64) - 1), true
+		}
+	case OpI64DivU:
+		if nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpConstI64 && f.Nodes[nd.Arg1].Imm64 > 0 {
+			d := f.Nodes[nd.Arg1].Imm64
+			if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+				return m0 / d, true
+			}
+			return ^uint64(0) / d, true
+		}
+	case OpI64ExtendI32U:
+		if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+			return m0 & 0xFFFF_FFFF, true
+		}
+		return 0xFFFF_FFFF, true
+	case OpSelect:
+		if nd.Typ == MtI64 || nd.Typ == MtI32 {
+			if m0, ok0 := f.KnownMaxU64(nd.Arg0, depth-1); ok0 {
+				if m1, ok1 := f.KnownMaxU64(nd.Arg1, depth-1); ok1 {
+					if m0 > m1 {
+						return m0, true
+					}
+					return m1, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
 func (f *Func) irKnownLZ32Depth(v uint16, depth int) int {
 	if depth > 4 || v == NoVal || int(v) >= len(f.Nodes) {
 		return 0
