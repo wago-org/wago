@@ -170,6 +170,7 @@ type (
 	OffsetInit                      = impl.OffsetInit
 	OperationIdentity               = impl.OperationIdentity
 	OptKnobInfo                     = impl.OptKnobInfo
+	PGOProfile                      = impl.PGOProfile
 	PackedType                      = impl.PackedType
 	PassiveDataInit                 = impl.PassiveDataInit
 	Plugin                          = impl.Plugin
@@ -564,6 +565,8 @@ func OptKnobs() []OptKnobInfo { return impl.OptKnobs() }
 func OptimizationInfos() []OptKnobInfo { return impl.OptimizationInfos() }
 
 func OptimizationInfosForArch(arch string) []OptKnobInfo { return impl.OptimizationInfosForArch(arch) }
+
+func ParsePGOProfile(data []byte) (*PGOProfile, error) { return impl.ParsePGOProfile(data) }
 
 func Preinit(wasmBytes []byte, initExport string, opts ...InstantiateOption) ([]byte, error) {
 	return impl.Preinit(wasmBytes, initExport, opts...)
