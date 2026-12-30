@@ -1423,6 +1423,9 @@ type CompileOptions struct {
 	// Values <= 1 retain the exact serial fast path. Values > 1 are capped by
 	// runtime.GOMAXPROCS(0) and the module's local-function count.
 	Workers int
+	// PGOWeights optionally supplies per-local-function hotness weights for
+	// offline profile-guided T1/T2/T3 tier routing.
+	PGOWeights []uint64
 	// DeferCodeMapping defers executable code mapping until the first instance.
 	DeferCodeMapping bool
 	// MapDeferredCode permits non-executable staging with an owning runtime.
@@ -1814,7 +1817,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.startGlobalConsts = hintSidecar.startGlobalConsts
 		sc.startReachable = hintSidecar.startReachable
 		sc.startFuncIdx = hintSidecar.startFuncIdx
-		tierPlan := planAMD64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0)
+		tierPlan := planAMD64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0, opts.PGOWeights)
 		needT1Setup := !railIREnabled || tierPlan.T1Funcs > 0
 		sc.tierPlan = &tierPlan
 		sc.amd64Features = opts.AMD64Features

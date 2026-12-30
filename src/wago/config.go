@@ -247,6 +247,8 @@ func (m BoundsCheckMode) String() string {
 type RuntimeConfig struct {
 	railshotState            railshotRuntimeConfigState
 	codeProfile              *CodeProfile
+	pgoProfile               *PGOProfile
+	codeCacheDir             string
 	features                 CoreFeatures
 	cpuBaseline              bool
 	cpuFeatures              map[string]bool

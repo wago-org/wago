@@ -763,7 +763,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	for i := range m.Code {
 		totalBody += len(m.Code[i].BodyBytes)
 	}
-	tierPlan := planARM64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0)
+	tierPlan := planARM64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0, opts.PGOWeights)
 	needT1Setup := !railIREnabled || tierPlan.T1Funcs > 0
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	for i := range allHints {
@@ -3354,6 +3354,9 @@ type CompileOptions struct {
 	// Values <= 1 retain the exact serial fast path. Values > 1 are capped by
 	// the scheduler's available parallelism and the module's local-function count.
 	Workers int
+	// PGOWeights optionally supplies per-local-function hotness weights for
+	// offline profile-guided T1/T2/T3 tier routing.
+	PGOWeights []uint64
 	// DeferCodeMapping retains native bytes on the Go heap until the first
 	// instance needs executable code. Public compilation uses this to avoid an
 	// executable mapping for modules that are cached, serialized, or discarded.

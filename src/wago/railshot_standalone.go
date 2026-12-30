@@ -37,6 +37,7 @@ type railshotCompileOptions struct {
 	OptimizationSnapshot     railshotOptimizationSnapshot
 	OptimizationDeltas       map[string]bool
 	Workers                  int
+	PGOWeights               []uint64
 	DeferCodeMapping         bool
 	ElideBoundsChecks        bool
 	NoBoundsFacts            bool
