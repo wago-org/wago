@@ -236,7 +236,7 @@ func (f *Func) scheduleInnerLoops() bool {
 			return eA <= sB || eB <= sA
 		}
 		linLoadDisjointBeforeStore := func(st, ld *Node) bool {
-			if st.Sub&MemFlagMask != ld.Sub&MemFlagMask || st.Flags != ld.Flags {
+			if st.Sub&MemFlagMask != ld.Sub&MemFlagMask || st.Flags != ld.Flags || st.MemScale() != 0 || ld.MemScale() != 0 {
 				return false
 			}
 			if st.Arg0 == NoVal || st.Arg0 != ld.Arg0 {

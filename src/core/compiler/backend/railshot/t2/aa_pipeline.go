@@ -843,7 +843,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if unrolled {
 		zc.reassociateUnrolledReductions()
 	}
-	if !fastTier && !t2LeanTinyGo {
+	if !fastTier && !t2LeanTinyGo && f.targetArch() != ArchAMD64 {
 		f.scheduleInnerLoops()
 	}
 	if cfg.GuardMode && f.OpFlags&FlagMem != 0 {
