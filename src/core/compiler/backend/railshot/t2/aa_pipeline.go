@@ -453,9 +453,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			f.runDCE()
 		}
 	}
-	if !fastTier || f.HasAnyLoop {
-		f.elimRedundantZeroExt()
-	}
+	f.elimRedundantZeroExt()
 	if !fastTier {
 		f.runDCE()
 	}
