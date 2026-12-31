@@ -93,13 +93,17 @@ func runCheckpoint(c *command.Ctx) {
 	}
 	defer inst.Close()
 
-	var results []impl.Value
+	var results []uint64
 	if fn := c.Str("invoke"); fn != "" {
 		vals, err := parseInvokeArgs(mod, fn, c.Str("args"))
 		if err != nil {
 			ui.Fatal("checkpoint: %v", err)
 		}
-		results, err = inst.InvokeValues(context.Background(), fn, vals...)
+		rawArgs := make([]uint64, len(vals))
+		for i, v := range vals {
+			rawArgs[i] = v.Bits()
+		}
+		results, err = inst.Invoke(fn, rawArgs...)
 		if err != nil {
 			ui.Fatal("checkpoint: invoke %q: %v", fn, err)
 		}
@@ -173,13 +177,17 @@ func runFork(c *command.Ctx) {
 	}
 	defer inst.Close()
 
-	var results []impl.Value
+	var results []uint64
 	if fn := c.Str("invoke"); fn != "" {
 		vals, err := parseInvokeArgs(mod, fn, c.Str("args"))
 		if err != nil {
 			ui.Fatal("fork: %v", err)
 		}
-		results, err = inst.InvokeValues(context.Background(), fn, vals...)
+		rawArgs := make([]uint64, len(vals))
+		for i, v := range vals {
+			rawArgs[i] = v.Bits()
+		}
+		results, err = inst.Invoke(fn, rawArgs...)
 		if err != nil {
 			ui.Fatal("fork: invoke %q: %v", fn, err)
 		}
@@ -306,10 +314,10 @@ func parseInvokeArgs(mod *impl.Module, fn, raw string) ([]impl.Value, error) {
 	return out, nil
 }
 
-func formatValues(vals []impl.Value) []string {
+func formatValues(vals []uint64) []string {
 	out := make([]string, len(vals))
 	for i, v := range vals {
-		out[i] = fmt.Sprintf("%v", v)
+		out[i] = fmt.Sprintf("%d", v)
 	}
 	return out
 }

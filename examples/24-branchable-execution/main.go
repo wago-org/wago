@@ -85,7 +85,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		res, err := forked.InvokeValues(ctx, "apply", wago.ValueI32(sc.off), wago.ValueI32(sc.val), wago.ValueI32(sc.delta))
+		res, err := forked.Invoke("apply", wago.I32(sc.off), wago.I32(sc.val), wago.I32(sc.delta))
 		if err != nil {
 			_ = forked.Close()
 			log.Fatal(err)
@@ -96,7 +96,7 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Printf("  branch %-8s id=%s parent=%s result=%d dirty_bytes=%d\n",
-			sc.name, info.ID.Short(), info.ParentID.Short(), res[0].I32(), delta.Stats().DirtyBytes)
+			sc.name, info.ID.Short(), info.ParentID.Short(), wago.AsI32(res[0]), delta.Stats().DirtyBytes)
 	}
 
 	// 3. Compare two branches directly.
