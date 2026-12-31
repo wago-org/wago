@@ -129,7 +129,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		fastRPOCap = 256
 	}
 	if !fastTier && !cfg.ForceAll && (len(f.RPO) > 2048 || len(f.Nodes) > 32768 ||
-		(!f.HasAnyLoop && (len(f.RPO) > 32 || len(f.Nodes) > 512)) ||
+		(!f.HasAnyLoop && ((t2LeanTinyGo && (len(f.RPO) > 32 || len(f.Nodes) > 512)) || (!t2LeanTinyGo && (len(f.RPO) > 256 || len(f.Nodes) > 4096)))) ||
 		(t2LeanTinyGo && f.OpFlags&FlagBrTable != 0 && len(f.RPO) > 512 && len(f.Nodes) > 5000)) {
 		fastTier = true
 	}
@@ -517,7 +517,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 	f.markPreRegAllocFusions()
 	f.TmpSlab.ReclaimIfLarge(slabReclaimThreshold)
-	raFast := (fastTier || (!cfg.ForceAll && tgt.Arch != ArchAMD64 && len(f.RPO) > 256 && len(f.Nodes) > 4096)) && !(f.HasAnyLoop && nCode < 32 && len(f.RPO) <= 512 && len(f.Nodes) <= 6144)
+	raFast := (fastTier || (!cfg.ForceAll && tgt.Arch != ArchAMD64 && tgt.Arch != ArchARM64 && len(f.RPO) > 256 && len(f.Nodes) > 4096)) && !(f.HasAnyLoop && nCode < 32 && len(f.RPO) <= 512 && len(f.Nodes) <= 6144)
 	return raFast, nil
 }
 

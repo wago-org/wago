@@ -822,6 +822,8 @@ type Block struct {
 	LoopLiveGP    RegMask
 	LoopLiveFP    RegMask
 	LoopEntryFP   RegMask
+	ExitLiveInGP  RegMask
+	ExitLiveInFP  RegMask
 	ID            uint16
 	LoopEndBlk    uint16 // inclusive last block in loop body (for loop headers)
 	Idom          uint16
@@ -834,6 +836,7 @@ type Block struct {
 	IsLoopHdr     bool
 	TermOvf       bool  // TermBranch tests overflow flag set by TermCond
 	HasVecPlan    bool  // true when VecPlan is attached and valid for this loop header
+	HasExitLiveIn bool  // true when ExitLiveInGP/ExitLiveInFP were populated by regalloc
 	VecMatchState uint8 // 0=unknown, 1=not vectorizable, 2=vectorizable (cached across unroll passes)
 	Unrolled      bool  // true once loop has been runtime-unrolled into a main 4x block
 }

@@ -1588,7 +1588,7 @@ func (e *irEmitter) computeUsesAndFusions() {
 		b := &e.ir.Blocks[bid]
 		prevEmit := railIRNoVal
 		prevPrevEmit := railIRNoVal
-		for _, nid := range b.Nodes {
+		for bi, nid := range b.Nodes {
 			nd := &e.ir.Nodes[nid]
 			if nd.Dead || nd.Remat || nd.Op == irParam || nd.Op == irPhi || nd.Op == irNop || e.fused[nid] {
 				continue
@@ -1689,17 +1689,67 @@ func (e *irEmitter) computeUsesAndFusions() {
 								}
 							}
 						}
-					} else if (nd.Op == irI32Or || nd.Op == irI32And) && prevPrevEmit != railIRNoVal &&
-						((nd.Arg0 == prevPrevEmit && nd.Arg1 == prevEmit) || (nd.Arg0 == prevEmit && nd.Arg1 == prevPrevEmit)) &&
+					} else if (nd.Op == irI32Or || nd.Op == irI32And) &&
+						nd.Arg0 != railIRNoVal && nd.Arg1 != railIRNoVal && nd.Arg0 != nd.Arg1 &&
 						!e.fused[nd.Arg0] && !e.fused[nd.Arg1] &&
 						e.useCount[nd.Arg0] == 1 && e.useCount[nd.Arg1] == 1 &&
+						e.ir.Nodes[nd.Arg0].Block == bid && e.ir.Nodes[nd.Arg1].Block == bid &&
 						isIntCmpOp(e.ir.Nodes[nd.Arg0].Op) && isIntCmpOp(e.ir.Nodes[nd.Arg1].Op) &&
 						(e.ir.Nodes[nd.Arg0].Arg0 == railIRNoVal || !e.fused[e.ir.Nodes[nd.Arg0].Arg0]) &&
 						(e.ir.Nodes[nd.Arg0].Arg1 == railIRNoVal || !e.fused[e.ir.Nodes[nd.Arg0].Arg1]) &&
 						(e.ir.Nodes[nd.Arg1].Arg0 == railIRNoVal || !e.fused[e.ir.Nodes[nd.Arg1].Arg0]) &&
 						(e.ir.Nodes[nd.Arg1].Arg1 == railIRNoVal || !e.fused[e.ir.Nodes[nd.Arg1].Arg1]) {
-						e.fused[nd.Arg0] = true
-						e.fused[nd.Arg1] = true
+						canFusePair := prevPrevEmit != railIRNoVal &&
+							((nd.Arg0 == prevPrevEmit && nd.Arg1 == prevEmit) || (nd.Arg0 == prevEmit && nd.Arg1 == prevPrevEmit))
+						if !canFusePair {
+							// Allow up to 8 intervening pure ALU instructions between the two
+							// compares as long as none overwrite the operands of either compare.
+							cmpSafe := func(cmpID, otherCmp uint16) bool {
+								cn := &e.ir.Nodes[cmpID]
+								var wantGP t2.RegMask
+								for _, arg := range [2]uint16{cn.Arg0, cn.Arg1} {
+									if arg == railIRNoVal || e.ir.Nodes[arg].Op.IsConst() {
+										continue
+									}
+									an := &e.ir.Nodes[arg]
+									if an.PhysReg == t2.RegNone || an.Typ.IsFPBank() {
+										return false
+									}
+									wantGP = wantGP.Add(an.PhysReg)
+								}
+								found := false
+								liveSeen := 0
+								for back := 1; bi-back >= 0 && liveSeen < 8; back++ {
+									midID := b.Nodes[bi-back]
+									if midID == cmpID {
+										found = true
+										break
+									}
+									if midID == otherCmp {
+										continue
+									}
+									mn := &e.ir.Nodes[midID]
+									if mn.Dead || e.fused[midID] || mn.Op.IsConst() || mn.Remat || mn.Op == irNop {
+										continue
+									}
+									liveSeen++
+									if mn.Op == irCall || mn.Op == irCallIndirect || mn.Op == irTailCall ||
+										mn.Op == irMemCopy || mn.Op == irMemFill || mn.Op == irMemGrow ||
+										mn.Op == irGCV6StructAlloc || mn.Op == irGCV6ArrayAlloc {
+										return false
+									}
+									if mn.PhysReg != t2.RegNone && !mn.Typ.IsFPBank() && wantGP.Has(mn.PhysReg) {
+										return false
+									}
+								}
+								return found
+							}
+							canFusePair = cmpSafe(nd.Arg0, nd.Arg1) && cmpSafe(nd.Arg1, nd.Arg0)
+						}
+						if canFusePair {
+							e.fused[nd.Arg0] = true
+							e.fused[nd.Arg1] = true
+						}
 					} else if nd.Op == irI32Add && (prevEmit == nd.Arg1 || prevEmit == nd.Arg0) && e.useCount[prevEmit] == 1 && e.ir.Nodes[prevEmit].Op == irI32Mul {
 						pn := &e.ir.Nodes[prevEmit]
 						// Keep x*7 un-fused so irI32Mul emits 2-cycle (x<<3)-x instead of 4-cycle MADD.
@@ -7748,6 +7798,69 @@ func (e *irEmitter) emitBlockTerminator(ri int, bid uint16) {
 		fGP, fFP := e.gpMoves1, e.fpMoves1
 		hasTakenMoves := len(tGP)+len(tFP) > 0
 		hasFallMoves := len(fGP)+len(fFP) > 0
+
+		// Hoist dead-on-exit loop backedge Phi moves before the branch so hot loop
+		// latches emit a single conditional branch (`cmp; b.cond hdr`) instead of
+		// `b.inv exit; mov; b hdr`.
+		canHoistBackedgeMoves := func(exitBlk uint16, gpM, fpM []irParMove) bool {
+			if b.TermOvf || !e.ir.Blocks[exitBlk].HasExitLiveIn {
+				return false
+			}
+			// Collect physical registers read by TermCond (including fused compare inputs).
+			var condGP, condFP t2.RegMask
+			var collectCond func(v uint16, depth int)
+			collectCond = func(v uint16, depth int) {
+				if v == railIRNoVal || int(v) >= len(e.ir.Nodes) || depth > 4 {
+					return
+				}
+				cn := &e.ir.Nodes[v]
+				if cn.PhysReg != t2.RegNone {
+					if cn.Typ.IsFPBank() {
+						condFP = condFP.Add(cn.PhysReg)
+					} else {
+						condGP = condGP.Add(cn.PhysReg)
+					}
+				}
+				if int(v) < len(e.fused) && e.fused[v] {
+					collectCond(cn.Arg0, depth+1)
+					collectCond(cn.Arg1, depth+1)
+					collectCond(cn.Arg2, depth+1)
+				}
+			}
+			collectCond(b.TermCond, 0)
+			exitGP := e.ir.Blocks[exitBlk].ExitLiveInGP
+			exitFP := e.ir.Blocks[exitBlk].ExitLiveInFP
+			for _, m := range gpM {
+				if m.dst.kind != irLocReg && m.dst.kind != irLocLo32 {
+					return false
+				}
+				r := t2.Reg(m.dst.reg)
+				if exitGP.Has(r) || condGP.Has(r) {
+					return false
+				}
+			}
+			for _, m := range fpM {
+				if m.dst.kind != irLocFPScalar {
+					return false
+				}
+				r := t2.Reg(m.dst.reg)
+				if exitFP.Has(r) || condFP.Has(r) {
+					return false
+				}
+			}
+			return true
+		}
+		if e.ir.Blocks[b.Succ0].IsLoopHdr && !e.ir.Blocks[b.Succ1].IsLoopHdr && hasTakenMoves && !hasFallMoves {
+			if canHoistBackedgeMoves(b.Succ1, tGP, tFP) {
+				e.emitEdgeMovePair(tGP, tFP)
+				tGP, tFP, hasTakenMoves = nil, nil, false
+			}
+		} else if e.ir.Blocks[b.Succ1].IsLoopHdr && !e.ir.Blocks[b.Succ0].IsLoopHdr && hasFallMoves && !hasTakenMoves {
+			if canHoistBackedgeMoves(b.Succ0, fGP, fFP) {
+				e.emitEdgeMovePair(fGP, fFP)
+				fGP, fFP, hasFallMoves = nil, nil, false
+			}
+		}
 
 		// Helper for single-instruction TBZ/TBNZ (14-bit displacement, ±32KB).
 		canB14 := len(e.ir.Nodes) < 800
