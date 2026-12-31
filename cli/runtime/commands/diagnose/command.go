@@ -11,16 +11,15 @@ package diagnose
 
 import (
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/wago-org/wago/cli/internal/automation"
 	"github.com/wago-org/wago/cli/internal/command"
 	"github.com/wago-org/wago/cli/internal/ui"
 	"github.com/wago-org/wago/cli/runtime/internal/modulefile"
+	"github.com/wago-org/wago/cli/standalone/arguments"
 	impl "github.com/wago-org/wago/src/wago"
 )
 
@@ -185,32 +184,22 @@ func parseCaseArgs(mod *impl.Module, fn, raw string) ([]impl.Value, error) {
 		if i < len(paramTypes) {
 			typ = paramTypes[i]
 		}
+		var argType arguments.Type
 		switch typ {
 		case impl.ValI64:
-			v, err := strconv.ParseInt(p, 0, 64)
-			if err != nil {
-				return nil, fmt.Errorf("arg %d (%q): %w", i, p, err)
-			}
-			out = append(out, impl.ValueI64(v))
+			argType = arguments.I64
 		case impl.ValF32:
-			v, err := strconv.ParseFloat(p, 32)
-			if err != nil {
-				return nil, fmt.Errorf("arg %d (%q): %w", i, p, err)
-			}
-			out = append(out, impl.ValueF32(float32(v)))
+			argType = arguments.F32
 		case impl.ValF64:
-			v, err := strconv.ParseFloat(p, 64)
-			if err != nil {
-				return nil, fmt.Errorf("arg %d (%q): %w", i, p, err)
-			}
-			out = append(out, impl.ValueF64(v))
+			argType = arguments.F64
 		default:
-			v, err := strconv.ParseInt(p, 0, 32)
-			if err != nil || v < math.MinInt32 || v > math.MaxInt32 {
-				return nil, fmt.Errorf("arg %d (%q): invalid i32: %v", i, p, err)
-			}
-			out = append(out, impl.ValueI32(int32(v)))
+			argType = arguments.I32
 		}
+		bits, err := arguments.ParseValue(p, argType)
+		if err != nil {
+			return nil, fmt.Errorf("arg %d (%q): %w", i, p, err)
+		}
+		out = append(out, impl.ValueOf(typ, bits))
 	}
 	return out, nil
 }
