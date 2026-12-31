@@ -106,6 +106,16 @@ type Instance struct {
 	atomicWaitHead    *atomicWaitInvocationContext
 	atomicWaitCloseCh chan struct{}
 	atomicWaitClosed  bool
+
+	// Snapshot / dirty-tracking interval state.
+	// cleanSnapValid is true only while this instance's guest state is guaranteed
+	// unchanged since matching cleanSnapStateID (via Snapshot, Restore, or Fork).
+	// dirtyTrackValid is true only when hardware dirty-page tracking was armed
+	// while cleanSnapValid held for dirtyTrackBaseID.
+	cleanSnapValid   atomic.Bool
+	cleanSnapStateID [32]byte
+	dirtyTrackValid  bool
+	dirtyTrackBaseID [32]byte
 }
 
 // commitGuardedGrowthLocked makes successful private memory.grow effects
