@@ -247,6 +247,9 @@ func (in *Instance) beginInvocation() error {
 	if in == nil {
 		return fmt.Errorf("instance is nil")
 	}
+	if in.cleanSnapValid.Load() {
+		in.cleanSnapValid.Store(false)
+	}
 	if in.guestStorageBorrowed() {
 		return fmt.Errorf("instance access is unavailable while guest storage is borrowed: %w", ErrPermissionDenied)
 	}
@@ -318,7 +321,7 @@ func (in *Instance) beginDirectInvocation() error {
 // inline. A false result acquired no lease; the caller must use beginInvocation
 // for Runtime accounting, contention, and the original error handling.
 func (in *Instance) tryBeginDirectInvocation() bool {
-	return in.rt == nil && !in.guestStorageBorrowed() && !in.hasLazyBacking() && in.invocationState.word.CompareAndSwap(0, 1)
+	return in.rt == nil && !in.cleanSnapValid.Load() && !in.guestStorageBorrowed() && !in.hasLazyBacking() && in.invocationState.word.CompareAndSwap(0, 1)
 }
 
 func (in *Instance) endInvocation() {

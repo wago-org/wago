@@ -10,6 +10,7 @@ package wago
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ func (in *Instance) EnableDirtyTracking() error {
 	if in == nil {
 		return fmt.Errorf("wago: enable dirty tracking on nil instance")
 	}
+	wasClean := in.cleanSnapValid.Load()
 	if err := in.beginInvocation(); err != nil {
 		return fmt.Errorf("wago: enable dirty tracking: %w", err)
 	}
@@ -54,6 +56,13 @@ func (in *Instance) EnableDirtyTracking() error {
 			return err
 		}
 		dirtyTrackingEverEnabled.Store(1)
+	}
+	if wasClean {
+		in.dirtyTrackBaseID = in.cleanSnapStateID
+		in.dirtyTrackValid = true
+		in.cleanSnapValid.Store(true)
+	} else {
+		in.dirtyTrackValid = false
 	}
 	return nil
 }
@@ -83,6 +92,7 @@ func (in *Instance) DisableDirtyTracking() error {
 			errs = append(errs, jm.DisableDirtyTracking())
 		}
 	}
+	in.dirtyTrackValid = false
 	return errors.Join(errs...)
 }
 
@@ -102,6 +112,7 @@ func (in *Instance) ClearDirtyPages() error {
 	if in == nil {
 		return nil
 	}
+	wasClean := in.cleanSnapValid.Load()
 	if err := in.beginInvocation(); err != nil {
 		return err
 	}
@@ -117,6 +128,13 @@ func (in *Instance) ClearDirtyPages() error {
 		if jm := in.memoryJobMemory(i); jm != nil {
 			errs = append(errs, jm.ClearDirtyPages())
 		}
+	}
+	if wasClean {
+		in.dirtyTrackBaseID = in.cleanSnapStateID
+		in.dirtyTrackValid = true
+		in.cleanSnapValid.Store(true)
+	} else {
+		in.dirtyTrackValid = false
 	}
 	return errors.Join(errs...)
 }
@@ -155,6 +173,44 @@ type SnapshotDelta struct {
 	passiveData     []byte
 	passiveElemLens []uint32
 	hwTracked       bool
+	baseStateID     [32]byte
+	hasBaseStateID  bool
+}
+
+// stateDigest returns the deterministic SHA-256 identity of snapshot s's guest
+// state (memories, globals, tables, passive data/elem descriptors). Callers
+// may hold s.mu.RLock() or no lock; stateDigest caches the result via sync.Once.
+func (s *InstanceSnapshot) stateDigest() ([32]byte, error) {
+	s.stateIDOnce.Do(func() {
+		h := sha256.New()
+		var hdr [8]byte
+		binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(s.memories)))
+		h.Write(hdr[0:4])
+		for i, m := range s.memories {
+			binary.LittleEndian.PutUint32(hdr[0:4], uint32(m.curBytes))
+			binary.LittleEndian.PutUint32(hdr[4:8], m.maxPages)
+			h.Write(hdr[:])
+			if m.backing == nil {
+				s.stateIDErr = fmt.Errorf("wago: snapshot memory %d has nil backing", i)
+				return
+			}
+			raw, err := m.backing.ReadBytes()
+			if err != nil {
+				s.stateIDErr = fmt.Errorf("wago: snapshot memory %d hash: %w", i, err)
+				return
+			}
+			h.Write(raw)
+		}
+		var meta bytes.Buffer
+		writeGlobals(&meta, s.globals)
+		writeTables(&meta, s.tables)
+		_ = binary.Write(&meta, binary.LittleEndian, uint32(len(s.passiveData)))
+		meta.Write(s.passiveData)
+		writePassiveElemLens(&meta, s.passiveElemLens)
+		h.Write(meta.Bytes())
+		copy(s.stateID[:], h.Sum(nil))
+	})
+	return s.stateID, s.stateIDErr
 }
 
 // DeltaStats summarizes the size and dirty-page count of a SnapshotDelta.
@@ -209,10 +265,18 @@ func (s *InstanceSnapshot) Diff(in *Instance) (*SnapshotDelta, error) {
 		return nil, err
 	}
 
-	delta := &SnapshotDelta{
-		memories: make([]deltaMemory, len(s.memories)),
+	baseStateID, err := s.stateDigest()
+	if err != nil {
+		return nil, fmt.Errorf("wago: diff base state digest: %w", err)
 	}
-	hwAll := len(s.memories) > 0
+	canUseHWDirty := in.dirtyTrackValid && in.dirtyTrackBaseID == baseStateID
+
+	delta := &SnapshotDelta{
+		memories:       make([]deltaMemory, len(s.memories)),
+		baseStateID:    baseStateID,
+		hasBaseStateID: true,
+	}
+	hwAll := canUseHWDirty && len(s.memories) > 0
 
 	for i, baseMem := range s.memories {
 		jm := in.memoryJobMemory(i)
@@ -227,7 +291,7 @@ func (s *InstanceSnapshot) Diff(in *Instance) (*SnapshotDelta, error) {
 			curBytes: uint32(len(curSlice)),
 			maxPages: jm.MaxPages(),
 		}
-		if dirtyIdxs, ps, tracked := jm.DirtyPages(); tracked && ps > 0 {
+		if dirtyIdxs, ps, tracked := jm.DirtyPages(); canUseHWDirty && tracked && ps > 0 {
 			dm.pageSize = uint32(ps)
 			dm.pages = make([]DirtyPage, 0, len(dirtyIdxs))
 			for _, idx := range dirtyIdxs {
@@ -357,6 +421,15 @@ func (s *InstanceSnapshot) WithDelta(d *SnapshotDelta) (*InstanceSnapshot, error
 	}
 	if len(d.memories) != len(s.memories) {
 		return nil, fmt.Errorf("wago: WithDelta memory count mismatch (%d vs %d)", len(d.memories), len(s.memories))
+	}
+	if d.hasBaseStateID {
+		baseID, err := s.stateDigest()
+		if err != nil {
+			return nil, fmt.Errorf("wago: WithDelta base state digest: %w", err)
+		}
+		if baseID != d.baseStateID {
+			return nil, fmt.Errorf("wago: WithDelta base snapshot mismatch (delta captured from a different base snapshot)")
+		}
 	}
 
 	out := &InstanceSnapshot{
@@ -828,6 +901,9 @@ func (d *SnapshotDelta) MarshalBinary() ([]byte, error) {
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(d.passiveData)))
 	buf.Write(d.passiveData)
 	writePassiveElemLens(&buf, d.passiveElemLens)
+	if d.hasBaseStateID {
+		buf.Write(d.baseStateID[:])
+	}
 	sum := crc32.ChecksumIEEE(buf.Bytes())
 	_ = binary.Write(&buf, binary.LittleEndian, sum)
 	return buf.Bytes(), nil
@@ -923,6 +999,12 @@ func UnmarshalSnapshotDelta(data []byte) (*SnapshotDelta, error) {
 		if d.passiveElemLens, err = readPassiveElemLens(r); err != nil {
 			return nil, err
 		}
+	}
+	if r.Len() >= 32 {
+		if _, err := io.ReadFull(r, d.baseStateID[:]); err != nil {
+			return nil, err
+		}
+		d.hasBaseStateID = true
 	}
 	return d, nil
 }

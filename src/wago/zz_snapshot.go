@@ -73,8 +73,11 @@ type InstanceSnapshot struct {
 	passiveData     []byte
 	passiveElemLens []uint32
 
-	mu     sync.RWMutex
-	closed atomic.Bool
+	mu          sync.RWMutex
+	closed      atomic.Bool
+	stateIDOnce sync.Once
+	stateID     [32]byte
+	stateIDErr  error
 }
 
 // Snapshot captures an immutable, Copy-on-Write snapshot of a quiescent
@@ -251,6 +254,10 @@ func (in *Instance) Snapshot() (*InstanceSnapshot, error) {
 	if err := in.c.retainCodeRef(); err != nil {
 		cleanupMemories()
 		return nil, fmt.Errorf("wago: snapshot retain compiled code: %w", err)
+	}
+	if digest, derr := snap.stateDigest(); derr == nil {
+		in.cleanSnapStateID = digest
+		in.cleanSnapValid.Store(true)
 	}
 	return snap, nil
 }
@@ -674,6 +681,11 @@ func (in *Instance) Restore(s *InstanceSnapshot) error {
 	// 5. Clear any residual trap state.
 	if len(in.trap) >= 4 {
 		binary.LittleEndian.PutUint32(in.trap[0:4], 0)
+	}
+	in.dirtyTrackValid = false
+	if digest, derr := s.stateDigest(); derr == nil {
+		in.cleanSnapStateID = digest
+		in.cleanSnapValid.Store(true)
 	}
 	return nil
 }

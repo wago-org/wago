@@ -405,11 +405,17 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 		// Medium-small modules (64 KiB .. 256 KiB with > 96 funcs, e.g. Rust/C
 		// parsers, DSP/FFT, & codecs): give hot compute, automaton, and parser
 		// loops generous T3 headroom so trait/indirect-dispatched hot kernels
-		// never fall out of T3.
+		// never fall out of T3, and match the 80 KiB fast-T2 loop cap on standard
+		// Go so splitting an unrelated helper at n=96->97 does not drop a 48-80 KiB
+		// primary loop from T2 to T1.
 		maxT3 = 96 << 10
 		maxT2 = 48 << 10
 		t3Div = 2
 		t2Div = 5
+		if !t2LeanTinyGo {
+			maxT2 = 80 << 10
+			t2Div = 2
+		}
 	} else if totalBytes < 1024<<10 {
 		// Sub-1 MiB modules (256 KiB .. 1024 KiB): laser-focus T3 on the hottest
 		// compute loops, lean T2 on remaining loops, and T1 on cold glue.

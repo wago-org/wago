@@ -310,13 +310,200 @@ func rewritePreinitWasm(orig []byte, compiled *Compiled, snap *InstanceSnapshot)
 		newDataPayload = buf.Bytes()
 	}
 
+	// Build replacement table (section 4) and element (section 9) payloads when
+	// tables exist so post-init table mutations (e.g. table.set, table.grow,
+	// table.copy, table.init, elem.drop) are preserved verbatim.
+	var newTablePayload []byte
+	var newElemPayload []byte
+	if len(snap.tables) > 0 {
+		origMod, err := wasm.DecodeModule(orig)
+		if err != nil {
+			return nil, fmt.Errorf("wago: preinit decode module for tables: %w", err)
+		}
+		tableImportCount := 0
+		for _, imp := range origMod.Imports {
+			if imp.Type.Kind == wasm.ExternTable {
+				tableImportCount++
+			}
+		}
+		tableByIdx := make(map[uint32]snapshotTable, len(snap.tables))
+		for _, st := range snap.tables {
+			tableByIdx[uint32(st.index)] = st
+		}
+		// Update section 4 (table) limits if any local table grew during init.
+		anyTableGrew := false
+		for i, tbl := range origMod.Tables {
+			tIdx := uint32(tableImportCount + i)
+			if st, ok := tableByIdx[tIdx]; ok && uint64(st.size) > tbl.Type.Limits.Min {
+				anyTableGrew = true
+				break
+			}
+		}
+		if anyTableGrew && len(origMod.Tables) > 0 {
+			var tbuf bytes.Buffer
+			appendULEB32(&tbuf, uint32(len(origMod.Tables)))
+			for i, tbl := range origMod.Tables {
+				tIdx := uint32(tableImportCount + i)
+				minSz := tbl.Type.Limits.Min
+				if st, ok := tableByIdx[tIdx]; ok && uint64(st.size) > minSz {
+					minSz = uint64(st.size)
+				}
+				maxSz := tbl.Type.Limits.Max
+				hasMax := tbl.Type.Limits.HasMax
+				if hasMax && maxSz < minSz {
+					maxSz = minSz
+				}
+				if tbl.Init != nil {
+					tbuf.WriteByte(0x40)
+					tbuf.WriteByte(0x00)
+				}
+				refByte, ok := preinitRefTypeByte(tbl.Type.Ref)
+				if !ok {
+					return nil, fmt.Errorf("wago: preinit unsupported grown table %d ref type: %w", tIdx, ErrUnsupported)
+				}
+				tbuf.WriteByte(refByte)
+				flags := byte(0x00)
+				if hasMax {
+					flags |= 0x01
+				}
+				if tbl.Type.Limits.Addr64 {
+					flags |= 0x04
+				}
+				tbuf.WriteByte(flags)
+				if tbl.Type.Limits.Addr64 {
+					appendULEB64(&tbuf, minSz)
+					if hasMax {
+						appendULEB64(&tbuf, maxSz)
+					}
+				} else {
+					appendULEB32(&tbuf, uint32(minSz))
+					if hasMax {
+						appendULEB32(&tbuf, uint32(maxSz))
+					}
+				}
+				if tbl.Init != nil {
+					tbuf.Write(tbl.Init.BodyBytes)
+				}
+			}
+			newTablePayload = tbuf.Bytes()
+		}
+
+		// Collect active element runs from live post-init tables.
+		type elemRun struct {
+			tableIdx uint32
+			addr64   bool
+			offset   uint64
+			funcs    []uint32
+		}
+		var elemRuns []elemRun
+		for _, st := range snap.tables {
+			if !st.isFunc {
+				for _, b := range st.raw {
+					if b != 0 {
+						return nil, fmt.Errorf("wago: preinit non-funcref table %d mutation: %w", st.index, ErrUnsupported)
+					}
+				}
+				continue
+			}
+			addr64 := false
+			if tt, ok := origMod.TableType(uint32(st.index)); ok {
+				addr64 = tt.Limits.Addr64
+			}
+			pos := 0
+			for pos < len(st.funcIdxs) {
+				for pos < len(st.funcIdxs) && st.funcIdxs[pos] < 0 {
+					pos++
+				}
+				if pos >= len(st.funcIdxs) {
+					break
+				}
+				start := pos
+				var run []uint32
+				for pos < len(st.funcIdxs) && st.funcIdxs[pos] >= 0 {
+					run = append(run, uint32(st.funcIdxs[pos]))
+					pos++
+				}
+				elemRuns = append(elemRuns, elemRun{
+					tableIdx: uint32(st.index),
+					addr64:   addr64,
+					offset:   uint64(start),
+					funcs:    run,
+				})
+			}
+		}
+
+		totalElems := uint32(len(origMod.Elements)) + uint32(len(elemRuns))
+		if totalElems > 0 {
+			var ebuf bytes.Buffer
+			appendULEB32(&ebuf, totalElems)
+			for i, el := range origMod.Elements {
+				switch el.Mode.Kind {
+				case wasm.ElemActive:
+					// Replace original active segment with an empty passive placeholder
+					// so element segment indices stay valid without re-applying stale init.
+					ebuf.WriteByte(0x01) // passive
+					ebuf.WriteByte(0x00) // elemkind funcref
+					appendULEB32(&ebuf, 0)
+				case wasm.ElemPassive:
+					dropped := i < len(snap.passiveElemLens) && snap.passiveElemLens[i] == 0
+					if dropped {
+						ebuf.WriteByte(0x01)
+						ebuf.WriteByte(0x00)
+						appendULEB32(&ebuf, 0)
+					} else if err := encodePreinitElem(&ebuf, el, false); err != nil {
+						return nil, fmt.Errorf("wago: preinit preserve passive elem %d: %w", i, err)
+					}
+				case wasm.ElemDeclarative:
+					if err := encodePreinitElem(&ebuf, el, true); err != nil {
+						return nil, fmt.Errorf("wago: preinit preserve declarative elem %d: %w", i, err)
+					}
+				}
+			}
+			for _, er := range elemRuns {
+				if er.tableIdx == 0 && !er.addr64 {
+					ebuf.WriteByte(0x00) // active, table 0, funcidx vec
+					ebuf.WriteByte(0x41) // i32.const
+					appendSLEB32(&ebuf, int32(er.offset))
+					ebuf.WriteByte(0x0b)
+				} else {
+					ebuf.WriteByte(0x02) // active, explicit tableIdx, elemkind funcref, funcidx vec
+					appendULEB32(&ebuf, er.tableIdx)
+					if er.addr64 {
+						ebuf.WriteByte(0x42) // i64.const
+						appendSLEB64(&ebuf, int64(er.offset))
+					} else {
+						ebuf.WriteByte(0x41) // i32.const
+						appendSLEB32(&ebuf, int32(er.offset))
+					}
+					ebuf.WriteByte(0x0b)
+					ebuf.WriteByte(0x00) // elemkind funcref
+				}
+				appendULEB32(&ebuf, uint32(len(er.funcs)))
+				for _, fi := range er.funcs {
+					appendULEB32(&ebuf, fi)
+				}
+			}
+			newElemPayload = ebuf.Bytes()
+		}
+	}
+
 	// Reassemble Wasm binary in canonical section order:
 	// omit section 8 (start) and update section 12 (datacount) to match totalDataSegs.
 	var out bytes.Buffer
 	out.Write([]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00})
+	wroteElem := false
 	wroteData := false
 	for _, sec := range secs {
+		if !wroteElem && newElemPayload != nil && sec.id != 0 && (sec.id == 10 || sec.id == 11 || sec.id == 12) {
+			writeRawWasmSection(&out, 9, newElemPayload)
+			wroteElem = true
+		}
 		switch sec.id {
+		case 4: // table
+			if newTablePayload != nil {
+				writeRawWasmSection(&out, 4, newTablePayload)
+				continue
+			}
 		case 5: // memory
 			if newMemPayload != nil {
 				writeRawWasmSection(&out, 5, newMemPayload)
@@ -329,6 +516,17 @@ func rewritePreinitWasm(orig []byte, compiled *Compiled, snap *InstanceSnapshot)
 			}
 		case 8: // start — removed!
 			continue
+		case 9: // element — replaced with post-init table state
+			if newElemPayload != nil {
+				writeRawWasmSection(&out, 9, newElemPayload)
+				wroteElem = true
+				continue
+			}
+			if len(snap.tables) > 0 {
+				// All table entries were cleared to null and no passive/declarative segments remain.
+				wroteElem = true
+				continue
+			}
 		case 12: // datacount — update to match preserved passive + new active segments
 			if hasDataCount {
 				var dc bytes.Buffer
@@ -348,12 +546,71 @@ func rewritePreinitWasm(orig []byte, compiled *Compiled, snap *InstanceSnapshot)
 		}
 		writeRawWasmSection(&out, sec.id, sec.payload)
 	}
+	if !wroteElem && newElemPayload != nil {
+		writeRawWasmSection(&out, 9, newElemPayload)
+	}
 	if !wroteData && newDataPayload != nil {
 		writeRawWasmSection(&out, 11, newDataPayload)
 	}
 	_ = wasm.I32
 	_ = math.Float32bits
 	return out.Bytes(), nil
+}
+
+func preinitRefTypeByte(rt wasm.RefType) (byte, bool) {
+	if !rt.Nullable() || rt.Exact() || rt.Heap().Kind() != wasm.HeapAbs {
+		return 0, false
+	}
+	switch rt.Heap().Abs() {
+	case wasm.HeapFunc:
+		return 0x70, true
+	case wasm.HeapExtern:
+		return 0x6f, true
+	default:
+		return 0, false
+	}
+}
+
+func encodePreinitElem(buf *bytes.Buffer, el wasm.Elem, declarative bool) error {
+	switch el.Kind.Kind {
+	case wasm.ElemFuncs:
+		if declarative {
+			buf.WriteByte(0x03)
+		} else {
+			buf.WriteByte(0x01)
+		}
+		buf.WriteByte(0x00) // elemkind funcref
+		appendULEB32(buf, uint32(len(el.Kind.Funcs)))
+		for _, fi := range el.Kind.Funcs {
+			appendULEB32(buf, uint32(fi))
+		}
+		return nil
+	case wasm.ElemFuncExprs, wasm.ElemTypedExprs:
+		refByte, ok := preinitRefTypeByte(el.Kind.Ref)
+		if !ok {
+			if el.Kind.Kind == wasm.ElemFuncExprs {
+				refByte = 0x70
+			} else {
+				return fmt.Errorf("unsupported elem ref type: %w", ErrUnsupported)
+			}
+		}
+		if declarative {
+			buf.WriteByte(0x07)
+		} else {
+			buf.WriteByte(0x05)
+		}
+		buf.WriteByte(refByte)
+		appendULEB32(buf, uint32(len(el.Kind.Exprs)))
+		for _, ex := range el.Kind.Exprs {
+			if len(ex.BodyBytes) == 0 {
+				return fmt.Errorf("missing element expr bytes: %w", ErrUnsupported)
+			}
+			buf.Write(ex.BodyBytes)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported elem kind %d: %w", el.Kind.Kind, ErrUnsupported)
+	}
 }
 
 func writeRawWasmSection(out *bytes.Buffer, id byte, payload []byte) {
