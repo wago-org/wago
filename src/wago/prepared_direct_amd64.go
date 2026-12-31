@@ -238,6 +238,26 @@ func (fn *WasmFunc) directIntPreboundReady() bool {
 	return directIntBoundedForImage && fn.directIntMode == preparedIntCallPrebound
 }
 
+func (fn *WasmFunc) invokeDirectInt1Leaf(a0 uint64) ([]uint64, error) {
+	in := fn.in
+	if wruntime.PreparedIntTrapCode(in.trap) != wruntime.TrapNone {
+		return fn.invokeDirectInt1Prebound(a0)
+	}
+	if fixedIntArgumentIsNarrow(1, fn.scalarWideMask) {
+		a0 = uint64(uint32(a0))
+	}
+	result := in.eng.EnterPreparedIntLeaf1(fn.directEntry, a0)
+	goruntime.KeepAlive(fn)
+	goruntime.KeepAlive(in)
+	goruntime.KeepAlive(in.c)
+	out := in.resultVals[:1]
+	if !fn.scalarResultWide {
+		result = uint64(uint32(result))
+	}
+	out[0] = result
+	return out, nil
+}
+
 func (fn *WasmFunc) invokeDirectInt1Prebound(a0 uint64) ([]uint64, error) {
 	in := fn.in
 	if fixedIntArgumentIsNarrow(1, fn.scalarWideMask) {

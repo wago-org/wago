@@ -758,6 +758,25 @@ afterNativeIntPrebound1:
 #endif
 	RET
 
+// func enterNativeIntLeaf1Raw(code, a0 uintptr) uintptr
+// Pure trap-free, memory-free, call-free, frame-free 1-arg leaf entry.
+TEXT ·enterNativeIntLeaf1Raw(SB), NOSPLIT, $0-24
+	MOVD code+0(FP), R9
+#ifdef WAGO_INT_FIXED_ARG_0
+	MOVD a0+8(FP), R0
+#endif
+	SUB  $16, RSP
+	MOVD R30, 0(RSP)
+	BL   (R9)
+	MOVD 0(RSP), R30
+	ADD  $16, RSP
+#ifdef WAGO_INT_FIXED_RESULT
+	MOVD R0, ret+16(FP)
+#else
+	MOVD ZR, ret+16(FP)
+#endif
+	RET
+
 // func enterNativeIntCallRaw(call *PreparedIntCall) uintptr
 // The owning prepared handle admits only the caller-clobber-only light ABI.
 TEXT ·enterNativeIntCallRaw(SB), NOSPLIT, $0-16

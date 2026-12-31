@@ -43,6 +43,10 @@ func (fn *WasmFunc) invokeDirectInt1Prebound(uint64) ([]uint64, error) {
 	return nil, fmt.Errorf("wago: direct prepared integer entry is unavailable on this architecture")
 }
 
+func (fn *WasmFunc) invokeDirectInt1Leaf(uint64) ([]uint64, error) {
+	return nil, fmt.Errorf("wago: direct prepared integer entry is unavailable on this architecture")
+}
+
 func (in *Instance) invokeDirectIntEntry(uintptr, int, int, uint8, bool, bool, bool, bool, uint64, uint64, uint64, uint64) ([]uint64, error) {
 	return nil, fmt.Errorf("wago: direct prepared integer entry is unavailable on this architecture")
 }

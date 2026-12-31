@@ -67,6 +67,7 @@ type WasmFunc struct {
 	directMixedInfo       uint8
 	directIntLight        bool
 	directIntBounded      bool
+	directIntLeaf         bool
 	directIntMode         preparedIntCallMode
 	boundedNumericHost    bool
 	guardedMemoryGrow     bool
@@ -121,6 +122,13 @@ func (c *Compiled) directPreparedLightAt(local int) bool {
 		_ = c.ensureLazyCompiled1(local)
 	}
 	return c != nil && local >= 0 && local < len(c.InternalEntry) && directPreparedLightEntry(c.InternalEntry[local])
+}
+
+func (c *Compiled) directPreparedLeafAt(local int) bool {
+	if c != nil && c.isLazy() {
+		_ = c.ensureLazyCompiled1(local)
+	}
+	return c != nil && local >= 0 && local < len(c.InternalEntry) && directPreparedLeafEntry(c.InternalEntry[local])
 }
 
 // The bounded-work bit also covers a small scalar wrapper that cannot use the
@@ -391,6 +399,7 @@ func (in *Instance) WasmFunc(export string) (*WasmFunc, error) {
 				fn.directIntFast = true
 				fn.directIntLight = in.c.directPreparedLightAt(ic.li)
 				fn.directIntBounded = in.c.directPreparedBoundedAt(ic.li)
+				fn.directIntLeaf = in.c.directPreparedLeafAt(ic.li)
 				fn.directEntry = in.base + uintptr(internalEntryOffset(in.c.InternalEntry[ic.li]))
 				fn.directLinMem = in.jm.LinMemBase()
 				if directIntBoundedForImage {

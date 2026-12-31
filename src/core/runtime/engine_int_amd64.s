@@ -637,6 +637,21 @@ prebound1_mxcsr_done:
 	MOVQ DI, ret+16(FP)
 	RET
 
+// func enterNativeIntLeaf1Raw(code, a0 uintptr) uintptr
+// Pure trap-free, memory-free, call-free, frame-free, integer-only 1-arg leaf entry.
+TEXT ·enterNativeIntLeaf1Raw(SB), NOSPLIT, $0-24
+	MOVQ code+0(FP), R11
+#ifdef WAGO_INT_FIXED_ARG_0
+	MOVQ a0+8(FP), AX
+#endif
+	CALL R11
+#ifdef WAGO_INT_FIXED_RESULT
+	MOVQ AX, ret+16(FP)
+#else
+	MOVQ $0, ret+16(FP)
+#endif
+	RET
+
 // func enterNativeIntCallRaw(call *PreparedIntCall) uintptr
 TEXT ·enterNativeIntCallRaw(SB), NOSPLIT, $0-16
 	MOVQ call+0(FP), R9

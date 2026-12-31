@@ -41,6 +41,11 @@ func (e *Engine) EnterPreparedIntPreboundContextBounded1(call *PreparedIntCall, 
 	return result
 }
 
+func (e *Engine) EnterPreparedIntLeaf1(code uintptr, a0 uint64) uint64 {
+	result, _ := e.EnterPreparedIntBounded(code, 0, a0, 0, 0, 0)
+	return result
+}
+
 // TinyGo cannot assemble engine_int_amd64.s. Its indirect-call ABI passes the
 // five explicit uintptr arguments in RDI, RSI, RDX, RCX, and R8, followed by the
 // func-value context in R9. The generated thunk rearranges those registers into

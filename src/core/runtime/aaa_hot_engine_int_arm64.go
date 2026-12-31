@@ -19,6 +19,10 @@ func (*Engine) EnterPreparedIntPreboundContextBounded1(call *PreparedIntCall, a0
 	return uint64(enterNativeIntPrebound1Raw(call, uintptr(a0)))
 }
 
+func (*Engine) EnterPreparedIntLeaf1(code uintptr, a0 uint64) uint64 {
+	return uint64(enterNativeIntLeaf1Raw(code, uintptr(a0)))
+}
+
 func PreparedIntTrapCode(trap []byte) TrapCode {
 	if len(trap) < 4 {
 		return TrapNone

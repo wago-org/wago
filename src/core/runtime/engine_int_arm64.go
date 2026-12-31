@@ -29,6 +29,7 @@ func enterNativeMixedRaw(code, linMem uintptr, args *[8]uint64, foreignStackTop 
 func enterNativeIntLightRaw(code, linMem, a0, a1, a2, a3, foreignStackTop uintptr) uintptr
 func enterNativeIntPreboundContextRaw(call *PreparedIntCall, a0, a1, a2, a3 uintptr) uintptr
 func enterNativeIntPrebound1Raw(call *PreparedIntCall, a0 uintptr) uintptr
+func enterNativeIntLeaf1Raw(code, a0 uintptr) uintptr
 func enterNativeIntCallRaw(call *PreparedIntCall) uintptr
 
 func (e *Engine) PrepareIntCall(call *PreparedIntCall, code, linMem uintptr) {

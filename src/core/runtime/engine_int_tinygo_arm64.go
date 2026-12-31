@@ -122,6 +122,11 @@ func (e *Engine) EnterPreparedIntPreboundContextBounded1(call *PreparedIntCall, 
 	return e.EnterPreparedIntPreboundContextBounded(call, a0, 0, 0, 0)
 }
 
+func (e *Engine) EnterPreparedIntLeaf1(code uintptr, a0 uint64) uint64 {
+	r, _ := e.EnterPreparedIntLightBounded(code, 0, a0, 0, 0, 0)
+	return r
+}
+
 func PreparedIntTrapCode(trap []byte) TrapCode {
 	if len(trap) < 4 {
 		return TrapNone
