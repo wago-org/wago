@@ -64,9 +64,10 @@ type ModuleExplain struct {
 
 // ExplainOptions configures ExplainModule.
 type ExplainOptions struct {
-	Arch       Arch   // Target architecture (defaults to host arch)
-	ReplayOnly bool   // Only replay tier-routing decisions; skip SSA build/opt/regalloc
-	FilterFunc string // Optional export/name or numeric index filter (empty = all)
+	Arch       Arch           // Target architecture (defaults to host arch)
+	ReplayOnly bool           // Only replay tier-routing decisions; skip SSA build/opt/regalloc
+	FilterFunc string         // Optional export/name or numeric index filter (empty = all)
+	FuncNames  map[int]string // Optional debug function names (global func index -> name)
 }
 
 // ExplainModule inspects a decoded Wasm module and returns structured
@@ -99,7 +100,7 @@ func ExplainModule(m *wasm.Module, opts ExplainOptions) (*ModuleExplain, error) 
 
 	n := len(m.Code)
 	nImp := m.ImportedFuncCount()
-	names := collectModuleFuncNames(m)
+	names := collectModuleFuncNames(m, opts.FuncNames)
 	infos := scanModuleRouteInfos(m)
 	if n > 96 {
 		MarkExportHot(m, infos)
@@ -394,13 +395,11 @@ func formatRouteFlags(rf FuncRouteFlags) []string {
 	return out
 }
 
-func collectModuleFuncNames(m *wasm.Module) map[int]string {
-	names := make(map[int]string)
-	if m.NameSec != nil {
-		for _, assoc := range m.NameSec.FunctionNames {
-			if assoc.Name != "" {
-				names[int(assoc.Index)] = assoc.Name
-			}
+func collectModuleFuncNames(m *wasm.Module, extra map[int]string) map[int]string {
+	names := make(map[int]string, len(extra)+len(m.Exports))
+	for idx, name := range extra {
+		if name != "" {
+			names[idx] = name
 		}
 	}
 	for _, exp := range m.Exports {

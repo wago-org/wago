@@ -62,10 +62,20 @@ func run(c *command.Ctx) {
 		ui.Usage("explain: unsupported --arch %q (want arm64, amd64, or riscv64)", c.Str("arch"))
 	}
 
+	var funcNames map[int]string
+	if m.NameSec != nil && len(m.NameSec.FunctionNames) > 0 {
+		funcNames = make(map[int]string, len(m.NameSec.FunctionNames))
+		for _, assoc := range m.NameSec.FunctionNames {
+			if assoc.Name != "" {
+				funcNames[int(assoc.Index)] = assoc.Name
+			}
+		}
+	}
 	report, err := t2.ExplainModule(m, t2.ExplainOptions{
 		Arch:       arch,
 		ReplayOnly: c.Bool("replay-tiers"),
 		FilterFunc: c.Str("function"),
+		FuncNames:  funcNames,
 	})
 	if err != nil {
 		ui.Fatal("explain: %v", err)
