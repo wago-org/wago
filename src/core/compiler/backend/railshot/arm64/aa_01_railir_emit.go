@@ -8987,11 +8987,12 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 		patchLoopHdr, patchLoopOff := uint16(railIRNoBlock), -1
 		if scalarLoopOff >= 0 {
 			patchLoopHdr, patchLoopOff = bid, scalarLoopOff
-		} else if e.scalarLoopBody == bid && e.scalarLoopOff >= 0 {
-			patchLoopHdr, patchLoopOff = e.scalarLoopHdr, e.scalarLoopOff
-			e.scalarLoopHdr = railIRNoBlock
+			// Retain for multi-block loops whose latch block is emitted later.
+			e.scalarLoopHdr = bid
 			e.scalarLoopBody = railIRNoBlock
-			e.scalarLoopOff = -1
+			e.scalarLoopOff = scalarLoopOff
+		} else if e.scalarLoopHdr != railIRNoBlock && e.scalarLoopOff >= 0 {
+			patchLoopHdr, patchLoopOff = e.scalarLoopHdr, e.scalarLoopOff
 		}
 		if patchLoopOff >= 0 {
 			keptBP := e.branchPatches[:bpStart]

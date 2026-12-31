@@ -345,3 +345,9 @@ func (fn *WasmFunc) invokeDirectIntSession(a0, a1, a2, a3 uint64) ([]uint64, err
 	storeFixedIntResult(out, result, fn.scalarResultWide)
 	return out, nil
 }
+
+func (fn *WasmFunc) directIntPreboundReady() bool { return false }
+
+func (fn *WasmFunc) invokeDirectInt1Prebound(uint64) ([]uint64, error) {
+	return nil, fmt.Errorf("wago: direct prepared integer 1-arg entry is unavailable on riscv64")
+}

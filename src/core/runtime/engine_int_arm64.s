@@ -723,6 +723,41 @@ afterNativeIntPreboundContext:
 #endif
 	RET
 
+// func enterNativeIntPrebound1Raw(call *PreparedIntCall, a0 uintptr) uintptr
+// Dedicated 1-arg fast path avoiding unused argument loads/spills in Go's ABI0 wrapper.
+TEXT ·enterNativeIntPrebound1Raw(SB), NOSPLIT, $0-24
+	MOVD call+0(FP), R12
+	MOVD 0(R12), R9
+	MOVD 16(R12), R10
+	SUB  $32, R10, R10
+	MOVD RSP, R11
+	MOVD R11, 0(R10)
+	MOVD R26, 8(R10)
+	STP  (R29, R30), 16(R10)
+
+	MOVD 8(R12), R26
+#ifdef WAGO_INT_FIXED_ARG_0
+	MOVD a0+8(FP), R0
+#endif
+	MOVD R10, RSP
+	MOVD ZR, R29
+	MOVD R10, -24(R26)
+	ADR  afterNativeIntPrebound1, R11
+	MOVD R11, -32(R26)
+	BL   (R9)
+
+afterNativeIntPrebound1:
+	MOVD 8(RSP), R26
+	LDP  16(RSP), (R29, R30)
+	MOVD 0(RSP), R11
+	MOVD R11, RSP
+#ifdef WAGO_INT_FIXED_RESULT
+	MOVD R0, ret+16(FP)
+#else
+	MOVD ZR, ret+16(FP)
+#endif
+	RET
+
 // func enterNativeIntCallRaw(call *PreparedIntCall) uintptr
 // The owning prepared handle admits only the caller-clobber-only light ABI.
 TEXT ·enterNativeIntCallRaw(SB), NOSPLIT, $0-16

@@ -233,3 +233,34 @@ func (fn *WasmFunc) invokeDirectIntSession(a0, a1, a2, a3 uint64) ([]uint64, err
 	storeFixedIntResult(out, result, fn.scalarResultWide)
 	return out, nil
 }
+
+func (fn *WasmFunc) directIntPreboundReady() bool {
+	return directIntBoundedForImage && fn.directIntMode == preparedIntCallPrebound
+}
+
+func (fn *WasmFunc) invokeDirectInt1Prebound(a0 uint64) ([]uint64, error) {
+	in := fn.in
+	if fixedIntArgumentIsNarrow(1, fn.scalarWideMask) {
+		a0 = uint64(uint32(a0))
+	}
+	wruntime.PreparePreparedIntTrap(in.trap)
+	result := in.eng.EnterPreparedIntPreboundContextBounded1(&fn.directIntCall, a0)
+	if wruntime.PreparedIntTrapCode(in.trap) != wruntime.TrapNone {
+		return fn.finishDirectIntTrap()
+	}
+	goruntime.KeepAlive(fn)
+	goruntime.KeepAlive(in)
+	goruntime.KeepAlive(in.c)
+	out := in.resultVals[:1]
+	if !fn.scalarResultWide {
+		result = uint64(uint32(result))
+	}
+	out[0] = result
+	return out, nil
+}
+
+//go:noinline
+func (fn *WasmFunc) finishDirectIntTrap() ([]uint64, error) {
+	in := fn.in
+	return nil, in.decorateTrap(wruntime.ConsumePreparedIntTrap(in.trap))
+}

@@ -153,6 +153,7 @@ func (f *zRareFunc) runSLPVectorize(allowFullSIMD bool) bool {
 		nPairs int
 	}
 	var aliasCands []aliasLoopCand
+	var candDeadLoads []uint16
 
 	anyChanged := false
 	for _, bid := range f.RPO {
@@ -195,7 +196,7 @@ func (f *zRareFunc) runSLPVectorize(allowFullSIMD bool) bool {
 				((b.Succ0 == bid) != (b.Succ1 == bid)) && len(b.Nodes) <= 96 {
 				collectPtr = &blocked
 			}
-			if f.slpVectorizeBlock(bid, uses, posInBlk, allowFullSIMD, nil, collectPtr) {
+			if f.slpVectorizeBlock(bid, uses, posInBlk, allowFullSIMD, nil, collectPtr, &candDeadLoads) {
 				blkChanged = true
 			} else if len(blocked) > 0 && len(blocked) <= 4 {
 				var c aliasLoopCand
@@ -221,7 +222,7 @@ func (f *zRareFunc) runSLPVectorize(allowFullSIMD bool) bool {
 					}
 				}
 			}
-			if f.slpVectorizeReductions(bid, uses, posInBlk, allowFullSIMD) {
+			if f.slpVectorizeReductions(bid, uses, posInBlk, allowFullSIMD, &candDeadLoads) {
 				blkChanged = true
 			}
 		}
@@ -238,7 +239,7 @@ func (f *zRareFunc) runSLPVectorize(allowFullSIMD bool) bool {
 		versioned := false
 		for i := range aliasCands {
 			c := &aliasCands[i]
-			if f.tryVersionAliasGuardedSLPLoop(c.bid, c.pairs[:c.nPairs], allowFullSIMD) {
+			if f.tryVersionAliasGuardedSLPLoop(c.bid, c.pairs[:c.nPairs], allowFullSIMD, &candDeadLoads) {
 				versioned = true
 				anyChanged = true
 			}
@@ -246,6 +247,55 @@ func (f *zRareFunc) runSLPVectorize(allowFullSIMD bool) bool {
 		if versioned {
 			f.ComputeRPO()
 			f.rebuildPredsAndPrunePhis()
+		}
+	}
+	if len(candDeadLoads) > 0 {
+		// First DCE kills dead scalar arithmetic trees that consumed these loads.
+		f.runDCE()
+		// Check which replaced scalar loads now have zero live consumers.
+		nCur := len(f.Nodes)
+		hasLiveUse := SlabMake[bool](f.TmpSlab, nCur)
+		for _, bid := range f.RPO {
+			b := &f.Blocks[bid]
+			if b.TermCond != NoVal && int(b.TermCond) < nCur {
+				hasLiveUse[b.TermCond] = true
+			}
+			for _, nid := range b.Nodes {
+				nd := &f.Nodes[nid]
+				if nd.Dead || nd.Op == OpPhi {
+					continue
+				}
+				f.RemapNodeArgs(nd, func(arg uint16) uint16 {
+					if arg != NoVal && int(arg) < nCur {
+						hasLiveUse[arg] = true
+					}
+					return arg
+				})
+			}
+		}
+		for pi := range f.Phis {
+			p := &f.Phis[pi]
+			if f.Nodes[p.ValID].Dead || f.Nodes[p.ValID].Op != OpPhi {
+				continue
+			}
+			for k := uint16(0); k < p.InCount; k++ {
+				v := f.PhiInputs[p.InStart+uint32(k)].Val
+				if v != NoVal && int(v) < nCur {
+					hasLiveUse[v] = true
+				}
+			}
+		}
+		killedAnyLoad := false
+		for _, ld := range candDeadLoads {
+			if int(ld) < nCur && !f.Nodes[ld].Dead && f.Nodes[ld].Op == OpLoad && !hasLiveUse[ld] {
+				f.Nodes[ld].Dead = true
+				killedAnyLoad = true
+			}
+		}
+		if killedAnyLoad {
+			// Second DCE strips the dead loads from block lists and kills any
+			// now-dead scalar address arithmetic that only fed those loads.
+			f.runDCE()
 		}
 	}
 	return anyChanged
@@ -949,21 +999,23 @@ func (a slpAddr) sameBase(b slpAddr) bool {
 }
 
 type slpOpSpec struct {
-	kind     uint8 // 0=load, 1=const, 2=splat, 3=unary, 4=binary, 5=shift, 6=ternary
-	memSub   uint8 // MemV128 (default if 0) or MemV128Load64Zero
-	memFlags uint8
-	base     uint16
-	arg2     uint16
-	off      uint32
-	subOp    uint32
-	cLo, cHi uint64
-	arg0     int
-	arg1     int
-	arg2Spec int
-	scalar   uint16
+	kind       uint8 // 0=load, 1=const, 2=splat, 3=unary, 4=binary, 5=shift, 6=ternary
+	memSub     uint8 // MemV128 (default if 0) or MemV128Load64Zero
+	memFlags   uint8
+	nDeadLoads uint8
+	base       uint16
+	arg2       uint16
+	off        uint32
+	subOp      uint32
+	cLo, cHi   uint64
+	arg0       int
+	arg1       int
+	arg2Spec   int
+	scalar     uint16
+	deadLoads  [4]uint16
 }
 
-func (f *zRareFunc) slpEmitSpecs(bid uint16, specs []slpOpSpec) ([]uint16, [16]uint16) {
+func (f *zRareFunc) slpEmitSpecs(bid uint16, specs []slpOpSpec, uses []uint16, blockConstCache *map[[2]uint64]uint16, blockConsts *[]uint16, candDeadLoads *[]uint16) ([]uint16, [16]uint16) {
 	var specID [16]uint16
 	emitted := make([]uint16, 0, len(specs)+6)
 	for si, sp := range specs {
@@ -979,13 +1031,41 @@ func (f *zRareFunc) slpEmitSpecs(bid uint16, specs []slpOpSpec) ([]uint16, [16]u
 				Arg0: sp.base, Arg1: NoVal, Arg2: sp.arg2,
 				Sub: ms | sp.memFlags, Imm32: sp.off, HomeSlot: NoSlot,
 			}
-		case 1: // OpConstV128
+			// Record replaced scalar loads for post-DCE elimination: the covering
+			// v128.load reads the exact same byte range and preserves trap semantics.
+			if candDeadLoads != nil {
+				for li := uint8(0); li < sp.nDeadLoads; li++ {
+					ld := sp.deadLoads[li]
+					if int(ld) < len(uses) && uses[ld] == 1 && f.Nodes[ld].Op == OpLoad {
+						*candDeadLoads = append(*candDeadLoads, ld)
+					}
+				}
+			}
+		case 1: // OpConstV128 — deduplicate within the same block (avoids cross-call spills)
+			key := [2]uint64{sp.cLo, sp.cHi}
+			if blockConstCache != nil {
+				if cached, ok := (*blockConstCache)[key]; ok {
+					specID[si] = cached
+					continue
+				}
+			}
 			cIdx := uint32(len(f.V128Consts))
-			f.V128Consts = append(f.V128Consts, [2]uint64{sp.cLo, sp.cHi})
+			f.V128Consts = append(f.V128Consts, key)
 			nd = Node{
 				Op: OpConstV128, Typ: MtV128, Block: bid,
 				Arg0: NoVal, Arg1: NoVal, Arg2: NoVal,
 				Imm32: cIdx, HomeSlot: NoSlot,
+			}
+			if blockConstCache != nil && blockConsts != nil {
+				nid := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, nd)
+				if *blockConstCache == nil {
+					*blockConstCache = make(map[[2]uint64]uint16, 4)
+				}
+				(*blockConstCache)[key] = nid
+				*blockConsts = append(*blockConsts, nid)
+				specID[si] = nid
+				continue
 			}
 		case 2: // OpV128Unary(splat)
 			nd = Node{
@@ -1038,12 +1118,14 @@ func (f *zRareFunc) slpEmitSpecs(bid uint16, specs []slpOpSpec) ([]uint16, [16]u
 	return emitted, specID
 }
 
-func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int32, allowFullSIMD bool, noAlias []slpAliasPair, collectBlocked *[]slpAliasPair) bool {
+func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int32, allowFullSIMD bool, noAlias []slpAliasPair, collectBlocked *[]slpAliasPair, candDeadLoads *[]uint16) bool {
 	b := &f.Blocks[bid]
 	nOrig := len(b.Nodes)
 	mark := f.TmpSlab.Mark()
 	defer f.TmpSlab.Rewind(mark)
 	usedStore := SlabMake[bool](f.TmpSlab, nOrig)
+	var blockConstCache map[[2]uint64]uint16
+	var blockConsts []uint16
 	type slpPlan struct {
 		insertAfter int32
 		newNodes    []uint16
@@ -1482,12 +1564,14 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 					}
 					idx := nSpecs
 					specs[idx] = slpOpSpec{
-						kind:     0,
-						memSub:   ldLoadSub,
-						memFlags: ld0Addr.flags,
-						base:     ld0Addr.emitArg0,
-						arg2:     ld0Addr.emitArg2,
-						off:      ld0Addr.emitImm,
+						kind:       0,
+						memSub:     ldLoadSub,
+						memFlags:   ld0Addr.flags,
+						nDeadLoads: uint8(w),
+						base:       ld0Addr.emitArg0,
+						arg2:       ld0Addr.emitArg2,
+						off:        ld0Addr.emitImm,
+						deadLoads:  lanes,
 					}
 					nSpecs++
 					if ldExt1 != 0 {
@@ -1924,7 +2008,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 				return false
 			}
 
-			emitted, specID := f.slpEmitSpecs(bid, specs[:nSpecs])
+			emitted, specID := f.slpEmitSpecs(bid, specs[:nSpecs], uses, &blockConstCache, &blockConsts, candDeadLoads)
 			stNID := uint16(len(f.Nodes))
 			f.Nodes = SlabAppendOne(f.Slab,
 
@@ -1970,14 +2054,24 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 		planAt[p.insertAfter] = pi
 		extraLen += len(p.newNodes)
 	}
-	newList := SlabCap[uint16](f.Slab, len(b.Nodes)+extraLen)
+	newList := SlabCap[uint16](f.Slab, len(b.Nodes)+extraLen+len(blockConsts))
+	// Place deduplicated block-local V128 constants right after any leading
+	// OpParam nodes so def-before-use holds even when plans overlap in order.
+	insertedConsts := len(blockConsts) == 0
 	for pos, nid := range b.Nodes {
+		if !insertedConsts && f.Nodes[nid].Op != OpParam {
+			newList = SlabAppendSlice(f.Slab, newList, blockConsts)
+			insertedConsts = true
+		}
 		if !f.Nodes[nid].Dead {
 			newList = SlabAppendOne(f.Slab, newList, nid)
 		}
 		if pi, ok := planAt[int32(pos)]; ok {
 			newList = SlabAppendSlice(f.Slab, newList, plans[pi].newNodes)
 		}
+	}
+	if !insertedConsts {
+		newList = SlabAppendSlice(f.Slab, newList, blockConsts)
 	}
 	b.Nodes = newList
 	f.HasV128 = true
@@ -1988,7 +2082,7 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 // chains (add/xor/or/and) and strict IEEE-754 left-to-right 4-way f32 / 2-way f64
 // dot-product/arithmetic reduction chains inside a basic block, vectorizing the
 // operand trees into 128-bit loads + SIMD arithmetic.
-func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk []int32, allowFullSIMD bool) bool {
+func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk []int32, allowFullSIMD bool, candDeadLoads *[]uint16) bool {
 	b := &f.Blocks[bid]
 	nOrig := len(b.Nodes)
 	mark := f.TmpSlab.Mark()
@@ -2296,12 +2390,14 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 					}
 					idx := nSpecs
 					specs[idx] = slpOpSpec{
-						kind:     0,
-						memSub:   ldLoadSub,
-						memFlags: ld0Addr.flags,
-						base:     ld0Addr.emitArg0,
-						arg2:     ld0Addr.emitArg2,
-						off:      ld0Addr.emitImm,
+						kind:       0,
+						memSub:     ldLoadSub,
+						memFlags:   ld0Addr.flags,
+						nDeadLoads: uint8(curW),
+						base:       ld0Addr.emitArg0,
+						arg2:       ld0Addr.emitArg2,
+						off:        ld0Addr.emitImm,
+						deadLoads:  ls,
 					}
 					nSpecs++
 					if ldExt1 != 0 {
@@ -2747,7 +2843,7 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 			continue
 		}
 
-		emitted, specID := f.slpEmitSpecs(bid, specs[:nSpecs])
+		emitted, specID := f.slpEmitSpecs(bid, specs[:nSpecs], uses, nil, nil, candDeadLoads)
 		vecID := specID[rootSpec]
 		addNode := func(nd Node) uint16 {
 			nd.Block = bid
@@ -2955,7 +3051,7 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 // overlap, falling back to the unmodified scalar loop otherwise.
 //
 //go:noinline
-func (f *zRareFunc) tryVersionAliasGuardedSLPLoop(bid uint16, pairs []slpAliasPair, allowFullSIMD bool) bool {
+func (f *zRareFunc) tryVersionAliasGuardedSLPLoop(bid uint16, pairs []slpAliasPair, allowFullSIMD bool, candDeadLoads *[]uint16) bool {
 	if f.MemAddr64 || len(pairs) == 0 || len(pairs) > 4 ||
 		len(f.Blocks) >= MaxBlocks-4 || len(f.Nodes) >= MaxNodes-160 ||
 		int(bid) >= len(f.Blocks) {
@@ -3299,7 +3395,7 @@ func (f *zRareFunc) tryVersionAliasGuardedSLPLoop(bid uint16, pairs []slpAliasPa
 		}
 	}
 
-	if !f.slpVectorizeBlock(vecBlkID, usesVec, posVec, allowFullSIMD, mappedPairs[:len(pairs)], nil) {
+	if !f.slpVectorizeBlock(vecBlkID, usesVec, posVec, allowFullSIMD, mappedPairs[:len(pairs)], nil, candDeadLoads) {
 		// Vectorization did not fire; leave preheader jumping directly to bid
 		// so vecBlkID stays unreachable and is pruned on next ComputeRPO.
 		return false

@@ -118,6 +118,10 @@ func (e *Engine) EnterPreparedIntPreboundContextBounded(call *PreparedIntCall, a
 	return uint64(enter(uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3), call.linMem, e.stackTop))
 }
 
+func (e *Engine) EnterPreparedIntPreboundContextBounded1(call *PreparedIntCall, a0 uint64) uint64 {
+	return e.EnterPreparedIntPreboundContextBounded(call, a0, 0, 0, 0)
+}
+
 func PreparedIntTrapCode(trap []byte) TrapCode {
 	if len(trap) < 4 {
 		return TrapNone

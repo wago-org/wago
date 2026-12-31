@@ -7938,8 +7938,8 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 							ok = step == 1 && c0 == 0
 						case 2: // i <u lim
 							ok = true
-						case 3: // i <s lim (starting at 0, step 1 -> entering body proves 0 <s lim, so lim > 0!)
-							if step == 1 && c0 == 0 {
+						case 3: // i <s lim (starting at c0 >= 0, step 1 -> entering body proves 0 <= c0 <s lim, so lim > 0!)
+							if step == 1 && int32(c0) >= 0 {
 								ok = true
 								nn = true
 							}
@@ -8061,6 +8061,48 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 				return false
 			}
 
+			// Match phi - k (where 0 <= k <= c0), so 0 <= c0-k <= phi-k < lim-k <= lim.
+			phiMinusConst := func(v uint16) (uint32, bool) {
+				if v == NoVal || int(v) >= nNodes || c0 == 0 {
+					return 0, false
+				}
+				vn := &f.Nodes[v]
+				if vn.Dead {
+					return 0, false
+				}
+				if vn.Op == OpI32Sub && vn.Arg0 == phiNID {
+					if k, ok := isConstU32(vn.Arg1); ok && k > 0 && k <= c0 {
+						return k, true
+					}
+				} else if vn.Op == OpI32Add {
+					var c uint32
+					var ok bool
+					if vn.Arg0 == phiNID {
+						c, ok = isConstU32(vn.Arg1)
+					} else if vn.Arg1 == phiNID {
+						c, ok = isConstU32(vn.Arg0)
+					}
+					if ok && c != 0 {
+						k := uint32(0) - c
+						if k > 0 && k <= c0 {
+							return k, true
+						}
+					}
+				}
+				return 0, false
+			}
+			isUpperBoundShifted := func(v uint16, k uint32) bool {
+				if isUpperBound(v) {
+					return true
+				}
+				if limIsConst && limConst >= k {
+					if c, ok := isConstU32(v); ok && c >= limConst-k {
+						return true
+					}
+				}
+				return false
+			}
+
 			var evalKnown func(v, bid uint16, depth int) (val bool, known bool)
 			evalKnown = func(v, bid uint16, depth int) (bool, bool) {
 				if depth <= 0 || v == NoVal || int(v) >= nNodes {
@@ -8074,6 +8116,17 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 				case OpI32Eqz:
 					if bv, ok := evalKnown(nd.Arg0, bid, depth-1); ok {
 						return !bv, true
+					}
+				case OpSelect:
+					if cv, ok := evalKnown(nd.Arg2, bid, depth-1); ok {
+						chosen := nd.Arg1
+						if cv {
+							chosen = nd.Arg0
+						}
+						if c, okC := isConstU32(chosen); okC {
+							return c != 0, true
+						}
+						return evalKnown(chosen, bid, depth-1)
 					}
 				case OpI32Or:
 					v0, k0 := evalKnown(nd.Arg0, bid, depth-1)
@@ -8103,16 +8156,28 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 					if nd.Arg0 == phiNID && isUpperBound(nd.Arg1) {
 						return true, true
 					}
+					if k, ok := phiMinusConst(nd.Arg0); ok && isUpperBoundShifted(nd.Arg1, k) {
+						return true, true
+					}
 				case OpI32GeU:
 					if nd.Arg0 == phiNID && isUpperBound(nd.Arg1) {
+						return false, true
+					}
+					if k, ok := phiMinusConst(nd.Arg0); ok && isUpperBoundShifted(nd.Arg1, k) {
 						return false, true
 					}
 				case OpI32GtU:
 					if nd.Arg1 == phiNID && isUpperBound(nd.Arg0) {
 						return true, true
 					}
+					if k, ok := phiMinusConst(nd.Arg1); ok && isUpperBoundShifted(nd.Arg0, k) {
+						return true, true
+					}
 				case OpI32LeU:
 					if nd.Arg1 == phiNID && isUpperBound(nd.Arg0) {
+						return false, true
+					}
+					if k, ok := phiMinusConst(nd.Arg1); ok && isUpperBoundShifted(nd.Arg0, k) {
 						return false, true
 					}
 				case OpI32Eq:
@@ -8146,6 +8211,18 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 						if isLimMinusOne(nd.Arg0) && nd.Arg1 == phiNID {
 							return false, true
 						}
+						if k, ok := phiMinusConst(nd.Arg0); ok {
+							if c, okC := isConstU32(nd.Arg1); okC {
+								if int32(c) <= int32(c0-k) {
+									return false, true
+								}
+								if limIsConst && int32(c) >= 0 && c >= limConst-k {
+									return true, true
+								}
+							} else if nd.Arg1 == lim {
+								return true, true
+							}
+						}
 					}
 				case OpI32GeS:
 					if provedNonNeg {
@@ -8169,6 +8246,18 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 						}
 						if isLimMinusOne(nd.Arg0) && nd.Arg1 == phiNID {
 							return true, true
+						}
+						if k, ok := phiMinusConst(nd.Arg0); ok {
+							if c, okC := isConstU32(nd.Arg1); okC {
+								if int32(c) <= int32(c0-k) {
+									return true, true
+								}
+								if limIsConst && int32(c) >= 0 && c >= limConst-k {
+									return false, true
+								}
+							} else if nd.Arg1 == lim {
+								return false, true
+							}
 						}
 					}
 				case OpI32GtS:

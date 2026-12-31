@@ -591,6 +591,52 @@ prebound_mxcsr_done:
 	MOVQ DI, ret+40(FP)
 	RET
 
+// func enterNativeIntPrebound1Raw(call *PreparedIntCall, a0 uintptr) uintptr
+TEXT ·enterNativeIntPrebound1Raw(SB), NOSPLIT, $0-24
+	MOVQ call+0(FP), R9
+	MOVQ  0(R9), R11
+	MOVQ 16(R9), R10
+	SUBQ $40, R10
+	MOVQ SP,  8(R10)
+	MOVQ BX, 16(R10)
+	MOVQ BP, 24(R10)
+	STMXCSR 32(R10)
+	MOVL 32(R10), SI
+	ANDL $0xffc0, SI
+	CMPL SI, $0x1f80
+	JEQ prebound1_mxcsr_ok
+	MOVL $0x1f80, 36(R10)
+	LDMXCSR 36(R10)
+prebound1_mxcsr_ok:
+
+	MOVQ 8(R9), BX
+	MOVQ R10, -24(BX)
+#ifdef WAGO_INT_FIXED_ARG_0
+	MOVQ a0+8(FP), AX
+#endif
+
+	LEAQ 8(R10), SP
+	XORL BP, BP
+	CALL R11
+#ifdef WAGO_INT_FIXED_RESULT
+	MOVQ AX, DI
+#else
+	XORL DI, DI
+#endif
+
+	MOVL 24(SP), SI
+	ANDL $0xffc0, SI
+	CMPL SI, $0x1f80
+	JEQ prebound1_mxcsr_done
+	LDMXCSR 24(SP)
+prebound1_mxcsr_done:
+	MOVQ 16(SP), BP
+	MOVQ  8(SP), BX
+	MOVQ  0(SP), SP
+	PXOR X15, X15
+	MOVQ DI, ret+16(FP)
+	RET
+
 // func enterNativeIntCallRaw(call *PreparedIntCall) uintptr
 TEXT ·enterNativeIntCallRaw(SB), NOSPLIT, $0-16
 	MOVQ call+0(FP), R9
