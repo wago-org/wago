@@ -481,6 +481,12 @@ func compileWithValidatedModuleInner(
 		if i>>6 < len(cm.DirectPreparedBounded) && cm.DirectPreparedBounded[i>>6]&(uint64(1)<<uint(i&63)) != 0 {
 			internalEntry[i] = markDirectPreparedBoundedEntry(internalEntry[i])
 		}
+		if (directPreparedLightEntry(internalEntry[i]) || goruntime.GOARCH == "amd64") &&
+			directPreparedEntry(internalEntry[i]) && directPreparedBoundedEntry(internalEntry[i]) &&
+			len(m.Memories) == 0 && len(m.Globals) == 0 && len(m.Tables) == 0 && len(m.Imports) == 0 &&
+			i < len(m.Code) && len(m.Code[i].Locals.Runs) == 0 && isPureLeafIntNoTrapBody(m.Code[i].BodyBytes) {
+			internalEntry[i] = markDirectPreparedLeafEntry(internalEntry[i])
+		}
 	}
 	if !useLazy && m.MemCount() > 0 && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && validationAnalysis.ValidFor(m) {
 		if _, multipleMemories := m.MemoryType(1); !multipleMemories {
@@ -811,6 +817,46 @@ func lazyCompilationEligible(
 	}
 	for i := range m.Elements {
 		if m.Elements[i].Kind.Kind != wasm.ElemFuncs {
+			return false
+		}
+	}
+	return true
+}
+
+// isPureLeafIntNoTrapBody proves from Wasm bytecode that a function uses only
+// non-trapping integer instructions with no control-flow/loops/calls/memory/
+// globals/floats and <= 8 locals, so it needs no foreign stack switch, no
+// linear-memory register, no MXCSR save/restore, and cannot write to trap.
+func isPureLeafIntNoTrapBody(body []byte) bool {
+	if len(body) == 0 || len(body) > 128 {
+		return false
+	}
+	r := wasm.NewReader(body)
+	for r.HasNext() {
+		op, err := r.Byte()
+		if err != nil {
+			return false
+		}
+		switch {
+		case op == 0x01 || op == 0x0b || op == 0x0f || op == 0x1a || op == 0x1b:
+			// nop, end, return, drop, select
+		case op >= 0x20 && op <= 0x22:
+			if _, err := r.U32(); err != nil {
+				return false
+			}
+		case op == 0x41:
+			if _, err := r.I32(); err != nil {
+				return false
+			}
+		case op == 0x42:
+			if _, err := r.I64(); err != nil {
+				return false
+			}
+		case (op >= 0x45 && op <= 0x5a) || (op >= 0x67 && op <= 0x6c) ||
+			(op >= 0x71 && op <= 0x7e) || (op >= 0x83 && op <= 0x8a) ||
+			op == 0xa7 || op == 0xac || op == 0xad:
+			// pure integer comparisons, arithmetic (excl. div/rem), bitwise, shifts, wraps/extends
+		default:
 			return false
 		}
 	}

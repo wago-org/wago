@@ -2167,7 +2167,8 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 	var crossUses []uint32
 	var phiLiveOuts []uint32
 	nCross := 0
-	if !fastTier || f.HasGCAlloc {
+	wantDense := !fastTier || f.HasGCAlloc || (!t2LeanTinyGo && (tgt.Arch == ArchAMD64 || tgt.Arch == ArchARM64) && f.HasAnyLoop && len(f.RPO) <= 512)
+	if wantDense {
 		if f.HasGCAlloc {
 			if cap(f.RAValToCross) < nNodes {
 				f.RAValToCross = SlabMakeNoZero[uint16](f.Slab, nNodes)
@@ -2282,7 +2283,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		crossWords = 1
 	}
 	bsLen := nBlocks * crossWords
-	denseLiveness := f.HasGCAlloc || ((!fastTier || (tgt.Arch == ArchAMD64 && f.HasAnyLoop && len(f.RPO) <= 192)) && nCross > 0 && bsLen <= maxDenseLivenessWords)
+	denseLiveness := f.HasGCAlloc || (wantDense && nCross > 0 && bsLen <= maxDenseLivenessWords)
 	var liveIn, liveOut []uint64
 	if denseLiveness {
 		if f.HasGCAlloc {
@@ -2626,8 +2627,9 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 			if !coldTrap[bid] {
 				continue
 			}
+			effDepth[bid] = 0
 			b := &f.Blocks[bid]
-			if b.IsLoopHdr || effDepth[bid] != 0 || len(b.Phis) != 0 || len(b.Preds) == 0 {
+			if b.IsLoopHdr || len(b.Phis) != 0 || len(b.Preds) == 0 {
 				continue
 			}
 			if b.Term != TermTrap && !(b.Term == TermJump && isEmptyTrap(b.Succ0)) {

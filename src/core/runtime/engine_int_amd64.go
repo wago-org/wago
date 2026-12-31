@@ -30,6 +30,8 @@ func enterNativeFloatOctRaw(code, linMem uintptr, args *[8]uint64, foreignStackT
 //go:noescape
 func enterNativeMixedRaw(code, linMem uintptr, args *[8]uint64, foreignStackTop uintptr) (uintptr, uintptr, uintptr, uintptr)
 func enterNativeIntPreboundContextRaw(call *PreparedIntCall, a0, a1, a2, a3 uintptr) uintptr
+func enterNativeIntPrebound1Raw(call *PreparedIntCall, a0 uintptr) uintptr
+func enterNativeIntLeaf1Raw(code, a0 uintptr) uintptr
 func enterNativeIntCallRaw(call *PreparedIntCall) uintptr
 
 func (e *Engine) PrepareIntCall(call *PreparedIntCall, code, linMem uintptr) {
@@ -109,6 +111,14 @@ func (e *Engine) EnterPreparedMixedBounded(code, linMemBase uintptr, args *[8]ui
 // while keeping per-invocation arguments out of the prepared block.
 func (*Engine) EnterPreparedIntPreboundContextBounded(call *PreparedIntCall, a0, a1, a2, a3 uint64) uint64 {
 	return uint64(enterNativeIntPreboundContextRaw(call, uintptr(a0), uintptr(a1), uintptr(a2), uintptr(a3)))
+}
+
+func (*Engine) EnterPreparedIntPreboundContextBounded1(call *PreparedIntCall, a0 uint64) uint64 {
+	return uint64(enterNativeIntPrebound1Raw(call, uintptr(a0)))
+}
+
+func (*Engine) EnterPreparedIntLeaf1(code uintptr, a0 uint64) uint64 {
+	return uint64(enterNativeIntLeaf1Raw(code, uintptr(a0)))
 }
 
 func PreparedIntTrapCode(trap []byte) TrapCode {

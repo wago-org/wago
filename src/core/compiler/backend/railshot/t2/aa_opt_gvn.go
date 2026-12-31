@@ -2440,6 +2440,14 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 				if a0 == a2 && n1.Op == OpConstI32 && uint32(n1.Imm64) == 1 {
 					return foldConst32(1)
 				}
+				if n0.Op == OpConstI32 && uint32(n0.Imm64) == 1 && !n1.Dead && f.isBool01Node(a1, 2) {
+					nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI32Or, a2, a1, NoVal
+					return false, true
+				}
+				if n1.Op == OpConstI32 && uint32(n1.Imm64) == 0 && !n0.Dead && f.isBool01Node(a0, 2) {
+					nd.Op, nd.Arg0, nd.Arg1, nd.Arg2 = OpI32And, a2, a0, NoVal
+					return false, true
+				}
 			}
 			// Redundant select on equality/inequality or self-zero:
 			//   select(x, y, x == y) -> y, select(x, y, x != y) -> x
@@ -2648,6 +2656,63 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					}
 				}
 			case OpI32Or:
+				// Signed range check -> single unsigned range check:
+				//   (x <s 0) | (x >=s C) -> x >=u C  (when int32(C) >= 0)
+				//   (x <s 0) | (x >s C)  -> x >u C   (when int32(C) >= 0)
+				if !n0.Dead && !n1.Dead {
+					matchRangeOr := func(ltN, hiN *Node) (uint16, uint16, Op, bool) {
+						var x uint16 = NoVal
+						if ltN.Op == OpI32LtS && ltN.Arg0 != NoVal && ltN.Arg1 != NoVal {
+							if c := &f.Nodes[resolve(ltN.Arg1)]; c.Op == OpConstI32 && uint32(c.Imm64) == 0 {
+								x = resolve(ltN.Arg0)
+							}
+						} else if ltN.Op == OpI32GtS && ltN.Arg0 != NoVal && ltN.Arg1 != NoVal {
+							if c := &f.Nodes[resolve(ltN.Arg0)]; c.Op == OpConstI32 && uint32(c.Imm64) == 0 {
+								x = resolve(ltN.Arg1)
+							}
+						}
+						if x == NoVal || hiN.Arg0 == NoVal || hiN.Arg1 == NoVal {
+							return NoVal, NoVal, 0, false
+						}
+						ha0, ha1 := resolve(hiN.Arg0), resolve(hiN.Arg1)
+						var lim uint16 = NoVal
+						var newOp Op
+						switch hiN.Op {
+						case OpI32GeS:
+							if ha0 == x {
+								lim, newOp = ha1, OpI32GeU
+							}
+						case OpI32LeS:
+							if ha1 == x {
+								lim, newOp = ha0, OpI32GeU
+							}
+						case OpI32GtS:
+							if ha0 == x {
+								lim, newOp = ha1, OpI32GtU
+							}
+						case OpI32LtS:
+							if ha1 == x {
+								lim, newOp = ha0, OpI32GtU
+							}
+						}
+						if lim == NoVal {
+							return NoVal, NoVal, 0, false
+						}
+						ln := &f.Nodes[lim]
+						if (ln.Op == OpConstI32 && int32(ln.Imm64) >= 0) || f.irKnownLZ32(lim) >= 1 {
+							return x, lim, newOp, true
+						}
+						return NoVal, NoVal, 0, false
+					}
+					if x, lim, newOp, ok := matchRangeOr(n0, n1); ok {
+						nd.Op, nd.Arg0, nd.Arg1 = newOp, x, lim
+						return false, true
+					}
+					if x, lim, newOp, ok := matchRangeOr(n1, n0); ok {
+						nd.Op, nd.Arg0, nd.Arg1 = newOp, x, lim
+						return false, true
+					}
+				}
 				// (x & c1) | c2 -> x | c2 when (c1 | c2) == 0xFFFFFFFF
 				{
 					var andN *Node
@@ -3080,6 +3145,63 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 							return remapTo(xID)
 						}
 					}
+				}
+			}
+			// Signed range check -> single unsigned range check:
+			//   (x >=s 0) & (x <s C)  -> x <u C   (when int32(C) >= 0)
+			//   (x >=s 0) & (x <=s C) -> x <=u C  (when int32(C) >= 0)
+			if !n0.Dead && !n1.Dead {
+				matchRangeAnd := func(geN, hiN *Node) (uint16, uint16, Op, bool) {
+					var x uint16 = NoVal
+					if geN.Op == OpI32GeS && geN.Arg0 != NoVal && geN.Arg1 != NoVal {
+						if c := &f.Nodes[resolve(geN.Arg1)]; c.Op == OpConstI32 && uint32(c.Imm64) == 0 {
+							x = resolve(geN.Arg0)
+						}
+					} else if geN.Op == OpI32LeS && geN.Arg0 != NoVal && geN.Arg1 != NoVal {
+						if c := &f.Nodes[resolve(geN.Arg0)]; c.Op == OpConstI32 && uint32(c.Imm64) == 0 {
+							x = resolve(geN.Arg1)
+						}
+					}
+					if x == NoVal || hiN.Arg0 == NoVal || hiN.Arg1 == NoVal {
+						return NoVal, NoVal, 0, false
+					}
+					ha0, ha1 := resolve(hiN.Arg0), resolve(hiN.Arg1)
+					var lim uint16 = NoVal
+					var newOp Op
+					switch hiN.Op {
+					case OpI32LtS:
+						if ha0 == x {
+							lim, newOp = ha1, OpI32LtU
+						}
+					case OpI32GtS:
+						if ha1 == x {
+							lim, newOp = ha0, OpI32LtU
+						}
+					case OpI32LeS:
+						if ha0 == x {
+							lim, newOp = ha1, OpI32LeU
+						}
+					case OpI32GeS:
+						if ha1 == x {
+							lim, newOp = ha0, OpI32LeU
+						}
+					}
+					if lim == NoVal {
+						return NoVal, NoVal, 0, false
+					}
+					ln := &f.Nodes[lim]
+					if (ln.Op == OpConstI32 && int32(ln.Imm64) >= 0) || f.irKnownLZ32(lim) >= 1 {
+						return x, lim, newOp, true
+					}
+					return NoVal, NoVal, 0, false
+				}
+				if x, lim, newOp, ok := matchRangeAnd(n0, n1); ok {
+					nd.Op, nd.Arg0, nd.Arg1 = newOp, x, lim
+					return false, true
+				}
+				if x, lim, newOp, ok := matchRangeAnd(n1, n0); ok {
+					nd.Op, nd.Arg0, nd.Arg1 = newOp, x, lim
+					return false, true
 				}
 			}
 		}

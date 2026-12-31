@@ -647,6 +647,22 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if len(f.RAIdom) != len(f.Blocks) {
 		idomValid = false
 	}
+	// Post-LICM bounds check elimination: LICM hoists invariant slice/string
+	// length loads (e.g. mem[hdr]) to the preheader; forwarding them unifies
+	// loop-header and in-loop length nodes so elimLoopBoundsChecks can fold
+	// redundant trap branches before unrolling and vectorization.
+	if f.OpFlags&FlagMem != 0 && hasMultiBlockLoop() && hasTrapBlock() {
+		f.forwardDominatedLoads()
+		if rarePassHook(f, rareElimLoopBoundsChecks, false) {
+			idomValid = false
+			if f.threadConstBranchEdges(false) {
+				f.mergeSinglePredBlocks()
+				f.ComputeRPO()
+				f.rebuildPredsAndPrunePhis()
+			}
+			f.runDCE()
+		}
+	}
 	if promotedDiamond {
 		if f.ifConvertDiamonds(allowCondStore) {
 			f.OpFlags |= FlagSelect

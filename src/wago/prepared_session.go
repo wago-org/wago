@@ -30,6 +30,8 @@ type preparedSessionState struct {
 	privateHost    *privateNumericSession
 	lease          preparedInvocationLease
 	fast           bool
+	fastDirectInt1 bool
+	fastLeafInt1   bool
 	host           bool
 	guardCalls     bool
 	entry          executionLease
@@ -62,6 +64,8 @@ func (fn *WasmFunc) OpenSession() (*PreparedSession, error) {
 	s := &PreparedSession{state: state}
 	if (fn.isolatedFast || fn.directIsolated && (fn.directIntFast || (directFloatForImage && fn.directFloatFast || directMixedForImage && fn.directMixedInfo != 0))) && !(codeProfileEnabled && in.boundaryProfile() != nil) && in.tryPreparedDirect() {
 		state.fast = true
+		state.fastDirectInt1 = !fn.guardedMemoryGrow && directFixedOrPairForImage && fn.directIntFast && !fn.usesDirectIntPairABI() && fn.paramSlots == 1 && fn.resultSlots == 1 && fn.directIntPreboundReady()
+		state.fastLeafInt1 = goruntime.Compiler != "tinygo" && state.fastDirectInt1 && fn.directIntLeaf
 		return s, nil
 	}
 	// Reserve the instance invocation identity, but acquire any shared WasmGC
@@ -206,7 +210,17 @@ func (s *PreparedSession) Invoke(args ...uint64) ([]uint64, error) {
 func (s *PreparedSession) Invoke0() ([]uint64, error) { return s.invokeFixed(0, 0, 0, 0, 0) }
 
 // Invoke1 calls the reserved function with one argument slot.
-func (s *PreparedSession) Invoke1(a0 uint64) ([]uint64, error) { return s.invokeFixed(1, a0, 0, 0, 0) }
+func (s *PreparedSession) Invoke1(a0 uint64) ([]uint64, error) {
+	if s != nil && s.state != nil && !s.state.closed.Load() {
+		if s.state.fastLeafInt1 {
+			return s.state.fn.invokeDirectInt1Leaf(a0)
+		}
+		if s.state.fastDirectInt1 {
+			return s.state.fn.invokeDirectInt1Prebound(a0)
+		}
+	}
+	return s.invokeFixed(1, a0, 0, 0, 0)
+}
 
 // Invoke2 calls the reserved function with two argument slots.
 func (s *PreparedSession) Invoke2(a0, a1 uint64) ([]uint64, error) {
