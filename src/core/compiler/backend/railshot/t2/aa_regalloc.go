@@ -1865,7 +1865,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 	// (no loops, no calls, no GC/V128, <= 256 nodes): assign caller-saved GP/FP
 	// registers directly in one pass without Intervals, sorting, or liveness.
 	if !f.HasAnyLoop && !f.HasAnyCall && !f.HasGCAlloc && !f.HasV128 &&
-		len(f.RPO) == 1 && len(f.Nodes) <= 256 && len(roModGlobals) == 0 &&
+		len(f.RPO) == 1 && len(f.Nodes) <= 256 && len(f.Fused) == 0 && len(roModGlobals) == 0 &&
 		(tgt.Arch == ArchARM64 || f.OpFlags&FlagDivRem == 0) && (guardMode || f.OpFlags&FlagMem == 0) {
 		b0 := &f.Blocks[f.RPO[0]]
 		if len(b0.Phis) == 0 {
