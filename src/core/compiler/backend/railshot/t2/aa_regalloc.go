@@ -2167,7 +2167,7 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 	var crossUses []uint32
 	var phiLiveOuts []uint32
 	nCross := 0
-	wantDense := !fastTier || f.HasGCAlloc || ((tgt.Arch == ArchAMD64 || tgt.Arch == ArchARM64) && f.HasAnyLoop && len(f.RPO) <= 512)
+	wantDense := !fastTier || f.HasGCAlloc || (!t2LeanTinyGo && (tgt.Arch == ArchAMD64 || tgt.Arch == ArchARM64) && f.HasAnyLoop && len(f.RPO) <= 512)
 	if wantDense {
 		if f.HasGCAlloc {
 			if cap(f.RAValToCross) < nNodes {

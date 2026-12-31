@@ -65,7 +65,7 @@ func (fn *WasmFunc) OpenSession() (*PreparedSession, error) {
 	if (fn.isolatedFast || fn.directIsolated && (fn.directIntFast || (directFloatForImage && fn.directFloatFast || directMixedForImage && fn.directMixedInfo != 0))) && !(codeProfileEnabled && in.boundaryProfile() != nil) && in.tryPreparedDirect() {
 		state.fast = true
 		state.fastDirectInt1 = !fn.guardedMemoryGrow && directFixedOrPairForImage && fn.directIntFast && !fn.usesDirectIntPairABI() && fn.paramSlots == 1 && fn.resultSlots == 1 && fn.directIntPreboundReady()
-		state.fastLeafInt1 = state.fastDirectInt1 && fn.directIntLeaf
+		state.fastLeafInt1 = goruntime.Compiler != "tinygo" && state.fastDirectInt1 && fn.directIntLeaf
 		return s, nil
 	}
 	// Reserve the instance invocation identity, but acquire any shared WasmGC
