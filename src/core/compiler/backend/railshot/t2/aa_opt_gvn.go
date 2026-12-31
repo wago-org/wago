@@ -1741,8 +1741,15 @@ func isBool01Op(op Op) bool {
 }
 
 func (f *Func) isBool01Node(id uint16, depth int) bool {
+	return f.isBool01NodeCycle(id, depth, NoVal)
+}
+
+func (f *Func) isBool01NodeCycle(id uint16, depth int, cyclePhi uint16) bool {
 	if id == NoVal || int(id) >= len(f.Nodes) {
 		return false
+	}
+	if id == cyclePhi {
+		return true
 	}
 	nd := &f.Nodes[id]
 	if nd.Dead {
@@ -1759,12 +1766,12 @@ func (f *Func) isBool01Node(id uint16, depth int) bool {
 	}
 	switch nd.Op {
 	case OpI32And:
-		return f.isBool01Node(nd.Arg0, depth-1) || f.isBool01Node(nd.Arg1, depth-1)
+		return f.isBool01NodeCycle(nd.Arg0, depth-1, cyclePhi) || f.isBool01NodeCycle(nd.Arg1, depth-1, cyclePhi)
 	case OpI32Or, OpI32Xor:
-		return f.isBool01Node(nd.Arg0, depth-1) && f.isBool01Node(nd.Arg1, depth-1)
+		return f.isBool01NodeCycle(nd.Arg0, depth-1, cyclePhi) && f.isBool01NodeCycle(nd.Arg1, depth-1, cyclePhi)
 	case OpSelect:
 		return nd.Typ == MtI32 && !nd.IsGCRef &&
-			f.isBool01Node(nd.Arg0, depth-1) && f.isBool01Node(nd.Arg1, depth-1)
+			f.isBool01NodeCycle(nd.Arg0, depth-1, cyclePhi) && f.isBool01NodeCycle(nd.Arg1, depth-1, cyclePhi)
 	case OpPhi:
 		if nd.Typ != MtI32 || nd.IsGCRef || int(nd.Arg0) >= len(f.Phis) {
 			return false
@@ -1773,12 +1780,16 @@ func (f *Func) isBool01Node(id uint16, depth int) bool {
 		if p.InCount == 0 {
 			return false
 		}
+		nextCycle := cyclePhi
+		if nextCycle == NoVal {
+			nextCycle = id
+		}
 		for k := uint16(0); k < p.InCount; k++ {
 			iv := f.PhiInputs[p.InStart+uint32(k)].Val
-			if iv == id {
+			if iv == id || iv == nextCycle {
 				continue
 			}
-			if !f.isBool01Node(iv, depth-1) {
+			if !f.isBool01NodeCycle(iv, depth-1, nextCycle) {
 				return false
 			}
 		}
@@ -2428,7 +2439,7 @@ func (f *Func) foldAlgebraicIdentity(nid uint16, resolve func(uint16) uint16, se
 					return false, true
 				}
 			}
-			if nd.Typ == MtI32 && !nd.IsGCRef && !n2.Dead && f.isBool01Node(a2, 2) {
+			if nd.Typ == MtI32 && !nd.IsGCRef && !n2.Dead && f.isBool01Node(a2, 4) {
 				n0, n1 := &f.Nodes[a0], &f.Nodes[a1]
 				if n0.Op == OpConstI32 && uint32(n0.Imm64) == 1 && n1.Op == OpConstI32 && uint32(n1.Imm64) == 0 {
 					return remapTo(a2)
