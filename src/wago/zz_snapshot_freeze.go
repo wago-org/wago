@@ -422,14 +422,18 @@ func (s *InstanceSnapshot) WithDelta(d *SnapshotDelta) (*InstanceSnapshot, error
 	if len(d.memories) != len(s.memories) {
 		return nil, fmt.Errorf("wago: WithDelta memory count mismatch (%d vs %d)", len(d.memories), len(s.memories))
 	}
+	var baseID StateID
 	if d.hasBaseStateID {
-		baseID, err := s.stateDigest()
+		bid, err := s.stateDigest()
 		if err != nil {
 			return nil, fmt.Errorf("wago: WithDelta base state digest: %w", err)
 		}
-		if baseID != d.baseStateID {
+		if bid != d.baseStateID {
 			return nil, fmt.Errorf("wago: WithDelta base snapshot mismatch (delta captured from a different base snapshot)")
 		}
+		baseID = StateID(bid)
+	} else if bid, err := s.stateDigest(); err == nil {
+		baseID = StateID(bid)
 	}
 
 	out := &InstanceSnapshot{
@@ -438,6 +442,7 @@ func (s *InstanceSnapshot) WithDelta(d *SnapshotDelta) (*InstanceSnapshot, error
 		imports:    cloneResolvedImports(s.imports),
 		rawImports: s.rawImports,
 		syncMode:   s.syncMode,
+		parentID:   baseID,
 		memories:   make([]snapshotMemory, len(s.memories)),
 	}
 	cleanup := func() {

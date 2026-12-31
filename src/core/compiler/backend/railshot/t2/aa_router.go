@@ -630,6 +630,9 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 			plan.T1Bytes += bl
 		}
 	}
+	if activeTierOverride.Load() != nil {
+		applyDiagnoseTierOverride(&plan, infos)
+	}
 	if logTierStats {
 		plan.logStats()
 	}

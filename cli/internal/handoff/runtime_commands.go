@@ -53,6 +53,33 @@ func RuntimeCommands() []*command.Cmd {
 			{Name: "capabilities", Aliases: []string{"caps"}, Summary: "list required capabilities", Args: "<file>", Automation: command.JSONOutput},
 		}},
 		validateCmd,
+		{Name: "explain", Summary: "explain Railshot tier routing, SSA optimization, and regalloc decisions", Args: "<file.wasm>", Automation: command.JSONOutput, Flags: []command.Flag{
+			{Name: "function", Short: "f", Arg: "<name|idx>", Help: "filter to a specific function name or index"},
+			{Name: "arch", Arg: "<arm64|amd64|riscv64>", Help: "target architecture to inspect (defaults to host)"},
+			{Name: "replay-tiers", Bool: true, Help: "replay tier-routing policy only without running SSA codegen"},
+		}},
+		{Name: "record", Summary: "record a portable .wcase compiler failure reproducer bundle", Args: "<file.wasm>", Automation: command.JSONOutput, Flags: []command.Flag{
+			{Name: "export", Short: "e", Arg: "<fn>", Help: "exported function to invoke (default: main or first export)"},
+			{Name: "args", Arg: "<a,b,...>", Help: "comma-separated scalar arguments"},
+			{Name: "case", Short: "o", Arg: "<failure.wcase>", Help: "output .wcase file path"},
+		}},
+		{Name: "diagnose", Summary: "run differential T1 vs T2/T3 execution and bisect compiler divergences", Args: "<case.wcase>", Automation: command.JSONOutput, Flags: []command.Flag{
+			{Name: "emit-test", Arg: "<file_test.go>", Help: "emit a self-contained Go regression test to file"},
+			{Name: "test-name", Arg: "<TestName>", Help: "Go test function name for --emit-test"},
+		}},
+		{Name: "checkpoint", Summary: "capture a portable .wags execution checkpoint", Args: "<file.wasm>", Automation: command.JSONOutput, Flags: []command.Flag{
+			{Name: "invoke", Arg: "<fn>", Help: "exported function to invoke before checkpointing"},
+			{Name: "args", Arg: "<a,b,...>", Help: "comma-separated scalar arguments for --invoke"},
+			{Name: "output", Short: "o", Arg: "<file.wags>", Help: "output .wags checkpoint path"},
+		}},
+		{Name: "fork", Summary: "fork a .wags checkpoint, run a branch, and save .wags or .wagd", Args: "<base.wags>", Automation: command.JSONOutput, Flags: []command.Flag{
+			{Name: "wasm", Arg: "<file.wasm>", Help: "WebAssembly module matching the checkpoint"},
+			{Name: "invoke", Arg: "<fn>", Help: "exported function to invoke on the fork"},
+			{Name: "args", Arg: "<a,b,...>", Help: "comma-separated scalar arguments for --invoke"},
+			{Name: "output", Short: "o", Arg: "<branch.wags>", Help: "write full forked checkpoint to .wags"},
+			{Name: "delta", Arg: "<branch.wagd>", Help: "write incremental delta relative to base to .wagd"},
+		}},
+		{Name: "diff", Summary: "compare two .wags execution checkpoints", Args: "<a.wags> <b.wags>", Automation: command.JSONOutput},
 	}
 }
 

@@ -123,7 +123,7 @@ func TestRuntimeCommandSurfaceCoversEveryLeaf(t *testing.T) {
 		}
 	}
 	walk(root, nil)
-	want := "run,plugin list,plugin inspect,module imports,module exports,module capabilities,validate"
+	want := "run,plugin list,plugin inspect,module imports,module exports,module capabilities,validate,explain,record,diagnose,checkpoint,fork,diff"
 	if jitprofile.Enabled {
 		want += ",profile record,profile top,profile annotate,profile diff,profile timeline"
 	}
@@ -134,7 +134,7 @@ func TestRuntimeCommandSurfaceCoversEveryLeaf(t *testing.T) {
 
 func TestRuntimeHandoffDescriptionMatchesRuntimeSurface(t *testing.T) {
 	described := &command.Cmd{Name: "wago", Children: handoff.RuntimeCommands()}
-	for _, name := range []string{"run", "module", "validate"} {
+	for _, name := range []string{"run", "module", "validate", "explain", "record", "diagnose", "checkpoint", "fork", "diff"} {
 		assertRuntimeDescription(t, described.Child(name), root.Child(name), name)
 	}
 }

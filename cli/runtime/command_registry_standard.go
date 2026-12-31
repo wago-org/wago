@@ -13,6 +13,9 @@ import (
 	"github.com/wago-org/wago/cli/internal/command"
 	"github.com/wago-org/wago/cli/internal/profiling"
 	runtimecommands "github.com/wago-org/wago/cli/runtime/commands"
+	branchcmd "github.com/wago-org/wago/cli/runtime/commands/branch"
+	diagnosecmd "github.com/wago-org/wago/cli/runtime/commands/diagnose"
+	explaincmd "github.com/wago-org/wago/cli/runtime/commands/explain"
 	modulecmd "github.com/wago-org/wago/cli/runtime/commands/module"
 	plugincmd "github.com/wago-org/wago/cli/runtime/commands/plugin"
 	runcmd "github.com/wago-org/wago/cli/runtime/commands/run"
@@ -26,5 +29,11 @@ func buildCommandRegistry() *command.Cmd {
 		plugincmd.Command(environment),
 		modulecmd.Command(),
 		validatecmd.Command(),
+		explaincmd.Command(),
+		diagnosecmd.RecordCommand(),
+		diagnosecmd.DiagnoseCommand(),
+		branchcmd.CheckpointCommand(),
+		branchcmd.ForkCommand(),
+		branchcmd.DiffCommand(),
 	))
 }
