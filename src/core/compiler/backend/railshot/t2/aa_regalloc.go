@@ -3364,7 +3364,7 @@ nextLiveIv:
 		// and cap span for loop Phis and params so long spans do not crush their priority.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
 		phiCapSpan := nd.Op == OpPhi
-		if phiCapSpan && f.Blocks[nd.Block].EndPos-f.Blocks[nd.Block].StartPos > 1024 {
+		if phiCapSpan && tgt.Arch == ArchAMD64 && f.Blocks[nd.Block].EndPos-f.Blocks[nd.Block].StartPos > 1024 {
 			hdrW := depthWeight(effDepth[nd.Block])
 			if f.Blocks[nd.Block].IsLoopHdr && effDepth[nd.Block] > 0 {
 				hdrW *= 4
