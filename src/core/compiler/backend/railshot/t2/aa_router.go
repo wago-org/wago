@@ -417,13 +417,13 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 			t2Div = 2
 		}
 	} else if totalBytes < 1024<<10 {
-		// Sub-1 MiB modules (256 KiB .. 1024 KiB): laser-focus T3 on the hottest
-		// compute loops, lean T2 on remaining loops, and T1 on cold glue.
-		if goruntime.GOARCH == "arm64" {
-			maxT3 = 88 << 10
-			maxT2 = 96 << 10
-			t3Div = 9
-			t2Div = 7
+		// Sub-1 MiB modules (256 KiB .. 1024 KiB): keep hot compute loops on T3,
+		// lean T2 on remaining loops, and T1 on cold glue.
+		if goruntime.GOARCH == "arm64" && !t2LeanTinyGo {
+			maxT3 = 192 << 10
+			maxT2 = 160 << 10
+			t3Div = 5
+			t2Div = 5
 		} else {
 			maxT3 = 112 << 10
 			maxT2 = 128 << 10
@@ -435,11 +435,11 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 			// Single-entry 1..2.5 MiB app/kernel (e.g. WasmGC/Rust/Zig/Go binary):
 			// allow a wider T3 budget while keeping multi-export C libraries like
 			// sqlite3 (60+ exports) tightly capped.
-			if goruntime.GOARCH == "arm64" {
-				maxT3 = 192 << 10
-				maxT2 = 96 << 10
-				t3Div = 5
-				t2Div = 10
+			if goruntime.GOARCH == "arm64" && !t2LeanTinyGo {
+				maxT3 = 384 << 10
+				maxT2 = 192 << 10
+				t3Div = 3
+				t2Div = 6
 			} else {
 				maxT3 = 256 << 10
 				maxT2 = 128 << 10
@@ -449,11 +449,11 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 		} else {
 			// Compact C/C++/GC libraries (e.g. sqlite3 ~1.2 MiB, < 2000 funcs): keep T3 focused
 			// on the hottest compute loops while keeping compile latency and RSS tight.
-			if goruntime.GOARCH == "arm64" {
-				maxT3 = 96 << 10
-				maxT2 = 64 << 10
-				t3Div = 12
-				t2Div = 20
+			if goruntime.GOARCH == "arm64" && !t2LeanTinyGo {
+				maxT3 = 192 << 10
+				maxT2 = 112 << 10
+				t3Div = 8
+				t2Div = 14
 			} else {
 				maxT3 = 144 << 10
 				maxT2 = 80 << 10
@@ -651,7 +651,11 @@ func scoreLargeModuleFunc(in *FuncRouteInfo) int8 {
 		if !(in.has(RouteCalledInLoop|RouteCallsSelf|RouteExportHot) || (in.has(RouteHostAdapter) && bl >= 512)) {
 			return 0
 		}
-		if bl < 24 || bl > 4096 {
+		maxAcyclic := 4096
+		if !t2LeanTinyGo && in.has(RouteCalledInLoop) {
+			maxAcyclic = 16384
+		}
+		if bl < 24 || bl > maxAcyclic {
 			return 0
 		}
 		sc := 20

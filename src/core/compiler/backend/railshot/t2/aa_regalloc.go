@@ -5874,7 +5874,7 @@ nextLiveIv:
 		// hole registers inside every block with zero spills and zero reloads.
 		holeCap := 64
 		lendCap := 48
-		if tgt.Arch == ArchAMD64 {
+		if tgt.Arch == ArchAMD64 || tgt.Arch == ArchARM64 {
 			holeCap = 256
 			lendCap = 256
 		}
@@ -5898,6 +5898,76 @@ nextLiveIv:
 			}
 			if len(f.RPO) <= lendCap {
 				(&zColdFunc{f}).lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, true)
+			}
+		}
+
+		// Populate exact live-in physical register masks for loop exit blocks so the
+		// emitter can hoist dead-on-exit backedge Phi moves before the loop branch
+		// and emit a single conditional backedge branch (`cmp; b.cond hdr`).
+		if f.HasAnyLoop && len(liveIn) > 0 && crossWords > 0 {
+			for _, bid := range f.RPO {
+				pb := &f.Blocks[bid]
+				if pb.Term != TermBranch || pb.Succ0 == NoBlock || pb.Succ1 == NoBlock || pb.Succ0 == pb.Succ1 {
+					continue
+				}
+				var exitBlk uint16 = NoBlock
+				if f.Blocks[pb.Succ0].IsLoopHdr && !f.Blocks[pb.Succ1].IsLoopHdr {
+					exitBlk = pb.Succ1
+				} else if f.Blocks[pb.Succ1].IsLoopHdr && !f.Blocks[pb.Succ0].IsLoopHdr {
+					exitBlk = pb.Succ0
+				}
+				if exitBlk == NoBlock || f.Blocks[exitBlk].HasExitLiveIn {
+					continue
+				}
+				var gpM, fpM RegMask
+				baseOff := int(exitBlk) * crossWords
+				for w := 0; w < crossWords; w++ {
+					bitsW := liveIn[baseOff+w]
+					for bitsW != 0 {
+						tz := bits.TrailingZeros64(bitsW)
+						bitsW &= bitsW - 1
+						ci := (w << 6) + tz
+						if ci >= len(crossToVal) {
+							continue
+						}
+						vid := crossToVal[ci]
+						nd := &f.Nodes[vid]
+						if nd.Dead || nd.PhysReg == RegNone {
+							continue
+						}
+						if nd.Typ.IsFPBank() {
+							fpM = fpM.Add(nd.PhysReg)
+						} else {
+							gpM = gpM.Add(nd.PhysReg)
+						}
+					}
+				}
+				// Also include any Phi inputs of exitBlk (from any predecessor).
+				for _, pnid := range f.Blocks[exitBlk].Phis {
+					pnd := &f.Nodes[pnid]
+					if pnd.Dead {
+						continue
+					}
+					p := &f.Phis[pnd.Arg0]
+					for k := uint16(0); k < p.InCount; k++ {
+						vid := f.PhiInputs[p.InStart+uint32(k)].Val
+						if vid == NoVal || int(vid) >= len(f.Nodes) {
+							continue
+						}
+						nd := &f.Nodes[vid]
+						if nd.Dead || nd.PhysReg == RegNone {
+							continue
+						}
+						if nd.Typ.IsFPBank() {
+							fpM = fpM.Add(nd.PhysReg)
+						} else {
+							gpM = gpM.Add(nd.PhysReg)
+						}
+					}
+				}
+				f.Blocks[exitBlk].ExitLiveInGP = gpM
+				f.Blocks[exitBlk].ExitLiveInFP = fpM
+				f.Blocks[exitBlk].HasExitLiveIn = true
 			}
 		}
 	}
