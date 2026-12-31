@@ -108,7 +108,7 @@ func planAMD64ModuleTiers(m *wasm.Module, allHints []funcHints, hostAdapters []b
 		h := &allHints[i]
 		bl := len(m.Code[i].BodyBytes)
 		var rf t2.FuncRouteFlags
-		if h.hasFuncEHOps() || bl > 49152 || int(h.localCount) > railIRMaxLocals {
+		if h.hasFuncEHOps() || bl > 81920 || int(h.localCount) > railIRMaxLocals {
 			rf |= t2.RouteDisqualified
 		}
 		if hasStartConsts && h.calledInLoop() && h.flags.has(hintHasControlFlow) {

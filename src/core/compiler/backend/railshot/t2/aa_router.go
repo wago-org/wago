@@ -362,6 +362,18 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 				plan.T1Bytes += bl
 				continue
 			}
+			if bl > 49152 {
+				if in.has(RouteHasLoop) && !t2LeanTinyGo {
+					plan.Tiers[i] = TierT2
+					plan.T2Funcs++
+					plan.T2Bytes += bl
+				} else {
+					plan.Tiers[i] = TierT1
+					plan.T1Funcs++
+					plan.T1Bytes += bl
+				}
+				continue
+			}
 			plan.Tiers[i] = TierT3
 			plan.T3Funcs++
 			plan.T3Bytes += bl
@@ -479,7 +491,7 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 		}
 		sc := scoreLargeModuleFunc(&infos[i])
 		if totalBytes < 256<<10 && sc < routerMinLargeScore && !infos[i].has(RouteDisqualified) &&
-			((infos[i].has(RouteHasLoop) && infos[i].BodyLen <= 49152) ||
+			((infos[i].has(RouteHasLoop) && (infos[i].BodyLen <= 49152 || (!t2LeanTinyGo && infos[i].BodyLen <= 81920))) ||
 				(infos[i].has(RouteExportHot|RouteCalledInLoop) && infos[i].BodyLen <= 24576)) {
 			sc = routerMinLargeScore
 		}
@@ -583,7 +595,7 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 				if t3Eligible && t3Used+bl <= t3Limit {
 					plan.Tiers[idx] = TierT3
 					t3Used += bl
-				} else if (pass <= 4 || totalBytes < 256<<10 || in.has(RouteHasLoop)) && t2Used+bl <= t2Budget && (bl <= 12288 || (in.has(RouteNestedLoop) && bl <= 24576) || (totalBytes < 256<<10 && bl <= 49152)) {
+				} else if (pass <= 4 || totalBytes < 256<<10 || in.has(RouteHasLoop)) && t2Used+bl <= t2Budget && (bl <= 12288 || (in.has(RouteNestedLoop) && bl <= 24576) || (totalBytes < 256<<10 && (bl <= 49152 || (!t2LeanTinyGo && in.has(RouteHasLoop) && bl <= 81920)))) {
 					plan.Tiers[idx] = TierT2
 					t2Used += bl
 				}

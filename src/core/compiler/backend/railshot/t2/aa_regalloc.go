@@ -3363,7 +3363,21 @@ nextLiveIv:
 		// Dampen very short spans (+64) so 1-use temps do not evict hot loop variables,
 		// and cap span for loop Phis and params so long spans do not crush their priority.
 		span := uint64(ivEnd[v] - ivStart[v] + 64)
-		if (nd.Op == OpPhi || (nd.Op == OpParam && w >= 4) || (hasHighFanout && gepBaseFanout[v] >= 3)) && span > 256 {
+		phiCapSpan := nd.Op == OpPhi
+		if phiCapSpan && f.Blocks[nd.Block].EndPos-f.Blocks[nd.Block].StartPos > 1024 {
+			hdrW := depthWeight(effDepth[nd.Block])
+			if f.Blocks[nd.Block].IsLoopHdr && effDepth[nd.Block] > 0 {
+				hdrW *= 4
+			}
+			// In huge unrolled single-block loops (>512 ops), sparse top/bottom
+			// Phis (<=3 uses across thousands of ops, e.g. SHA-256 initial state
+			// a0..h0) must use their true span so they don't pin 8 GPRs across
+			// all 64 rounds and force 1000+ inner-round spills.
+			if w <= hdrW*24 {
+				phiCapSpan = false
+			}
+		}
+		if (phiCapSpan || (nd.Op == OpParam && w >= 4) || (hasHighFanout && gepBaseFanout[v] >= 3)) && span > 256 {
 			span = 256
 		}
 		density := (w * 1024) / span
