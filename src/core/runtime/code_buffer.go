@@ -27,7 +27,7 @@ var stagingCodeCache struct {
 
 func acquireStagingCodeMem(capacity int) ([]byte, error) {
 	need := capacity
-	if need <= maxCachedStagingCodeBytes {
+	if enableMmapReuseCache && need <= maxCachedStagingCodeBytes {
 		stagingCodeCache.mu.Lock()
 		mem := stagingCodeCache.mem
 		if len(mem) >= need {
@@ -44,7 +44,7 @@ func releaseStagingCodeMem(mem []byte) error {
 	if len(mem) == 0 {
 		return nil
 	}
-	if len(mem) <= maxCachedStagingCodeBytes {
+	if enableMmapReuseCache && len(mem) <= maxCachedStagingCodeBytes {
 		stagingCodeCache.mu.Lock()
 		prev := stagingCodeCache.mem
 		if len(mem) > len(prev) {

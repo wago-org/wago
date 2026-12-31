@@ -9,4 +9,7 @@
 
 package runtime
 
-const codeStreamBufLimit = 128 << 10
+const (
+	codeStreamBufLimit   = 128 << 10
+	enableMmapReuseCache = true
+)

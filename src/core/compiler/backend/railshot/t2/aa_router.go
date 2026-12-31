@@ -391,20 +391,13 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 		t2Div = 5
 	} else if totalBytes < 256<<10 {
 		// Medium-small modules (64 KiB .. 256 KiB with > 96 funcs, e.g. Rust/C
-		// parsers & image codecs): keep hot compute & parser loops on T3
-		// and give remaining loops a lean O(N) T2 budget. On ARM64 (31 GPRs),
-		// T1 stays fast enough to tighten T3/T2 budgets further.
-		if goruntime.GOARCH == "arm64" {
-			maxT3 = 36 << 10
-			maxT2 = 40 << 10
-			t3Div = 6
-			t2Div = 5
-		} else {
-			maxT3 = 48 << 10
-			maxT2 = 56 << 10
-			t3Div = 5
-			t2Div = 4
-		}
+		// parsers, DSP/FFT, & codecs): give hot compute, automaton, and parser
+		// loops generous T3 headroom so trait/indirect-dispatched hot kernels
+		// never fall out of T3.
+		maxT3 = 96 << 10
+		maxT2 = 48 << 10
+		t3Div = 2
+		t2Div = 5
 	} else if totalBytes < 1024<<10 {
 		// Sub-1 MiB modules (256 KiB .. 1024 KiB): laser-focus T3 on the hottest
 		// compute loops, lean T2 on remaining loops, and T1 on cold glue.
@@ -583,13 +576,6 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 				t3Limit := t3Budget
 				if in.has(RouteExportHot) && totalBytes <= 1024<<10 {
 					floor := 96 << 10
-					if totalBytes < 256<<10 {
-						if goruntime.GOARCH == "arm64" {
-							floor = 28 << 10
-						} else {
-							floor = 48 << 10
-						}
-					}
 					if t3Limit < floor {
 						t3Limit = floor
 					}

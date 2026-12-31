@@ -30,7 +30,7 @@ var scratchArenaCache struct {
 
 func acquireScratchArenaMem(capacity int) ([]byte, int, error) {
 	need := roundUpPage(capacity)
-	if need <= maxCachedScratchArenaBytes {
+	if enableMmapReuseCache && need <= maxCachedScratchArenaBytes {
 		scratchArenaCache.mu.Lock()
 		bestIdx := -1
 		for i := range scratchArenaCache.slots {
@@ -55,7 +55,7 @@ func releaseScratchArenaMem(mem []byte, dirtyWater int) error {
 	if len(mem) == 0 {
 		return nil
 	}
-	if len(mem) <= maxCachedScratchArenaBytes {
+	if enableMmapReuseCache && len(mem) <= maxCachedScratchArenaBytes {
 		scratchArenaCache.mu.Lock()
 		replaceIdx := -1
 		for i := range scratchArenaCache.slots {

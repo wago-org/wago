@@ -7878,7 +7878,20 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 						if dominates(preID, hdrID) {
 							pb := &f.Blocks[preID]
 							wantPre := pb.Succ0 == hdrID
-							if cLim2, k2 := matchBoundCond(pb.TermCond, wantPre, initVal); cLim2 == candLim && (k2 == 2 || (k2 == 1 && c0 == 0) || (k2 == 3 && int32(c0) >= 0)) {
+							cLim2, k2 := matchBoundCond(pb.TermCond, wantPre, initVal)
+							if cLim2 != candLim {
+								// Preheader guard may compare a different OpConstI32(c0) node against candLim.
+								cvPre, _ := unwrapEqz(pb.TermCond, wantPre)
+								if cvPre != NoVal && int(cvPre) < nNodes {
+									pnd := &f.Nodes[cvPre]
+									if c, okC := isConstU32(pnd.Arg0); okC && c == c0 {
+										cLim2, k2 = matchBoundCond(pb.TermCond, wantPre, pnd.Arg0)
+									} else if c, okC := isConstU32(pnd.Arg1); okC && c == c0 {
+										cLim2, k2 = matchBoundCond(pb.TermCond, wantPre, pnd.Arg1)
+									}
+								}
+							}
+							if cLim2 == candLim && (k2 == 2 || (k2 == 1 && c0 == 0) || (k2 == 3 && int32(c0) >= 0)) {
 								c0LtU = true
 								if k2 == 3 {
 									nn = true
@@ -7925,8 +7938,11 @@ func (f *zRareFunc) elimLoopBoundsChecks() bool {
 							ok = step == 1 && c0 == 0
 						case 2: // i <u lim
 							ok = true
-						case 3: // i <s lim
-							ok = step == 1 && c0 == 0 && nn
+						case 3: // i <s lim (starting at 0, step 1 -> entering body proves 0 <s lim, so lim > 0!)
+							if step == 1 && c0 == 0 {
+								ok = true
+								nn = true
+							}
 						}
 						if ok {
 							lim = candLim
