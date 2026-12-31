@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -442,8 +443,8 @@ func decodeCaseValues(vals []CaseValue) ([]Value, error) {
 			out[i] = ValueF64(v)
 		default:
 			v, err := strconv.ParseInt(cv.Value, 0, 32)
-			if err != nil {
-				return nil, err
+			if err != nil || v < math.MinInt32 || v > math.MaxInt32 {
+				return nil, fmt.Errorf("invalid i32 %q: %v", cv.Value, err)
 			}
 			out[i] = ValueI32(int32(v))
 		}

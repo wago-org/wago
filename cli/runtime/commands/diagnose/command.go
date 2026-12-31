@@ -11,6 +11,7 @@ package diagnose
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -205,8 +206,8 @@ func parseCaseArgs(mod *impl.Module, fn, raw string) ([]impl.Value, error) {
 			out = append(out, impl.ValueF64(v))
 		default:
 			v, err := strconv.ParseInt(p, 0, 32)
-			if err != nil {
-				return nil, fmt.Errorf("arg %d (%q): %w", i, p, err)
+			if err != nil || v < math.MinInt32 || v > math.MaxInt32 {
+				return nil, fmt.Errorf("arg %d (%q): invalid i32: %v", i, p, err)
 			}
 			out = append(out, impl.ValueI32(int32(v)))
 		}
