@@ -138,22 +138,22 @@ func (in *Instance) invokeDirectIntEntry(directEntry uintptr, paramSlots, result
 	switch paramSlots {
 	case 4:
 		if fixedIntArgumentIsNarrow(8, scalarWideMask) {
-			a3 = uint64(uint32(a3))
+			a3 &= 0xffffffff
 		}
 		fallthrough
 	case 3:
 		if fixedIntArgumentIsNarrow(4, scalarWideMask) {
-			a2 = uint64(uint32(a2))
+			a2 &= 0xffffffff
 		}
 		fallthrough
 	case 2:
 		if fixedIntArgumentIsNarrow(2, scalarWideMask) {
-			a1 = uint64(uint32(a1))
+			a1 &= 0xffffffff
 		}
 		fallthrough
 	case 1:
 		if fixedIntArgumentIsNarrow(1, scalarWideMask) {
-			a0 = uint64(uint32(a0))
+			a0 &= 0xffffffff
 		}
 	}
 	var result uint64
