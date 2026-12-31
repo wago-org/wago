@@ -58,6 +58,50 @@ func (f *zRareFunc) runSLPVectorize(allowFullSIMD bool) bool {
 		}
 	}
 
+	// Fast pre-check: bail out before allocating `uses` and scanning every
+	// node's args unless at least one non-skipped block has >= 2 eligible
+	// 32/64-bit loads or stores.
+	hasCandBlk := false
+	for _, bid := range f.RPO {
+		if skipVecLoop != nil && skipVecLoop[bid] {
+			continue
+		}
+		b := &f.Blocks[bid]
+		if len(b.Nodes) < 2 {
+			continue
+		}
+		sc, lc := 0, 0
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			if nd.Op == OpStore || nd.Op == OpLoad {
+				flags := nd.Sub & MemFlagMask
+				if flags == 0 || flags == MemHostBaseFlag || flags == MemConstBaseFlag {
+					baseSub := nd.Sub &^ MemFlagMask
+					if baseSub == MemF32 || baseSub == MemF64 || baseSub == MemI32 || baseSub == MemI64 {
+						if nd.Op == OpStore {
+							sc++
+						} else {
+							lc++
+						}
+						if sc >= 2 || lc >= 2 {
+							hasCandBlk = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if hasCandBlk {
+			break
+		}
+	}
+	if !hasCandBlk {
+		return false
+	}
+
 	// Count total uses of every node so we only vectorize scalar trees whose
 	// intermediate ops/loads become dead (avoiding duplicate scalar + vector work).
 	nNodes := len(f.Nodes)

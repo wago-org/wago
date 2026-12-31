@@ -4296,24 +4296,17 @@ func (f *Func) runLocalCSE() bool {
 		a1    uint16
 		a2    uint16
 	}
-	var remap []uint16
+	var remap []uint16 // stores newV+1 (0 == unmapped) so SlabMake zero-init replaces O(N) NoVal fill
 	hasRemap := false
 	setRemap := func(oldV, newV uint16) {
 		if remap == nil {
-			remap = SlabMakeNoZero[uint16](f.TmpSlab, len(f.Nodes)+64)
-			for i := range remap {
-				remap[i] = NoVal
-			}
+			remap = SlabMake[uint16](f.TmpSlab, len(f.Nodes)+64)
 		} else if int(oldV) >= len(remap) {
-			oldLen := len(remap)
-			next := SlabMakeNoZero[uint16](f.TmpSlab, len(f.Nodes)+64)
+			next := SlabMake[uint16](f.TmpSlab, len(f.Nodes)+64)
 			copy(next, remap)
-			for i := oldLen; i < len(next); i++ {
-				next[i] = NoVal
-			}
 			remap = next
 		}
-		remap[oldV] = newV
+		remap[oldV] = newV + 1
 		hasRemap = true
 	}
 	resolve := func(v uint16) uint16 {
@@ -4322,10 +4315,10 @@ func (f *Func) runLocalCSE() bool {
 		}
 		for int(v) < len(remap) {
 			nv := remap[v]
-			if nv == NoVal {
+			if nv == 0 {
 				return v
 			}
-			v = nv
+			v = nv - 1
 		}
 		return v
 	}
@@ -4868,24 +4861,17 @@ func (f *Func) runDomGVN() bool {
 		return false, false
 	}
 
-	var remap []uint16
+	var remap []uint16 // stores newV+1 (0 == unmapped) so SlabMake zero-init replaces O(N) NoVal fill
 	hasRemap := false
 	setRemap := func(oldV, newV uint16) {
 		if remap == nil {
-			remap = SlabMakeNoZero[uint16](f.TmpSlab, len(f.Nodes)+64)
-			for i := range remap {
-				remap[i] = NoVal
-			}
+			remap = SlabMake[uint16](f.TmpSlab, len(f.Nodes)+64)
 		} else if int(oldV) >= len(remap) {
-			oldLen := len(remap)
-			next := SlabMakeNoZero[uint16](f.TmpSlab, len(f.Nodes)+64)
+			next := SlabMake[uint16](f.TmpSlab, len(f.Nodes)+64)
 			copy(next, remap)
-			for i := oldLen; i < len(next); i++ {
-				next[i] = NoVal
-			}
 			remap = next
 		}
-		remap[oldV] = newV
+		remap[oldV] = newV + 1
 		hasRemap = true
 	}
 	resolve := func(v uint16) uint16 {
@@ -4894,20 +4880,22 @@ func (f *Func) runDomGVN() bool {
 		}
 		for int(v) < len(remap) {
 			nv := remap[v]
-			if nv == NoVal {
+			if nv == 0 {
 				return v
 			}
-			v = nv
+			v = nv - 1
 		}
 		return v
 	}
 
 	tblSz := 64
-	for tblSz < nNodes+nNodes/4 {
+	for tblSz < nNodes+nNodes/4 && tblSz < 2048 {
 		tblSz <<= 1
 	}
 	seenTbl := SlabMake[gvnSlot](f.TmpSlab, tblSz)
 	seenMask := uint32(tblSz - 1)
+	seenCap := (tblSz * 3) / 4
+	seenOcc := 0
 	hashGVN := func(k gvnKey) uint32 {
 		h := uint32(k.op)*0x9e3779b1 ^ uint32(k.sub)*0x85ebca6b ^ uint32(k.typ)*0xc2b2ae35 ^ uint32(k.scale)*0x517cc1b7
 		h ^= k.imm32 * 0x27d4eb2d
@@ -4929,7 +4917,7 @@ func (f *Func) runDomGVN() bool {
 		}
 		return v
 	}
-	undo := SlabCap[undoEntry](f.TmpSlab, min(nNodes, 1024))
+	undo := SlabCap[undoEntry](f.TmpSlab, max(nNodes, 1024))
 	var callEpoch, memEpochGen, globEpochGen uint32
 
 	cleanEdge := func(bid uint16, parent int, writes []bool) bool {
@@ -5048,11 +5036,16 @@ func (f *Func) runDomGVN() bool {
 							}
 							slot = (slot + 1) & seenMask
 						}
-						undo = append(undo, undoEntry{slot: slot, prev: prev, had: hit})
-						seenTbl[slot] = gvnSlot{
-							key: k,
-							val: gvnVal{nid: sv, domDepth: domDepth, loopDepth: b.LoopDepth, callEpoch: curEpoch, memEpoch: curMemEpoch, globEpoch: curGlobEpoch},
-							occ: true,
+						if hit || seenOcc < seenCap {
+							undo = append(undo, undoEntry{slot: slot, prev: prev, had: hit})
+							if !hit {
+								seenOcc++
+							}
+							seenTbl[slot] = gvnSlot{
+								key: k,
+								val: gvnVal{nid: sv, domDepth: domDepth, loopDepth: b.LoopDepth, callEpoch: curEpoch, memEpoch: curMemEpoch, globEpoch: curGlobEpoch},
+								occ: true,
+							}
 						}
 					}
 				}
@@ -5086,11 +5079,16 @@ func (f *Func) runDomGVN() bool {
 								}
 								slot = (slot + 1) & seenMask
 							}
-							undo = append(undo, undoEntry{slot: slot, prev: prev, had: hit})
-							seenTbl[slot] = gvnSlot{
-								key: k,
-								val: gvnVal{nid: sv, domDepth: domDepth, loopDepth: b.LoopDepth, callEpoch: curEpoch, memEpoch: curMemEpoch, globEpoch: curGlobEpoch},
-								occ: true,
+							if hit || seenOcc < seenCap {
+								undo = append(undo, undoEntry{slot: slot, prev: prev, had: hit})
+								if !hit {
+									seenOcc++
+								}
+								seenTbl[slot] = gvnSlot{
+									key: k,
+									val: gvnVal{nid: sv, domDepth: domDepth, loopDepth: b.LoopDepth, callEpoch: curEpoch, memEpoch: curMemEpoch, globEpoch: curGlobEpoch},
+									occ: true,
+								}
 							}
 						}
 					}
@@ -5119,8 +5117,11 @@ func (f *Func) runDomGVN() bool {
 					f.Nodes[prev.nid].Typ == nd.Typ && f.Nodes[prev.nid].IsGCRef == nd.IsGCRef {
 					setRemap(nid, prev.nid)
 					nd.Dead = true
-				} else {
+				} else if hit || seenOcc < seenCap {
 					undo = append(undo, undoEntry{slot: slot, prev: prev, had: hit})
+					if !hit {
+						seenOcc++
+					}
 					seenTbl[slot] = gvnSlot{
 						key: k,
 						val: gvnVal{nid: nid, domDepth: domDepth, loopDepth: b.LoopDepth, callEpoch: curEpoch, memEpoch: curMemEpoch, globEpoch: curGlobEpoch},
@@ -5161,8 +5162,11 @@ func (f *Func) runDomGVN() bool {
 					f.Nodes[prev.nid].Typ == nd.Typ && f.Nodes[prev.nid].IsGCRef == nd.IsGCRef {
 					setRemap(nid, prev.nid)
 					nd.Dead = true
-				} else {
+				} else if hit || seenOcc < seenCap {
 					undo = append(undo, undoEntry{slot: slot, prev: prev, had: hit})
+					if !hit {
+						seenOcc++
+					}
 					seenTbl[slot] = gvnSlot{
 						key: k,
 						val: gvnVal{nid: nid, domDepth: domDepth, loopDepth: b.LoopDepth, callEpoch: curEpoch, memEpoch: curMemEpoch, globEpoch: curGlobEpoch},
@@ -5203,8 +5207,11 @@ func (f *Func) runDomGVN() bool {
 				domDepth-prev.domDepth <= 4 {
 				setRemap(nid, prev.nid)
 				nd.Dead = true
-			} else {
+			} else if hit || seenOcc < seenCap {
 				undo = append(undo, undoEntry{slot: slot, prev: prev, had: hit})
+				if !hit {
+					seenOcc++
+				}
 				seenTbl[slot] = gvnSlot{
 					key: k,
 					val: gvnVal{nid: nid, domDepth: domDepth, loopDepth: b.LoopDepth, callEpoch: curEpoch, memEpoch: curMemEpoch, globEpoch: curGlobEpoch},
@@ -5221,6 +5228,7 @@ func (f *Func) runDomGVN() bool {
 				seenTbl[u.slot].val = u.prev
 			} else {
 				seenTbl[u.slot].occ = false
+				seenOcc--
 			}
 		}
 		undo = undo[:mark]

@@ -754,6 +754,7 @@ type BuildConfig struct {
 	LocalTypes           []MachineType
 	Body                 []byte
 	AllowInline          bool
+	FastTier             bool
 	RegABIEnabled        bool
 	InHotCaller          bool
 	CalleeClobbers       []CalleeClobber
@@ -831,9 +832,10 @@ type Block struct {
 	Term          TermKind
 	TermTrapCode  uint8
 	IsLoopHdr     bool
-	TermOvf       bool // TermBranch tests overflow flag set by TermCond
-	HasVecPlan    bool // true when VecPlan is attached and valid for this loop header
-	Unrolled      bool // true once loop has been runtime-unrolled into a main 4x block
+	TermOvf       bool  // TermBranch tests overflow flag set by TermCond
+	HasVecPlan    bool  // true when VecPlan is attached and valid for this loop header
+	VecMatchState uint8 // 0=unknown, 1=not vectorizable, 2=vectorizable (cached across unroll passes)
+	Unrolled      bool  // true once loop has been runtime-unrolled into a main 4x block
 }
 
 type Interval struct {
@@ -1517,6 +1519,7 @@ func (f *Func) IsLo32Protected(r Reg, pos int32) bool {
 func (f *Func) InvalidateVecPlans() {
 	for i := range f.Blocks {
 		f.Blocks[i].HasVecPlan = false
+		f.Blocks[i].VecMatchState = 0
 	}
 	if f.VecPlans != nil {
 		clear(f.VecPlans)
@@ -1524,15 +1527,32 @@ func (f *Func) InvalidateVecPlans() {
 }
 
 // IsVectorizableLoop reports whether loop header hdrID has a matched VecPlan
-// or satisfies the backend's attached VecLoopMatcher.
+// or satisfies the backend's attached VecLoopMatcher, caching the result per
+// loop header until InvalidateVecPlans() is called.
 func (f *Func) IsVectorizableLoop(hdrID uint16) bool {
-	if int(hdrID) < len(f.Blocks) && f.Blocks[hdrID].HasVecPlan {
-		return true
+	if int(hdrID) < len(f.Blocks) {
+		b := &f.Blocks[hdrID]
+		if b.HasVecPlan || b.VecMatchState == 2 {
+			return true
+		}
+		if b.VecMatchState == 1 {
+			return false
+		}
 	}
+	var matched bool
 	if f.VecLoopMatcher != nil {
-		return f.VecLoopMatcher(f, hdrID)
+		matched = f.VecLoopMatcher(f, hdrID)
+	} else {
+		matched = f.MatchVecPlan(hdrID) != nil
 	}
-	return f.MatchVecPlan(hdrID) != nil
+	if int(hdrID) < len(f.Blocks) {
+		if matched {
+			f.Blocks[hdrID].VecMatchState = 2
+		} else {
+			f.Blocks[hdrID].VecMatchState = 1
+		}
+	}
+	return matched
 }
 
 var funcFastSlot struct {

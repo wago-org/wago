@@ -230,55 +230,6 @@ func (zColdNeon) matchNeonIndexedCopyLoop(f *irFunc, hdrID uint16) (neonIndexedC
 		return plan, false
 	}
 
-	// Ensure no non-stepping value defined in hdrID escapes.
-	for _, bid := range f.RPO {
-		if bid == hdrID {
-			continue
-		}
-		ob := &f.Blocks[bid]
-		checkUse := func(v uint16) bool {
-			if v == railIRNoVal || int(v) >= len(f.Nodes) {
-				return true
-			}
-			vn := &f.Nodes[v]
-			if vn.Dead || vn.Op.IsConst() || vn.Block != hdrID {
-				return true
-			}
-			return v == idxPhiID || v == idxNextID || (cntPhiID != railIRNoVal && (v == cntPhiID || v == cntNextID))
-		}
-		if !checkUse(ob.TermCond) {
-			return plan, false
-		}
-		for _, pnid := range ob.Phis {
-			if f.Nodes[pnid].Dead || f.Nodes[pnid].Op != irPhi {
-				continue
-			}
-			pd := &f.Phis[f.Nodes[pnid].Arg0]
-			for k := uint16(0); k < pd.InCount; k++ {
-				if !checkUse(f.PhiInputs[pd.InStart+uint32(k)].Val) {
-					return plan, false
-				}
-			}
-		}
-		for _, nid := range ob.Nodes {
-			nd := &f.Nodes[nid]
-			if nd.Dead || nd.Op.IsConst() {
-				continue
-			}
-			args, nA, extra := f.NodeArgs(nd)
-			for i := 0; i < nA; i++ {
-				if !checkUse(args[i]) {
-					return plan, false
-				}
-			}
-			for _, av := range extra {
-				if !checkUse(av) {
-					return plan, false
-				}
-			}
-		}
-	}
-
 	// Decompose address: invBase? + idxPhiID + constOff.
 	var matchAddr func(v uint16, depth int) (inv uint16, off int64, ok bool)
 	matchAddr = func(v uint16, depth int) (uint16, int64, bool) {
@@ -510,6 +461,56 @@ func (zColdNeon) matchNeonIndexedCopyLoop(f *irFunc, hdrID uint16) (neonIndexedC
 	}
 	if (stepNode != railIRNoVal || isConstBwd) && (nStores != 1 || elemSz != 1 || plan.cmpOp != irI32Ne || (stepNode != railIRNoVal && (minSAdd != 0 || minSMem != 0 || minDAdd != 0 || minDMem != 0))) {
 		return plan, false
+	}
+
+	// Ensure no non-stepping value defined in hdrID escapes (checked last so
+	// 99%+ of non-copy loops reject in O(loopBody) without scanning f.RPO).
+	for _, bid := range f.RPO {
+		if bid == hdrID {
+			continue
+		}
+		ob := &f.Blocks[bid]
+		checkUse := func(v uint16) bool {
+			if v == railIRNoVal || int(v) >= len(f.Nodes) {
+				return true
+			}
+			vn := &f.Nodes[v]
+			if vn.Dead || vn.Op.IsConst() || vn.Block != hdrID {
+				return true
+			}
+			return v == idxPhiID || v == idxNextID || (cntPhiID != railIRNoVal && (v == cntPhiID || v == cntNextID))
+		}
+		if !checkUse(ob.TermCond) {
+			return plan, false
+		}
+		for _, pnid := range ob.Phis {
+			if f.Nodes[pnid].Dead || f.Nodes[pnid].Op != irPhi {
+				continue
+			}
+			pd := &f.Phis[f.Nodes[pnid].Arg0]
+			for k := uint16(0); k < pd.InCount; k++ {
+				if !checkUse(f.PhiInputs[pd.InStart+uint32(k)].Val) {
+					return plan, false
+				}
+			}
+		}
+		for _, nid := range ob.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op.IsConst() {
+				continue
+			}
+			args, nA, extra := f.NodeArgs(nd)
+			for i := 0; i < nA; i++ {
+				if !checkUse(args[i]) {
+					return plan, false
+				}
+			}
+			for _, av := range extra {
+				if !checkUse(av) {
+					return plan, false
+				}
+			}
+		}
 	}
 
 	plan.idxPhiID = idxPhiID

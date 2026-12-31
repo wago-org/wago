@@ -1206,6 +1206,12 @@ func (f *zColdFunc) unrollSmallInnerLoops(factor int) bool {
 	lazyBuilt := false
 	var useBlkEpoch []uint32
 	var curUseEp uint32
+	var curValArr []uint16
+	var curValEpoch []uint32
+	var curEp uint32
+	var cloneValArr []uint16
+	var cloneEpoch []uint32
+	var curCloneEp uint32
 	candBlks := SlabCap[uint16](f.TmpSlab, 16)
 	unrolledAny := false
 
@@ -1645,9 +1651,20 @@ func (f *zColdFunc) unrollSmallInnerLoops(factor int) bool {
 		}
 
 		origN := len(f.Nodes)
-		curValArr := SlabMakeNoZero[uint16](f.TmpSlab, origN)
-		curValEpoch := SlabMake[uint32](f.TmpSlab, origN)
-		const curEp uint32 = 1
+		if cap(curValArr) < origN {
+			sz := origN + 256
+			curValArr = SlabMakeNoZero[uint16](f.TmpSlab, sz)[:origN]
+			curValEpoch = SlabMake[uint32](f.TmpSlab, sz)[:origN]
+			curEp = 0
+		} else {
+			prevLen := len(curValEpoch)
+			curValArr = curValArr[:origN]
+			curValEpoch = curValEpoch[:origN]
+			if origN > prevLen {
+				clear(curValEpoch[prevLen:])
+			}
+		}
+		curEp++
 		for _, v := range inLoopDefList {
 			if int(v) < origN {
 				curValEpoch[v] = curEp
@@ -1660,9 +1677,19 @@ func (f *zColdFunc) unrollSmallInnerLoops(factor int) bool {
 			}
 			return v
 		}
-		cloneValArr := SlabMakeNoZero[uint16](f.TmpSlab, origN)
-		cloneEpoch := SlabMake[uint32](f.TmpSlab, origN)
-		var curCloneEp uint32
+		if cap(cloneValArr) < origN {
+			sz := origN + 256
+			cloneValArr = SlabMakeNoZero[uint16](f.TmpSlab, sz)[:origN]
+			cloneEpoch = SlabMake[uint32](f.TmpSlab, sz)[:origN]
+			curCloneEp = 0
+		} else {
+			prevLen := len(cloneEpoch)
+			cloneValArr = cloneValArr[:origN]
+			cloneEpoch = cloneEpoch[:origN]
+			if origN > prevLen {
+				clear(cloneEpoch[prevLen:])
+			}
+		}
 		prevLatch := lp.latchID
 		clonedBlks := SlabCap[uint16](f.TmpSlab, (effFactor-1)*len(loopBlks))
 		for pi := range existPatches {

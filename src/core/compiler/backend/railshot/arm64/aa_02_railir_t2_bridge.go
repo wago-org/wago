@@ -170,7 +170,7 @@ func planARM64ModuleTiers(m *wasm.Module, allHints []funcHints, hostAdapters []b
 			Flags:      rf,
 		}
 	}
-	if !forceAll && n > 128 {
+	if !forceAll && n > 96 {
 		t2.MarkExportHot(m, infos)
 	}
 	return t2.PlanModuleTiersWithScratch(infos, forceAll, routeArena)

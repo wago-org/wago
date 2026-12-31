@@ -285,7 +285,7 @@ func (*zT1Fn) compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeL
 	f.nParams, f.nLocals = len(ft.Params), nLocals
 	f.localType, f.localSlot, f.locals = localType, localSlot, locals
 	f.globalReg = globalReg[:0]
-	f.guardMode, f.boundsFacts = guardMode, boundsFacts
+	f.guardMode, f.boundsFacts = guardMode, boundsFacts && !(coldLarge && !hints.flags.has(hintHasLoop))
 	f.coldLarge = coldLarge
 	f.conditionalBoundsSized = len(c.BodyBytes) >= 1024
 	f.interruptible = interruptible

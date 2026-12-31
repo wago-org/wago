@@ -128,19 +128,6 @@ type Asm struct {
 
 // word appends one 32-bit instruction little-endian.
 func (a *Asm) word(w uint32) {
-	end := len(a.B)
-	if cap(a.B)-end < 4 {
-		a.appendWordWithGrowth(w)
-		return
-	}
-	a.B = a.B[:end+4]
-	binary.LittleEndian.PutUint32(a.B[end:], w)
-}
-
-// Keep append's slow path out of inlined emitter bodies.
-//
-//go:noinline
-func (a *Asm) appendWordWithGrowth(w uint32) {
 	a.B = append(a.B, byte(w), byte(w>>8), byte(w>>16), byte(w>>24))
 }
 

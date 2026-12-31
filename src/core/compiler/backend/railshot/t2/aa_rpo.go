@@ -15,6 +15,33 @@ type irRPOFrame struct {
 // ComputeRPO computes reverse postorder, prunes dead predecessors, and marks loop headers/depths.
 func (f *Func) ComputeRPO() {
 	n := len(f.Blocks)
+	if n == 1 {
+		b := &f.Blocks[0]
+		if b.Term == TermBranch && b.TermCond != NoVal && f.Nodes[b.TermCond].Op == OpConstI32 {
+			if uint32(f.Nodes[b.TermCond].Imm64) == 0 {
+				b.Succ0 = b.Succ1
+			}
+			b.Succ1 = NoBlock
+			b.Term = TermJump
+			b.TermCond = NoVal
+		}
+		if cap(f.RPO) < 1 {
+			f.RPO = SlabCap[uint16](f.Slab, 1)
+		}
+		f.RPO = f.RPO[:1]
+		f.RPO[0] = 0
+		isLoop := (b.Term == TermJump && b.Succ0 == 0) || (b.Term == TermBranch && (b.Succ0 == 0 || b.Succ1 == 0))
+		b.IsLoopHdr = isLoop
+		if isLoop {
+			b.LoopDepth = 1
+			b.LoopEndBlk = 0
+		} else {
+			b.LoopDepth = 0
+			b.LoopEndBlk = NoBlock
+		}
+		f.HasAnyLoop = isLoop
+		return
+	}
 	// Fold constant-condition branches before RPO so untaken arms (common after
 	// inlining helpers with constant mode/flag params) are pruned completely.
 	prunedAny := false
@@ -83,12 +110,15 @@ func (f *Func) ComputeRPO() {
 		if f.HasAnyCall {
 			blkHasCall = SlabMake[bool](f.TmpSlab, n)
 		}
-		for i := 0; i < n; i++ {
+		loopBlks := SlabCap[uint16](f.TmpSlab, n)
+		for i := n - 1; i >= 0; i-- {
 			b := &f.Blocks[i]
 			if b.Term == TermReturn || b.Term == TermTrap || b.Term == TermTailCall {
 				alwaysExits[i] = true
+			} else if b.LoopDepth > 0 {
+				loopBlks = append(loopBlks, uint16(i))
 			}
-			if blkHasCall != nil {
+			if blkHasCall != nil && b.LoopDepth > 0 {
 				for _, nid := range b.Nodes {
 					nd := &f.Nodes[nid]
 					if nd.Dead {
@@ -107,14 +137,11 @@ func (f *Func) ComputeRPO() {
 		}
 		for changed := true; changed; {
 			changed = false
-			for i := n - 1; i >= 0; i-- {
+			for _, i := range loopBlks {
 				if alwaysExits[i] {
 					continue
 				}
 				b := &f.Blocks[i]
-				if b.LoopDepth == 0 {
-					continue
-				}
 				switch b.Term {
 				case TermJump:
 					if b.Succ0 != NoBlock && (alwaysExits[b.Succ0] || f.Blocks[b.Succ0].LoopDepth < b.LoopDepth) {
@@ -138,9 +165,9 @@ func (f *Func) ComputeRPO() {
 		if anyCallBlk {
 			for changed := true; changed; {
 				changed = false
-				for i := n - 1; i >= 0; i-- {
+				for _, i := range loopBlks {
 					b := &f.Blocks[i]
-					if blkHasCall[i] || b.IsLoopHdr || b.LoopDepth == 0 {
+					if blkHasCall[i] || b.IsLoopHdr {
 						continue
 					}
 					if b.Term == TermJump && b.Succ0 != NoBlock &&

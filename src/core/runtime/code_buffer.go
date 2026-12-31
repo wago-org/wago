@@ -14,8 +14,57 @@ import (
 	"fmt"
 	"os"
 	goruntime "runtime"
+	"sync"
 	"unsafe"
 )
+
+const maxCachedStagingCodeBytes = 8 << 20
+
+var stagingCodeCache struct {
+	mu  sync.Mutex
+	mem []byte
+}
+
+func acquireStagingCodeMem(capacity int) ([]byte, error) {
+	need := capacity
+	if need <= maxCachedStagingCodeBytes {
+		stagingCodeCache.mu.Lock()
+		mem := stagingCodeCache.mem
+		if len(mem) >= need {
+			stagingCodeCache.mem = nil
+			stagingCodeCache.mu.Unlock()
+			return mem, nil
+		}
+		stagingCodeCache.mu.Unlock()
+	}
+	return mmapRW(capacity)
+}
+
+func releaseStagingCodeMem(mem []byte) error {
+	if len(mem) == 0 {
+		return nil
+	}
+	if len(mem) <= maxCachedStagingCodeBytes {
+		stagingCodeCache.mu.Lock()
+		prev := stagingCodeCache.mem
+		if len(mem) > len(prev) {
+			stagingCodeCache.mem = mem
+			stagingCodeCache.mu.Unlock()
+			if prev != nil {
+				return munmap(prev)
+			}
+			return nil
+		}
+		stagingCodeCache.mu.Unlock()
+	}
+	return munmap(mem)
+}
+
+// ReleaseStagingCodeMem returns an anonymous RW staging mapping to the
+// reusable staging cache (or unmaps it if larger than the cache cap).
+func ReleaseStagingCodeMem(mem []byte) error {
+	return releaseStagingCodeMem(mem)
+}
 
 // CodeBuffer owns a growable off-heap machine-code image. It is writable while
 // the compiler appends and patches code, then permanently sealed executable.
@@ -99,7 +148,7 @@ func NewDeferredCompilerCodeBuffer(capacity, bodyBytes, functions int, mapped bo
 	if mapped && capacity >= minMapped && (capacity <= 8<<20 || capacity >= 64<<20 || codeStagingFileSupported) {
 		// If a Darwin backing file cannot be created, preserve the ordinary
 		// heap path instead of imposing a new filesystem requirement.
-		if codeStagingLargeDarwin && capacity >= 2<<20 && bodyBytes >= 64<<10 {
+		if codeStagingLargeDarwin && capacity >= 8<<20 && bodyBytes >= 64<<10 {
 			stagingCapacity := capacity
 			if capacity >= 64<<20 {
 				const maxInt = int(^uint(0) >> 1)
@@ -137,7 +186,7 @@ func NewStagingCodeBuffer(capacity int) (*CodeBuffer, error) {
 	if capacity < 0 {
 		return nil, fmt.Errorf("jit: negative code capacity %d", capacity)
 	}
-	mem, err := mmapRW(capacity)
+	mem, err := acquireStagingCodeMem(capacity)
 	if err != nil {
 		return nil, err
 	}
@@ -560,7 +609,12 @@ func (b *CodeBuffer) Close() error {
 		b.mem = nil
 		return nil
 	}
-	currentErr := b.unmap(b.mem)
+	var currentErr error
+	if b.staging && !b.sealed && b.ops == nil && b.file == nil {
+		currentErr = releaseStagingCodeMem(b.mem)
+	} else {
+		currentErr = b.unmap(b.mem)
+	}
 	if currentErr == nil {
 		b.mem = nil
 	}
