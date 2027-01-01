@@ -14,5 +14,5 @@ const (
 	slabReclaimThreshold  = 512 << 10 // avoid per-function madvise thrashing on standard Go; ReleaseFunc reclaims at module end
 	coreReclaimThreshold  = 512 << 10
 	slabUseCoreArena      = true
-	maxDenseLivenessWords = 24576
+	maxDenseLivenessWords = 131072
 )

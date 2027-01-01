@@ -1560,7 +1560,7 @@ func (f *Func) promoteBlockHostBases(guardMode bool) {
 			var promoted [12]uint16
 			nProm := 0
 			for i := 0; i < nParams; i++ {
-				if ((memUses[i] >= 4 && (!f.HasAnyCall || otherUses[i] == 0)) || (f.targetArch() == ArchARM64 && f.Nodes[paramIDs[i]].Op == OpParam && len(f.Nodes) <= 2048 && memUses[i] >= 6 && memUses[i] >= 2*otherUses[i])) && nProm < 4 && len(f.Nodes) < MaxNodes-1 {
+				if ((memUses[i] >= 4 && (!f.HasAnyCall || otherUses[i] == 0)) || (f.targetArch() == ArchARM64 && ((memUses[i] >= 6 && memUses[i] >= 2*otherUses[i]) || memUses[i] >= 12))) && nProm < 4 && len(f.Nodes) < MaxNodes-1 {
 					hbID := uint16(len(f.Nodes))
 					f.Nodes = SlabAppendOne(f.Slab,
 
