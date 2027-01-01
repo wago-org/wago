@@ -403,11 +403,200 @@ func (zr *zRareFunc) peepholeUmulh() {
 // within block 0 and within each basic block (e.g. loop preheaders after LICM
 // or unrolled copies), eliminating redundant constant loads and register pressure.
 
+// peepholeMultiEqBitmask collapses 3+ way i32 equality OR chains against a
+// common value `x` with span < 64 (e.g. `c == ' ' || c == '\t' || c == '\n' || c == '\r'`)
+// into a single 64-bit bitmask test: `(x - base) <=u span && ((1ULL << (x - base)) & mask) != 0`.
+// Cuts 10-18 instruction compare-and-or trees in JSON/XML/HTTP/Markdown/SQL lexers down to 5 instructions.
+func (f *Func) peepholeMultiEqBitmask() {
+	if len(f.Nodes) < 6 || len(f.Nodes) >= MaxNodes-32 {
+		return
+	}
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		if len(b.Nodes) < 4 {
+			continue
+		}
+		var newNodes []uint16
+		for ni, nid := range b.Nodes {
+			if len(f.Nodes) >= MaxNodes-16 {
+				if newNodes != nil {
+					newNodes = append(newNodes, b.Nodes[ni:]...)
+				}
+				break
+			}
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op != OpI32Or || nd.Arg0 == NoVal || nd.Arg1 == NoVal {
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			// Flatten OpI32Or tree up to 8 leaves into equality constraints on a common x.
+			var work [8]uint16
+			work[0], work[1] = nd.Arg0, nd.Arg1
+			wLen := 2
+			var commonX uint16 = NoVal
+			var vals [16]uint32
+			nVals := 0
+			ok := true
+			addVal := func(x uint16, v uint32) bool {
+				if x == NoVal || int(x) >= len(f.Nodes) || f.Nodes[x].Op.IsConst() || f.Nodes[x].Typ != MtI32 {
+					return false
+				}
+				if commonX == NoVal {
+					commonX = x
+				} else if commonX != x {
+					return false
+				}
+				for i := 0; i < nVals; i++ {
+					if vals[i] == v {
+						return true
+					}
+				}
+				if nVals >= len(vals) {
+					return false
+				}
+				vals[nVals] = v
+				nVals++
+				return true
+			}
+			for wi := 0; wi < wLen; wi++ {
+				vid := work[wi]
+				if vid == NoVal || int(vid) >= len(f.Nodes) {
+					ok = false
+					break
+				}
+				vn := &f.Nodes[vid]
+				if vn.Dead {
+					ok = false
+					break
+				}
+				if vn.Op == OpI32Or {
+					if wLen+1 >= len(work) {
+						ok = false
+						break
+					}
+					work[wi] = vn.Arg0
+					work[wLen] = vn.Arg1
+					wLen++
+					wi--
+					continue
+				}
+				if vn.Op != OpI32Eq || vn.Arg0 == NoVal || vn.Arg1 == NoVal {
+					ok = false
+					break
+				}
+				a0, a1 := &f.Nodes[vn.Arg0], &f.Nodes[vn.Arg1]
+				var lhs uint16
+				var c uint32
+				if a1.Op == OpConstI32 && !a0.Op.IsConst() {
+					lhs, c = vn.Arg0, uint32(a1.Imm64)
+				} else if a0.Op == OpConstI32 && !a1.Op.IsConst() {
+					lhs, c = vn.Arg1, uint32(a0.Imm64)
+				} else {
+					ok = false
+					break
+				}
+				ln := &f.Nodes[lhs]
+				// Recognize `(x | (1<<k)) == c` where `(c & (1<<k)) != 0` as `x == c || x == (c &^ (1<<k))`.
+				if ln.Op == OpI32Or && ln.Arg0 != NoVal && ln.Arg1 != NoVal {
+					o0, o1 := &f.Nodes[ln.Arg0], &f.Nodes[ln.Arg1]
+					var ox uint16
+					var ob uint32
+					if o1.Op == OpConstI32 && !o0.Op.IsConst() {
+						ox, ob = ln.Arg0, uint32(o1.Imm64)
+					} else if o0.Op == OpConstI32 && !o1.Op.IsConst() {
+						ox, ob = ln.Arg1, uint32(o0.Imm64)
+					}
+					if ob != 0 && (ob&(ob-1)) == 0 && (c&ob) != 0 {
+						if !addVal(ox, c) || !addVal(ox, c&^ob) {
+							ok = false
+							break
+						}
+						continue
+					}
+				}
+				if !addVal(lhs, c) {
+					ok = false
+					break
+				}
+			}
+			if !ok || nVals < 3 || commonX == NoVal {
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			minV, maxV := vals[0], vals[0]
+			for i := 1; i < nVals; i++ {
+				if vals[i] < minV {
+					minV = vals[i]
+				}
+				if vals[i] > maxV {
+					maxV = vals[i]
+				}
+			}
+			if uint64(maxV)-uint64(minV) >= 64 {
+				if newNodes != nil {
+					newNodes = append(newNodes, nid)
+				}
+				continue
+			}
+			base := minV
+			if maxV < 64 {
+				base = 0
+			}
+			span := maxV - base
+			var mask uint64
+			for i := 0; i < nVals; i++ {
+				mask |= uint64(1) << (vals[i] - base)
+			}
+			if newNodes == nil {
+				newNodes = make([]uint16, ni, len(b.Nodes)+12)
+				copy(newNodes, b.Nodes[:ni])
+			}
+			addN := func(n Node) uint16 {
+				id := uint16(len(f.Nodes))
+				n.Block = bid
+				f.Nodes = append(f.Nodes, n)
+				newNodes = append(newNodes, id)
+				return id
+			}
+			dID := commonX
+			if base != 0 {
+				cBase := addN(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(base), Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Remat: true})
+				dID = addN(Node{Op: OpI32Sub, Typ: MtI32, Arg0: commonX, Arg1: cBase, Arg2: NoVal})
+			}
+			cSpan := addN(Node{Op: OpConstI32, Typ: MtI32, Imm64: uint64(span), Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Remat: true})
+			inRange := addN(Node{Op: OpI32LeU, Typ: MtI32, Arg0: dID, Arg1: cSpan, Arg2: NoVal})
+			d64 := addN(Node{Op: OpI64ExtendI32U, Typ: MtI64, Arg0: dID, Arg1: NoVal, Arg2: NoVal})
+			cOne := addN(Node{Op: OpConstI64, Typ: MtI64, Imm64: 1, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Remat: true})
+			bit := addN(Node{Op: OpI64Shl, Typ: MtI64, Arg0: cOne, Arg1: d64, Arg2: NoVal})
+			cMask := addN(Node{Op: OpConstI64, Typ: MtI64, Imm64: mask, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Remat: true})
+			masked := addN(Node{Op: OpI64And, Typ: MtI64, Arg0: bit, Arg1: cMask, Arg2: NoVal})
+			cZero := addN(Node{Op: OpConstI64, Typ: MtI64, Imm64: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Remat: true})
+			hit := addN(Node{Op: OpI64Ne, Typ: MtI32, Arg0: masked, Arg1: cZero, Arg2: NoVal})
+			// Rewrite nid in-place to OpI32And(inRange, hit).
+			nd = &f.Nodes[nid]
+			nd.Op = OpI32And
+			nd.Arg0 = inRange
+			nd.Arg1 = hit
+			nd.Arg2 = NoVal
+			f.OpFlags |= FlagBitwise | FlagShift
+			newNodes = append(newNodes, nid)
+		}
+		if newNodes != nil {
+			b.Nodes = newNodes
+		}
+	}
+}
+
 func (f *Func) peepholeRangeChecks() {
 	nNodes := len(f.Nodes)
 	if nNodes < 4 || nNodes >= MaxNodes-16 {
 		return
 	}
+	f.peepholeMultiEqBitmask()
 
 	type cmpBound struct {
 		x      uint16
