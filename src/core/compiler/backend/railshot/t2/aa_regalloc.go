@@ -8248,7 +8248,42 @@ func (zc *zColdFunc) lendLoopRegisters(
 			}
 			markValReg(pnid, &touchedGP, &touchedFP)
 			if pnd.PhysReg == RegNone && pnd.HomeSlot != NoSlot && !(f.HasGCAlloc && pnd.IsGCRef) && !isLiveOutOfLoop(pnid) {
-				spilledPhis = SlabAppendOne(f.TmpSlab, spilledPhis, pnid)
+				// Do not break zero-cost bypass slot coalescing: if this header Phi
+				// shares its spill slot with a spilled backedge merge Phi and is unused
+				// in hdr, promoting only hPhi injects a store+reload on every bypass iter.
+				skipBypassSlot := false
+				pd := &f.Phis[pnd.Arg0]
+				for k := uint16(0); k < pd.InCount; k++ {
+					inp := f.PhiInputs[pd.InStart+uint32(k)]
+					if inp.Pred != NoBlock && rpoIdx[inp.Pred] >= ri && inp.Val != NoVal && inp.Val != pnid && int(inp.Val) < len(f.Nodes) {
+						mn := &f.Nodes[inp.Val]
+						if mn.Op == OpPhi && mn.PhysReg == RegNone && mn.HomeSlot == pnd.HomeSlot {
+							usedInHdr := hdr.TermCond == pnid
+							if !usedInHdr {
+								for _, hnid := range hdr.Nodes {
+									hn := &f.Nodes[hnid]
+									if !hn.Dead {
+										f.forEachNodeUse(hn, func(v uint16) {
+											if v == pnid {
+												usedInHdr = true
+											}
+										})
+									}
+									if usedInHdr {
+										break
+									}
+								}
+							}
+							if !usedInHdr {
+								skipBypassSlot = true
+								break
+							}
+						}
+					}
+				}
+				if !skipBypassSlot {
+					spilledPhis = SlabAppendOne(f.TmpSlab, spilledPhis, pnid)
+				}
 			}
 		}
 		for _, bid := range loopBlks {

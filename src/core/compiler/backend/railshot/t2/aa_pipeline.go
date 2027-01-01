@@ -739,7 +739,11 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if f.OpFlags&FlagLoad != 0 && f.OpFlags&FlagShift != 0 && f.OpFlags&FlagBitwise != 0 && (cfg.ForceAll || len(f.Nodes) <= 1536) && (&zRareFunc{f}).combineAdjacentByteLoads() {
 		f.runDCE()
 	}
-	if len(f.RPO) > 2 && (cfg.ForceAll || len(f.RPO) <= 128) {
+	sinkCap := 128
+	if !t2LeanTinyGo {
+		sinkCap = 512
+	}
+	if len(f.RPO) > 2 && (cfg.ForceAll || len(f.RPO) <= sinkCap) {
 		f.sinkColdExitPureNodes()
 	}
 	if err := f.verifyStage(cfg); err != nil {

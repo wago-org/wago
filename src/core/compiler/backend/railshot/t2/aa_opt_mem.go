@@ -1666,10 +1666,14 @@ func (f *Func) promoteBlockHostBases(guardMode bool) {
 			if f.HasAnyCall {
 				minUses = 4
 			}
-			var promCBK [2]uint32
-			var promCBV [2]uint16
+			maxPromCB := 2
+			if f.targetArch() == ArchARM64 {
+				maxPromCB = 4
+			}
+			var promCBK [4]uint32
+			var promCBV [4]uint16
 			nPromCB := 0
-			for pass := 0; pass < 2; pass++ {
+			for pass := 0; pass < maxPromCB; pass++ {
 				bestI, bestC := -1, minUses-1
 				for ci := 0; ci < nCB; ci++ {
 					if cbCnts[ci] > bestC {
