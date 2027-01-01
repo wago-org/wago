@@ -48,23 +48,23 @@ type outerF64MatvecSpec struct {
 	iPhiIdx     int    // index in stepPhis for row index (step == 1) or byte-offset (step == 8)
 	iStepIsElem bool   // true if iPhi steps by 1 element (dstAddr = dstBase + (iPhi << 3)), false if step == 8 bytes
 	ptrAIdx     int    // index in stepPhis for row pointer A (step == strideA)
-	strideA   uint32 // constant byte stride between consecutive rows of A
-	dstBase   uint16 // railIRNoVal if dstAddr IS stepPhis[iPhiIdx], else invariant base node
-	dstBaseR  Reg    // reg of dstBase if dstBase != railIRNoVal
-	accIsZero bool   // true if acc starts at 0.0, false if loaded from dstAddr
+	strideA     uint32 // constant byte stride between consecutive rows of A
+	dstBase     uint16 // railIRNoVal if dstAddr IS stepPhis[iPhiIdx], else invariant base node
+	dstBaseR    Reg    // reg of dstBase if dstBase != railIRNoVal
+	accIsZero   bool   // true if acc starts at 0.0, false if loaded from dstAddr
 
 	iLimitNode uint16
 	iLimitReg  Reg
 	iLimitIsC  bool
 	iLimitC    uint32
 
-	j0IsConst  bool
-	j0Const    uint32
-	j0Reg      Reg
-	jStep      uint32
-	jLimitIsC  bool
-	jLimitC    uint32
-	jLimitReg  Reg
+	j0IsConst bool
+	j0Const   uint32
+	j0Reg     Reg
+	jStep     uint32
+	jLimitIsC bool
+	jLimitC   uint32
+	jLimitReg Reg
 
 	xBaseIsC bool
 	xBaseC   uint32
@@ -905,8 +905,8 @@ func (e *zColdVecEmit) tryEmitNeonOuterF64MatvecPreLoop(outerID uint16) int {
 	a.SubImm64(X1, rRows, 1)
 	a.MovImm64(rA1, uint64(sp.strideA))
 	a.Mul64(X1, X1, rA1)
-	a.Add64(X1, X1, X17)  // aSpan
-	a.Add64(X1, X16, X1)  // aEnd
+	a.Add64(X1, X1, X17) // aSpan
+	a.Add64(X1, X16, X1) // aEnd
 	a.CmpReg64(X1, rX)
 	skips = append(skips, a.Bcond(a64.CondHI))
 	// Recompute dstEnd in rA1 (rA0 + rRows*8) for A-vs-dst disjointness.
