@@ -251,6 +251,16 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			}
 		}
 	}
+	if !fastTier && !t2LeanTinyGo && tgt.Arch == ArchARM64 && f.OpFlags&FlagFloat != 0 && len(f.RPO) >= 6 {
+		if (&zColdFunc{f}).foldFPMinMaxNum() {
+			idomValid = false
+			f.mergeSinglePredBlocks()
+			f.ComputeRPO()
+			f.rebuildPredsAndPrunePhis()
+			f.runDCE()
+			dceDirty = false
+		}
+	}
 	switched := !fastTier && !t2LeanTinyGo && len(f.RPO) >= 12 && (&zColdFunc{f}).foldSwitchChainsToBrTable()
 	if switched {
 		f.OpFlags |= FlagBrTable

@@ -16,6 +16,7 @@ func (*zColdFunc) unrollCountedLoops() bool                 { return false }
 func (*zColdFunc) foldUnrolledConstants() bool              { return false }
 func (*zColdFunc) unrollDynamicCountedLoops(int, bool) bool { return false }
 func (*zColdFunc) reassociateUnrolledReductions()           {}
+func (*zColdFunc) foldFPMinMaxNum() bool                    { return false }
 func (*zRareFunc) recognizeLoopIdioms() bool                { return false }
 func (*zRareFunc) lowerLoopConstDivRem() bool               { return false }
 func (*zRareFunc) markNonTrappingDivs()                     {}

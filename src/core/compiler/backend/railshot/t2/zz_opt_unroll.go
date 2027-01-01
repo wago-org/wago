@@ -5238,3 +5238,600 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 		}
 	}
 }
+
+// foldFPMinMaxNum collapses the IEEE-754 minNum/maxNum 6/7-block CFG diamond
+// emitted by Zig (@min/@max) and LLVM/Rust (f32::min/max, f64::min/max) into
+// a single ARM64 FMINNM/FMAXNM SSA node (OpF32Min/Max / OpF64Min/Max with Sub=1).
+//
+// Pattern matched (for both f32 and f64, min and max):
+//   B0: if (a != a) goto nanA else B4
+//   B4: if (b == b) goto B5 else nanB          (or b != b)
+//   B5: if ((bits(a) ^ bits(b)) >s -1) goto B7 else B8
+//   B7: sel1 = select(a, b, a < b) -> goto B3/M (same sign)
+//   B8: sel2 = select(a, b, bits(a) <s 0) -> goto M (opposite sign)
+//   M:  phi([nanB: a], [B8: sel2], [B3: phi(B0:b, B7:sel1)])
+//
+//go:noinline
+func (zc *zColdFunc) foldFPMinMaxNum() bool {
+	f := zc.Func
+	if len(f.RPO) < 6 || len(f.Nodes) >= MaxNodes-2 {
+		return false
+	}
+	nInit := len(f.Nodes)
+	mark := f.TmpSlab.Mark()
+	defer f.TmpSlab.Rewind(mark)
+	useCnt := SlabMake[uint16](f.TmpSlab, nInit)
+	bump := func(v uint16) {
+		if v != NoVal && int(v) < nInit && useCnt[v] < 0xFFFF {
+			useCnt[v]++
+		}
+	}
+	for _, bid := range f.RPO {
+		b := &f.Blocks[bid]
+		bump(b.TermCond)
+		for _, pnid := range b.Phis {
+			if f.Nodes[pnid].Dead || f.Nodes[pnid].Op != OpPhi {
+				continue
+			}
+			pd := &f.Phis[f.Nodes[pnid].Arg0]
+			for k := uint16(0); k < pd.InCount; k++ {
+				bump(f.PhiInputs[pd.InStart+uint32(k)].Val)
+			}
+		}
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op.IsConst() {
+				continue
+			}
+			f.forEachNodeUse(nd, bump)
+		}
+	}
+
+	isConstZero := func(v uint16, is64 bool) bool {
+		if v == NoVal || int(v) >= len(f.Nodes) {
+			return false
+		}
+		nd := &f.Nodes[v]
+		return ((is64 && nd.Op == OpConstI64) || (!is64 && nd.Op == OpConstI32)) && nd.Imm64 == 0
+	}
+	isConstNeg1 := func(v uint16, is64 bool) bool {
+		if v == NoVal || int(v) >= len(f.Nodes) {
+			return false
+		}
+		nd := &f.Nodes[v]
+		if is64 {
+			return nd.Op == OpConstI64 && nd.Imm64 == ^uint64(0)
+		}
+		return nd.Op == OpConstI32 && uint32(nd.Imm64) == 0xFFFFFFFF
+	}
+	hasOnlyPure := func(b *Block) bool {
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op.IsConst() {
+				continue
+			}
+			if !nd.Op.IsPure() || nd.Op == OpParam || nd.Op == OpPhi || nd.Op == OpHostBase || nd.Op == OpHostConstBase {
+				return false
+			}
+		}
+		return true
+	}
+	isEmptyBlk := func(b *Block) bool {
+		for _, nid := range b.Nodes {
+			if !f.Nodes[nid].Dead {
+				return false
+			}
+		}
+		return true
+	}
+	livePhiCount := func(b *Block) (uint16, int) {
+		var only uint16 = NoVal
+		cnt := 0
+		for _, pnid := range b.Phis {
+			if !f.Nodes[pnid].Dead {
+				only = pnid
+				cnt++
+			}
+		}
+		return only, cnt
+	}
+	matchNaNCheck := func(b *Block) (val uint16, isF64 bool, nanBlk, numBlk uint16, ok bool) {
+		if b.Term != TermBranch || b.TermCond == NoVal || b.Succ0 == NoBlock || b.Succ1 == NoBlock || b.Succ0 == b.Succ1 {
+			return 0, false, 0, 0, false
+		}
+		cn := &f.Nodes[b.TermCond]
+		if cn.Dead || cn.Arg0 == NoVal || cn.Arg0 != cn.Arg1 {
+			return 0, false, 0, 0, false
+		}
+		switch cn.Op {
+		case OpF32Ne:
+			return cn.Arg0, false, b.Succ0, b.Succ1, true
+		case OpF32Eq:
+			return cn.Arg0, false, b.Succ1, b.Succ0, true
+		case OpF64Ne:
+			return cn.Arg0, true, b.Succ0, b.Succ1, true
+		case OpF64Eq:
+			return cn.Arg0, true, b.Succ1, b.Succ0, true
+		}
+		return 0, false, 0, 0, false
+	}
+
+	changed := false
+	deadBlk := SlabMake[bool](f.TmpSlab, len(f.Blocks))
+
+	for _, b0ID := range f.RPO {
+		if deadBlk[b0ID] || len(f.Nodes) >= MaxNodes-2 {
+			continue
+		}
+		b0 := &f.Blocks[b0ID]
+		a, isF64, nanABlk, b4ID, ok := matchNaNCheck(b0)
+		if !ok || deadBlk[b4ID] || b4ID == b0ID {
+			continue
+		}
+		b4 := &f.Blocks[b4ID]
+		if len(b4.Preds) != 1 || b4.Preds[0] != b0ID || len(b4.Phis) != 0 || !hasOnlyPure(b4) {
+			continue
+		}
+		b, isF64b, nanBBlk, b5ID, ok4 := matchNaNCheck(b4)
+		if !ok4 || isF64b != isF64 || b == a || deadBlk[b5ID] || b5ID == b0ID || b5ID == b4ID {
+			continue
+		}
+		b5 := &f.Blocks[b5ID]
+		if len(b5.Preds) != 1 || b5.Preds[0] != b4ID || len(b5.Phis) != 0 || b5.Term != TermBranch || b5.TermCond == NoVal ||
+			b5.Succ0 == NoBlock || b5.Succ1 == NoBlock || b5.Succ0 == b5.Succ1 || !hasOnlyPure(b5) {
+			continue
+		}
+
+		// B5 must test (reinterpret(a) ^ reinterpret(b)) >=s 0 (same sign) vs <s 0 (opposite sign).
+		c5 := &f.Nodes[b5.TermCond]
+		if c5.Dead {
+			continue
+		}
+		var xorID uint16 = NoVal
+		var sameSignBlk, oppSignBlk uint16 = NoBlock, NoBlock
+		if !isF64 {
+			switch c5.Op {
+			case OpI32GtS:
+				if isConstNeg1(c5.Arg1, false) {
+					xorID, sameSignBlk, oppSignBlk = c5.Arg0, b5.Succ0, b5.Succ1
+				}
+			case OpI32GeS:
+				if isConstZero(c5.Arg1, false) {
+					xorID, sameSignBlk, oppSignBlk = c5.Arg0, b5.Succ0, b5.Succ1
+				}
+			case OpI32LtS:
+				if isConstZero(c5.Arg1, false) {
+					xorID, sameSignBlk, oppSignBlk = c5.Arg0, b5.Succ1, b5.Succ0
+				}
+			case OpI32LeS:
+				if isConstNeg1(c5.Arg1, false) {
+					xorID, sameSignBlk, oppSignBlk = c5.Arg0, b5.Succ1, b5.Succ0
+				}
+			}
+		} else {
+			switch c5.Op {
+			case OpI64GtS:
+				if isConstNeg1(c5.Arg1, true) {
+					xorID, sameSignBlk, oppSignBlk = c5.Arg0, b5.Succ0, b5.Succ1
+				}
+			case OpI64GeS:
+				if isConstZero(c5.Arg1, true) {
+					xorID, sameSignBlk, oppSignBlk = c5.Arg0, b5.Succ0, b5.Succ1
+				}
+			case OpI64LtS:
+				if isConstZero(c5.Arg1, true) {
+					xorID, sameSignBlk, oppSignBlk = c5.Arg0, b5.Succ1, b5.Succ0
+				}
+			case OpI64LeS:
+				if isConstNeg1(c5.Arg1, true) {
+					xorID, sameSignBlk, oppSignBlk = c5.Arg0, b5.Succ1, b5.Succ0
+				}
+			}
+		}
+		if xorID == NoVal || int(xorID) >= len(f.Nodes) {
+			continue
+		}
+		xorNd := &f.Nodes[xorID]
+		wantXorOp := OpI32Xor
+		wantReintOp := OpI32ReinterpretF32
+		if isF64 {
+			wantXorOp = OpI64Xor
+			wantReintOp = OpI64ReinterpretF64
+		}
+		if xorNd.Dead || xorNd.Op != wantXorOp {
+			continue
+		}
+		r0, r1 := xorNd.Arg0, xorNd.Arg1
+		if r0 == NoVal || r1 == NoVal || int(r0) >= len(f.Nodes) || int(r1) >= len(f.Nodes) {
+			continue
+		}
+		rn0, rn1 := &f.Nodes[r0], &f.Nodes[r1]
+		if rn0.Op != wantReintOp || rn1.Op != wantReintOp {
+			continue
+		}
+		var bitsA, bitsB uint16 = NoVal, NoVal
+		if rn0.Arg0 == a && rn1.Arg0 == b {
+			bitsA, bitsB = r0, r1
+		} else if rn0.Arg0 == b && rn1.Arg0 == a {
+			bitsA, bitsB = r1, r0
+		} else {
+			continue
+		}
+
+		// B7 (sameSignBlk) and B8 (oppSignBlk).
+		if deadBlk[sameSignBlk] || deadBlk[oppSignBlk] {
+			continue
+		}
+		b7 := &f.Blocks[sameSignBlk]
+		b8 := &f.Blocks[oppSignBlk]
+		if len(b7.Preds) != 1 || b7.Preds[0] != b5ID || len(b7.Phis) != 0 || b7.Term != TermJump || b7.Succ0 == NoBlock || !hasOnlyPure(b7) {
+			continue
+		}
+		if len(b8.Preds) != 1 || b8.Preds[0] != b5ID || len(b8.Phis) != 0 || b8.Term != TermJump || b8.Succ0 == NoBlock || !hasOnlyPure(b8) {
+			continue
+		}
+
+		// Locate the select in B7 and verify it picks min(a,b) or max(a,b).
+		var sel1ID uint16 = NoVal
+		for i := len(b7.Nodes) - 1; i >= 0; i-- {
+			nid := b7.Nodes[i]
+			if !f.Nodes[nid].Dead && f.Nodes[nid].Op == OpSelect {
+				sel1ID = nid
+				break
+			}
+		}
+		if sel1ID == NoVal {
+			continue
+		}
+		sel1 := &f.Nodes[sel1ID]
+		if sel1.Arg2 == NoVal || int(sel1.Arg2) >= len(f.Nodes) {
+			continue
+		}
+		cmp1 := &f.Nodes[sel1.Arg2]
+		if cmp1.Dead {
+			continue
+		}
+		// Determine whether cmp1 tests "a < b" (cmpALtB = true) or "a > b" (cmpALtB = false).
+		var cmpALtB, cmpOK bool
+		if !isF64 {
+			switch cmp1.Op {
+			case OpF32Lt, OpF32Le:
+				if cmp1.Arg0 == a && cmp1.Arg1 == b {
+					cmpALtB, cmpOK = true, true
+				} else if cmp1.Arg0 == b && cmp1.Arg1 == a {
+					cmpALtB, cmpOK = false, true
+				}
+			case OpF32Gt, OpF32Ge:
+				if cmp1.Arg0 == a && cmp1.Arg1 == b {
+					cmpALtB, cmpOK = false, true
+				} else if cmp1.Arg0 == b && cmp1.Arg1 == a {
+					cmpALtB, cmpOK = true, true
+				}
+			}
+		} else {
+			switch cmp1.Op {
+			case OpF64Lt, OpF64Le:
+				if cmp1.Arg0 == a && cmp1.Arg1 == b {
+					cmpALtB, cmpOK = true, true
+				} else if cmp1.Arg0 == b && cmp1.Arg1 == a {
+					cmpALtB, cmpOK = false, true
+				}
+			case OpF64Gt, OpF64Ge:
+				if cmp1.Arg0 == a && cmp1.Arg1 == b {
+					cmpALtB, cmpOK = false, true
+				} else if cmp1.Arg0 == b && cmp1.Arg1 == a {
+					cmpALtB, cmpOK = true, true
+				}
+			}
+		}
+		if !cmpOK {
+			continue
+		}
+		var isMax bool
+		if sel1.Arg0 == a && sel1.Arg1 == b {
+			isMax = !cmpALtB
+		} else if sel1.Arg0 == b && sel1.Arg1 == a {
+			isMax = cmpALtB
+		} else {
+			continue
+		}
+
+		// Locate the select in B8 and verify it picks negative (min) or non-negative (max) when signs differ.
+		var sel2ID uint16 = NoVal
+		for i := len(b8.Nodes) - 1; i >= 0; i-- {
+			nid := b8.Nodes[i]
+			if !f.Nodes[nid].Dead && f.Nodes[nid].Op == OpSelect {
+				sel2ID = nid
+				break
+			}
+		}
+		if sel2ID == NoVal {
+			continue
+		}
+		sel2 := &f.Nodes[sel2ID]
+		if sel2.Arg2 == NoVal || int(sel2.Arg2) >= len(f.Nodes) {
+			continue
+		}
+		cmp2 := &f.Nodes[sel2.Arg2]
+		if cmp2.Dead {
+			continue
+		}
+		// Determine whether cmp2 is true when a is negative (condANeg = true) or when b is negative (condANeg = false).
+		var condANeg, cmp2OK bool
+		checkSignCmp := func(op Op, arg0, arg1 uint16, is64 bool) (bool, bool) {
+			ltOp, leOp, gtOp, geOp := OpI32LtS, OpI32LeS, OpI32GtS, OpI32GeS
+			if is64 {
+				ltOp, leOp, gtOp, geOp = OpI64LtS, OpI64LeS, OpI64GtS, OpI64GeS
+			}
+			switch op {
+			case ltOp:
+				if isConstZero(arg1, is64) {
+					if arg0 == bitsA {
+						return true, true
+					}
+					if arg0 == bitsB {
+						return false, true
+					}
+				}
+			case leOp:
+				if isConstNeg1(arg1, is64) {
+					if arg0 == bitsA {
+						return true, true
+					}
+					if arg0 == bitsB {
+						return false, true
+					}
+				}
+			case geOp:
+				if isConstZero(arg1, is64) {
+					if arg0 == bitsA {
+						return false, true
+					}
+					if arg0 == bitsB {
+						return true, true
+					}
+				}
+			case gtOp:
+				if isConstNeg1(arg1, is64) {
+					if arg0 == bitsA {
+						return false, true
+					}
+					if arg0 == bitsB {
+						return true, true
+					}
+				}
+			}
+			return false, false
+		}
+		condANeg, cmp2OK = checkSignCmp(cmp2.Op, cmp2.Arg0, cmp2.Arg1, isF64)
+		if !cmp2OK {
+			continue
+		}
+		var oppIsMax bool
+		if sel2.Arg0 == a && sel2.Arg1 == b {
+			oppIsMax = !condANeg
+		} else if sel2.Arg0 == b && sel2.Arg1 == a {
+			oppIsMax = condANeg
+		} else {
+			continue
+		}
+		if oppIsMax != isMax {
+			continue
+		}
+
+		// Verify merge structure: M = b8.Succ0.
+		mID := b8.Succ0
+		if deadBlk[mID] || mID == b0ID || mID == b4ID || mID == b5ID || mID == sameSignBlk || mID == oppSignBlk {
+			continue
+		}
+		var b3ID, b6ID uint16 = NoBlock, NoBlock
+		var p3ID uint16 = NoVal
+		if b7.Succ0 == nanABlk && nanABlk != mID {
+			b3ID = nanABlk
+			b3 := &f.Blocks[b3ID]
+			if len(b3.Preds) != 2 || b3.Term != TermJump || b3.Succ0 != mID || !isEmptyBlk(b3) {
+				continue
+			}
+			if !((b3.Preds[0] == b0ID && b3.Preds[1] == sameSignBlk) || (b3.Preds[0] == sameSignBlk && b3.Preds[1] == b0ID)) {
+				continue
+			}
+			p3, nP3 := livePhiCount(b3)
+			if nP3 != 1 {
+				continue
+			}
+			pd3 := &f.Phis[f.Nodes[p3].Arg0]
+			var vFrom0, vFrom7 uint16 = NoVal, NoVal
+			for k := uint16(0); k < pd3.InCount; k++ {
+				in := f.PhiInputs[pd3.InStart+uint32(k)]
+				if in.Pred == b0ID {
+					vFrom0 = in.Val
+				} else if in.Pred == sameSignBlk {
+					vFrom7 = in.Val
+				}
+			}
+			if vFrom0 != b || vFrom7 != sel1ID {
+				continue
+			}
+			p3ID = p3
+		} else if b7.Succ0 != mID || nanABlk != mID {
+			continue
+		}
+
+		nanBEdgePred := b4ID
+		if nanBBlk != mID {
+			b6ID = nanBBlk
+			b6 := &f.Blocks[b6ID]
+			if len(b6.Preds) != 1 || b6.Preds[0] != b4ID || len(b6.Phis) != 0 || b6.Term != TermJump || b6.Succ0 != mID || !isEmptyBlk(b6) {
+				continue
+			}
+			nanBEdgePred = b6ID
+		}
+
+		mBlk := &f.Blocks[mID]
+		expectedPreds := 3
+		if b3ID == NoBlock {
+			expectedPreds = 4
+		}
+		if len(mBlk.Preds) != expectedPreds {
+			continue
+		}
+		pM, nPM := livePhiCount(mBlk)
+		if nPM != 1 {
+			continue
+		}
+		pdM := &f.Phis[f.Nodes[pM].Arg0]
+		matchedM := 0
+		phiMOK := true
+		for k := uint16(0); k < pdM.InCount; k++ {
+			in := f.PhiInputs[pdM.InStart+uint32(k)]
+			switch {
+			case in.Pred == nanBEdgePred && in.Val == a:
+				matchedM++
+			case in.Pred == oppSignBlk && in.Val == sel2ID:
+				matchedM++
+			case b3ID != NoBlock && in.Pred == b3ID && in.Val == p3ID:
+				matchedM++
+			case b3ID == NoBlock && in.Pred == b0ID && in.Val == b:
+				matchedM++
+			case b3ID == NoBlock && in.Pred == sameSignBlk && in.Val == sel1ID:
+				matchedM++
+			default:
+				phiMOK = false
+			}
+		}
+		if !phiMOK || matchedM != expectedPreds {
+			continue
+		}
+
+		// Verify no internal value is used outside this diamond.
+		// Internal values used only within the diamond:
+		// b4.TermCond (1), b5.TermCond (1), xorID (1), bitsA (1 or 2), bitsB (1 or 2),
+		// cmp1 (1), sel1 (1), cmp2 (1), sel2 (1), p3 (1).
+		intBlks := [6]uint16{b4ID, b5ID, sameSignBlk, oppSignBlk, b3ID, b6ID}
+		inSub := func(bid uint16) bool {
+			for _, ib := range intBlks {
+				if ib != NoBlock && ib == bid {
+					return true
+				}
+			}
+			return false
+		}
+		// Count uses of each internal node INSIDE the diamond + pM.
+		extUse := false
+		for _, ib := range intBlks {
+			if ib == NoBlock {
+				continue
+			}
+			blk := &f.Blocks[ib]
+			for _, nid := range blk.Nodes {
+				if f.Nodes[nid].Dead || f.Nodes[nid].Op.IsConst() || int(nid) >= nInit {
+					continue
+				}
+				// Re-count internal uses of nid across intBlks + pM.
+				iu := uint16(0)
+				for _, jb := range intBlks {
+					if jb == NoBlock {
+						continue
+					}
+					jbk := &f.Blocks[jb]
+					if jbk.TermCond == nid {
+						iu++
+					}
+					for _, pn := range jbk.Phis {
+						if !f.Nodes[pn].Dead {
+							pd := &f.Phis[f.Nodes[pn].Arg0]
+							for k := uint16(0); k < pd.InCount; k++ {
+								if f.PhiInputs[pd.InStart+uint32(k)].Val == nid {
+									iu++
+								}
+							}
+						}
+					}
+					for _, jn := range jbk.Nodes {
+						if !f.Nodes[jn].Dead && !f.Nodes[jn].Op.IsConst() {
+							f.forEachNodeUse(&f.Nodes[jn], func(v uint16) {
+								if v == nid {
+									iu++
+								}
+							})
+						}
+					}
+				}
+				for k := uint16(0); k < pdM.InCount; k++ {
+					if f.PhiInputs[pdM.InStart+uint32(k)].Val == nid {
+						iu++
+					}
+				}
+				if useCnt[nid] > iu {
+					extUse = true
+					break
+				}
+			}
+			if extUse {
+				break
+			}
+		}
+		if b3ID != NoBlock && int(p3ID) < nInit && useCnt[p3ID] > 1 {
+			extUse = true
+		}
+		if extUse {
+			continue
+		}
+		_ = inSub
+
+		// Rewrite B0 -> OpF32Min/Max (Sub=1) -> Jump M!
+		var newOp Op
+		var newTyp MachineType
+		if isF64 {
+			newTyp = MtF64
+			if isMax {
+				newOp = OpF64Max
+			} else {
+				newOp = OpF64Min
+			}
+		} else {
+			newTyp = MtF32
+			if isMax {
+				newOp = OpF32Max
+			} else {
+				newOp = OpF32Min
+			}
+		}
+		newID := uint16(len(f.Nodes))
+		f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+			Op:       newOp,
+			Typ:      newTyp,
+			Sub:      1, // IEEE-754 minNum / maxNum (ARM64 FMINNM / FMAXNM)
+			Arg0:     a,
+			Arg1:     b,
+			Arg2:     NoVal,
+			Block:    b0ID,
+			PhysReg:  RegNone,
+			HomeSlot: NoSlot,
+		})
+		b0.Nodes = SlabAppendOne(f.Slab, b0.Nodes, newID)
+		b0.Term = TermJump
+		b0.TermCond = NoVal
+		b0.Succ0 = mID
+		b0.Succ1 = NoBlock
+
+		// Collapse M's single Phi to a 1-input Phi from b0ID -> newID.
+		f.PhiInputs[pdM.InStart] = PhiInput{Pred: b0ID, Val: newID}
+		pdM.InCount = 1
+		mBlk.Preds = SlabAppendOne(f.Slab, mBlk.Preds[:0], b0ID)
+
+		for _, ib := range intBlks {
+			if ib != NoBlock {
+				deadBlk[ib] = true
+				db := &f.Blocks[ib]
+				db.Term = TermNone
+				db.TermCond = NoVal
+				db.Succ0 = NoBlock
+				db.Succ1 = NoBlock
+				db.Preds = nil
+			}
+		}
+		changed = true
+	}
+	return changed
+}

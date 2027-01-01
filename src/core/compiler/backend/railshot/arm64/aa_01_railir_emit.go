@@ -4876,7 +4876,13 @@ func (e *irEmitter) emitNode(nid uint16) {
 		r0 := e.loadFP(nd.Arg0, 1)
 		r1 := e.loadFP(nd.Arg1, 15)
 		d := e.destFP(nd, 1)
-		if isMax {
+		if nd.Sub != 0 {
+			if isMax {
+				a.Fmaxnm(d, r0, r1, f64)
+			} else {
+				a.Fminnm(d, r0, r1, f64)
+			}
+		} else if isMax {
 			a.Fmax(d, r0, r1, f64)
 		} else {
 			a.Fmin(d, r0, r1, f64)

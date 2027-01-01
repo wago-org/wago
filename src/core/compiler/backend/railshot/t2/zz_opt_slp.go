@@ -1665,6 +1665,16 @@ func (f *zRareFunc) slpVectorizeBlock(bid uint16, uses []uint16, posInBlk []int3
 
 				// 5. Vectorizable binary op.
 				if bSub, ok := slpBinarySubOp(f.target().Arch, allowFullSIMD, curKind, op0); ok {
+					subOK := true
+					for i := 0; i < w; i++ {
+						if f.Nodes[lanes[i]].Sub != 0 {
+							subOK = false
+							break
+						}
+					}
+					if !subOK {
+						return -1, false
+					}
 					var a0, a1 [4]uint16
 					for i := 0; i < w; i++ {
 						a0[i] = f.Nodes[lanes[i]].Arg0
@@ -2133,11 +2143,17 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 		case OpF32Add:
 			kind, w, extractSub, isFP = slpF32x4, 4, 31, true
 		case OpF32Min, OpF32Max:
+			if root.Sub != 0 {
+				continue
+			}
 			kind, w, extractSub = slpF32x4, 4, 31
 			vecBinSub, _ = slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, root.Op)
 		case OpF64Add:
 			kind, w, extractSub, isFP = slpF64x2, 2, 33, true
 		case OpF64Min, OpF64Max:
+			if root.Sub != 0 {
+				continue
+			}
 			kind, w, extractSub = slpF64x2, 2, 33
 			vecBinSub, _ = slpBinarySubOp(f.target().Arch, allowFullSIMD, kind, root.Op)
 		default:
@@ -2483,6 +2499,16 @@ func (f *zRareFunc) slpVectorizeReductions(bid uint16, uses []uint16, posInBlk [
 					}
 				}
 				if bSub, ok := slpBinarySubOp(f.target().Arch, allowFullSIMD, curKind, op0); ok {
+					subOK := true
+					for i := 0; i < curW; i++ {
+						if f.Nodes[ls[i]].Sub != 0 {
+							subOK = false
+							break
+						}
+					}
+					if !subOK {
+						return -1, false
+					}
 					var a0, a1 [4]uint16
 					for i := 0; i < curW; i++ {
 						a0[i] = f.Nodes[ls[i]].Arg0
