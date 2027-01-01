@@ -407,14 +407,42 @@ func (zr *zRareFunc) peepholeUmulh() {
 // common value `x` with span < 64 (e.g. `c == ' ' || c == '\t' || c == '\n' || c == '\r'`)
 // into a single 64-bit bitmask test: `(x - base) <=u span && ((1ULL << (x - base)) & mask) != 0`.
 // Cuts 10-18 instruction compare-and-or trees in JSON/XML/HTTP/Markdown/SQL lexers down to 5 instructions.
-func (f *Func) peepholeMultiEqBitmask() {
+func (f *Func) peepholeMultiEqBitmask() bool {
 	if len(f.Nodes) < 6 || len(f.Nodes) >= MaxNodes-32 {
-		return
+		return false
 	}
+	changed := false
 	for _, bid := range f.RPO {
 		b := &f.Blocks[bid]
 		if len(b.Nodes) < 4 {
 			continue
+		}
+		// Identify OpI32Or nodes that feed another OpI32Or in this block so we
+		// fold the outermost (root) equality OR-tree rather than prematurely
+		// rewriting an inner sub-tree and stranding outer equality leaves.
+		var innerOrBuf [16]uint16
+		nInnerOr := 0
+		isInnerOr := func(id uint16) bool {
+			for i := 0; i < nInnerOr; i++ {
+				if innerOrBuf[i] == id {
+					return true
+				}
+			}
+			return false
+		}
+		for _, nid := range b.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op != OpI32Or {
+				continue
+			}
+			if nd.Arg0 != NoVal && int(nd.Arg0) < len(f.Nodes) && f.Nodes[nd.Arg0].Op == OpI32Or && f.Nodes[nd.Arg0].Block == bid && nInnerOr < len(innerOrBuf) {
+				innerOrBuf[nInnerOr] = nd.Arg0
+				nInnerOr++
+			}
+			if nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) && f.Nodes[nd.Arg1].Op == OpI32Or && f.Nodes[nd.Arg1].Block == bid && nInnerOr < len(innerOrBuf) {
+				innerOrBuf[nInnerOr] = nd.Arg1
+				nInnerOr++
+			}
 		}
 		var newNodes []uint16
 		for ni, nid := range b.Nodes {
@@ -425,7 +453,7 @@ func (f *Func) peepholeMultiEqBitmask() {
 				break
 			}
 			nd := &f.Nodes[nid]
-			if nd.Dead || nd.Op != OpI32Or || nd.Arg0 == NoVal || nd.Arg1 == NoVal {
+			if nd.Dead || nd.Op != OpI32Or || nd.Arg0 == NoVal || nd.Arg1 == NoVal || (nInnerOr > 0 && isInnerOr(nid)) {
 				if newNodes != nil {
 					newNodes = append(newNodes, nid)
 				}
@@ -584,11 +612,13 @@ func (f *Func) peepholeMultiEqBitmask() {
 			nd.Arg2 = NoVal
 			f.OpFlags |= FlagBitwise | FlagShift
 			newNodes = append(newNodes, nid)
+			changed = true
 		}
 		if newNodes != nil {
 			b.Nodes = newNodes
 		}
 	}
+	return changed
 }
 
 func (f *Func) peepholeRangeChecks() {
@@ -2286,6 +2316,33 @@ func (zr *zColdFunc) peepholeKnownBits() bool {
 						nd.Arg0 = other
 						nd.Arg1 = NoVal
 						folded = true
+					} else if other != NoVal {
+						// Fold ((a + c2) & c) -> a (or a & c) when (zeros[a] & c2) == c2
+						// (so adding c2 cannot carry) and (c2 & c) == 0 (all bits of c2 masked off).
+						on := &f.Nodes[other]
+						if !on.Dead && on.Op == OpI32Add && on.Arg0 != NoVal && on.Arg1 != NoVal {
+							var baseID uint16 = NoVal
+							var c2 uint32
+							if f.Nodes[on.Arg1].Op == OpConstI32 && vis[on.Arg0] != 0 {
+								baseID, c2 = on.Arg0, uint32(f.Nodes[on.Arg1].Imm64)
+							} else if f.Nodes[on.Arg0].Op == OpConstI32 && vis[on.Arg1] != 0 {
+								baseID, c2 = on.Arg1, uint32(f.Nodes[on.Arg0].Imm64)
+							}
+							if baseID != NoVal && (ones[baseID]&zeros[baseID]) == 0 && (zeros[baseID]&c2) == c2 && (c2&c) == 0 {
+								if ((^c) & ^zeros[baseID]) == 0 {
+									nd.Op = OpCopy
+									nd.Arg0 = baseID
+									nd.Arg1 = NoVal
+									folded = true
+								} else if nd.Arg0 == other {
+									nd.Arg0 = baseID
+									folded = true
+								} else {
+									nd.Arg1 = baseID
+									folded = true
+								}
+							}
+						}
 					}
 				}
 			case OpI32Or:
