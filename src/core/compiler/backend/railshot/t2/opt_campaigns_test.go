@@ -704,3 +704,46 @@ func TestCrossCallV128ClobbersCalleeSavedFP(t *testing.T) {
 		t.Fatalf("expected CallSites[0].ClobFP (%#x) to include calleeSavedFP (%#x)", uint32(f.CallSites[0].ClobFP), uint32(csFP))
 	}
 }
+
+func TestMultiEqBitmaskSlabInvariant(t *testing.T) {
+	// Verify peepholeMultiEqBitmask allocates all new nodes/block slices in f.Slab
+	// with PhysReg=RegNone, HomeSlot=NoSlot (required for TinyGo precise GC + coreArena).
+	f := AcquireFunc()
+	defer ReleaseFunc(f)
+	f.Target = &TargetARM64
+	f.NParams = 1
+	f.ResultType = MtI32
+	f.OpFlags = FlagBitwise
+	add := func(n Node) uint16 {
+		id := uint16(len(f.Nodes))
+		n.PhysReg = RegNone
+		n.HomeSlot = NoSlot
+		f.Nodes = SlabAppendOne(f.Slab, f.Nodes, n)
+		return id
+	}
+	p0 := add(Node{Op: OpParam, Typ: MtI32, Block: 0, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal})
+	c20 := add(Node{Op: OpConstI32, Typ: MtI32, Block: 0, Imm64: 0x20, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Remat: true})
+	c0a := add(Node{Op: OpConstI32, Typ: MtI32, Block: 0, Imm64: 0x0a, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Remat: true})
+	c04 := add(Node{Op: OpConstI32, Typ: MtI32, Block: 0, Imm64: 0x04, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Remat: true})
+	c0d := add(Node{Op: OpConstI32, Typ: MtI32, Block: 0, Imm64: 0x0d, Arg0: NoVal, Arg1: NoVal, Arg2: NoVal, Remat: true})
+	eq1 := add(Node{Op: OpI32Eq, Typ: MtI32, Block: 0, Arg0: p0, Arg1: c20, Arg2: NoVal})
+	eq2 := add(Node{Op: OpI32Eq, Typ: MtI32, Block: 0, Arg0: p0, Arg1: c0a, Arg2: NoVal})
+	or4 := add(Node{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: p0, Arg1: c04, Arg2: NoVal})
+	eq3 := add(Node{Op: OpI32Eq, Typ: MtI32, Block: 0, Arg0: or4, Arg1: c0d, Arg2: NoVal})
+	or1 := add(Node{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: eq2, Arg1: eq3, Arg2: NoVal})
+	or2 := add(Node{Op: OpI32Or, Typ: MtI32, Block: 0, Arg0: eq1, Arg1: or1, Arg2: NoVal})
+	nodes := SlabAppend(f.Slab, nil, p0, c20, c0a, c04, c0d, eq1, eq2, or4, eq3, or1, or2)
+	f.Blocks = SlabAppendOne(f.Slab, f.Blocks, Block{ID: 0, Nodes: nodes, Term: TermReturn, TermCond: or2, Succ0: NoBlock, Succ1: NoBlock, LoopEndBlk: NoBlock})
+	f.ComputeRPO()
+	if !f.peepholeMultiEqBitmask() {
+		t.Fatalf("expected peepholeMultiEqBitmask to fold 4-way whitespace check")
+	}
+	if err := f.Verify(); err != nil {
+		t.Fatalf("Verify failed: %v", err)
+	}
+	for i := range f.Nodes {
+		if f.Nodes[i].PhysReg != RegNone || f.Nodes[i].HomeSlot != NoSlot {
+			t.Fatalf("node %d has uninitialized PhysReg=%v HomeSlot=%v", i, f.Nodes[i].PhysReg, f.Nodes[i].HomeSlot)
+		}
+	}
+}
