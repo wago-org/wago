@@ -5883,14 +5883,164 @@ nextLiveIv:
 	}
 	gpSpills, gpSpillVals = promoteBypassToHeaderReg(gpSpills, gpSpillVals, false)
 	fpSpills, fpSpillVals = promoteBypassToHeaderReg(fpSpills, fpSpillVals, true)
+	// Demote register-resident loop-header Phis that are completely unused in
+	// their header block when their backedge merge Phi mPhi is spilled with a
+	// direct hdr->mBlk bypass edge: sharing mPhi's spill slot eliminates both
+	// the hot-path bypass store (hdr->mBlk) and backedge reload (mBlk->hdr).
+	demoteColdBypassHeaderPhi := func(spills []HomeHull, spillVals []uint16) ([]HomeHull, []uint16, []bypassCoalescePair) {
+		var demoted []bypassCoalescePair
+		if f.HasGCAlloc || !f.HasAnyLoop || len(spills) == 0 || len(f.Phis) == 0 {
+			return spills, spillVals, nil
+		}
+		var rematBase RegMask
+		for i := range f.Nodes {
+			nd := &f.Nodes[i]
+			if !nd.Dead && nd.Remat && !nd.Op.IsConst() && nd.Arg0 != NoVal && int(nd.Arg0) < nNodes {
+				if br := f.Nodes[nd.Arg0].PhysReg; br != RegNone {
+					rematBase = rematBase.Add(br)
+				}
+			}
+		}
+		for si, mPhi := range spillVals {
+			mNd := &f.Nodes[mPhi]
+			if mNd.Dead || mNd.Op != OpPhi || mNd.PhysReg != RegNone {
+				continue
+			}
+			mBlkID := mNd.Block
+			mBlk := &f.Blocks[mBlkID]
+			if mBlk.IsLoopHdr || rpoIdx[mBlkID] < 0 {
+				continue
+			}
+			mPd := &f.Phis[mNd.Arg0]
+			for mk := uint16(0); mk < mPd.InCount; mk++ {
+				inp := f.PhiInputs[mPd.InStart+uint32(mk)]
+				hPhi := inp.Val
+				if hPhi == NoVal || hPhi == mPhi || int(hPhi) >= nNodes {
+					continue
+				}
+				hNd := &f.Nodes[hPhi]
+				if hNd.Dead || hNd.Op != OpPhi || hNd.PhysReg == RegNone || hNd.Typ != mNd.Typ {
+					continue
+				}
+				hdrID := hNd.Block
+				if inp.Pred != hdrID || !f.Blocks[hdrID].IsLoopHdr || f.Blocks[hdrID].LoopDepth != mBlk.LoopDepth || rpoIdx[hdrID] < 0 || rpoIdx[mBlkID] <= rpoIdx[hdrID] {
+					continue
+				}
+				if phiCoalesced[hPhi] || holeShared[hPhi] || (!(hNd.Typ).IsFPBank() && rematBase.Has(hNd.PhysReg)) {
+					continue
+				}
+				// Verify mPhi feeds hPhi on backedge mBlkID -> hdrID.
+				hPd := &f.Phis[hNd.Arg0]
+				feedsBack := false
+				for hk := uint16(0); hk < hPd.InCount; hk++ {
+					hinp := f.PhiInputs[hPd.InStart+uint32(hk)]
+					if hinp.Pred == mBlkID && hinp.Val == mPhi {
+						feedsBack = true
+						break
+					}
+				}
+				if !feedsBack {
+					continue
+				}
+				// Verify hPhi is unused in hdr (its fast bypass path) and never used at/after mBlkID (except as mPhi's input).
+				hdr := &f.Blocks[hdrID]
+				usedInHdrOrAfter := hdr.TermCond == hPhi || mBlk.TermCond == hPhi
+				if !usedInHdrOrAfter {
+					for _, nid := range hdr.Nodes {
+						un := &f.Nodes[nid]
+						if !un.Dead {
+							f.forEachNodeUse(un, func(v uint16) {
+								if v == hPhi {
+									usedInHdrOrAfter = true
+								}
+							})
+						}
+						if usedInHdrOrAfter {
+							break
+						}
+					}
+				}
+				if !usedInHdrOrAfter {
+					mRPO := rpoIdx[mBlkID]
+					for _, bid := range f.RPO {
+						if rpoIdx[bid] < mRPO {
+							continue
+						}
+						b := &f.Blocks[bid]
+						if b.TermCond == hPhi {
+							usedInHdrOrAfter = true
+							break
+						}
+						for _, pnid := range b.Phis {
+							if pnid == mPhi || f.Nodes[pnid].Dead {
+								continue
+							}
+							pd := &f.Phis[f.Nodes[pnid].Arg0]
+							for k := uint16(0); k < pd.InCount; k++ {
+								if f.PhiInputs[pd.InStart+uint32(k)].Val == hPhi {
+									usedInHdrOrAfter = true
+									break
+								}
+							}
+							if usedInHdrOrAfter {
+								break
+							}
+						}
+						if usedInHdrOrAfter {
+							break
+						}
+						for _, nid := range b.Nodes {
+							un := &f.Nodes[nid]
+							if !un.Dead {
+								f.forEachNodeUse(un, func(v uint16) {
+									if v == hPhi {
+										usedInHdrOrAfter = true
+									}
+								})
+							}
+							if usedInHdrOrAfter {
+								break
+							}
+						}
+						if usedInHdrOrAfter {
+							break
+						}
+					}
+				}
+				if usedInHdrOrAfter {
+					continue
+				}
+				// Demote hPhi to share mPhi's spill slot!
+				hNd.PhysReg = RegNone
+				if uint32(ivStart[hPhi]) < spills[si].StartInst {
+					spills[si].StartInst = uint32(ivStart[hPhi])
+				}
+				if uint32(ivEnd[hPhi]+1) > spills[si].EndInst {
+					spills[si].EndInst = uint32(ivEnd[hPhi] + 1)
+				}
+				demoted = append(demoted, bypassCoalescePair{mPhi: hPhi, hPhi: mPhi})
+				break
+			}
+		}
+		return spills, spillVals, demoted
+	}
+	var demotedGP, demotedFP []bypassCoalescePair
+	gpSpills, gpSpillVals, demotedGP = demoteColdBypassHeaderPhi(gpSpills, gpSpillVals)
+	fpSpills, fpSpillVals, demotedFP = demoteColdBypassHeaderPhi(fpSpills, fpSpillVals)
 	var bypassPairsGP, bypassPairsFP []bypassCoalescePair
 	gpSpills, gpSpillVals, bypassPairsGP = runBypassCoalesce(gpSpills, gpSpillVals)
 	fpSpills, fpSpillVals, bypassPairsFP = runBypassCoalesce(fpSpills, fpSpillVals)
 	f.NumSpillGP = packCoalesced(gpSpills, gpSpillVals, 0)
+	for _, bp := range demotedGP {
+		f.Nodes[bp.mPhi].HomeSlot = f.Nodes[bp.hPhi].HomeSlot
+	}
 	for _, bp := range bypassPairsGP {
 		f.Nodes[bp.mPhi].HomeSlot = f.Nodes[bp.hPhi].HomeSlot
 	}
 	f.NumSpillFP = packCoalesced(fpSpills, fpSpillVals, f.NumSpillGP)
+	for _, bp := range demotedFP {
+		f.Nodes[bp.mPhi].HomeSlot = f.Nodes[bp.hPhi].HomeSlot
+	}
 	for _, bp := range bypassPairsFP {
 		f.Nodes[bp.mPhi].HomeSlot = f.Nodes[bp.hPhi].HomeSlot
 	}
@@ -5930,7 +6080,7 @@ nextLiveIv:
 		// p.PhysReg is dead after v in b and not needed by any other Phi/successor,
 		// retarget v.PhysReg = p.PhysReg directly to eliminate the edge MOV.
 		if len(f.Phis) > 0 {
-			(&zColdFunc{f}).coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, nil, nil)
+			(&zColdFunc{f}).coalesceEdgePhiDefs(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, nil, nil)
 		}
 
 		// Post-regalloc block-local lifetime-hole register reuse: linear scan models
@@ -5958,7 +6108,7 @@ nextLiveIv:
 			(&zColdFunc{f}).promoteSpilledLoopValues(liveIn, liveOut, crossToVal, crossWords, rpoIdx, effDepth, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP)
 			if (&zColdFunc{f}).lendLoopRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP, lentBlkGP, lentBlkFP, false) {
 				if len(f.Phis) > 0 && len(f.RPO) <= lendCap {
-					(&zColdFunc{f}).coalesceEdgePhiDefs(liveIn, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, lentBlkGP, lentBlkFP)
+					(&zColdFunc{f}).coalesceEdgePhiDefs(liveIn, liveOut, valToCross, crossToVal, crossWords, rpoIdx, rematBaseGP, lentBlkGP, lentBlkFP)
 				}
 			}
 			if len(f.RPO) <= lendCap {
@@ -6324,7 +6474,7 @@ func (zr *zRareFunc) markPreRegAllocFusionsRISCV64(n int, useCount []uint16, has
 	}
 }
 
-func (zc *zColdFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal []uint16, words int, rpoIdx []int, rematBaseGP RegMask, lentBlkGP, lentBlkFP []RegMask) {
+func (zc *zColdFunc) coalesceEdgePhiDefs(liveIn, liveOut []uint64, valToCross, crossToVal []uint16, words int, rpoIdx []int, rematBaseGP RegMask, lentBlkGP, lentBlkFP []RegMask) {
 	f := zc.Func
 	nNodes := len(f.Nodes)
 	testLiveIn := func(bid, v uint16) bool {
@@ -6616,12 +6766,91 @@ func (zc *zColdFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal
 					}
 				}
 			}
+			canCoalesceLiveExitPhi := func(pid uint16, targetReg Reg, isFP bool) bool {
+				if f.HasGCAlloc || int(pid) >= len(valToCross) {
+					return false
+				}
+				pc := valToCross[pid]
+				if pc == NoVal {
+					return false
+				}
+				pW, pB := int(pc>>6), uint64(1)<<(pc&63)
+				for _, obID := range f.RPO {
+					if obID == bid {
+						continue
+					}
+					bo := int(obID) * words
+					lIn := (liveIn[bo+pW] & pB) != 0
+					lOut := (liveOut[bo+pW] & pB) != 0
+					if !lIn && !lOut {
+						continue
+					}
+					if lentBlkGP != nil && int(obID) < len(lentBlkGP) {
+						if isFP && lentBlkFP[obID].Has(targetReg) {
+							return false
+						}
+						if !isFP && lentBlkGP[obID].Has(targetReg) {
+							return false
+						}
+					}
+					if lIn {
+						ogp, ofp := liveInRegs(obID)
+						if (isFP && ofp.Has(targetReg)) || (!isFP && ogp.Has(targetReg)) {
+							return false
+						}
+					}
+					if lOut {
+						for w := 0; w < words; w++ {
+							for m := liveOut[bo+w]; m != 0; m &= m - 1 {
+								v := int(crossToVal[w*64+bits.TrailingZeros64(m)])
+								if v >= nNodes || uint16(v) == pid {
+									continue
+								}
+								vn := &f.Nodes[v]
+								if vn.PhysReg == targetReg && (vn.Typ).IsFPBank() == isFP {
+									return false
+								}
+								if !isFP && vn.PhysReg == RegNone && vn.Remat && !vn.Op.IsConst() && vn.Arg0 != NoVal && int(vn.Arg0) < nNodes {
+									if f.Nodes[vn.Arg0].PhysReg == targetReg {
+										return false
+									}
+								}
+							}
+						}
+					}
+					ob := &f.Blocks[obID]
+					for _, opid := range ob.Phis {
+						opn := &f.Nodes[opid]
+						if !opn.Dead && opid != pid && opn.PhysReg == targetReg && (opn.Typ).IsFPBank() == isFP {
+							return false
+						}
+					}
+					for _, onid := range ob.Nodes {
+						on := &f.Nodes[onid]
+						if on.Dead {
+							continue
+						}
+						if on.PhysReg == targetReg && (on.Typ).IsFPBank() == isFP {
+							return false
+						}
+						switch on.Op {
+						case OpCall, OpCallIndirect, OpTailCall, OpMemCopy, OpMemFill, OpMemGrow, OpGCV6StructAlloc, OpGCV6ArrayAlloc:
+							return false
+						}
+					}
+				}
+				return true
+			}
 			for _, pid := range b.Phis {
-				if phiSrcEpoch[pid] != curPhiEpoch || phiSrcVal[pid] == NoVal || testLiveIn(targetSucc, pid) || testLiveIn(otherSucc, pid) {
+				if phiSrcEpoch[pid] != curPhiEpoch || phiSrcVal[pid] == NoVal || testLiveIn(targetSucc, pid) {
 					continue
 				}
+				liveOther := testLiveIn(otherSucc, pid)
 				pnid := phiSrcVal[pid]
 				nd := &f.Nodes[pid]
+				if liveOther && nd.PhysReg != RegNone {
+					continue
+				}
 				targetReg := f.Nodes[pnid].PhysReg
 				isFP := (nd.Typ).IsFPBank()
 				conflict := false
@@ -6629,6 +6858,9 @@ func (zc *zColdFunc) coalesceEdgePhiDefs(liveIn []uint64, valToCross, crossToVal
 					conflict = forbFP.Has(targetReg) || afterFP.Has(targetReg) || inFP.Has(targetReg) || phiFP.Has(targetReg)
 				} else {
 					conflict = forbGP.Has(targetReg) || afterGP.Has(targetReg) || inGP.Has(targetReg) || phiGP.Has(targetReg) || rematBaseGP.Has(targetReg) || rematBaseGP.Has(nd.PhysReg)
+				}
+				if !conflict && liveOther && !canCoalesceLiveExitPhi(pid, targetReg, isFP) {
+					conflict = true
 				}
 				if !conflict {
 					for _, opn := range sb.Phis {
