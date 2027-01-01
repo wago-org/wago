@@ -5961,10 +5961,20 @@ nextLiveIv:
 					}
 				}
 				if !usedInHdrOrAfter {
+					mC := NoVal
+					if denseLiveness && int(mPhi) < len(valToCross) {
+						mC = valToCross[mPhi]
+					}
 					mRPO := rpoIdx[mBlkID]
 					for _, bid := range f.RPO {
-						if rpoIdx[bid] < mRPO {
-							continue
+						if bid != mBlkID {
+							if mC != NoVal {
+								if liveIn[int(bid)*crossWords+int(mC>>6)]&(uint64(1)<<(mC&63)) == 0 {
+									continue
+								}
+							} else if rpoIdx[bid] < mRPO {
+								continue
+							}
 						}
 						b := &f.Blocks[bid]
 						if b.TermCond == hPhi {
