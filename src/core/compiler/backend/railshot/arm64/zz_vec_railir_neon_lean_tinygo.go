@@ -19,10 +19,12 @@ func (zColdNeon) isNeonIndexedCopyLoop(*t2.Func, uint16) bool     { return false
 func (zColdNeon) isNeonReduceDAGLoop(*t2.Func, uint16) bool       { return false }
 func (zColdNeon) isNeonMapLoop(*t2.Func, uint16) bool             { return false }
 func (zColdNeon) isNeonArrayVectorizable(*t2.Func, uint16) bool   { return false }
+func (zColdNeon) isNeonOuterF64MatvecInner(*t2.Func, uint16) bool { return false }
 func (*zColdVecEmit) tryEmitNeonConstFillPreLoop(uint16) int      { return -1 }
 func (*zColdVecEmit) tryEmitNeonIndexedCopyPreLoop(uint16) int    { return -1 }
 func (*zColdVecEmit) tryEmitNeonReduceDAGPreLoop(uint16) int      { return -1 }
 func (*zColdVecEmit) tryEmitNeonMapPreLoop(uint16) int            { return -1 }
 func (*zColdVecEmit) tryEmitNeonArrayPreLoop(uint16) int          { return -1 }
+func (*zColdVecEmit) tryEmitNeonOuterF64MatvecPreLoop(uint16) int { return -1 }
 func (*zColdEmitter) tryEmitNeonMultiWordCopyPreLoop(uint16) int  { return -1 }
 func (*zColdEmitter) tryEmitNeonScalarFallbackPreLoop(uint16) int { return -1 }

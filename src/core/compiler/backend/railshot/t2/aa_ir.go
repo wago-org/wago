@@ -1287,6 +1287,14 @@ func (f *Func) LoopVecEligible(hdrID uint16) (hasLoad, hasStore bool) {
 	if hdr.Succ0 == hdrID || hdr.Succ1 == hdrID {
 		return hasLoad, hasStore
 	}
+	// Outer loop directly entering an inner loop header (e.g. f64 matvec/reduction nest):
+	// scan the inner loop header so outer-loop vectorizers can inspect it.
+	if f.OpFlags&FlagFloat != 0 && hdr.Term == TermJump && hdr.Succ0 != NoBlock && int(hdr.Succ0) < len(f.Blocks) && f.Blocks[hdr.Succ0].IsLoopHdr {
+		if scanNodes(&f.Blocks[hdr.Succ0]) {
+			return hasLoad, hasStore
+		}
+		return false, false
+	}
 	// Follow up to 8 linear chain blocks (e.g. trap-guarded map/reduce loops).
 	// Try both successors of hdr if needed (one may be loop exit).
 	tryChain := func(start uint16) bool {
