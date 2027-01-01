@@ -23,12 +23,12 @@ func directIntPairArgument(bits uint64, slot int, wideMask uint8) uint64 {
 		return bits
 	}
 	if pairIntWideArgsForImage == 0 {
-		return uint64(uint32(bits))
+		return bits & 0xffffffff
 	}
 	lane := uint8(1 << slot)
 	if (pairIntNarrowArgsForImage == 0xff || pairIntNarrowArgsForImage&lane != 0) &&
 		(pairIntWideArgsForImage != 0xff && pairIntWideArgsForImage&lane == 0 || wideMask&lane == 0) {
-		return uint64(uint32(bits))
+		return bits & 0xffffffff
 	}
 	return bits
 }

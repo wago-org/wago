@@ -34,6 +34,9 @@ type (
 	CallerResolver                  = impl.CallerResolver
 	Capability                      = impl.Capability
 	CapabilityOption                = impl.CapabilityOption
+	CaseValue                       = impl.CaseValue
+	CheckpointInfo                  = impl.CheckpointInfo
+	CheckpointStore                 = impl.CheckpointStore
 	CodeProfile                     = impl.CodeProfile
 	CodeProfileEvent                = impl.CodeProfileEvent
 	CodeProfileFunction             = impl.CodeProfileFunction
@@ -68,6 +71,7 @@ type (
 	DataInit                        = impl.DataInit
 	DefinedTypeDescriptor           = impl.DefinedTypeDescriptor
 	DeltaStats                      = impl.DeltaStats
+	DiagnosisReport                 = impl.DiagnosisReport
 	Dirs                            = impl.Dirs
 	DirtyPage                       = impl.DirtyPage
 	ElemInit                        = impl.ElemInit
@@ -76,6 +80,7 @@ type (
 	ExnRef                          = impl.ExnRef
 	ExternRef                       = impl.ExternRef
 	ExternRefHostModule             = impl.ExternRefHostModule
+	FailureCase                     = impl.FailureCase
 	FeatureInfo                     = impl.FeatureInfo
 	FieldTypeDescriptor             = impl.FieldTypeDescriptor
 	FuncRef                         = impl.FuncRef
@@ -91,6 +96,7 @@ type (
 	GCRuntimeKind                   = impl.GCRuntimeKind
 	Global                          = impl.Global
 	GlobalDef                       = impl.GlobalDef
+	GlobalDiff                      = impl.GlobalDiff
 	GlobalImport                    = impl.GlobalImport
 	GlobalImportDef                 = impl.GlobalImportDef
 	GlobalMetadata                  = impl.GlobalMetadata
@@ -154,6 +160,8 @@ type (
 	ManagedInstance                 = impl.ManagedInstance
 	Memory                          = impl.Memory
 	MemoryMetadata                  = impl.MemoryMetadata
+	MemoryRunDiff                   = impl.MemoryRunDiff
+	MemorySizeDiff                  = impl.MemorySizeDiff
 	Module                          = impl.Module
 	ModuleCloseEvent                = impl.ModuleCloseEvent
 	ModuleCloseObserver             = impl.ModuleCloseObserver
@@ -172,6 +180,7 @@ type (
 	OptKnobInfo                     = impl.OptKnobInfo
 	PackedType                      = impl.PackedType
 	PassiveDataInit                 = impl.PassiveDataInit
+	PassiveDiff                     = impl.PassiveDiff
 	Plugin                          = impl.Plugin
 	PluginDefinition                = impl.PluginDefinition
 	PluginError                     = impl.PluginError
@@ -205,8 +214,12 @@ type (
 	SnapshotPool                    = impl.SnapshotPool
 	SnapshotStats                   = impl.SnapshotStats
 	Stability                       = impl.Stability
+	StateDiff                       = impl.StateDiff
+	StateID                         = impl.StateID
 	StorageTypeDescriptor           = impl.StorageTypeDescriptor
 	Table                           = impl.Table
+	TableDiff                       = impl.TableDiff
+	TableEntryDiff                  = impl.TableEntryDiff
 	TableFunctionReference          = impl.TableFunctionReference
 	TableMetadata                   = impl.TableMetadata
 	Tag                             = impl.Tag
@@ -321,6 +334,7 @@ const (
 	ErrResourceLimit                           = impl.ErrResourceLimit
 	ErrUnsupported                             = impl.ErrUnsupported
 	Experimental                               = impl.Experimental
+	FailureCaseSchema                          = impl.FailureCaseSchema
 	GCAllocatorPagedSizeClass                  = impl.GCAllocatorPagedSizeClass
 	GCAllocatorTinyFixedBlock                  = impl.GCAllocatorTinyFixedBlock
 	GCProfileBump                              = impl.GCProfileBump
@@ -439,6 +453,20 @@ func CanonicalPluginDefinition(def PluginDefinition) (PluginDefinition, error) {
 
 func CapabilityDocs(docs string) CapabilityOption { return impl.CapabilityDocs(docs) }
 
+func Compare(a *InstanceSnapshot, b *InstanceSnapshot) (*StateDiff, error) { return impl.Compare(a, b) }
+
+func CompareInstances(a *Instance, b *Instance) (*StateDiff, error) {
+	return impl.CompareInstances(a, b)
+}
+
+func CompareSnapshotBytes(dataA []byte, dataB []byte) (*StateDiff, error) {
+	return impl.CompareSnapshotBytes(dataA, dataB)
+}
+
+func CompareSnapshotFiles(pathA string, pathB string) (*StateDiff, error) {
+	return impl.CompareSnapshotFiles(pathA, pathB)
+}
+
 func Compile(args ...any) (*Compiled, error) { return impl.Compile(args...) }
 
 func CompileWithConfig(cfg *RuntimeConfig, wasmBytes []byte) (*Compiled, error) {
@@ -451,9 +479,15 @@ func DecodeProviderCatalog(encoded []byte) (ProviderCatalogDocument, error) {
 
 func DefinitionDigest(def PluginDefinition) (string, error) { return impl.DefinitionDigest(def) }
 
+func DiagnoseCase(fc *FailureCase) (*DiagnosisReport, error) { return impl.DiagnoseCase(fc) }
+
 func DigestModuleSource(source []byte) ModuleSourceDigest { return impl.DigestModuleSource(source) }
 
 func DirsFor(version string) Dirs { return impl.DirsFor(version) }
+
+func EmitRegressionTest(testName string, fc *FailureCase, report *DiagnosisReport) string {
+	return impl.EmitRegressionTest(testName, fc, report)
+}
 
 func EncodeProviderCatalog(importPath string, providers []PluginProvider) ([]byte, error) {
 	return impl.EncodeProviderCatalog(importPath, providers)
@@ -483,6 +517,8 @@ func IsGuardPageUnavailable(err error) bool { return impl.IsGuardPageUnavailable
 
 func Load(b []byte) (*Compiled, error) { return impl.Load(b) }
 
+func LoadCaseFile(path string) (*FailureCase, error) { return impl.LoadCaseFile(path) }
+
 func LoadSnapshotDeltaFile(path string) (*SnapshotDelta, error) {
 	return impl.LoadSnapshotDeltaFile(path)
 }
@@ -495,6 +531,10 @@ func MustCompile(wasmBytes []byte) *Compiled { return impl.MustCompile(wasmBytes
 
 func NewBits(width int32, littleEndian []byte) (Bits, error) {
 	return impl.NewBits(width, littleEndian)
+}
+
+func NewCheckpointStore(mod *Module, opts ...InstantiateOption) *CheckpointStore {
+	return impl.NewCheckpointStore(mod, opts...)
 }
 
 func NewCodeProfile(options CodeProfileOptions) *CodeProfile { return impl.NewCodeProfile(options) }
@@ -565,6 +605,8 @@ func OptimizationInfos() []OptKnobInfo { return impl.OptimizationInfos() }
 
 func OptimizationInfosForArch(arch string) []OptKnobInfo { return impl.OptimizationInfosForArch(arch) }
 
+func ParseStateID(s string) (StateID, error) { return impl.ParseStateID(s) }
+
 func Preinit(wasmBytes []byte, initExport string, opts ...InstantiateOption) ([]byte, error) {
 	return impl.Preinit(wasmBytes, initExport, opts...)
 }
@@ -573,6 +615,10 @@ func ProcessNativeMemoryStats() NativeMemoryStats { return impl.ProcessNativeMem
 
 func ProvideContract(reg *Registrar, spec ContractSpec, value any) error {
 	return impl.ProvideContract(reg, spec, value)
+}
+
+func RecordCase(moduleName string, wasmBytes []byte, export string, args []Value) (*FailureCase, error) {
+	return impl.RecordCase(moduleName, wasmBytes, export, args)
 }
 
 func RequireContract(reg *Registrar, spec ContractSpec, mode ContractMode, typeWitness any) (*ContractRef, error) {

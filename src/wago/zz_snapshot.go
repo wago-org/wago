@@ -75,6 +75,7 @@ type InstanceSnapshot struct {
 
 	mu          sync.RWMutex
 	closed      atomic.Bool
+	parentID    StateID
 	stateIDOnce sync.Once
 	stateID     [32]byte
 	stateIDErr  error

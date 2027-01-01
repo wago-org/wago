@@ -50,6 +50,7 @@ func TestManagerCommandSurfaceCoversEveryLeaf(t *testing.T) {
 		"self update", "self uninstall", "cache dir", "cache size", "cache prune", "cache clean",
 		"config list", "config diff", "config get", "config set", "config reset", "config completions", "config build-tags",
 		"run", "module imports", "module exports", "module capabilities", "validate",
+		"explain", "record", "diagnose", "checkpoint", "fork", "diff",
 	}, "\n")
 	if jitprofile.Enabled {
 		want = strings.Replace(want, "config completions\nrun", "config completions\nprofile record\nprofile top\nprofile annotate\nprofile diff\nprofile timeline\nrun", 1)

@@ -119,7 +119,8 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		return false, err
 	}
 
-	fastTier := cfg.FastTier && !cfg.ForceAll
+	diagDisable := currentPassDisableMask()
+	fastTier := (cfg.FastTier && !cfg.ForceAll) || diagDisable&PassDisableForceFastTier != 0
 	nCode := 0
 	if m != nil {
 		nCode = len(m.Code)
@@ -157,7 +158,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 
 	// Early algebraic peepholes.
-	if !fastTier {
+	if !fastTier && diagDisable&PassDisablePeepholes == 0 {
 		if f.OpFlags&FlagI64Mul != 0 {
 			(&zRareFunc{f}).peepholeUmulh()
 		}
@@ -319,7 +320,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			fastTier = false
 		}
 	}
-	if !fastTier && len(f.RPO) > 3 {
+	if !fastTier && diagDisable&PassDisableJumpThread == 0 && len(f.RPO) > 3 {
 		if f.threadConstBranchEdges(true) {
 			idomValid = false
 			f.threadConstBranchEdges(true)
@@ -402,7 +403,7 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 	}
 
 	rematDoneNodes := -1
-	if f.HasAnyLoop && fastTier {
+	if f.HasAnyLoop && (fastTier || diagDisable&PassDisableLoopT3 != 0) {
 		(&zColdFunc{f}).optimizeLoopFast(cfg, memBelow4GiB, memBelow4GiB64K, memMinBytes, idomValid, dceDirty)
 	} else if f.HasAnyLoop {
 		var err error
