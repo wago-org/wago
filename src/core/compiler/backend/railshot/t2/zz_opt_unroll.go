@@ -5244,12 +5244,13 @@ func (f *zColdFunc) reassociateUnrolledReductions() {
 // a single ARM64 FMINNM/FMAXNM SSA node (OpF32Min/Max / OpF64Min/Max with Sub=1).
 //
 // Pattern matched (for both f32 and f64, min and max):
-//   B0: if (a != a) goto nanA else B4
-//   B4: if (b == b) goto B5 else nanB          (or b != b)
-//   B5: if ((bits(a) ^ bits(b)) >s -1) goto B7 else B8
-//   B7: sel1 = select(a, b, a < b) -> goto B3/M (same sign)
-//   B8: sel2 = select(a, b, bits(a) <s 0) -> goto M (opposite sign)
-//   M:  phi([nanB: a], [B8: sel2], [B3: phi(B0:b, B7:sel1)])
+//
+//	B0: if (a != a) goto nanA else B4
+//	B4: if (b == b) goto B5 else nanB          (or b != b)
+//	B5: if ((bits(a) ^ bits(b)) >s -1) goto B7 else B8
+//	B7: sel1 = select(a, b, a < b) -> goto B3/M (same sign)
+//	B8: sel2 = select(a, b, bits(a) <s 0) -> goto M (opposite sign)
+//	M:  phi([nanB: a], [B8: sel2], [B3: phi(B0:b, B7:sel1)])
 //
 //go:noinline
 func (zc *zColdFunc) foldFPMinMaxNum() bool {
