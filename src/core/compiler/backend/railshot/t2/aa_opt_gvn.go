@@ -1208,8 +1208,44 @@ func (f *Func) promoteLoopGlobals(
 // hoisted magic/divisor constants + MSUB). Enables runLICM to hoist magic constants
 // out of loops and shares the quotient when a loop computes both x/d and x%d.
 
+type sparseMemEntry struct {
+	addr    uint16
+	base    uint16
+	valID   uint16
+	addC    uint32
+	off     uint32
+	sz      uint32
+	flags   uint8
+	sub     uint8
+	typ     MachineType
+	isConst bool
+	isStore bool
+}
+
+type sparseMemStore struct {
+	addr    uint16
+	base    uint16
+	addC    uint32
+	off     uint32
+	sz      uint32
+	flags   uint8
+	isConst bool
+}
+
+type sparseBlkSnap struct {
+	outStart   uint32
+	storeStart uint32
+	outCount   uint16
+	storeCount uint16
+	hasBarrier bool
+	visited    bool
+}
+
 func (f *Func) forwardDominatedLoads() {
 	if len(f.Nodes) < 4 || len(f.Nodes) >= MaxNodes-16 {
+		return
+	}
+	if f.OpFlags != 0 && f.OpFlags&FlagMem == 0 {
 		return
 	}
 	isMemBarrier := func(nd *Node) bool {
@@ -1319,14 +1355,24 @@ func (f *Func) forwardDominatedLoads() {
 		}
 		return false
 	}
-	disjointAddr := func(a uint16, offA, szA uint32, b uint16, offB, szB uint32) bool {
-		if a == b {
+	sameDecomp := func(addrA, ba uint16, ca uint32, isCA bool, offA uint32, addrB, bb uint16, cb uint32, isCB bool, offB uint32) bool {
+		if addrA == addrB && offA == offB {
+			return true
+		}
+		if isCA && isCB {
+			return uint64(ca)+uint64(offA) == uint64(cb)+uint64(offB)
+		}
+		if !isCA && !isCB && ca == cb && offA == offB && sameExpr(ba, bb, 5) {
+			return true
+		}
+		return false
+	}
+	disjointDecomp := func(addrA, ba uint16, ca uint32, isCA bool, offA, szA uint32, addrB, bb uint16, cb uint32, isCB bool, offB, szB uint32) bool {
+		if addrA == addrB {
 			sA, eA := uint64(offA), uint64(offA)+uint64(szA)
 			sB, eB := uint64(offB), uint64(offB)+uint64(szB)
 			return eA <= sB || eB <= sA
 		}
-		ba, ca, isCA := decompAddr(a)
-		bb, cb, isCB := decompAddr(b)
 		if isCA && isCB {
 			sA, eA := uint64(ca)+uint64(offA), uint64(ca)+uint64(offA)+uint64(szA)
 			sB, eB := uint64(cb)+uint64(offB), uint64(cb)+uint64(offB)+uint64(szB)
@@ -1358,15 +1404,161 @@ func (f *Func) forwardDominatedLoads() {
 		}
 		return false
 	}
+
+	const maxCurEntries = 32
+	multiBlock := len(f.RPO) > 1
+	var snaps []sparseBlkSnap
+	var outPool []sparseMemEntry
+	var storePool []sparseMemStore
+	if multiBlock {
+		if f.TmpSlab != nil {
+			tmpMark := f.TmpSlab.Mark()
+			defer f.TmpSlab.Rewind(tmpMark)
+		}
+		snaps = SlabMake[sparseBlkSnap](f.TmpSlab, len(f.Blocks))
+		outPool = SlabMake[sparseMemEntry](f.TmpSlab, 0)
+		storePool = SlabMake[sparseMemStore](f.TmpSlab, 0)
+	}
+
+	var cur [maxCurEntries]sparseMemEntry
+	filterByStores := func(curLen int, stores []sparseMemStore) int {
+		if curLen == 0 || len(stores) == 0 {
+			return curLen
+		}
+		w := 0
+		for i := 0; i < curLen; i++ {
+			e := &cur[i]
+			keep := true
+			for j := range stores {
+				st := &stores[j]
+				if st.flags != e.flags || !disjointDecomp(st.addr, st.base, st.addC, st.isConst, st.off, st.sz, e.addr, e.base, e.addC, e.isConst, e.off, e.sz) {
+					keep = false
+					break
+				}
+			}
+			if keep {
+				if w != i {
+					cur[w] = *e
+				}
+				w++
+			}
+		}
+		return w
+	}
+
 	for _, bid := range f.RPO {
 		b := &f.Blocks[bid]
+		curLen := 0
+		if multiBlock && !b.IsLoopHdr {
+			if len(b.Preds) == 1 {
+				p := b.Preds[0]
+				if p != bid && int(p) < len(snaps) && snaps[p].visited {
+					ps := &snaps[p]
+					if ps.outCount > 0 {
+						n := int(ps.outCount)
+						if n > maxCurEntries {
+							n = maxCurEntries
+						}
+						copy(cur[:n], outPool[ps.outStart:ps.outStart+uint32(n)])
+						curLen = n
+					}
+				}
+			} else if len(b.Preds) == 2 {
+				p0, p1 := b.Preds[0], b.Preds[1]
+				if p0 != bid && p1 != bid && int(p0) < len(snaps) && int(p1) < len(snaps) && snaps[p0].visited && snaps[p1].visited {
+					b0, b1 := &f.Blocks[p0], &f.Blocks[p1]
+					s0, s1 := &snaps[p0], &snaps[p1]
+					if len(b1.Preds) == 1 && b1.Preds[0] == p0 && !b1.IsLoopHdr && !s1.hasBarrier {
+						if s0.outCount > 0 {
+							n := int(s0.outCount)
+							copy(cur[:n], outPool[s0.outStart:s0.outStart+uint32(n)])
+							curLen = filterByStores(n, storePool[s1.storeStart:s1.storeStart+uint32(s1.storeCount)])
+						}
+					} else if len(b0.Preds) == 1 && b0.Preds[0] == p1 && !b0.IsLoopHdr && !s0.hasBarrier {
+						if s1.outCount > 0 {
+							n := int(s1.outCount)
+							copy(cur[:n], outPool[s1.outStart:s1.outStart+uint32(n)])
+							curLen = filterByStores(n, storePool[s0.storeStart:s0.storeStart+uint32(s0.storeCount)])
+						}
+					} else if len(b0.Preds) == 1 && len(b1.Preds) == 1 && b0.Preds[0] == b1.Preds[0] &&
+						b0.Preds[0] != bid && !b0.IsLoopHdr && !b1.IsLoopHdr && !s0.hasBarrier && !s1.hasBarrier {
+						d := b0.Preds[0]
+						if int(d) < len(snaps) && snaps[d].visited && snaps[d].outCount > 0 {
+							sd := &snaps[d]
+							n := int(sd.outCount)
+							copy(cur[:n], outPool[sd.outStart:sd.outStart+uint32(n)])
+							curLen = filterByStores(n, storePool[s0.storeStart:s0.storeStart+uint32(s0.storeCount)])
+							curLen = filterByStores(curLen, storePool[s1.storeStart:s1.storeStart+uint32(s1.storeCount)])
+						}
+					}
+				}
+			}
+		}
+
+		hasBarrier := false
+		storeStart := uint32(len(storePool))
 		for idx := 0; idx < len(b.Nodes); idx++ {
 			if len(f.Nodes) >= MaxNodes-8 {
 				return
 			}
 			nid := b.Nodes[idx]
 			nd := &f.Nodes[nid]
-			if nd.Dead || nd.Op != OpLoad || nd.Arg0 == NoVal {
+			if nd.Dead {
+				continue
+			}
+			if isMemBarrier(nd) {
+				curLen = 0
+				hasBarrier = true
+				continue
+			}
+			if nd.Op == OpStore {
+				stFlags := nd.Sub & MemFlagMask
+				stSub := nd.Sub &^ MemFlagMask
+				stSz := uint32(MemSizeBytes(stSub))
+				stAddr := nd.Arg0
+				stOff := nd.Imm32
+				stBase, stAddC, stIsConst := decompAddr(stAddr)
+				if multiBlock && !hasBarrier {
+					storePool = SlabAppendOne(f.TmpSlab, storePool, sparseMemStore{
+						addr: stAddr, base: stBase, addC: stAddC, off: stOff, sz: stSz, flags: stFlags, isConst: stIsConst,
+					})
+				}
+				w := 0
+				for i := 0; i < curLen; i++ {
+					e := &cur[i]
+					if e.flags == stFlags && disjointDecomp(stAddr, stBase, stAddC, stIsConst, stOff, stSz, e.addr, e.base, e.addC, e.isConst, e.off, e.sz) {
+						if w != i {
+							cur[w] = *e
+						}
+						w++
+					}
+				}
+				curLen = w
+				if (stFlags == 0 || stFlags == MemHostBaseFlag) && nd.Arg1 != NoVal && int(nd.Arg1) < len(f.Nodes) {
+					entry := sparseMemEntry{
+						addr:    stAddr,
+						base:    stBase,
+						valID:   nd.Arg1,
+						addC:    stAddC,
+						off:     stOff,
+						sz:      stSz,
+						flags:   stFlags,
+						sub:     stSub,
+						typ:     f.Nodes[nd.Arg1].Typ,
+						isConst: stIsConst,
+						isStore: true,
+					}
+					if curLen == maxCurEntries {
+						copy(cur[:maxCurEntries-1], cur[1:maxCurEntries])
+						cur[maxCurEntries-1] = entry
+					} else {
+						cur[curLen] = entry
+						curLen++
+					}
+				}
+				continue
+			}
+			if nd.Op != OpLoad || nd.Arg0 == NoVal {
 				continue
 			}
 			loadFlags := nd.Sub & MemFlagMask
@@ -1378,133 +1570,47 @@ func (f *Func) forwardDominatedLoads() {
 			loadAddr := nd.Arg0
 			loadOff := nd.Imm32
 			loadTyp := nd.Typ
+			ldBase, ldAddC, ldIsConst := decompAddr(loadAddr)
 
-			// Walk backward within b (from idx-1) then up to 4 single-pred ancestors.
-			curBlk := bid
-			startPos := idx - 1
 			var matchID uint16 = NoVal
 			var matchSub uint8
 			matchIsStore := false
-
-			blockPreservesAddr := func(blk uint16) bool {
-				if blk == NoBlock || int(blk) >= len(f.Blocks) {
-					return false
+			for i := curLen - 1; i >= 0; i-- {
+				e := &cur[i]
+				if e.flags != loadFlags {
+					continue
 				}
-				for _, pid := range f.Blocks[blk].Nodes {
-					pn := &f.Nodes[pid]
-					if pn.Dead {
-						continue
-					}
-					if isMemBarrier(pn) {
-						return false
-					}
-					if pn.Op == OpStore {
-						stFlags := pn.Sub & MemFlagMask
-						if stFlags != loadFlags {
-							return false
-						}
-						stSz := uint32(MemSizeBytes(pn.Sub &^ MemFlagMask))
-						if !disjointAddr(pn.Arg0, pn.Imm32, stSz, loadAddr, loadOff, loadSz) {
-							return false
-						}
-					}
+				if !sameDecomp(e.addr, e.base, e.addC, e.isConst, e.off, loadAddr, ldBase, ldAddC, ldIsConst, loadOff) {
+					continue
 				}
-				return true
-			}
-
-			for hops := 0; hops < 8; hops++ {
-				cb := &f.Blocks[curBlk]
-				stopped := false
-				for j := startPos; j >= 0; j-- {
-					pid := cb.Nodes[j]
-					pn := &f.Nodes[pid]
-					if pn.Dead {
-						continue
-					}
-					if isMemBarrier(pn) {
-						stopped = true
-						break
-					}
-					if pn.Op == OpStore {
-						// Exact-width store-to-load forwarding (no extension needed).
-						stFlags := pn.Sub & MemFlagMask
-						if stFlags == loadFlags {
-							stSub := pn.Sub &^ MemFlagMask
-							stSz := uint32(MemSizeBytes(stSub))
-							if sameAddr(pn.Arg0, pn.Imm32, loadAddr, loadOff) {
-								if pn.Arg1 != NoVal && int(pn.Arg1) < len(f.Nodes) && f.Nodes[pn.Arg1].Typ == loadTyp {
-									if stSub == loadSub && (stSub == MemI32 || stSub == MemI64 || stSub == MemF32 || stSub == MemF64 || stSub == MemV128) {
-										matchID = pn.Arg1
-										matchSub = stSub
-										matchIsStore = true
-									} else if loadTyp == MtI32 && (((stSub == MemI8U || stSub == MemI8S) && (loadSub == MemI8U || loadSub == MemI8S)) ||
-										((stSub == MemI16U || stSub == MemI16S) && (loadSub == MemI16U || loadSub == MemI16S))) {
-										matchID = pn.Arg1
-										matchSub = MemI32
-										matchIsStore = false
-									}
-								}
-								stopped = true
-								break
-							}
-							if disjointAddr(pn.Arg0, pn.Imm32, stSz, loadAddr, loadOff, loadSz) {
-								continue
-							}
-						}
-						stopped = true
-						break
-					}
-					if pn.Op == OpLoad && (pn.Sub&MemFlagMask) == loadFlags && sameAddr(pn.Arg0, pn.Imm32, loadAddr, loadOff) {
-						pSub := pn.Sub &^ MemFlagMask
-						if pSub == loadSub && pn.Typ == loadTyp {
-							matchID = pid
-							matchSub = pSub
-							stopped = true
-							break
-						}
-						// Wider integer load -> narrower integer load at offset 0.
-						if pSub == MemI64 && (loadSub == MemI32 || loadSub == MemI16U || loadSub == MemI8U || loadSub == MemI16S || loadSub == MemI8S) && loadTyp == MtI32 {
-							matchID = pid
-							matchSub = pSub
-							stopped = true
-							break
-						}
-						if pSub == MemI32 && (loadSub == MemI16U || loadSub == MemI8U || loadSub == MemI16S || loadSub == MemI8S) && loadTyp == MtI32 {
-							matchID = pid
-							matchSub = pSub
-							stopped = true
-							break
+				if e.isStore {
+					if e.typ == loadTyp {
+						if e.sub == loadSub && (e.sub == MemI32 || e.sub == MemI64 || e.sub == MemF32 || e.sub == MemF64 || e.sub == MemV128) {
+							matchID = e.valID
+							matchSub = e.sub
+							matchIsStore = true
+						} else if loadTyp == MtI32 && (((e.sub == MemI8U || e.sub == MemI8S) && (loadSub == MemI8U || loadSub == MemI8S)) ||
+							((e.sub == MemI16U || e.sub == MemI16S) && (loadSub == MemI16U || loadSub == MemI16S))) {
+							matchID = e.valID
+							matchSub = MemI32
+							matchIsStore = false
 						}
 					}
-				}
-				if stopped || matchID != NoVal || cb.IsLoopHdr {
 					break
 				}
-				if len(cb.Preds) == 1 && cb.Preds[0] != curBlk {
-					curBlk = cb.Preds[0]
-					startPos = len(f.Blocks[curBlk].Nodes) - 1
-				} else if len(cb.Preds) == 2 {
-					p0, p1 := cb.Preds[0], cb.Preds[1]
-					if p0 != curBlk && p1 != curBlk {
-						b0, b1 := &f.Blocks[p0], &f.Blocks[p1]
-						if len(b1.Preds) == 1 && b1.Preds[0] == p0 && !b1.IsLoopHdr && blockPreservesAddr(p1) {
-							curBlk = p0
-							startPos = len(b0.Nodes) - 1
-						} else if len(b0.Preds) == 1 && b0.Preds[0] == p1 && !b0.IsLoopHdr && blockPreservesAddr(p0) {
-							curBlk = p1
-							startPos = len(b1.Nodes) - 1
-						} else if len(b0.Preds) == 1 && len(b1.Preds) == 1 && b0.Preds[0] == b1.Preds[0] &&
-							b0.Preds[0] != curBlk && !b0.IsLoopHdr && !b1.IsLoopHdr &&
-							blockPreservesAddr(p0) && blockPreservesAddr(p1) {
-							curBlk = b0.Preds[0]
-							startPos = len(f.Blocks[curBlk].Nodes) - 1
-						} else {
-							break
-						}
-					} else {
-						break
-					}
-				} else {
+				if e.sub == loadSub && e.typ == loadTyp {
+					matchID = e.valID
+					matchSub = e.sub
+					break
+				}
+				if e.sub == MemI64 && (loadSub == MemI32 || loadSub == MemI16U || loadSub == MemI8U || loadSub == MemI16S || loadSub == MemI8S) && loadTyp == MtI32 {
+					matchID = e.valID
+					matchSub = e.sub
+					break
+				}
+				if e.sub == MemI32 && (loadSub == MemI16U || loadSub == MemI8U || loadSub == MemI16S || loadSub == MemI8S) && loadTyp == MtI32 {
+					matchID = e.valID
+					matchSub = e.sub
 					break
 				}
 			}
@@ -1627,9 +1733,30 @@ func (f *Func) forwardDominatedLoads() {
 									f.Nodes[selUses[k]].Arg0 = candLoad1
 								}
 								f.Nodes[nid].Dead = true
+								continue
 							}
 						}
 					}
+				}
+				entry := sparseMemEntry{
+					addr:    loadAddr,
+					base:    ldBase,
+					valID:   nid,
+					addC:    ldAddC,
+					off:     loadOff,
+					sz:      loadSz,
+					flags:   loadFlags,
+					sub:     loadSub,
+					typ:     loadTyp,
+					isConst: ldIsConst,
+					isStore: false,
+				}
+				if curLen == maxCurEntries {
+					copy(cur[:maxCurEntries-1], cur[1:maxCurEntries])
+					cur[maxCurEntries-1] = entry
+				} else {
+					cur[curLen] = entry
+					curLen++
 				}
 				continue
 			}
@@ -1727,6 +1854,20 @@ func (f *Func) forwardDominatedLoads() {
 			nd.Arg0 = src32
 			nd.Arg1 = cID
 			nd.Arg2 = NoVal
+		}
+		if multiBlock {
+			outStart := uint32(len(outPool))
+			if curLen > 0 {
+				outPool = SlabAppendSlice(f.TmpSlab, outPool, cur[:curLen])
+			}
+			snaps[bid] = sparseBlkSnap{
+				outStart:   outStart,
+				storeStart: storeStart,
+				outCount:   uint16(curLen),
+				storeCount: uint16(len(storePool) - int(storeStart)),
+				hasBarrier: hasBarrier,
+				visited:    true,
+			}
 		}
 	}
 }
