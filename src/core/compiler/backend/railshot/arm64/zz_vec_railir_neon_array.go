@@ -23,10 +23,33 @@ func (zColdNeon) isNeonArrayVectorizable(f *irFunc, hdrID uint16) bool {
 	if !b.IsLoopHdr || b.Term != irTermBranch || len(b.Preds) != 2 || b.TermCond == railIRNoVal {
 		return false
 	}
-	if (b.Succ0 == hdrID) == (b.Succ1 == hdrID) {
-		return false
-	}
-	if len(b.Nodes) < 6 || len(b.Nodes) > 128 {
+	twoBlockMidExit := false
+	var bodyID uint16 = railIRNoBlock
+	backPred := hdrID
+	if (b.Succ0 == hdrID) != (b.Succ1 == hdrID) {
+		// 1-block bottom-tested self-loop.
+		if len(b.Nodes) < 6 || len(b.Nodes) > 128 {
+			return false
+		}
+	} else if b.Succ0 != hdrID && b.Succ1 != hdrID {
+		// 2-block mid-loop-exit (e.g. odd-trip 2x unrolled f64x2 AXPY):
+		// hdr (lane 0 + exit branch) -> body (lane 1 + step +16) -> hdr.
+		for _, cand := range [2]uint16{b.Succ0, b.Succ1} {
+			if cand == railIRNoBlock || int(cand) >= len(f.Blocks) {
+				continue
+			}
+			cb := &f.Blocks[cand]
+			if !cb.IsLoopHdr && len(cb.Preds) == 1 && cb.Preds[0] == hdrID && len(cb.Phis) == 0 && cb.Term == irTermJump && cb.Succ0 == hdrID {
+				bodyID = cand
+				break
+			}
+		}
+		if bodyID == railIRNoBlock || len(b.Nodes)+len(f.Blocks[bodyID].Nodes) < 6 || len(b.Nodes)+len(f.Blocks[bodyID].Nodes) > 128 {
+			return false
+		}
+		twoBlockMidExit = true
+		backPred = bodyID
+	} else {
 		return false
 	}
 	// Check all live Phis are mtI32 stepping by the same constant step in {4, 8, 16}.
@@ -43,7 +66,7 @@ func (zColdNeon) isNeonArrayVectorizable(f *irFunc, hdrID uint16) bool {
 		}
 		var bv uint16 = railIRNoVal
 		for k := uint16(0); k < pd.InCount; k++ {
-			if f.PhiInputs[pd.InStart+uint32(k)].Pred == hdrID {
+			if f.PhiInputs[pd.InStart+uint32(k)].Pred == backPred {
 				bv = f.PhiInputs[pd.InStart+uint32(k)].Val
 			}
 		}
@@ -75,7 +98,7 @@ func (zColdNeon) isNeonArrayVectorizable(f *irFunc, hdrID uint16) bool {
 		}
 		nStep++
 	}
-	if nStep == 0 || nStep > 4 {
+	if nStep == 0 || nStep > 4 || (twoBlockMidExit && step != 16) {
 		return false
 	}
 	// Quick op/store check: 1..4 stores, all loads/stores i32 or f64 with flag==0,
@@ -85,43 +108,55 @@ func (zColdNeon) isNeonArrayVectorizable(f *irFunc, hdrID uint16) bool {
 	var storeSub uint8
 	hasF64Op := false
 	hasSelect := false
-	for _, nid := range b.Nodes {
-		nd := &f.Nodes[nid]
-		if nd.Dead || nd.Op.IsConst() || nd.Op == irNop {
-			continue
+	scanBlk := func(blk *irBlock) bool {
+		for _, nid := range blk.Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead || nd.Op.IsConst() || nd.Op == irNop {
+				continue
+			}
+			switch nd.Op {
+			case irStore:
+				if (nd.Sub & irMemFlagMask) != 0 {
+					return false
+				}
+				sub := nd.Sub &^ irMemFlagMask
+				if sub != irMemI32 && sub != irMemF64 {
+					return false
+				}
+				if nStores == 0 {
+					storeSub = sub
+				} else if storeSub != sub {
+					return false
+				}
+				nStores++
+			case irLoad:
+				if (nd.Sub & irMemFlagMask) != 0 {
+					return false
+				}
+				sub := nd.Sub &^ irMemFlagMask
+				if sub != irMemI32 && sub != irMemF64 {
+					return false
+				}
+			case irI32Add, irI32Sub, irI32Ne, irI32Eq, irI32LtU, irI32Eqz:
+				// addressing, stepping, and loop-exit condition
+			case irF64Add, irF64Sub, irF64Mul, irF64Div, irF64Neg:
+				hasF64Op = true
+			case irSelect, irI32LtS, irI32LeS, irI32GtS, irI32GeS:
+				hasSelect = true
+			default:
+				return false
+			}
 		}
-		switch nd.Op {
-		case irStore:
-			if (nd.Sub & irMemFlagMask) != 0 {
-				return false
-			}
-			sub := nd.Sub &^ irMemFlagMask
-			if sub != irMemI32 && sub != irMemF64 {
-				return false
-			}
-			if nStores == 0 {
-				storeSub = sub
-			} else if storeSub != sub {
-				return false
-			}
-			nStores++
-		case irLoad:
-			if (nd.Sub & irMemFlagMask) != 0 {
-				return false
-			}
-			sub := nd.Sub &^ irMemFlagMask
-			if sub != irMemI32 && sub != irMemF64 {
-				return false
-			}
-		case irI32Add, irI32Sub, irI32Ne, irI32Eq, irI32LtU, irI32Eqz:
-			// addressing, stepping, and loop-exit condition
-		case irF64Add, irF64Sub, irF64Mul, irF64Div, irF64Neg:
-			hasF64Op = true
-		case irSelect, irI32LtS, irI32LeS, irI32GtS, irI32GeS:
-			hasSelect = true
-		default:
+		return true
+	}
+	if !scanBlk(b) {
+		return false
+	}
+	if twoBlockMidExit {
+		if nStores != 1 || !scanBlk(&f.Blocks[bodyID]) || nStores != 2 {
 			return false
 		}
+		return storeSub == irMemF64 && hasF64Op && !hasSelect && step == 16
 	}
 	if storeSub == irMemI32 {
 		return hasSelect && ((nStores == 1 && step == 4) || (nStores == 2 && step == 8) || (nStores == 4 && step == 16))
@@ -145,13 +180,35 @@ func (e *zColdVecEmit) tryEmitNeonArrayPreLoop(bid uint16) int {
 	}
 	backTrue := b.Succ0 == bid
 	backFalse := b.Succ1 == bid
-	if backTrue == backFalse {
+	twoBlockMidExit := false
+	var bodyBid uint16 = railIRNoBlock
+	backPred := bid
+	if backTrue != backFalse {
+		if len(b.Nodes) < 6 || len(b.Nodes) > 128 {
+			return -1
+		}
+	} else if !backTrue && !backFalse {
+		for _, cand := range [2]uint16{b.Succ0, b.Succ1} {
+			if cand == railIRNoBlock || int(cand) >= len(e.ir.Blocks) {
+				continue
+			}
+			cb := &e.ir.Blocks[cand]
+			if !cb.IsLoopHdr && len(cb.Preds) == 1 && cb.Preds[0] == bid && len(cb.Phis) == 0 && cb.Term == irTermJump && cb.Succ0 == bid {
+				bodyBid = cand
+				break
+			}
+		}
+		if bodyBid == railIRNoBlock || len(b.Nodes)+len(e.ir.Blocks[bodyBid].Nodes) < 6 || len(b.Nodes)+len(e.ir.Blocks[bodyBid].Nodes) > 128 {
+			return -1
+		}
+		twoBlockMidExit = true
+		backPred = bodyBid
+		backTrue = b.Succ0 == bodyBid
+		backFalse = b.Succ1 == bodyBid
+	} else {
 		return -1
 	}
-	if len(b.Nodes) < 6 || len(b.Nodes) > 128 {
-		return -1
-	}
-	gpM, fpM := e.collectEdgeMoves(bid, bid)
+	gpM, fpM := e.collectEdgeMoves(backPred, bid)
 	if len(gpM) != 0 || len(fpM) != 0 {
 		return -1
 	}
@@ -176,7 +233,7 @@ func (e *zColdVecEmit) tryEmitNeonArrayPreLoop(bid uint16) int {
 		}
 		var bv uint16 = railIRNoVal
 		for k := uint16(0); k < pd.InCount; k++ {
-			if e.ir.PhiInputs[pd.InStart+uint32(k)].Pred == bid {
+			if e.ir.PhiInputs[pd.InStart+uint32(k)].Pred == backPred {
 				bv = e.ir.PhiInputs[pd.InStart+uint32(k)].Val
 			}
 		}
@@ -213,11 +270,12 @@ func (e *zColdVecEmit) tryEmitNeonArrayPreLoop(bid uint16) int {
 		stepPhis[nStep] = stepPhi{id: pnid, nextID: bv, reg: Reg(r)}
 		nStep++
 	}
-	if nStep == 0 {
+	if nStep == 0 || (twoBlockMidExit && step != 16) {
 		return -1
 	}
 
-	// Match exit condition on one of the stepping Phis: jNext != limit / jNext != 0 / jNext <u limit.
+	// Match exit condition on one of the stepping Phis: jNext != limit / jNext != 0 / jNext <u limit
+	// (or for 2-block mid-loop-exit: j != limit / j == limit on the Phi itself).
 	jReg := regNone
 	var limitConst uint32
 	limitReg := regNone
@@ -234,12 +292,20 @@ func (e *zColdVecEmit) tryEmitNeonArrayPreLoop(bid uint16) int {
 		}
 		return regNone
 	}
+	findStepPhiByID := func(nid uint16) Reg {
+		for i := 0; i < nStep; i++ {
+			if stepPhis[i].id == nid {
+				return stepPhis[i].reg
+			}
+		}
+		return regNone
+	}
 	isSafeInvGP := func(v uint16) (Reg, bool) {
 		if v == railIRNoVal || int(v) >= len(e.ir.Nodes) {
 			return regNone, false
 		}
 		vn := &e.ir.Nodes[v]
-		if vn.Dead || vn.Block == bid || vn.PhysReg == t2.RegNone || irIsFPBank(vn.Typ) {
+		if vn.Dead || vn.Block == bid || (twoBlockMidExit && vn.Block == bodyBid) || vn.PhysReg == t2.RegNone || irIsFPBank(vn.Typ) {
 			return regNone, false
 		}
 		r := vn.PhysReg
@@ -255,56 +321,98 @@ func (e *zColdVecEmit) tryEmitNeonArrayPreLoop(bid uint16) int {
 	}
 
 	condIsLtU := false
-	switch {
-	case backTrue && findStepPhiByNext(b.TermCond) != regNone:
-		jReg = findStepPhiByNext(b.TermCond)
-		hasLimitConst, limitConst = true, 0
-	case condNd.Op == irI32Eqz && backFalse && findStepPhiByNext(condNd.Arg0) != regNone:
-		jReg = findStepPhiByNext(condNd.Arg0)
-		hasLimitConst, limitConst = true, 0
-	case (condNd.Op == irI32Ne && backTrue) || (condNd.Op == irI32Eq && backFalse) || (condNd.Op == irI32LtU && backTrue):
-		condIsLtU = condNd.Op == irI32LtU && backTrue
-		jReg = findStepPhiByNext(condNd.Arg0)
-		if jReg == regNone {
-			return -1
-		}
-		ln := &e.ir.Nodes[condNd.Arg1]
-		if ln.Op == irConstI32 {
-			hasLimitConst, limitConst = true, uint32(ln.Imm64)
-			if condIsLtU && limitConst == 0 {
+	if twoBlockMidExit {
+		switch {
+		case backTrue && findStepPhiByID(b.TermCond) != regNone:
+			jReg = findStepPhiByID(b.TermCond)
+			hasLimitConst, limitConst = true, 0
+		case condNd.Op == irI32Eqz && backFalse && findStepPhiByID(condNd.Arg0) != regNone:
+			jReg = findStepPhiByID(condNd.Arg0)
+			hasLimitConst, limitConst = true, 0
+		case (condNd.Op == irI32Ne && backTrue) || (condNd.Op == irI32Eq && backFalse):
+			limID := condNd.Arg1
+			jReg = findStepPhiByID(condNd.Arg0)
+			if jReg == regNone {
+				jReg = findStepPhiByID(condNd.Arg1)
+				limID = condNd.Arg0
+			}
+			if jReg == regNone {
 				return -1
 			}
-		} else if r, ok := isSafeInvGP(condNd.Arg1); ok {
-			limitReg = r
-		} else {
+			ln := &e.ir.Nodes[limID]
+			if ln.Op == irConstI32 {
+				hasLimitConst, limitConst = true, uint32(ln.Imm64)
+			} else if r, ok := isSafeInvGP(limID); ok {
+				limitReg = r
+			} else {
+				return -1
+			}
+		default:
 			return -1
 		}
-	default:
-		return -1
+	} else {
+		switch {
+		case backTrue && findStepPhiByNext(b.TermCond) != regNone:
+			jReg = findStepPhiByNext(b.TermCond)
+			hasLimitConst, limitConst = true, 0
+		case condNd.Op == irI32Eqz && backFalse && findStepPhiByNext(condNd.Arg0) != regNone:
+			jReg = findStepPhiByNext(condNd.Arg0)
+			hasLimitConst, limitConst = true, 0
+		case (condNd.Op == irI32Ne && backTrue) || (condNd.Op == irI32Eq && backFalse) || (condNd.Op == irI32LtU && backTrue):
+			condIsLtU = condNd.Op == irI32LtU && backTrue
+			jReg = findStepPhiByNext(condNd.Arg0)
+			if jReg == regNone {
+				return -1
+			}
+			ln := &e.ir.Nodes[condNd.Arg1]
+			if ln.Op == irConstI32 {
+				hasLimitConst, limitConst = true, uint32(ln.Imm64)
+				if condIsLtU && limitConst == 0 {
+					return -1
+				}
+			} else if r, ok := isSafeInvGP(condNd.Arg1); ok {
+				limitReg = r
+			} else {
+				return -1
+			}
+		default:
+			return -1
+		}
 	}
 
 	// Collect all stores (1..4), count all live loads, and verify no calls/traps/other side effects.
 	var stores [4]uint16
 	nStores := 0
 	totalLoads := 0
-	for _, nid := range b.Nodes {
-		nd := &e.ir.Nodes[nid]
-		if nd.Dead || nd.Op.IsConst() || nd.Op == irNop {
-			continue
-		}
-		if nd.Op == irStore {
-			if nStores >= len(stores) {
-				return -1
+	collectBlk := func(blk *irBlock) bool {
+		for _, nid := range blk.Nodes {
+			nd := &e.ir.Nodes[nid]
+			if nd.Dead || nd.Op.IsConst() || nd.Op == irNop {
+				continue
 			}
-			stores[nStores] = nid
-			nStores++
-			continue
+			if nd.Op == irStore {
+				if nStores >= len(stores) {
+					return false
+				}
+				stores[nStores] = nid
+				nStores++
+				continue
+			}
+			if nd.Op == irLoad {
+				totalLoads++
+				continue
+			}
+			if !nd.Op.IsPure() {
+				return false
+			}
 		}
-		if nd.Op == irLoad {
-			totalLoads++
-			continue
-		}
-		if !nd.Op.IsPure() {
+		return true
+	}
+	if !collectBlk(b) {
+		return -1
+	}
+	if twoBlockMidExit {
+		if nStores != 1 || !collectBlk(&e.ir.Blocks[bodyBid]) || nStores != 2 {
 			return -1
 		}
 	}
@@ -412,6 +520,16 @@ func (e *zColdVecEmit) tryEmitNeonArrayPreLoop(bid uint16) int {
 			}
 		} else {
 			a.Subs32(X1, limitReg, jReg)
+		}
+		if twoBlockMidExit {
+			// For 2-block mid-exit (`j == limit` exits after lane 0): require
+			// `rem = limit - j` to be a non-zero multiple of 16 so `j + rem == limit`
+			// leaves the final odd lane 0 for the scalar loop.
+			a.TstImm32(X1, 15)
+			skips = append(skips, a.Bcond(a64.CondNE))
+			a.CmpImm32(X1, 16)
+			skips = append(skips, a.Bcond(a64.CondCC))
+			return skips
 		}
 		if condIsLtU {
 			// For bottom-tested jNext <u limit: Subs32 clears C (CondCC) iff jReg >u limit.
@@ -635,7 +753,7 @@ func (e *zColdVecEmit) tryEmitNeonArrayPreLoop(bid uint16) int {
 			if nd.Dead || nd.Op.IsConst() {
 				continue
 			}
-			if nd.Block == bid || nd.Pos == 0 {
+			if nd.Block == bid || (twoBlockMidExit && nd.Block == bodyBid) || nd.Pos == 0 {
 				markFP(uint16(i))
 			}
 		}
@@ -657,7 +775,7 @@ func (e *zColdVecEmit) tryEmitNeonArrayPreLoop(bid uint16) int {
 	// =========================================================================
 	// Pattern 1: i32x4 Min-Plus (floyd-warshall): dst[j] = smin(dst[j], src[j] + scalar)
 	// =========================================================================
-	if (nStores == 1 && step == 4) || (nStores == 2 && step == 8) || (nStores == 4 && step == 16) {
+	if !twoBlockMidExit && ((nStores == 1 && step == 4) || (nStores == 2 && step == 8) || (nStores == 4 && step == 16)) {
 		type minPlusLane struct {
 			dstA, srcA     linAddr
 			scalarReg      Reg
@@ -1044,7 +1162,7 @@ func (e *zColdVecEmit) tryEmitNeonArrayPreLoop(bid uint16) int {
 				if kn.Dead {
 					return false
 				}
-				if kn.Block != bid && kn.PhysReg != t2.RegNone && irIsFPBank(kn.Typ) && kn.PhysReg != 1 && kn.PhysReg != 15 && kn.PhysReg != 31 {
+				if kn.Block != bid && (!twoBlockMidExit || kn.Block != bodyBid) && kn.PhysReg != t2.RegNone && irIsFPBank(kn.Typ) && kn.PhysReg != 1 && kn.PhysReg != 15 && kn.PhysReg != 31 {
 					if !addLoadID(&matchedLoads, sCand) {
 						return false
 					}

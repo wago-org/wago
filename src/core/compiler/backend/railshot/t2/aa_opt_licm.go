@@ -3432,6 +3432,7 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 					rpoIdx = f.RARPOIdx
 					idom = f.RAIdom
 				}
+				f.forwardLoopCarriedStores(hdrID, preID, natBlks, dominates, alwaysTraps)
 			}
 			// Loop-carried Wasm global promotion: in innermost loops (including multi-block
 			// loops with cold-branch calls and if/else diamonds), promote read-modify-write
@@ -3727,6 +3728,223 @@ func (f *zColdFunc) runLICM(guardMode bool, memBelow4GiB bool, memMinBytes uint6
 		f.RAIdom = f.RAIdom[:0]
 	}
 	return promotedDiamond, hoistedConstLoad
+}
+
+// forwardLoopCarriedStores performs write-through loop-carried store-to-load
+// forwarding for memory slots `[base + off]` in call-free loops (including
+// multi-block loops where other loads may alias `[base + off]`). Because the
+// store remains in place (write-through), only non-aliasing against other
+// stores in the loop is required — eliminating the 5-cycle store-to-load
+// reload stall on every iteration of parser/lexer/stream loops.
+func (f *zColdFunc) forwardLoopCarriedStores(
+	hdrID, preID uint16,
+	natBlks []uint16,
+	dominates func(a, b uint16) bool,
+	alwaysTraps []bool,
+) {
+	hdr := &f.Blocks[hdrID]
+	pre := &f.Blocks[preID]
+	if pre.Term != TermJump || len(hdr.Preds) != 2 || len(hdr.Phis) > 12 || len(f.Nodes) >= MaxNodes-32 {
+		return
+	}
+	var latchID uint16 = NoBlock
+	for _, p := range hdr.Preds {
+		if p != preID {
+			latchID = p
+			break
+		}
+	}
+	if latchID == NoBlock || alwaysTraps[latchID] {
+		return
+	}
+	// Collect all live stores in the natural loop.
+	type stInfo struct {
+		nid uint16
+		blk uint16
+	}
+	var stores [8]stInfo
+	nStores := 0
+	for _, bid := range natBlks {
+		if alwaysTraps[bid] {
+			continue
+		}
+		for _, nid := range f.Blocks[bid].Nodes {
+			nd := &f.Nodes[nid]
+			if nd.Dead {
+				continue
+			}
+			if nd.Op == OpStore {
+				if nStores >= len(stores) {
+					return
+				}
+				stores[nStores] = stInfo{nid: nid, blk: bid}
+				nStores++
+			}
+		}
+	}
+	if nStores == 0 {
+		return
+	}
+	isInv := func(v uint16) bool {
+		if v == NoVal || int(v) >= len(f.Nodes) {
+			return false
+		}
+		vn := &f.Nodes[v]
+		if vn.Op.IsConst() || vn.Op == OpParam {
+			return true
+		}
+		return vn.Block != hdrID && dominates(vn.Block, preID)
+	}
+	// Find header loads before any store or trapping op in hdrID.
+	type cand struct {
+		ldNID uint16
+		stNID uint16
+	}
+	var cands [4]cand
+	nCands := 0
+	for _, nid := range hdr.Nodes {
+		nd := &f.Nodes[nid]
+		if nd.Dead {
+			continue
+		}
+		if nd.Op == OpStore || nd.Op == OpCall || nd.Op == OpCallIndirect || nd.Op == OpMemCopy || nd.Op == OpMemFill || nd.Op == OpMemGrow || nd.Op == OpUnreachable {
+			break
+		}
+		if nd.Op != OpLoad || nd.Sub&MemFlagMask != 0 {
+			continue
+		}
+		switch nd.Sub {
+		case MemI32, MemI64, MemF32, MemF64:
+		default:
+			continue
+		}
+		if !isInv(nd.Arg0) {
+			continue
+		}
+		ldSz := uint64(MemSizeBytes(nd.Sub))
+		// Find the unique store in natBlks that writes to [nd.Arg0 + nd.Imm32] and dominates latchID,
+		// with every other store in natBlks provably disjoint (same base, non-overlapping offset).
+		var matchSt uint16 = NoVal
+		ok := true
+		for si := 0; si < nStores; si++ {
+			st := &f.Nodes[stores[si].nid]
+			if st.Sub&MemFlagMask == 0 && st.Arg0 == nd.Arg0 && st.Imm32 == nd.Imm32 && st.Sub == nd.Sub {
+				if matchSt != NoVal || !dominates(stores[si].blk, latchID) {
+					ok = false
+					break
+				}
+				matchSt = stores[si].nid
+			} else if st.Sub&MemFlagMask == 0 && st.Arg0 == nd.Arg0 {
+				stSz := uint64(MemSizeBytes(st.Sub))
+				if uint64(st.Imm32)+stSz > uint64(nd.Imm32) && uint64(nd.Imm32)+ldSz > uint64(st.Imm32) {
+					ok = false
+					break
+				}
+			} else {
+				ok = false
+				break
+			}
+		}
+		if !ok || matchSt == NoVal {
+			continue
+		}
+		if nCands < len(cands) && len(hdr.Phis)+nCands < 14 {
+			cands[nCands] = cand{ldNID: nid, stNID: matchSt}
+			nCands++
+		}
+	}
+	if nCands == 0 {
+		return
+	}
+	for ci := 0; ci < nCands; ci++ {
+		if len(f.Nodes) >= MaxNodes-8 {
+			break
+		}
+		ld := &f.Nodes[cands[ci].ldNID]
+		st := &f.Nodes[cands[ci].stNID]
+		if ld.Dead || st.Dead {
+			continue
+		}
+		// Hoist initial load to preID.
+		initID := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{
+			Op:    OpLoad,
+			Typ:   ld.Typ,
+			Sub:   ld.Sub,
+			Arg0:  ld.Arg0,
+			Arg1:  NoVal,
+			Arg2:  NoVal,
+			Imm32: ld.Imm32,
+			Block: preID,
+		})
+		pre.Nodes = append(pre.Nodes, initID)
+		// Create header Phi(preID: initID, latchID: st.Arg1).
+		phiIdx := uint16(len(f.Phis))
+		inStart := uint32(len(f.PhiInputs))
+		f.PhiInputs = append(f.PhiInputs,
+			PhiInput{Pred: preID, Val: initID},
+			PhiInput{Pred: latchID, Val: st.Arg1},
+		)
+		phiValID := uint16(len(f.Nodes))
+		f.Nodes = append(f.Nodes, Node{
+			Op:    OpPhi,
+			Typ:   ld.Typ,
+			Arg0:  phiIdx,
+			Arg1:  NoVal,
+			Arg2:  NoVal,
+			Block: hdrID,
+		})
+		f.Phis = append(f.Phis, PhiDesc{ValID: phiValID, InStart: inStart, InCount: 2})
+		hdr.Phis = append(hdr.Phis, phiValID)
+		// Replace all uses of ldNID with phiValID and kill ldNID.
+		oldID := cands[ci].ldNID
+		f.Nodes[oldID].Dead = true
+		for _, bid := range f.RPO {
+			b := &f.Blocks[bid]
+			if b.TermCond == oldID {
+				b.TermCond = phiValID
+			}
+			for _, nid := range b.Nodes {
+				nn := &f.Nodes[nid]
+				if nn.Dead {
+					continue
+				}
+				switch nn.Op {
+				case OpCall, OpCallIndirect, OpTailCall, OpThrow, OpReturn:
+					for k := uint16(0); k < nn.Arg1; k++ {
+						if f.ExtraArgs[nn.Arg0+k] == oldID {
+							f.ExtraArgs[nn.Arg0+k] = phiValID
+						}
+					}
+					if nn.Op == OpCallIndirect && nn.Arg2 == oldID {
+						nn.Arg2 = phiValID
+					}
+				case OpParam, OpConstI32, OpConstI64, OpConstF32, OpConstF64, OpGlobalGet, OpMemSize, OpHostConstBase, OpConstV128, OpReloadGap, OpUnreachable, OpNop:
+				default:
+					if nn.Arg0 == oldID {
+						nn.Arg0 = phiValID
+					}
+					if nn.Arg1 == oldID && nn.Op != OpLoad && nn.Op != OpGlobalSet && nn.Op != OpSpillGap && nn.Op != OpCopy && nn.Op != OpHostBase {
+						nn.Arg1 = phiValID
+					}
+					if nn.Arg2 == oldID && (nn.Op == OpSelect || nn.Op == OpMemCopy || nn.Op == OpMemFill || nn.Op == OpV128Ternary || nn.Op == OpGCV6StructSet) {
+						nn.Arg2 = phiValID
+					}
+				}
+			}
+		}
+		for pi := range f.Phis {
+			p := &f.Phis[pi]
+			if f.Nodes[p.ValID].Dead {
+				continue
+			}
+			for k := uint16(0); k < p.InCount; k++ {
+				if f.PhiInputs[p.InStart+uint32(k)].Val == oldID {
+					f.PhiInputs[p.InStart+uint32(k)].Val = phiValID
+				}
+			}
+		}
+	}
 }
 
 // promoteLoopMemScalars promotes loop-modified unaliased memory slots

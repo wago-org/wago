@@ -8997,6 +8997,124 @@ func (e *irEmitter) emitFunction(hostAdapter bool, body []byte) (int, error) {
 			}
 		}
 	}
+	// Machine block placement: sink cold trap, memory.grow, and in-loop side-call
+	// blocks out of hot loops so hot paths fall straight through with zero taken
+	// branches and compact I-cache footprint.
+	if len(ir.RPO) >= 4 && len(ir.Nodes) <= 8192 {
+		startRI := 1
+		if usePrefixSW {
+			startRI = nPrefix
+		}
+		if startRI < len(ir.RPO)-1 {
+			nBlks := len(ir.Blocks)
+			coldSink := make([]bool, nBlks)
+			hasCold := false
+			// 1. Seed trap-only and OpMemGrow blocks.
+			for _, bid := range ir.RPO[startRI:] {
+				b := &ir.Blocks[bid]
+				if b.IsLoopHdr {
+					continue
+				}
+				if b.Term == irTermTrap {
+					coldSink[bid] = true
+					hasCold = true
+					continue
+				}
+				for _, nid := range b.Nodes {
+					nd := &ir.Nodes[nid]
+					if !nd.Dead && nd.Op == t2.OpMemGrow {
+						coldSink[bid] = true
+						hasCold = true
+						break
+					}
+				}
+			}
+			// 2. Seed single-pred call-containing side arms inside loops when the sibling
+			// arm is call-free (e.g. slow realloc/flush/escape/panic paths in hot loops).
+			if ir.HasAnyLoop && ir.HasAnyCall {
+				blkCall := make([]bool, nBlks)
+				for _, bid := range ir.RPO[startRI:] {
+					b := &ir.Blocks[bid]
+					if b.LoopDepth == 0 {
+						continue
+					}
+					for _, nid := range b.Nodes {
+						nd := &ir.Nodes[nid]
+						if !nd.Dead && (nd.Op == irCall || nd.Op == irCallIndirect || nd.Op == t2.OpMemGrow) {
+							blkCall[bid] = true
+							break
+						}
+					}
+				}
+				for _, bid := range ir.RPO[startRI:] {
+					b := &ir.Blocks[bid]
+					if b.LoopDepth == 0 || b.Term != irTermBranch || b.Succ0 == railIRNoBlock || b.Succ1 == railIRNoBlock {
+						continue
+					}
+					s0, s1 := b.Succ0, b.Succ1
+					c0 := !ir.Blocks[s0].IsLoopHdr && len(ir.Blocks[s0].Preds) == 1 && (blkCall[s0] || coldSink[s0])
+					c1 := !ir.Blocks[s1].IsLoopHdr && len(ir.Blocks[s1].Preds) == 1 && (blkCall[s1] || coldSink[s1])
+					if c0 && !c1 {
+						coldSink[s0] = true
+						hasCold = true
+					} else if c1 && !c0 {
+						coldSink[s1] = true
+						hasCold = true
+					}
+				}
+			}
+			if hasCold {
+				// Propagate coldSink backwards (blocks that unconditionally lead to coldSink)
+				// and forwards across single-pred continuations of coldSink.
+				for changed := true; changed; {
+					changed = false
+					for _, bid := range ir.RPO[startRI:] {
+						b := &ir.Blocks[bid]
+						if coldSink[bid] || b.IsLoopHdr {
+							continue
+						}
+						switch b.Term {
+						case irTermJump:
+							if b.Succ0 != railIRNoBlock && coldSink[b.Succ0] {
+								coldSink[bid] = true
+								changed = true
+							}
+						case irTermBranch:
+							if b.Succ0 != railIRNoBlock && b.Succ1 != railIRNoBlock && coldSink[b.Succ0] && coldSink[b.Succ1] {
+								coldSink[bid] = true
+								changed = true
+							}
+						}
+						if !coldSink[bid] && len(b.Preds) == 1 && coldSink[b.Preds[0]] {
+							coldSink[bid] = true
+							changed = true
+						}
+					}
+				}
+				// Reorder ir.RPO[startRI:] with all hot blocks first, then sunk cold blocks.
+				hotCount := 0
+				for _, bid := range ir.RPO[startRI:] {
+					if !coldSink[bid] {
+						hotCount++
+					}
+				}
+				if hotCount > 0 && hotCount < len(ir.RPO)-startRI {
+					reordered := make([]uint16, 0, len(ir.RPO)-startRI)
+					for _, bid := range ir.RPO[startRI:] {
+						if !coldSink[bid] {
+							reordered = append(reordered, bid)
+						}
+					}
+					for _, bid := range ir.RPO[startRI:] {
+						if coldSink[bid] {
+							reordered = append(reordered, bid)
+						}
+					}
+					copy(ir.RPO[startRI:], reordered)
+				}
+			}
+		}
+	}
 	if usePrefixSW {
 		f.entryTrapEnd = a.Len()
 		emitRegParamMoves()

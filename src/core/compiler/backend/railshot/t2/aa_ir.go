@@ -1535,6 +1535,12 @@ func (f *Func) InvalidateVecPlans() {
 func (f *Func) IsVectorizableLoop(hdrID uint16) bool {
 	if int(hdrID) < len(f.Blocks) {
 		b := &f.Blocks[hdrID]
+		if !b.IsLoopHdr {
+			if len(b.Preds) == 1 && b.Term == TermJump && b.Succ0 == b.Preds[0] && f.Blocks[b.Preds[0]].IsLoopHdr {
+				return f.IsVectorizableLoop(b.Preds[0])
+			}
+			return false
+		}
 		if b.HasVecPlan || b.VecMatchState == 2 {
 			return true
 		}

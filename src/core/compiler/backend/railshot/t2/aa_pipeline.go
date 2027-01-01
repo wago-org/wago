@@ -449,6 +449,9 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 		if !fastTier && f.OpFlags&(FlagBitwise|FlagSelect) != 0 && f.peepholeMergeBitRanges() {
 			f.runDCE()
 		}
+		if !fastTier && f.OpFlags&FlagBitwise != 0 && f.peepholeMultiEqBitmask() {
+			f.runDCE()
+		}
 		if !fastTier && f.dedupConstants() {
 			f.runDCE()
 		}
@@ -837,6 +840,9 @@ func (zc *zColdFunc) optimizeLoopT3(
 		postDirty = true
 	}
 	if f.OpFlags&(FlagBitwise|FlagSelect) != 0 && f.peepholeMergeBitRanges() {
+		postDirty = true
+	}
+	if f.OpFlags&FlagBitwise != 0 && f.peepholeMultiEqBitmask() {
 		postDirty = true
 	}
 	if postDirty {
