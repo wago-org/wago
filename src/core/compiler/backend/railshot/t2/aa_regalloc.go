@@ -2487,6 +2487,36 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		clear(f.RAHintReg)
 	}
 	hintRegOf := f.RAHintReg // stores reg+1 (0 == RegNone)
+	var hintWeightOf []uint32
+	if f.HasAnyCall || f.HasAnyLoop {
+		hintWeightOf = SlabMake[uint32](f.TmpSlab, nNodes)
+	}
+	addHint := func(v uint16, r Reg, weight uint64) {
+		if v == NoVal || int(v) >= nNodes || weight == 0 {
+			return
+		}
+		enc := r + 1
+		if hintWeightOf == nil {
+			if hintRegOf[v] == 0 {
+				hintRegOf[v] = enc
+			}
+			return
+		}
+		w32 := uint32(weight)
+		if weight > 0x7FFFFFFF {
+			w32 = 0x7FFFFFFF
+		}
+		if hintRegOf[v] == enc {
+			if hintWeightOf[v] <= 0x7FFFFFFF-w32 {
+				hintWeightOf[v] += w32
+			} else {
+				hintWeightOf[v] = 0x7FFFFFFF
+			}
+		} else if w32 > hintWeightOf[v] {
+			hintRegOf[v] = enc
+			hintWeightOf[v] = w32
+		}
+	}
 	gpP, fpP := 0, 0
 	for i := 0; i < nNodes && i < f.NParams; i++ {
 		nd := &f.Nodes[i]
@@ -2495,12 +2525,12 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 		}
 		if (nd.Typ).IsFPBank() {
 			if (fpP >= 2 || (tgt.Arch != ArchAMD64 && fpP == 0 && !hasBulkOrGrow)) && fpP < len(fpArgRegs) {
-				hintRegOf[i] = fpArgRegs[fpP] + 1
+				addHint(uint16(i), fpArgRegs[fpP], 1)
 			}
 			fpP++
 		} else {
 			if ((tgt.Arch == ArchAMD64 && gpP >= 3) || (tgt.Arch != ArchAMD64 && (gpP >= 2 || (gpP == 0 && !hasBulkOrGrow)))) && gpP < len(intArgRegs) {
-				hintRegOf[i] = intArgRegs[gpP] + 1
+				addHint(uint16(i), intArgRegs[gpP], 1)
 			}
 			gpP++
 		}
@@ -2777,11 +2807,11 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 			useOp(b.TermCond, b.EndPos, w)
 			if tgt.Arch != ArchAMD64 && !hasBulkOrGrow && b.Term == TermReturn && int(b.TermCond) < nNodes {
 				rn := &f.Nodes[b.TermCond]
-				if !rn.Dead && !rn.Op.IsConst() && hintRegOf[b.TermCond] == 0 {
+				if !rn.Dead && !rn.Op.IsConst() {
 					if (rn.Typ).IsFPBank() {
-						hintRegOf[b.TermCond] = fpRetReg + 1
+						addHint(b.TermCond, fpRetReg, w)
 					} else {
-						hintRegOf[b.TermCond] = intRetReg + 1
+						addHint(b.TermCond, intRetReg, w)
 					}
 				}
 			}
@@ -2810,11 +2840,11 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 				for i := uint16(0); i < nd.Arg1; i++ {
 					useOp(f.ExtraArgs[nd.Arg0+i], usePos, useW)
 				}
-				if tgt.Arch != ArchAMD64 && !hasBulkOrGrow && nd.Typ != MtNone && hintRegOf[nid] == 0 {
+				if tgt.Arch != ArchAMD64 && !hasBulkOrGrow && nd.Typ != MtNone {
 					if (nd.Typ).IsFPBank() {
-						hintRegOf[nid] = fpRetReg + 1
+						addHint(nid, fpRetReg, useW)
 					} else {
-						hintRegOf[nid] = intRetReg + 1
+						addHint(nid, intRetReg, useW)
 					}
 				}
 				if !isTrimmedCold && !(nd.Op == OpCall && nd.Sub == 1) {
@@ -2834,13 +2864,13 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 							continue
 						}
 						if (f.Nodes[av].Typ).IsFPBank() {
-							if (fpA >= 2 || (tgt.Arch != ArchAMD64 && fpA == 0 && !hasBulkOrGrow)) && fpA < len(fpArgRegs) && hintRegOf[av] == 0 {
-								hintRegOf[av] = fpArgRegs[fpA] + 1
+							if (fpA >= 2 || (tgt.Arch != ArchAMD64 && fpA == 0 && !hasBulkOrGrow)) && fpA < len(fpArgRegs) {
+								addHint(av, fpArgRegs[fpA], useW)
 							}
 							fpA++
 						} else {
-							if ((tgt.Arch == ArchAMD64 && gpA >= 3) || (tgt.Arch != ArchAMD64 && (gpA >= 2 || (gpA == 0 && !hasBulkOrGrow)))) && gpA < len(intArgRegs) && hintRegOf[av] == 0 {
-								hintRegOf[av] = intArgRegs[gpA] + 1
+							if ((tgt.Arch == ArchAMD64 && gpA >= 3) || (tgt.Arch != ArchAMD64 && (gpA >= 2 || (gpA == 0 && !hasBulkOrGrow)))) && gpA < len(intArgRegs) {
+								addHint(av, intArgRegs[gpA], useW)
 							}
 							gpA++
 						}
@@ -3334,6 +3364,41 @@ func (f *Func) runRegAlloc(calleeSavedGP, calleeSavedFP, excludeGP RegMask, call
 	}
 	inOrder := true
 	prevStart := int32(-1)
+	// Propagate weighted register affinities across Phi edges so loop-carried
+	// Phis used as hot call args pull their preheader inits and backedge defs
+	// into the same ABI register (Wimmer-Franz affinity propagation).
+	if hintWeightOf != nil && len(f.Phis) > 0 {
+		for pi := range f.Phis {
+			p := &f.Phis[pi]
+			pv := p.ValID
+			if pv == NoVal || int(pv) >= nNodes || f.Nodes[pv].Dead {
+				continue
+			}
+			if h := hintRegOf[pv]; h != 0 {
+				pw := uint64(hintWeightOf[pv] >> 1)
+				if pw == 0 {
+					pw = 1
+				}
+				for k := uint16(0); k < p.InCount; k++ {
+					iv := f.PhiInputs[p.InStart+uint32(k)].Val
+					if iv != NoVal && iv != pv && int(iv) < nNodes && !f.Nodes[iv].Op.IsConst() {
+						addHint(iv, h-1, pw)
+					}
+				}
+			} else {
+				for k := uint16(0); k < p.InCount; k++ {
+					iv := f.PhiInputs[p.InStart+uint32(k)].Val
+					if iv != NoVal && iv != pv && int(iv) < nNodes && hintRegOf[iv] != 0 {
+						iw := uint64(hintWeightOf[iv] >> 1)
+						if iw == 0 {
+							iw = 1
+						}
+						addHint(pv, hintRegOf[iv]-1, iw)
+					}
+				}
+			}
+		}
+	}
 nextLiveIv:
 	for v := 0; v < nNodes; v++ {
 		if ivStart[v] < 0 {
