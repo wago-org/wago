@@ -5923,18 +5923,23 @@ nextLiveIv:
 					continue
 				}
 				hdrID := hNd.Block
-				if inp.Pred != hdrID || !f.Blocks[hdrID].IsLoopHdr || f.Blocks[hdrID].LoopDepth != mBlk.LoopDepth || rpoIdx[hdrID] < 0 || rpoIdx[mBlkID] <= rpoIdx[hdrID] {
+				if !f.Blocks[hdrID].IsLoopHdr || f.Blocks[hdrID].LoopDepth != mBlk.LoopDepth || rpoIdx[hdrID] < 0 || rpoIdx[mBlkID] <= rpoIdx[hdrID] {
+					continue
+				}
+				bypassPredOK := inp.Pred == hdrID || (inp.Pred != NoBlock && len(f.Blocks[inp.Pred].Preds) == 1 && f.Blocks[inp.Pred].Preds[0] == hdrID)
+				if !bypassPredOK {
 					continue
 				}
 				if phiCoalesced[hPhi] || holeShared[hPhi] || (!(hNd.Typ).IsFPBank() && rematBase.Has(hNd.PhysReg)) {
 					continue
 				}
-				// Verify mPhi feeds hPhi on backedge mBlkID -> hdrID.
+				// Verify mPhi feeds hPhi on a backedge into hdrID (either directly from mBlkID
+				// or via a latch block dominated by mBlkID).
 				hPd := &f.Phis[hNd.Arg0]
 				feedsBack := false
 				for hk := uint16(0); hk < hPd.InCount; hk++ {
 					hinp := f.PhiInputs[hPd.InStart+uint32(hk)]
-					if hinp.Pred == mBlkID && hinp.Val == mPhi {
+					if hinp.Pred != NoBlock && rpoIdx[hinp.Pred] >= rpoIdx[hdrID] && hinp.Val == mPhi {
 						feedsBack = true
 						break
 					}
