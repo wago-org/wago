@@ -5940,8 +5940,8 @@ nextLiveIv:
 		holeCap := 64
 		lendCap := 48
 		if tgt.Arch == ArchAMD64 || tgt.Arch == ArchARM64 {
-			holeCap = 256
-			lendCap = 256
+			holeCap = 512
+			lendCap = 512
 		}
 		if !t2LeanTinyGo && (f.NumSpillGP > 0 || f.NumSpillFP > 0) && len(f.RPO) <= holeCap {
 			(&zColdFunc{f}).fillBlockHoleRegisters(liveIn, liveOut, valToCross, crossToVal, crossWords, postGPCaller, postCSGP, fpCallerRegs, csFP, calleeSavedGP, calleeSavedFP)

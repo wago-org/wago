@@ -85,7 +85,11 @@ func (f *Func) recheckFastTier(cfg *OptimizeConfig, fastRPOCap, nCode int) bool 
 			(t2LeanTinyGo && f.OpFlags&FlagBrTable != 0 && len(f.RPO) > 512 && len(f.Nodes) > 5000)
 	}
 	if cfg.SmallModule {
-		return len(f.RPO) > 2048 || len(f.Nodes) > 32768 ||
+		rpoCap := 4096
+		if t2LeanTinyGo {
+			rpoCap = 2048
+		}
+		return len(f.RPO) > rpoCap || len(f.Nodes) > 32768 ||
 			(t2LeanTinyGo && f.OpFlags&FlagBrTable != 0 && len(f.RPO) > 512 && len(f.Nodes) > 5000)
 	}
 	if !cfg.FastTier {
