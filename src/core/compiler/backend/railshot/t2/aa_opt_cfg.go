@@ -1995,6 +1995,12 @@ func (zr *zColdFunc) foldRangeCheckBranches() bool {
 		}
 		return 0, false
 	}
+	isNonNegVal := func(v uint16) bool {
+		if c, ok := isConstVal(v); ok {
+			return c >= 0
+		}
+		return f.irKnownLZ32(v) >= 1
+	}
 	matchUpper := func(condID uint16, jumpOnTrue bool) (x uint16, kID uint16, strictGt bool, ok bool) {
 		if condID == NoVal || int(condID) >= len(f.Nodes) {
 			return 0, 0, false, false
@@ -2003,43 +2009,41 @@ func (zr *zColdFunc) foldRangeCheckBranches() bool {
 		if cn.Dead {
 			return 0, 0, false, false
 		}
-		c0, ok0 := isConstVal(cn.Arg0)
-		c1, ok1 := isConstVal(cn.Arg1)
 		if jumpOnTrue {
 			switch cn.Op {
 			case OpI32GeS:
-				if ok1 && c1 > 0 {
+				if isNonNegVal(cn.Arg1) {
 					return cn.Arg0, cn.Arg1, false, true
 				}
 			case OpI32GtS:
-				if ok1 && c1 >= 0 {
+				if isNonNegVal(cn.Arg1) {
 					return cn.Arg0, cn.Arg1, true, true
 				}
 			case OpI32LeS:
-				if ok0 && c0 > 0 {
+				if isNonNegVal(cn.Arg0) {
 					return cn.Arg1, cn.Arg0, false, true
 				}
 			case OpI32LtS:
-				if ok0 && c0 >= 0 {
+				if isNonNegVal(cn.Arg0) {
 					return cn.Arg1, cn.Arg0, true, true
 				}
 			}
 		} else {
 			switch cn.Op {
 			case OpI32LtS:
-				if ok1 && c1 > 0 {
+				if isNonNegVal(cn.Arg1) {
 					return cn.Arg0, cn.Arg1, false, true
 				}
 			case OpI32LeS:
-				if ok1 && c1 >= 0 {
+				if isNonNegVal(cn.Arg1) {
 					return cn.Arg0, cn.Arg1, true, true
 				}
 			case OpI32GtS:
-				if ok0 && c0 > 0 {
+				if isNonNegVal(cn.Arg0) {
 					return cn.Arg1, cn.Arg0, false, true
 				}
 			case OpI32GeS:
-				if ok0 && c0 >= 0 {
+				if isNonNegVal(cn.Arg0) {
 					return cn.Arg1, cn.Arg0, true, true
 				}
 			}
@@ -4080,7 +4084,10 @@ func (zr *zColdFunc) foldSwitchChainsToBrTable() bool {
 			scaledSpan = ((maxC - minC) >> uint(shift)) + 1
 			maxSpan := int64(128)
 			maxInvDensity := int64(2)
-			if len(cases) >= 10 {
+			if len(cases) >= 12 {
+				maxSpan = 256
+				maxInvDensity = 8
+			} else if len(cases) >= 10 {
 				maxSpan = 256
 				maxInvDensity = 4
 			}

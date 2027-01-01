@@ -557,6 +557,18 @@ func (a *Asm) Fmax(rd, rn, rm Reg, f64 bool) {
 		a.regallocKillFP(rd)
 	}
 }
+func (a *Asm) Fminnm(rd, rn, rm Reg, f64 bool) {
+	a.word(fbase(f64, 0x1E207800, 0x1E607800) | r(rm)<<16 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocKillFP(rd)
+	}
+}
+func (a *Asm) Fmaxnm(rd, rn, rm Reg, f64 bool) {
+	a.word(fbase(f64, 0x1E206800, 0x1E606800) | r(rm)<<16 | r(rn)<<5 | r(rd))
+	if regallocCheckEnabled {
+		a.regallocKillFP(rd)
+	}
+}
 
 // FmovReg copies V→V; FmovFromGpr copies GPR→V (also +0.0 from XZR/WZR);
 // FmovToGpr copies V→GPR (reinterpret bits).

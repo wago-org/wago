@@ -36,6 +36,8 @@ func coldVecEmitHook(e *irEmitter, kind uint8, bid uint16) int {
 		return ce.tryEmitNeonMultiWordCopyPreLoop(bid)
 	case 6:
 		return ce.tryEmitNeonScalarFallbackPreLoop(bid)
+	case 7:
+		return ve.tryEmitNeonOuterF64MatvecPreLoop(bid)
 	}
 	return -1
 }
@@ -60,7 +62,10 @@ func dispatchColdVecMatch(f *t2.Func, hdrID uint16, hasLoad, hasStore bool) bool
 	if hasStore && zn.isNeonMapLoop(f, hdrID) {
 		return true
 	}
-	return zn.isNeonArrayVectorizable(f, hdrID)
+	if zn.isNeonArrayVectorizable(f, hdrID) {
+		return true
+	}
+	return zn.isNeonOuterF64MatvecInner(f, hdrID)
 }
 
 //go:noinline
@@ -142,6 +147,11 @@ func dispatchColdVecPreLoop(e *irEmitter, bid uint16, hasLoad, hasStore bool) in
 	}
 	if hasLoad {
 		b := &ir.Blocks[bid]
+		if ir.OpFlags&t2.FlagFloat != 0 && b.IsLoopHdr && b.Term == irTermJump && len(b.Preds) == 2 && len(b.Nodes) <= 16 {
+			if off := coldVecEmitHook(e, 7, bid); off >= 0 {
+				return off
+			}
+		}
 		if b.IsLoopHdr && b.Term == irTermBranch && len(b.Preds) == 2 && (b.Succ0 == bid) != (b.Succ1 == bid) && len(b.Nodes) > 0 && len(b.Nodes) <= 24 {
 			return coldVecEmitHook(e, 6, bid)
 		}

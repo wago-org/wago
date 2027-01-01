@@ -1448,6 +1448,7 @@ func (f *Func) promoteBlockHostBases(guardMode bool) {
 		entry := &f.Blocks[0]
 		var paramIDs [12]uint16
 		var memUses [12]int
+		var loopMemUses [12]int
 		var zeroUses [12]int
 		var otherUses [12]int
 		nParams := 0
@@ -1499,6 +1500,9 @@ func (f *Func) promoteBlockHostBases(guardMode bool) {
 						if pi := findParam(nd.Arg0); pi >= 0 {
 							if nd.Sub&MemFlagMask == 0 && nd.Imm32 > 0 && f.target().OffEncodable(nd.Sub, nd.Imm32) {
 								memUses[pi]++
+								if b.LoopDepth > 0 {
+									loopMemUses[pi]++
+								}
 							} else if nd.Sub&MemFlagMask == 0 && nd.Imm32 == 0 {
 								zeroUses[pi]++
 							} else {
@@ -1509,6 +1513,9 @@ func (f *Func) promoteBlockHostBases(guardMode bool) {
 						if pi := findParam(nd.Arg0); pi >= 0 {
 							if nd.Sub&MemFlagMask == 0 && nd.Imm32 > 0 && f.target().OffEncodable(nd.Sub, nd.Imm32) {
 								memUses[pi]++
+								if b.LoopDepth > 0 {
+									loopMemUses[pi]++
+								}
 							} else if nd.Sub&MemFlagMask == 0 && nd.Imm32 == 0 {
 								zeroUses[pi]++
 							} else {
@@ -1559,18 +1566,31 @@ func (f *Func) promoteBlockHostBases(guardMode bool) {
 			}
 			var promoted [12]uint16
 			nProm := 0
-			for i := 0; i < nParams; i++ {
-				if ((memUses[i] >= 4 && (!f.HasAnyCall || otherUses[i] == 0)) || (f.targetArch() == ArchARM64 && f.Nodes[paramIDs[i]].Op == OpParam && len(f.Nodes) <= 2048 && memUses[i] >= 6 && memUses[i] >= 2*otherUses[i])) && nProm < 4 && len(f.Nodes) < MaxNodes-1 {
-					hbID := uint16(len(f.Nodes))
-					f.Nodes = SlabAppendOne(f.Slab,
-
-						f.Nodes, Node{
-							Op: OpHostBase, Typ: MtI64, Arg0: paramIDs[i], Arg1: NoVal,
-							Block: 0, PhysReg: RegNone, HomeSlot: NoSlot,
-						})
-					promoted[i] = hbID
-					nProm++
+			for pass := 0; pass < 4 && len(f.Nodes) < MaxNodes-1; pass++ {
+				bestI, bestScore := -1, 0
+				for i := 0; i < nParams; i++ {
+					if promoted[i] != 0 {
+						continue
+					}
+					if (memUses[i] >= 4 && (!f.HasAnyCall || otherUses[i] == 0)) || (f.targetArch() == ArchARM64 && ((memUses[i] >= 6 && memUses[i] >= 2*otherUses[i]) || memUses[i] >= 12)) {
+						sc := memUses[i] + 3*loopMemUses[i]
+						if sc > bestScore {
+							bestScore = sc
+							bestI = i
+						}
+					}
 				}
+				if bestI < 0 {
+					break
+				}
+				hbID := uint16(len(f.Nodes))
+				f.Nodes = SlabAppendOne(f.Slab,
+					f.Nodes, Node{
+						Op: OpHostBase, Typ: MtI64, Arg0: paramIDs[bestI], Arg1: NoVal,
+						Block: 0, PhysReg: RegNone, HomeSlot: NoSlot,
+					})
+				promoted[bestI] = hbID
+				nProm++
 			}
 			if nProm > 0 {
 				// Insert each OpHostBase immediately after its defining node in block 0,
@@ -1628,14 +1648,18 @@ func (f *Func) promoteBlockHostBases(guardMode bool) {
 		// (or >= 4 times when function has calls). Enables single-insn scaled
 		// indexing [X_base, W_idx, UXTW #s] in non-loop helper functions too.
 		if !f.hasRegRegDisp() && len(f.Nodes) < MaxNodes-4 {
-			var cbKeys [16]uint32
-			var cbCnts [16]int
+			var cbKeys [32]uint32
+			var cbCnts [32]int
 			nCB := 0
 			for _, bid := range f.RPO {
 				if f.IsVectorizableLoop(bid) {
 					continue
 				}
 				b := &f.Blocks[bid]
+				w := 1
+				if b.LoopDepth > 0 {
+					w = 4
+				}
 				for _, nid := range b.Nodes {
 					nd := &f.Nodes[nid]
 					if nd.Dead || (nd.Op != OpLoad && nd.Op != OpStore) || nd.Sub&MemFlagMask != 0 || nd.Imm32 == 0 {
@@ -1650,14 +1674,14 @@ func (f *Func) promoteBlockHostBases(guardMode bool) {
 					found := false
 					for ci := 0; ci < nCB; ci++ {
 						if cbKeys[ci] == nd.Imm32 {
-							cbCnts[ci]++
+							cbCnts[ci] += w
 							found = true
 							break
 						}
 					}
 					if !found && nCB < len(cbKeys) {
 						cbKeys[nCB] = nd.Imm32
-						cbCnts[nCB] = 1
+						cbCnts[nCB] = w
 						nCB++
 					}
 				}
@@ -1666,10 +1690,14 @@ func (f *Func) promoteBlockHostBases(guardMode bool) {
 			if f.HasAnyCall {
 				minUses = 4
 			}
-			var promCBK [2]uint32
-			var promCBV [2]uint16
+			maxPromCB := 2
+			if f.targetArch() == ArchARM64 {
+				maxPromCB = 4
+			}
+			var promCBK [4]uint32
+			var promCBV [4]uint16
 			nPromCB := 0
-			for pass := 0; pass < 2; pass++ {
+			for pass := 0; pass < maxPromCB; pass++ {
 				bestI, bestC := -1, minUses-1
 				for ci := 0; ci < nCB; ci++ {
 					if cbCnts[ci] > bestC {

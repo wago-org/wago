@@ -85,7 +85,11 @@ func (f *Func) recheckFastTier(cfg *OptimizeConfig, fastRPOCap, nCode int) bool 
 			(t2LeanTinyGo && f.OpFlags&FlagBrTable != 0 && len(f.RPO) > 512 && len(f.Nodes) > 5000)
 	}
 	if cfg.SmallModule {
-		return len(f.RPO) > 2048 || len(f.Nodes) > 32768 ||
+		rpoCap := 4096
+		if t2LeanTinyGo {
+			rpoCap = 2048
+		}
+		return len(f.RPO) > rpoCap || len(f.Nodes) > 32768 ||
 			(t2LeanTinyGo && f.OpFlags&FlagBrTable != 0 && len(f.RPO) > 512 && len(f.Nodes) > 5000)
 	}
 	if !cfg.FastTier {
@@ -245,6 +249,16 @@ func (f *Func) OptimizeIR(cfg *OptimizeConfig) (bool, error) {
 			if f.OpFlags&FlagMem != 0 {
 				f.forwardDominatedLoads()
 			}
+		}
+	}
+	if !fastTier && !t2LeanTinyGo && tgt.Arch == ArchARM64 && f.OpFlags&FlagFloat != 0 && len(f.RPO) >= 6 {
+		if (&zColdFunc{f}).foldFPMinMaxNum() {
+			idomValid = false
+			f.mergeSinglePredBlocks()
+			f.ComputeRPO()
+			f.rebuildPredsAndPrunePhis()
+			f.runDCE()
+			dceDirty = false
 		}
 	}
 	switched := !fastTier && !t2LeanTinyGo && len(f.RPO) >= 12 && (&zColdFunc{f}).foldSwitchChainsToBrTable()
@@ -725,7 +739,11 @@ func (zc *zColdFunc) optimizeLoopT3(
 	if f.OpFlags&FlagLoad != 0 && f.OpFlags&FlagShift != 0 && f.OpFlags&FlagBitwise != 0 && (cfg.ForceAll || len(f.Nodes) <= 1536) && (&zRareFunc{f}).combineAdjacentByteLoads() {
 		f.runDCE()
 	}
-	if len(f.RPO) > 2 && (cfg.ForceAll || len(f.RPO) <= 128) {
+	sinkCap := 128
+	if !t2LeanTinyGo {
+		sinkCap = 512
+	}
+	if len(f.RPO) > 2 && (cfg.ForceAll || len(f.RPO) <= sinkCap) {
 		f.sinkColdExitPureNodes()
 	}
 	if err := f.verifyStage(cfg); err != nil {

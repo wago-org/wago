@@ -448,14 +448,14 @@ func (f *Func) peepholeMultiEqBitmask() bool {
 		for ni, nid := range b.Nodes {
 			if len(f.Nodes) >= MaxNodes-16 {
 				if newNodes != nil {
-					newNodes = append(newNodes, b.Nodes[ni:]...)
+					newNodes = SlabAppendSlice(f.Slab, newNodes, b.Nodes[ni:])
 				}
 				break
 			}
 			nd := &f.Nodes[nid]
 			if nd.Dead || nd.Op != OpI32Or || nd.Arg0 == NoVal || nd.Arg1 == NoVal || (nInnerOr > 0 && isInnerOr(nid)) {
 				if newNodes != nil {
-					newNodes = append(newNodes, nid)
+					newNodes = SlabAppendOne(f.Slab, newNodes, nid)
 				}
 				continue
 			}
@@ -551,7 +551,7 @@ func (f *Func) peepholeMultiEqBitmask() bool {
 			}
 			if !ok || nVals < 3 || commonX == NoVal {
 				if newNodes != nil {
-					newNodes = append(newNodes, nid)
+					newNodes = SlabAppendOne(f.Slab, newNodes, nid)
 				}
 				continue
 			}
@@ -566,7 +566,7 @@ func (f *Func) peepholeMultiEqBitmask() bool {
 			}
 			if uint64(maxV)-uint64(minV) >= 64 {
 				if newNodes != nil {
-					newNodes = append(newNodes, nid)
+					newNodes = SlabAppendOne(f.Slab, newNodes, nid)
 				}
 				continue
 			}
@@ -580,14 +580,16 @@ func (f *Func) peepholeMultiEqBitmask() bool {
 				mask |= uint64(1) << (vals[i] - base)
 			}
 			if newNodes == nil {
-				newNodes = make([]uint16, ni, len(b.Nodes)+12)
-				copy(newNodes, b.Nodes[:ni])
+				newNodes = SlabCap[uint16](f.Slab, len(b.Nodes)+12)
+				newNodes = SlabAppendSlice(f.Slab, newNodes, b.Nodes[:ni])
 			}
 			addN := func(n Node) uint16 {
 				id := uint16(len(f.Nodes))
 				n.Block = bid
-				f.Nodes = append(f.Nodes, n)
-				newNodes = append(newNodes, id)
+				n.PhysReg = RegNone
+				n.HomeSlot = NoSlot
+				f.Nodes = SlabAppendOne(f.Slab, f.Nodes, n)
+				newNodes = SlabAppendOne(f.Slab, newNodes, id)
 				return id
 			}
 			dID := commonX
@@ -611,7 +613,7 @@ func (f *Func) peepholeMultiEqBitmask() bool {
 			nd.Arg1 = hit
 			nd.Arg2 = NoVal
 			f.OpFlags |= FlagBitwise | FlagShift
-			newNodes = append(newNodes, nid)
+			newNodes = SlabAppendOne(f.Slab, newNodes, nid)
 			changed = true
 		}
 		if newNodes != nil {

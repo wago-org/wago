@@ -3865,37 +3865,51 @@ func (f *zColdFunc) forwardLoopCarriedStores(
 		if ld.Dead || st.Dead {
 			continue
 		}
+		ldTyp, ldSub, ldArg0, ldImm32 := ld.Typ, ld.Sub, ld.Arg0, ld.Imm32
+		stArg1 := st.Arg1
 		// Hoist initial load to preID.
 		initID := uint16(len(f.Nodes))
-		f.Nodes = append(f.Nodes, Node{
-			Op:    OpLoad,
-			Typ:   ld.Typ,
-			Sub:   ld.Sub,
-			Arg0:  ld.Arg0,
-			Arg1:  NoVal,
-			Arg2:  NoVal,
-			Imm32: ld.Imm32,
-			Block: preID,
+		f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+			Op:       OpLoad,
+			Typ:      ldTyp,
+			Sub:      ldSub,
+			Arg0:     ldArg0,
+			Arg1:     NoVal,
+			Arg2:     NoVal,
+			Imm32:    ldImm32,
+			Block:    preID,
+			PhysReg:  RegNone,
+			HomeSlot: NoSlot,
 		})
-		pre.Nodes = append(pre.Nodes, initID)
-		// Create header Phi(preID: initID, latchID: st.Arg1).
+		pre.Nodes = SlabAppendOne(f.Slab, pre.Nodes, initID)
+		// Create header Phi(preID: initID, latchID: stArg1).
 		phiIdx := uint16(len(f.Phis))
 		inStart := uint32(len(f.PhiInputs))
-		f.PhiInputs = append(f.PhiInputs,
+		f.PhiInputs = SlabAppend(f.Slab, f.PhiInputs,
 			PhiInput{Pred: preID, Val: initID},
-			PhiInput{Pred: latchID, Val: st.Arg1},
+			PhiInput{Pred: latchID, Val: stArg1},
 		)
 		phiValID := uint16(len(f.Nodes))
-		f.Nodes = append(f.Nodes, Node{
-			Op:    OpPhi,
-			Typ:   ld.Typ,
-			Arg0:  phiIdx,
-			Arg1:  NoVal,
-			Arg2:  NoVal,
-			Block: hdrID,
+		f.Nodes = SlabAppendOne(f.Slab, f.Nodes, Node{
+			Op:       OpPhi,
+			Typ:      ldTyp,
+			Arg0:     phiIdx,
+			Arg1:     NoVal,
+			Arg2:     NoVal,
+			Block:    hdrID,
+			PhysReg:  RegNone,
+			HomeSlot: NoSlot,
 		})
-		f.Phis = append(f.Phis, PhiDesc{ValID: phiValID, InStart: inStart, InCount: 2})
-		hdr.Phis = append(hdr.Phis, phiValID)
+		f.Phis = SlabAppendOne(f.Slab, f.Phis, PhiDesc{
+			ValID:   phiValID,
+			Local:   NoVal,
+			Typ:     ldTyp,
+			Block:   hdrID,
+			InStart: inStart,
+			InCount: 2,
+			InCap:   2,
+		})
+		hdr.Phis = SlabAppendOne(f.Slab, hdr.Phis, phiValID)
 		// Replace all uses of ldNID with phiValID and kill ldNID.
 		oldID := cands[ci].ldNID
 		f.Nodes[oldID].Dead = true

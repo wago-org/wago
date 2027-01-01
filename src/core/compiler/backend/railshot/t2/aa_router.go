@@ -415,6 +415,10 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 		if !t2LeanTinyGo {
 			maxT2 = 80 << 10
 			t2Div = 2
+			if goruntime.GOARCH == "arm64" {
+				maxT3 = 128 << 10
+				t3Div = 1
+			}
 		}
 	} else if totalBytes < 1024<<10 {
 		// Sub-1 MiB modules (256 KiB .. 1024 KiB): keep hot compute loops on T3,
@@ -422,8 +426,8 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 		if goruntime.GOARCH == "arm64" && !t2LeanTinyGo {
 			maxT3 = 192 << 10
 			maxT2 = 160 << 10
-			t3Div = 5
-			t2Div = 5
+			t3Div = 4
+			t2Div = 4
 		} else {
 			maxT3 = 112 << 10
 			maxT2 = 128 << 10
@@ -601,7 +605,7 @@ func PlanModuleTiersWithScratch(infos []FuncRouteInfo, forceAll bool, scratch *c
 				if t3Eligible && t3Used+bl <= t3Limit {
 					plan.Tiers[idx] = TierT3
 					t3Used += bl
-				} else if (pass <= 4 || totalBytes < 256<<10 || in.has(RouteHasLoop)) && t2Used+bl <= t2Budget && (bl <= 12288 || (in.has(RouteNestedLoop) && bl <= 24576) || (totalBytes < 256<<10 && (bl <= 49152 || (!t2LeanTinyGo && in.has(RouteHasLoop) && bl <= 81920)))) {
+				} else if (pass <= 4 || totalBytes < 256<<10 || in.has(RouteHasLoop)) && t2Used+bl <= t2Budget && (bl <= 12288 || (in.has(RouteNestedLoop) && bl <= 24576) || (goruntime.GOARCH == "arm64" && !t2LeanTinyGo && in.has(RouteHasLoop) && bl <= 24576) || (totalBytes < 256<<10 && (bl <= 49152 || (!t2LeanTinyGo && in.has(RouteHasLoop) && bl <= 81920)))) {
 					plan.Tiers[idx] = TierT2
 					t2Used += bl
 				}
