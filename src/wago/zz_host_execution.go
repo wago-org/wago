@@ -430,6 +430,19 @@ func (a *hostLoopActivation) dispatchForeignControl(active *Instance, ctrl uintp
 }
 
 func (a *hostLoopActivation) dispatchActive(active *Instance, ctrl uintptr, importIdx uint32, args, results []uint64) {
+	if lazyCompilationSupported && importIdx&shared.LazyCompileDispatchBit != 0 && active.c.isLazy() {
+		slot := int(importIdx &^ shared.LazyCompileDispatchBit)
+		localIdx := slot >> 1
+		if err := active.c.ensureLazyCompiled1(localIdx); err != nil {
+			panic(err)
+		}
+		if slot&1 == 0 {
+			results[0] = uint64(active.base + uintptr(internalEntryOffset(active.c.InternalEntry[localIdx])))
+		} else {
+			results[0] = uint64(active.base + uintptr(active.c.Entry[localIdx]))
+		}
+		return
+	}
 	root := a.root
 	if functionSubtypeHelperForImage && importIdx == functionSubtypeDispatchIndex {
 		if codeProfileEnabled && a.invocation.profileSession() != nil {

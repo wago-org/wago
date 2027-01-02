@@ -429,7 +429,7 @@ func (c *Compiled) importsRequireSync(imports resolvedImports, force bool) bool 
 }
 
 func (c *Compiled) importsRequireSyncWithAtomicHelpers(imports resolvedImports, force, atomicHelpers bool) bool {
-	if force || atomicHelpers || c.opaqueExternHelperSlots() != 0 || railshotRequiresNativeHostControl(c) || c.needsPublicFuncrefHostReentry() || c.usesGCStructHelpers() || c.usesGCArrayHelpers() || c.needsOwnedExceptionReferences() || c.usesDynamicFuncRefTest() || c.usesGuestGlobalStoreHelper() {
+	if force || atomicHelpers || c.opaqueExternHelperSlots() != 0 || railshotRequiresNativeHostControl(c) || c.needsPublicFuncrefHostReentry() || c.usesGCStructHelpers() || c.usesGCArrayHelpers() || c.needsOwnedExceptionReferences() || c.usesDynamicFuncRefTest() || c.usesGuestGlobalStoreHelper() || c.hasLazyStubs() {
 		return true
 	}
 	for i := 0; hostFunctionImportsBuilt && i < len(c.Imports); i++ {
@@ -2005,7 +2005,7 @@ func (c *Compiled) validateArenaFootprintForImage(callBuffers, retainedNativeCon
 		return fmt.Errorf("compiled metadata invalid: synchronous host slot capacity %d, want %d", c.syncHostSlots, syncHostSlots)
 	}
 	if syncHostControlForImage && (c.needsPublicFuncrefHostReentry() || c.usesGCStructHelpers() || c.usesGCArrayHelpers() ||
-		ownedExceptions || c.usesDynamicFuncRefTest() || c.usesAtomicWaitHelpers() || c.usesGuestGlobalStoreHelper()) {
+		ownedExceptions || c.usesDynamicFuncRefTest() || c.usesAtomicWaitHelpers() || c.usesGuestGlobalStoreHelper() || c.hasLazyStubs()) {
 		hostCallBytes, err = wruntime.HostCtrlFrameBytesForSlots(syncHostSlots)
 		if err != nil {
 			return wrapContextError("compiled metadata invalid", err)
@@ -3197,7 +3197,7 @@ func (in *Instance) invokeWithTokenAdmittedBody(export string, args []uint64, co
 // and watcher while using the proven private integer host bridge. Atomic wait
 // helpers retain the general driver's separate parent-context publication.
 func (in *Instance) contextBoundedTypedI64Eligible(ic *invokeCache) bool {
-	if ic == nil || ic.li < 0 || !ic.boundedNumericHost || in.c.usesAtomicWaitHelpers() || !in.preparedFastStateValid() ||
+	if ic == nil || ic.li < 0 || !ic.boundedNumericHost || in.c.usesAtomicWaitHelpers() || in.c.hasLazyStubs() || !in.preparedFastStateValid() ||
 		!in.preparedBoundedNumericEligible() || !in.syncMode || len(in.syncHosts) != 1 ||
 		in.syncHosts[0].scalarKind != syncHostTypedI64 || !in.syncHosts[0].privateBoundedTypedHost() {
 		return false

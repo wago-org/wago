@@ -475,7 +475,7 @@ func (c *Compiled) arenaNeedForImports(imports resolvedImports, syncMode bool) i
 		return need + railshotNativeTailArenaBytes(c)
 	}
 	baselineHostBytes := 0
-	if c.needsPublicFuncrefHostReentry() || c.usesGCStructHelpers() || c.usesGCArrayHelpers() || c.needsOwnedExceptionReferences() || c.usesDynamicFuncRefTest() || c.usesAtomicWaitHelpers() || c.usesGuestGlobalStoreHelper() {
+	if c.needsPublicFuncrefHostReentry() || c.usesGCStructHelpers() || c.usesGCArrayHelpers() || c.needsOwnedExceptionReferences() || c.usesDynamicFuncRefTest() || c.usesAtomicWaitHelpers() || c.usesGuestGlobalStoreHelper() || c.hasLazyStubs() {
 		baselineHostBytes = c.hostCtrlFrameBytes()
 	} else if hostFunctionImportsBuilt && len(c.Imports) > 0 {
 		baselineHostBytes = runtime.HostCallLogBytes

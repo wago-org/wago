@@ -442,28 +442,30 @@ func compileWithValidatedModuleInner(
 		}
 	}
 	code, entry, internalEntry := cm.Code, cm.Entry, cm.InternalEntry
-	if (goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && cfg.optEnabled("direct-go-host-import")) && importedFuncs > 0 && len(customInstructions) == 0 && len(internalEntry) != 0 {
-		internalEntry[0] = int(uint(internalEntry[0]) | goHostDispatchTagMask)
-	}
-	// Native Go leaf lowering needs no guest segment proof. Potentially
-	// unbounded execution retains syscall scheduling; bounded entry separately
-	// requires the whole-module proof below and the per-instance native binding.
-	// This compile-only selection is a rollback policy.
-	if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optEnabled("native-leaf-host") && importedFuncs > 0 && len(customInstructions) == 0 && len(internalEntry) != 0 {
-		internalEntry[0] = int(uint(internalEntry[0]) | nativeScalarLeafMask)
-	}
-	boundedSegments := false
-	if goruntime.GOARCH != "riscv64" && cfg.optEnabled("prepared-bounded-entry") && len(customInstructions) == 0 && len(internalEntry) != 0 {
-		boundedSegments = boundedModuleHostCodeWithProofs(m, false, hostSegmentProofs)
-		if boundedSegments {
-			internalEntry[0] = int(uint(internalEntry[0]) | directHostSegmentsMask)
+	if !useLazy {
+		if (goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && cfg.optEnabled("direct-go-host-import")) && importedFuncs > 0 && len(customInstructions) == 0 && len(internalEntry) != 0 {
+			internalEntry[0] = int(uint(internalEntry[0]) | goHostDispatchTagMask)
 		}
-	}
-	if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optEnabled("prepared-bounded-entry") && len(customInstructions) == 0 && boundedModuleHostCodeWithProofs(m, true, hostSegmentProofs) && len(internalEntry) != 0 {
-		internalEntry[0] = int(uint(internalEntry[0]) | nativeScalarBoundedMask)
-	}
-	if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && boundedSegments && integerHostModuleRegistersFor(m, goruntime.GOARCH == "arm64") {
-		internalEntry[0] = int(uint(internalEntry[0]) | integerHostContextMask)
+		// Native Go leaf lowering needs no guest segment proof. Potentially
+		// unbounded execution retains syscall scheduling; bounded entry separately
+		// requires the whole-module proof below and the per-instance native binding.
+		// This compile-only selection is a rollback policy.
+		if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optEnabled("native-leaf-host") && importedFuncs > 0 && len(customInstructions) == 0 && len(internalEntry) != 0 {
+			internalEntry[0] = int(uint(internalEntry[0]) | nativeScalarLeafMask)
+		}
+		boundedSegments := false
+		if goruntime.GOARCH != "riscv64" && cfg.optEnabled("prepared-bounded-entry") && len(customInstructions) == 0 && len(internalEntry) != 0 {
+			boundedSegments = boundedModuleHostCodeWithProofs(m, false, hostSegmentProofs)
+			if boundedSegments {
+				internalEntry[0] = int(uint(internalEntry[0]) | directHostSegmentsMask)
+			}
+		}
+		if goruntime.GOARCH != "riscv64" && wruntime.NativeScalarLeafSupported && cfg.optEnabled("prepared-bounded-entry") && len(customInstructions) == 0 && boundedModuleHostCodeWithProofs(m, true, hostSegmentProofs) && len(internalEntry) != 0 {
+			internalEntry[0] = int(uint(internalEntry[0]) | nativeScalarBoundedMask)
+		}
+		if (goruntime.GOARCH == "amd64" || goruntime.GOARCH == "arm64") && boundedSegments && integerHostModuleRegistersFor(m, goruntime.GOARCH == "arm64") {
+			internalEntry[0] = int(uint(internalEntry[0]) | integerHostContextMask)
+		}
 	}
 	for i := range internalEntry {
 		if i>>6 < len(cm.DirectPrepared) && cm.DirectPrepared[i>>6]&(uint64(1)<<uint(i&63)) != 0 {

@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
+//go:build !((darwin || linux) && (arm64 || amd64) && !wago_standalone && !wago_standalone_generator && (!tinygo || !wago_minimal))
+
 package wago
 
 import "github.com/wago-org/wago/src/core/compiler/wasm"
@@ -20,6 +22,7 @@ func initDeferredCompiledLazyState(*compiledLazyState, *wasm.Module, railshotCom
 	return nil, nil
 }
 
+func (*compiledLazyState) hasDeferredStubs() bool       { return false }
 func (*compiledLazyState) preparedIsolatedTables() bool { return false }
 
 func (*compiledLazyState) compactCode([]byte)               {}
@@ -37,6 +40,7 @@ func (*compiledLazyState) close() error                     { return nil }
 
 func (c *Compiled) lazyState() *compiledLazyState   { return nil }
 func (c *Compiled) isLazy() bool                    { return false }
+func (c *Compiled) hasLazyStubs() bool              { return false }
 func (c *Compiled) ensureLazyCompiled(...int) error { return nil }
 func (c *Compiled) ensureLazyCompiled1(int) error   { return nil }
 func (c *Compiled) ensureLazyInitFuncs() error      { return nil }

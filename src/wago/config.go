@@ -338,7 +338,7 @@ func NewRuntimeConfig() *RuntimeConfig {
 		functionWorkers:      1,
 		nativeStackBytes:     DefaultNativeStackBytes,
 		independentInstances: true,
-		lazyCompilation:      false,
+		lazyCompilation:      lazyCompilationSupported && os.Getenv("WAGO_LAZY_COMPILE") == "1",
 	}
 	if p, ok := envGCProfileOverride(); ok {
 		config.gcProfile = p
@@ -610,9 +610,12 @@ func (c *RuntimeConfig) WithIndependentInstanceExecution(enabled bool) *RuntimeC
 	return &n
 }
 
-// WithLazyCompilation is retained for API compatibility. Wago compiles modules
-// eagerly via the deterministic T1/T2/T3 router for predictable execution
-// latency with zero first-call compilation stalls.
+// WithLazyCompilation toggles branch-bounded lazy compilation on supported
+// targets (Darwin/Linux ARM64 and AMD64). When enabled, Compile eagerly
+// compiles exported functions (plus local start) and direct callees within a
+// bounded conditional-branch depth; deeper cold branches and unexported/table
+// functions compile on demand via immutable dispatch stubs. Default is false
+// (eager compilation). May also be enabled via WAGO_LAZY_COMPILE=1.
 func (c *RuntimeConfig) WithLazyCompilation(enabled bool) *RuntimeConfig {
 	n := *c
 	n.lazyCompilation = enabled
