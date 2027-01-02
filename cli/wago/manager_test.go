@@ -39,7 +39,7 @@ func TestManagerLaunchesSelectedRunner(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("WAGO_HOME", root)
 	config := filepath.Join(root, "config")
-	runner := filepath.Join(root, "data", "versions", "canary", "minimal", "wago-runner")
+	runner := filepath.Join(root, "data", "versions", "canary", "standard", "wago-runner")
 	if err := os.MkdirAll(config, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestManagerLaunchesSelectedRunner(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(config, "active-version"), []byte("canary\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(config, "active-profile"), []byte("minimal\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(config, "active-profile"), []byte("standard\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(runner, []byte("#!/bin/sh\nprintf 'runner:%s\\n' \"$*\"\n"), 0o755); err != nil {
@@ -233,7 +233,7 @@ func TestManagerOwnsTopLevelHelp(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("WAGO_HOME", root)
 	config := filepath.Join(root, "config")
-	runner := filepath.Join(root, "data", "versions", "canary", "minimal", "wago-runner")
+	runner := filepath.Join(root, "data", "versions", "canary", "standard", "wago-runner")
 	if err := os.MkdirAll(config, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +242,7 @@ func TestManagerOwnsTopLevelHelp(t *testing.T) {
 	}
 	for name, value := range map[string]string{
 		"active-version": "canary\n",
-		"active-profile": "minimal\n",
+		"active-profile": "standard\n",
 	} {
 		if err := os.WriteFile(filepath.Join(config, name), []byte(value), 0o644); err != nil {
 			t.Fatal(err)

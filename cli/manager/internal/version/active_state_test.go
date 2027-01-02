@@ -21,12 +21,12 @@ func TestActiveStateAtomicFailureAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	fail := errors.New("replace failed")
-	next := activeInstallationState{Format: 1, Version: "new", Profile: wagopaths.ProfileMinimal, Build: wagopaths.BuildTiny}
+	next := activeInstallationState{Format: 1, Version: "new", Profile: wagopaths.ProfileStandard, Build: wagopaths.BuildNormal}
 	err = writeActiveInstallationLocked(d, next, &atomicfile.Hooks{Replace: func(string, string) error { return fail }})
 	if !errors.Is(err, fail) {
 		t.Fatalf("replace error: %v", err)
 	}
-	if err := setActiveInstallation(d, "new", "invalid", wagopaths.BuildTiny); err == nil {
+	if err := setActiveInstallation(d, "new", "invalid", wagopaths.BuildNormal); err == nil {
 		t.Fatal("accepted invalid profile")
 	}
 	if err := setActiveInstallation(d, "new", wagopaths.ProfileStandard, "invalid"); err == nil {
@@ -52,7 +52,7 @@ func TestActiveStateConcurrentSnapshots(t *testing.T) {
 			for i := 0; i < 20; i++ {
 				ver, profile, build := "a", wagopaths.ProfileStandard, wagopaths.BuildNormal
 				if worker == 1 {
-					ver, profile, build = "b", wagopaths.ProfileMinimal, wagopaths.BuildTiny
+					ver = "b"
 				}
 				if err := setActiveInstallation(d, ver, profile, build); err != nil {
 					errs <- err
@@ -66,7 +66,7 @@ func TestActiveStateConcurrentSnapshots(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		valid := state.Version == "a" && state.Profile == wagopaths.ProfileStandard && state.Build == wagopaths.BuildNormal || state.Version == "b" && state.Profile == wagopaths.ProfileMinimal && state.Build == wagopaths.BuildTiny
+		valid := (state.Version == "a" || state.Version == "b") && state.Profile == wagopaths.ProfileStandard && state.Build == wagopaths.BuildNormal
 		if !valid {
 			t.Fatalf("mixed state: %+v", state)
 		}
@@ -87,7 +87,7 @@ func TestActiveStateLegacyMigrationAndCorruption(t *testing.T) {
 	if err != nil || state.Version != "old" || state.Profile != wagopaths.ProfileStandard {
 		t.Fatalf("legacy: %+v, %v", state, err)
 	}
-	if err := setActiveInstallation(d, "new", wagopaths.ProfileMinimal, wagopaths.BuildTiny); err != nil {
+	if err := setActiveInstallation(d, "new", wagopaths.ProfileStandard, wagopaths.BuildNormal); err != nil {
 		t.Fatal(err)
 	}
 	if err := clearActiveInstallation(d, "new"); err != nil {
@@ -96,6 +96,12 @@ func TestActiveStateLegacyMigrationAndCorruption(t *testing.T) {
 	state, err = readActiveInstallation(d)
 	if err != nil || state.Version != "" || state.Profile != wagopaths.ProfileStandard || state.Build != wagopaths.BuildNormal {
 		t.Fatalf("cleared selection = %+v, %v; want empty version with standard/normal defaults", state, err)
+	}
+	if err := os.WriteFile(d.ConfigFile(activeStateFile), []byte(`{"format":1,"version":"new","profile":"minimal","build":"tiny"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if migrated, err := readActiveInstallation(d); err != nil || migrated.Version != "new" || migrated.Profile != wagopaths.ProfileStandard || migrated.Build != wagopaths.BuildNormal {
+		t.Fatalf("legacy minimal/tiny migration = %+v, %v", migrated, err)
 	}
 	if err := os.WriteFile(d.ConfigFile(activeStateFile), []byte(`{"format":1,"version":"new","profile":"bad","build":"normal"}`), 0600); err != nil {
 		t.Fatal(err)

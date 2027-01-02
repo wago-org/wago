@@ -1,4 +1,4 @@
-//go:build linux && tinygo && wago_lean && wago_minimal
+//go:build linux && tinygo && wago_lean
 
 package atomicfile
 

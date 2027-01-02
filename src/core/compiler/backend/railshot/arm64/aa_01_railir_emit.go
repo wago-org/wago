@@ -9663,10 +9663,22 @@ func tryCompileRailIR(
 		memAddr64 = mt0.Limits.Addr64
 	}
 	effGuardMode := guardMode && !memAddr64
-	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
+	optLevel := shared.OptAuto
+	if sc != nil {
+		optLevel = sc.optLevel
+	}
+	if optLevel == shared.OptNone || optLevel == shared.OptFastCompile {
+		return nil, nil, 0, errRailIRFallback
+	}
+	forceT2 := os.Getenv("WAGO_RAILIR_FORCE_T2") == "1" || optLevel == shared.OptBalanced
+	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1" || optLevel == shared.OptMaxSpeed || forceT2
 	lazyCompile := sc != nil && sc.lazyCompile
+	tierUpHot := sc != nil && sc.tierUpHot
 	routedTier := t2.TierT3
-	smallMod := false
+	if forceT2 {
+		routedTier = t2.TierT2
+	}
+	smallMod := tierUpHot
 	hasRoute := !lazyCompile && sc != nil && sc.tierPlan != nil && funcIdx >= 0 && funcIdx < len(sc.tierPlan.Tiers)
 	if hasRoute {
 		routedTier = sc.tierPlan.Tiers[funcIdx]
@@ -9687,7 +9699,7 @@ func tryCompileRailIR(
 			// Keep tiny leaf non-loop functions and (in eager compilation) cold
 			// single-shot acyclic helpers in large multi-function modules on Level 1
 			// (hot tiny leaves are still inlined directly into RailIR loop callers).
-			if !hasLoop {
+			if !hasLoop && !tierUpHot {
 				hotLeaf := hints.flags.has(hintHasInlineLoopCall) && sc != nil && len(sc.startGlobalConsts) > 0 && hints.flags.has(hintHasControlFlow)
 				if !lazyCompile {
 					if !hints.flags.has(hintHasCall|hintHasNonDirectCall) && len(body) < 80 && nLocals <= 10 && !hotLeaf {
@@ -9758,7 +9770,11 @@ func tryCompileRailIR(
 		}
 		reuseIR = sc.railIR
 	}
-	inHotCaller := hints.flags.has(hintHasInlineLoopCall) || (len(body) <= 8192 && ((lazyCompile || smallMod || len(m.Code) <= 32) && hints.directCallRefs > 0 || hints.directCallRefs >= 2 && len(body) <= 2048))
+	inHotCaller := tierUpHot || hints.flags.has(hintHasInlineLoopCall) || (len(body) <= 8192 && ((lazyCompile || smallMod || len(m.Code) <= 32) && hints.directCallRefs > 0 || hints.directCallRefs >= 2 && len(body) <= 2048))
+	var indirectCallHints map[uint32]uint32
+	if sc != nil {
+		indirectCallHints = sc.indirectCallHints
+	}
 	var t2Locals []t2.MachineType
 	if sc != nil {
 		if cap(sc.railT2Locals) < len(localTypes) {
@@ -9781,7 +9797,7 @@ func tryCompileRailIR(
 		LocalTypes:           t2Locals,
 		Body:                 body,
 		AllowInline:          policy.EnabledOption(optInline) && !(hasRoute && routedTier == t2.TierT2 && !hints.flags.has(hintHasLoop)),
-		FastTier:             hasRoute && routedTier == t2.TierT2,
+		FastTier:             forceT2 || (hasRoute && routedTier == t2.TierT2),
 		RegABIEnabled:        policy.EnabledOption(optRegABI),
 		InHotCaller:          inHotCaller,
 		CalleeClobbers:       calleeClobbers,
@@ -9806,6 +9822,7 @@ func tryCompileRailIR(
 		HasTailCall:       hints.hasTailTransfer(),
 		LazyCompile:       lazyCompile,
 		SmallModule:       smallMod,
+		IndirectCallHints: indirectCallHints,
 		Reuse:             reuseIR,
 	})
 	if err != nil {
@@ -9848,12 +9865,12 @@ func tryCompileRailIR(
 	if smallMod && ir.HasAnyLoop {
 		routeFastRPO = 4096
 	}
-	fastTier := !forceAll && (routedTier == t2.TierT2 ||
+	fastTier := forceT2 || (!forceAll && !(tierUpHot && len(ir.RPO) <= 2048 && len(ir.Nodes) <= 24576) && (routedTier == t2.TierT2 ||
 		(v6GCMode && !smallMod && len(m.Code) >= 256 && !ir.HasAnyLoop && len(ir.Nodes) > 128) ||
 		((lazyCompile || hasRoute) && (len(ir.RPO) > routeFastRPO || len(ir.Nodes) > 32768)) ||
 		(!lazyCompile && !hasRoute && (len(ir.RPO) > fastRPOCap || len(ir.Nodes) > 4096 ||
 			(len(m.Code) >= 32 && len(ir.Nodes) > 1536 && len(ir.RPO) > 96) ||
-			(ir.HasAnyCall && len(m.Code) >= 32 && (len(ir.RPO) > 64 || len(ir.Nodes) > 1024)))))
+			(ir.HasAnyCall && len(m.Code) >= 32 && (len(ir.RPO) > 64 || len(ir.Nodes) > 1024))))))
 
 	// Defer small pure call-free struct-allocating loops (<= 260B, no arrays)
 	// to Level 1 where v6AllocLoopDepth register-hoists AllocPtr/AllocLimit.
@@ -9967,7 +9984,7 @@ func tryCompileRailIR(
 		BodyLen:              len(body),
 		GuardMode:            effGuardMode,
 		FastTier:             fastTier,
-		ForceAll:             forceAll,
+		ForceAll:             (forceAll && !forceT2) || (tierUpHot && !forceT2 && len(ir.RPO) <= 2048 && len(ir.Nodes) <= 32768),
 		LazyCompile:          lazyCompile,
 		SmallModule:          smallMod,
 		MemNoGrowKnown:       memNoGrowKnown,

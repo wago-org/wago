@@ -153,6 +153,7 @@ type irBuilder struct {
 	v6NoRefRegABI        bool
 	LazyCompile          bool
 	smallModule          bool
+	indirectCallHints    map[uint32]uint32
 	nonNullParams        uint64
 	nonI31Blk            uint16
 	nonI31Val            uint16
@@ -1244,6 +1245,7 @@ func (*irBuilder) build(cfg *BuildConfig) (*Func, error) {
 		noExternRef:          cfg.ModuleNoExternRef == 2,
 		LazyCompile:          lazyCompile,
 		smallModule:          smallModule,
+		indirectCallHints:    cfg.IndirectCallHints,
 		importedFuncs:        m.ImportedFuncCount(),
 		localTypes:           localTypes,
 		curDefs:              irf.RACurDefs,
@@ -2124,7 +2126,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			}
 
 		case 0x11: // call_indirect
-			if err := b.lowerCallIndirect(r); err != nil {
+			if err := b.lowerCallIndirect(uint32(r.Offset()-1), r); err != nil {
 				return err
 			}
 
@@ -4449,7 +4451,7 @@ func TableTypeIsCompactRef(m *wasm.Module, tt wasm.TableType) bool {
 	}
 }
 
-func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
+func (b *irBuilder) lowerCallIndirect(opOff uint32, r *wasm.Reader) error {
 	typeIdx, err := r.U32()
 	if err != nil {
 		return ErrFallback
@@ -4526,216 +4528,233 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 				}
 			}
 		}
-		// Closed-table hot-loop inline PIC (1..2 compact targets):
-		// inside loops, when immutable local table 0 has only 1..2 initialized
-		// compact local targets matching canon (<= 160B each so they inline),
+		// Closed-table hot-loop inline PIC (1..2 compact targets) OR
+		// runtime-observed monomorphic IC feedback from baseline execution:
 		// lower call_indirect to explicit slot checks + lowerCall (eliminating
-		// call overhead and register clobbers inside the loop), trapping on any
-		// unmatched slot (spec-exact).
-		if useRegABI && b.allowInline && b.inlineDepth == 0 && b.LoopDepth > 0 && !tt.Limits.Addr64 &&
+		// call overhead and register clobbers, and inlining compact targets),
+		// falling back to spec-exact OpCallIndirect on any unmatched slot.
+		if useRegABI && b.allowInline && b.inlineDepth == 0 && (b.LoopDepth > 0 || len(b.indirectCallHints) > 0) && !tt.Limits.Addr64 &&
 			p <= 8 && len(ft.Results) <= 1 &&
 			b.inlineNodes < 4096 && len(b.fn.Nodes) < MaxNodes-512 && len(b.fn.Blocks) < MaxBlocks-24 {
-			if matches, nMatch, okM := b.resolveImmutableTableMatchingSlots(canon, 2); okM {
-				allCompact := true
-				for mi := 0; mi < nMatch; mi++ {
-					li := matches[mi].absFunc - b.importedFuncs
-					if li < 0 || li >= len(b.m.Code) || len(b.m.Code[li].BodyBytes) > 160 {
-						allCompact = false
-						break
+			var matches [3]immutableTableMatch
+			var nMatch int
+			var okM bool
+			if b.LoopDepth > 0 {
+				matches, nMatch, okM = b.resolveImmutableTableMatchingSlots(canon, 2)
+				if okM {
+					for mi := 0; mi < nMatch; mi++ {
+						li := matches[mi].absFunc - b.importedFuncs
+						if li < 0 || li >= len(b.m.Code) || len(b.m.Code[li].BodyBytes) > 160 {
+							okM = false
+							break
+						}
 					}
 				}
-				if allCompact {
-					var argsBuf [8]uint16
-					args := argsBuf[:p]
-					for i := p - 1; i >= 0; i-- {
-						v, err := b.popVal()
-						if err != nil {
-							return err
+			}
+			if !okM && len(b.indirectCallHints) > 0 {
+				if obsSlot, okHint := b.indirectCallHints[opOff]; okHint {
+					if absTarget, okSlot := b.resolveImmutableTableSlot(obsSlot); okSlot && absTarget >= b.importedFuncs {
+						if dt, okDT := b.m.FuncTypeIndex(uint32(absTarget)); okDT {
+							if tk, okTK := b.cachedTypeKey(dt.Index); okTK && tk == canon {
+								matches[0] = immutableTableMatch{slot: obsSlot, absFunc: absTarget}
+								nMatch = 1
+								okM = true
+							}
 						}
-						args[i] = v
 					}
-					mergeBlk, err := b.newBlock(b.LoopDepth)
+				}
+			}
+			if okM {
+				var argsBuf [8]uint16
+				args := argsBuf[:p]
+				for i := p - 1; i >= 0; i-- {
+					v, err := b.popVal()
 					if err != nil {
 						return err
 					}
-					missBlk, err := b.newBlock(b.LoopDepth)
+					args[i] = v
+				}
+				mergeBlk, err := b.newBlock(b.LoopDepth)
+				if err != nil {
+					return err
+				}
+				missBlk, err := b.newBlock(b.LoopDepth)
+				if err != nil {
+					return err
+				}
+				savedDefs := append([]uint16(nil), b.curDefs...)
+				gvnMark := len(b.gvnUndo)
+				var armEndBlks [3]uint16
+				var armDefs [3][]uint16
+				var armRes [3]uint16
+				nArms := 0
+				hasRes := len(ft.Results) == 1
+				resT := MtNone
+				if hasRes {
+					resT = MachineTypeOf(ft.Results[0])
+					if resT != MtI32 && resT != MtI64 && resT != MtF32 && resT != MtF64 {
+						return ErrFallback
+					}
+				}
+
+				for mi := 0; mi < nMatch; mi++ {
+					slotConst, err := b.addConst(OpConstI32, MtI32, uint64(uint32(matches[mi].slot)))
 					if err != nil {
 						return err
 					}
-					savedDefs := append([]uint16(nil), b.curDefs...)
-					gvnMark := len(b.gvnUndo)
-					var armEndBlks [3]uint16
-					var armDefs [3][]uint16
-					var armRes [3]uint16
-					nArms := 0
-					hasRes := len(ft.Results) == 1
-					resT := MtNone
-					if hasRes {
-						resT = MachineTypeOf(ft.Results[0])
-						if resT != MtI32 && resT != MtI64 && resT != MtF32 && resT != MtF64 {
-							return ErrFallback
-						}
-					}
-
-					for mi := 0; mi < nMatch; mi++ {
-						slotConst, err := b.addConst(OpConstI32, MtI32, uint64(uint32(matches[mi].slot)))
-						if err != nil {
-							return err
-						}
-						isHit, err := b.addGVNNode(Node{Op: OpI32Eq, Typ: MtI32, Arg0: idxVal, Arg1: slotConst}, false)
-						if err != nil {
-							return err
-						}
-						armBlk, err := b.newBlock(b.LoopDepth)
-						if err != nil {
-							return err
-						}
-						nextChk := missBlk
-						if mi+1 < nMatch {
-							nextChk, err = b.newBlock(b.LoopDepth)
-							if err != nil {
-								return err
-							}
-						}
-						chkBlk := b.curBlk
-						b.fn.Blocks[chkBlk].Term = TermBranch
-						b.fn.Blocks[chkBlk].TermCond = isHit
-						b.fn.Blocks[chkBlk].Succ0 = armBlk
-						b.fn.Blocks[chkBlk].Succ1 = nextChk
-						b.addEdge(chkBlk, armBlk)
-						b.addEdge(chkBlk, nextChk)
-
-						b.curBlk = armBlk
-						b.unreachable = false
-						copy(b.curDefs, savedDefs)
-						b.carryCaches(chkBlk, armBlk)
-						for _, a := range args {
-							b.pushVal(a)
-						}
-						if err := b.lowerCall(matches[mi].absFunc, false); err != nil {
-							return err
-						}
-						if !b.unreachable {
-							var rv uint16 = NoVal
-							if hasRes {
-								rv, err = b.popVal()
-								if err != nil {
-									return err
-								}
-							}
-							endBlk := b.curBlk
-							b.fn.Blocks[endBlk].Term = TermJump
-							b.fn.Blocks[endBlk].Succ0 = mergeBlk
-							b.addEdge(endBlk, mergeBlk)
-							armEndBlks[nArms] = endBlk
-							armDefs[nArms] = append([]uint16(nil), b.curDefs...)
-							armRes[nArms] = rv
-							nArms++
-						}
-						b.gvnUnwind(gvnMark)
-						b.curBlk = nextChk
-						b.unreachable = false
-						copy(b.curDefs, savedDefs)
-						b.memCacheLen = 0
-						b.globalCacheLen = 0
-					}
-					// Cold miss block: emit standard OpCallIndirect so out-of-bounds,
-					// uninitialized element, and signature-mismatch trap messages remain
-					// 100% spec-exact.
-					argStart := len(b.fn.ExtraArgs)
-					b.fn.ExtraArgs = SlabAppendSlice(b.fn.Slab, b.fn.ExtraArgs, args)
-					b.fn.ExtraArgs = SlabAppendOne(b.fn.Slab, b.fn.ExtraArgs, idxVal)
-					b.fn.HasAnyCall = true
-					missID, err := b.addNode(Node{
-						Op: OpCallIndirect, Typ: resT, Sub: callSub, Arg0: uint16(argStart), Arg1: uint16(p + 1), Imm32: typeIdx, Imm64: uint64(monoLocal),
-						IsGCRef: b.v6AllocMode && hasRes && b.isTracedWasmRef(typeIdx, ft.Results[0]),
-						RefKind: func() uint8 {
-							if hasRes {
-								return b.concreteHeapRefKind(typeIdx, ft.Results[0])
-							}
-							return 0
-						}(),
-					})
+					isHit, err := b.addGVNNode(Node{Op: OpI32Eq, Typ: MtI32, Arg0: idxVal, Arg1: slotConst}, false)
 					if err != nil {
 						return err
 					}
-					b.fn.Blocks[missBlk].Term = TermJump
-					b.fn.Blocks[missBlk].Succ0 = mergeBlk
-					b.addEdge(missBlk, mergeBlk)
-					armEndBlks[nArms] = missBlk
-					armDefs[nArms] = savedDefs
-					if hasRes {
-						armRes[nArms] = missID
-					} else {
-						armRes[nArms] = NoVal
+					armBlk, err := b.newBlock(b.LoopDepth)
+					if err != nil {
+						return err
 					}
-					nArms++
-					b.gvnUnwind(gvnMark)
+					nextChk := missBlk
+					if mi+1 < nMatch {
+						nextChk, err = b.newBlock(b.LoopDepth)
+						if err != nil {
+							return err
+						}
+					}
+					chkBlk := b.curBlk
+					b.fn.Blocks[chkBlk].Term = TermBranch
+					b.fn.Blocks[chkBlk].TermCond = isHit
+					b.fn.Blocks[chkBlk].Succ0 = armBlk
+					b.fn.Blocks[chkBlk].Succ1 = nextChk
+					b.addEdge(chkBlk, armBlk)
+					b.addEdge(chkBlk, nextChk)
 
-					b.curBlk = mergeBlk
-					b.memEpoch++
-					b.memCacheLen = 0
-					b.globalEpoch++
-					b.globalCacheLen = 0
-					if nArms == 0 {
-						b.unreachable = true
-						return nil
-					}
+					b.curBlk = armBlk
 					b.unreachable = false
-					if nArms == 1 {
-						copy(b.curDefs, armDefs[0])
+					copy(b.curDefs, savedDefs)
+					b.carryCaches(chkBlk, armBlk)
+					for _, a := range args {
+						b.pushVal(a)
+					}
+					if err := b.lowerCall(matches[mi].absFunc, false); err != nil {
+						return err
+					}
+					if !b.unreachable {
+						var rv uint16 = NoVal
 						if hasRes {
-							b.pushVal(armRes[0])
-						}
-						return nil
-					}
-					for li := range b.curDefs {
-						first := armDefs[0][li]
-						same := true
-						for k := 1; k < nArms; k++ {
-							if armDefs[k][li] != first {
-								same = false
-								break
-							}
-						}
-						if same {
-							b.curDefs[li] = first
-						} else {
-							phiIdx, phiVal, err := b.createPhi(mergeBlk, uint16(li), b.localTypes[li], uint16(nArms))
+							rv, err = b.popVal()
 							if err != nil {
 								return err
 							}
-							for k := 0; k < nArms; k++ {
-								b.appendPhiInput(phiIdx, armEndBlks[k], armDefs[k][li])
-							}
-							b.curDefs[li] = phiVal
 						}
+						endBlk := b.curBlk
+						b.fn.Blocks[endBlk].Term = TermJump
+						b.fn.Blocks[endBlk].Succ0 = mergeBlk
+						b.addEdge(endBlk, mergeBlk)
+						armEndBlks[nArms] = endBlk
+						armDefs[nArms] = append([]uint16(nil), b.curDefs...)
+						armRes[nArms] = rv
+						nArms++
 					}
+					b.gvnUnwind(gvnMark)
+					b.curBlk = nextChk
+					b.unreachable = false
+					copy(b.curDefs, savedDefs)
+					b.memCacheLen = 0
+					b.globalCacheLen = 0
+				}
+				// Cold miss block: emit standard OpCallIndirect so out-of-bounds,
+				// uninitialized element, and signature-mismatch trap messages remain
+				// 100% spec-exact.
+				argStart := len(b.fn.ExtraArgs)
+				b.fn.ExtraArgs = SlabAppendSlice(b.fn.Slab, b.fn.ExtraArgs, args)
+				b.fn.ExtraArgs = SlabAppendOne(b.fn.Slab, b.fn.ExtraArgs, idxVal)
+				b.fn.HasAnyCall = true
+				missID, err := b.addNode(Node{
+					Op: OpCallIndirect, Typ: resT, Sub: callSub, Arg0: uint16(argStart), Arg1: uint16(p + 1), Imm32: typeIdx, Imm64: uint64(monoLocal),
+					IsGCRef: b.v6AllocMode && hasRes && b.isTracedWasmRef(typeIdx, ft.Results[0]),
+					RefKind: func() uint8 {
+						if hasRes {
+							return b.concreteHeapRefKind(typeIdx, ft.Results[0])
+						}
+						return 0
+					}(),
+				})
+				if err != nil {
+					return err
+				}
+				b.fn.Blocks[missBlk].Term = TermJump
+				b.fn.Blocks[missBlk].Succ0 = mergeBlk
+				b.addEdge(missBlk, mergeBlk)
+				armEndBlks[nArms] = missBlk
+				armDefs[nArms] = savedDefs
+				if hasRes {
+					armRes[nArms] = missID
+				} else {
+					armRes[nArms] = NoVal
+				}
+				nArms++
+				b.gvnUnwind(gvnMark)
+
+				b.curBlk = mergeBlk
+				b.memEpoch++
+				b.memCacheLen = 0
+				b.globalEpoch++
+				b.globalCacheLen = 0
+				if nArms == 0 {
+					b.unreachable = true
+					return nil
+				}
+				b.unreachable = false
+				if nArms == 1 {
+					copy(b.curDefs, armDefs[0])
 					if hasRes {
-						first := armRes[0]
-						same := true
-						for k := 1; k < nArms; k++ {
-							if armRes[k] != first {
-								same = false
-								break
-							}
-						}
-						if same {
-							b.pushVal(first)
-						} else {
-							resMT := MachineTypeOf(ft.Results[0])
-							phiIdx, phiVal, err := b.createPhi(mergeBlk, 0xFFFF, resMT, uint16(nArms))
-							if err != nil {
-								return err
-							}
-							for k := 0; k < nArms; k++ {
-								b.appendPhiInput(phiIdx, armEndBlks[k], armRes[k])
-							}
-							b.pushVal(phiVal)
-						}
+						b.pushVal(armRes[0])
 					}
 					return nil
 				}
+				for li := range b.curDefs {
+					first := armDefs[0][li]
+					same := true
+					for k := 1; k < nArms; k++ {
+						if armDefs[k][li] != first {
+							same = false
+							break
+						}
+					}
+					if same {
+						b.curDefs[li] = first
+					} else {
+						phiIdx, phiVal, err := b.createPhi(mergeBlk, uint16(li), b.localTypes[li], uint16(nArms))
+						if err != nil {
+							return err
+						}
+						for k := 0; k < nArms; k++ {
+							b.appendPhiInput(phiIdx, armEndBlks[k], armDefs[k][li])
+						}
+						b.curDefs[li] = phiVal
+					}
+				}
+				if hasRes {
+					first := armRes[0]
+					same := true
+					for k := 1; k < nArms; k++ {
+						if armRes[k] != first {
+							same = false
+							break
+						}
+					}
+					if same {
+						b.pushVal(first)
+					} else {
+						resMT := MachineTypeOf(ft.Results[0])
+						phiIdx, phiVal, err := b.createPhi(mergeBlk, 0xFFFF, resMT, uint16(nArms))
+						if err != nil {
+							return err
+						}
+						for k := 0; k < nArms; k++ {
+							b.appendPhiInput(phiIdx, armEndBlks[k], armRes[k])
+						}
+						b.pushVal(phiVal)
+					}
+				}
+				return nil
 			}
 		}
 	}

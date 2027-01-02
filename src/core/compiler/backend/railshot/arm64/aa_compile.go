@@ -670,8 +670,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	boundsFacts := policy.EnabledOption(optBoundsFacts) && !opts.NoBoundsFacts
 	n := len(m.Code)
 	workers := 1
-	_ = opts.Workers
-	_ = functionworkers.Limit
+	hintWorkers := functionworkers.Resolve(opts.Workers, n, -1)
 	entry, internalEntry := shared.ModuleEntries(n)
 	importedFuncs := m.ImportedFuncCount()
 	nGlobals := m.GlobalCount()
@@ -680,11 +679,11 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		hintStart = time.Now()
 	}
 	var hintScratch *moduleHintScratch
-	if workers <= 1 && !staticHintScratchInUse.Swap(true) {
+	if hintWorkers <= 1 && !staticHintScratchInUse.Swap(true) {
 		hintScratch = &staticHintScratch
 		defer staticHintScratchInUse.Store(false)
 	}
-	allHints, hintSidecar, globalScores, err := computeModuleHintsWithGrowCallsScratch(m, nGlobals, importedFuncs, workers, policy, diagnosticsEnabled && (opts.Stats != nil || explainEnabled), opts.GrowCalls, hintScratch)
+	allHints, hintSidecar, globalScores, err := computeModuleHintsWithGrowCallsScratch(m, nGlobals, importedFuncs, hintWorkers, policy, diagnosticsEnabled && (opts.Stats != nil || explainEnabled), opts.GrowCalls, hintScratch)
 	if err != nil {
 		return nil, fmt.Errorf("arm64: %w", err)
 	}
@@ -763,8 +762,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	for i := range m.Code {
 		totalBody += len(m.Code[i].BodyBytes)
 	}
-	tierPlan := planARM64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0)
-	needT1Setup := !railIREnabled || tierPlan.T1Funcs > 0
+	tierPlan := planARM64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0, opts.OptimizationLevel)
+	skipRailIR := opts.OptimizationLevel == shared.OptNone || opts.OptimizationLevel == shared.OptFastCompile
+	needT1Setup := !railIREnabled || skipRailIR || tierPlan.T1Funcs > 0
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	for i := range allHints {
 		if tierPlan.Tiers[i] != tierT1 {
@@ -835,6 +835,12 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc.startReachable = hintSidecar.startReachable
 		sc.startFuncIdx = hintSidecar.startFuncIdx
 		sc.tierPlan = &tierPlan
+		sc.optLevel = opts.OptimizationLevel
+		sc.skipRailIR = skipRailIR
+		defer func() {
+			sc.optLevel = shared.OptAuto
+			sc.skipRailIR = false
+		}()
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -918,7 +924,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		var waveClobberOut []calleeClobberSummary
 		var calleeReturnFacts []analysis.ReturnFact
 		var waveReturnOut []analysis.ReturnFact
-		if waveClobberSummaryEnabled && !policy.CompactNative && n > 1 && n <= 2048 && totalBody <= 1024<<10 && opts.GCFrameRoots == nil && !opts.Profile && !opts.SourceMaps && !opts.UnwindMaps {
+		if waveClobberSummaryEnabled && railIREnabled && (tierPlan.T2Funcs > 0 || tierPlan.T3Funcs > 0) && !policy.CompactNative && n > 1 && n <= 2048 && totalBody <= 1024<<10 && opts.GCFrameRoots == nil && !opts.Profile && !opts.SourceMaps && !opts.UnwindMaps {
 			waveGroups, funcWave, calleeClobbers = buildModuleSCCWaves(m, allHints, hostAdapters)
 			if len(waveGroups) > 1 {
 				waveClobberOut = make([]calleeClobberSummary, n)
@@ -1140,6 +1146,95 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			}
 			return nil
 		}
+		compileWorkers := functionworkers.Resolve(opts.Workers, n, totalBody)
+		canParallelWave := compileWorkers > 1 && totalBody >= 16<<10 && !profileEnabled && !regallocCheckEnabled &&
+			opts.Stats == nil && !policy.CompactNative && len(opts.CustomInstructions) == 0 && opts.GCFrameRoots == nil &&
+			adapterTails == nil && adapters == nil
+		if canParallelWave && len(waveGroups) > 2 {
+			// Collapse deep SCC chains into 2 waves (leaves -> callers) to maximize
+			// multi-core utilization while preserving leaf callee clobber summaries.
+			waveGroups = buildTwoWaveGroups(n, allHints)
+			if funcWave != nil {
+				for w, grp := range waveGroups {
+					for _, idx := range grp {
+						funcWave[idx] = uint32(w)
+					}
+				}
+			}
+		}
+		commitParallelWave := func(grp []int, res []parallelCompiledFunc, recordClobber bool, wave uint32) error {
+			for pos, i := range grp {
+				r := &res[pos]
+				if pad := functionStartPadding(len(codeBuffer.Bytes()), len(m.Code[i].BodyBytes), hostAdapters[i], allHints[i], policy); pad != 0 {
+					if streamingImage {
+						var zero [64]byte
+						for pad > 0 {
+							n := min(pad, len(zero))
+							if err := codeBuffer.AppendStreamed(zero[:n]); err != nil {
+								return err
+							}
+							pad -= n
+						}
+						streamingImage = codeBuffer.StreamingStaging()
+					} else if err := codeBuffer.AppendZeros(pad); err != nil {
+						return fmt.Errorf("arm64: grow code image: %w", err)
+					}
+				}
+				code := codeBuffer.Bytes()
+				entry[i] = len(code)
+				internalEntry[i] = len(code) + r.internalOff
+				if recordClobber {
+					scanCode := r.code
+					if r.codeTailDataBytes > 0 && len(r.code)-r.codeTailDataBytes >= r.internalOff {
+						scanCode = r.code[:len(r.code)-r.codeTailDataBytes]
+					}
+					recordClobberSummaryInto(i, scanCode, r.internalOff, r.relocs, allHints[i], calleeClobbers, waveClobberOut, wave, funcWave)
+					if waveReturnOut != nil && r.returnFact.Flags != 0 {
+						waveReturnOut[i] = r.returnFact
+					}
+				}
+				requiresLSE = requiresLSE || r.requiresLSE
+				usedARM64Features |= r.usedARM64Features
+				if r.directPrepared {
+					directPrepared = markDirectPrepared(directPrepared, n, i)
+				}
+				if r.directPreparedLight {
+					directPreparedLight = markDirectPrepared(directPreparedLight, n, i)
+				}
+				if r.directPreparedBounded {
+					directPreparedBounded = markDirectPrepared(directPreparedBounded, n, i)
+				}
+				gcHelperUses |= r.gcHelperUses
+				atomicHelperUses |= r.atomicHelperUses
+				if r.gcDeadBatchLayout != 0 {
+					if gcDeadBatchLayouts == nil {
+						gcDeadBatchLayouts = make([]uint64, n)
+					}
+					gcDeadBatchLayouts[i] = r.gcDeadBatchLayout
+				}
+				if r.gcI31Induction {
+					gcI31Inductions = markDirectPrepared(gcI31Inductions, n, i)
+				}
+				if r.gcReducedBounded {
+					gcReducedBounded = markDirectPrepared(gcReducedBounded, n, i)
+				}
+				if !relocs.appendFunction(i, r.relocs) {
+					return fmt.Errorf("arm64: module call relocations exceed 32-bit range")
+				}
+				if streamingImage {
+					if err := codeBuffer.AppendStreamed(r.code); err != nil {
+						return fmt.Errorf("arm64: write code image: %w", err)
+					}
+					streamingImage = codeBuffer.StreamingStaging()
+				} else {
+					if err := codeBuffer.Append(r.code); err != nil {
+						return fmt.Errorf("arm64: grow code image: %w", err)
+					}
+					codeBuffer.ReclaimStagingPrefix()
+				}
+			}
+			return nil
+		}
 		if len(waveGroups) > 1 {
 			for w, grp := range waveGroups {
 				if w > 0 {
@@ -1147,9 +1242,19 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					sc.calleeReturnFacts = calleeReturnFacts
 				}
 				record := w < len(waveGroups)-1
-				for _, i := range grp {
-					if err := emitFunc(i, record, uint32(w)); err != nil {
+				if canParallelWave && len(grp) >= 2 {
+					res, err := compileWaveParallel(grp, compileWorkers, m, opts, policy, guardMode, boundsFacts, modGlobals, hostAdapters, allHints, hintSidecar, immutableTable, sc)
+					if err != nil {
 						return nil, err
+					}
+					if err := commitParallelWave(grp, res, record, uint32(w)); err != nil {
+						return nil, err
+					}
+				} else {
+					for _, i := range grp {
+						if err := emitFunc(i, record, uint32(w)); err != nil {
+							return nil, err
+						}
 					}
 				}
 				if record {
@@ -1162,6 +1267,18 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 						}
 					}
 				}
+			}
+		} else if canParallelWave && n >= 2 {
+			allIdx := make([]int, n)
+			for i := range allIdx {
+				allIdx[i] = i
+			}
+			res, err := compileWaveParallel(allIdx, compileWorkers, m, opts, policy, guardMode, boundsFacts, modGlobals, hostAdapters, allHints, hintSidecar, immutableTable, sc)
+			if err != nil {
+				return nil, err
+			}
+			if err := commitParallelWave(allIdx, res, false, 0); err != nil {
+				return nil, err
 			}
 		} else {
 			for i := range m.Code {
@@ -2988,7 +3105,14 @@ type scratch struct {
 	sharedTailAdapterReturn bool
 	v6NoExternRef           int8 // 0 = unknown, 1 = false, 2 = true
 	lazyCompile             bool
+	tierUpHot               bool
 	skipRailIR              bool
+	optLevel                shared.OptimizationLevel
+	tierCounterAddr         uint64
+	tierFuncIdx             int
+	tierResumeOff           int
+	tierDispatchBranchOff   int
+	indirectCallHints       map[uint32]uint32
 	arm64Features           shared.ARM64Features
 	v6FuncNoGC              []bool
 	v6FuncReadOnly          []bool
@@ -3353,7 +3477,8 @@ type CompileOptions struct {
 	// Workers forces the maximum number of per-function compiler workers.
 	// Values <= 1 retain the exact serial fast path. Values > 1 are capped by
 	// the scheduler's available parallelism and the module's local-function count.
-	Workers int
+	Workers           int
+	OptimizationLevel shared.OptimizationLevel
 	// DeferCodeMapping retains native bytes on the Go heap until the first
 	// instance needs executable code. Public compilation uses this to avoid an
 	// executable mapping for modules that are cached, serialized, or discarded.

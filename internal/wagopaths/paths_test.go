@@ -45,21 +45,20 @@ func TestProfiles(t *testing.T) {
 		want  Profile
 	}{
 		{"standard", ProfileStandard},
-		{" minimal ", ProfileMinimal},
+		{" full ", ProfileStandard},
 	} {
 		got, err := ParseProfile(tc.value)
 		if err != nil || got != tc.want {
 			t.Fatalf("ParseProfile(%q) = %q, %v; want %q", tc.value, got, err, tc.want)
 		}
 	}
-	for _, invalid := range []string{"small", "lite"} {
+	for _, invalid := range []string{"small", "lite", "minimal"} {
 		if _, err := ParseProfile(invalid); err == nil {
 			t.Fatalf("unknown profile %q accepted", invalid)
 		}
 	}
-	if ProfileStandard.Description() != "Everything" ||
-		ProfileMinimal.Description() != "Run only" {
-		t.Fatal("profile descriptions changed")
+	if ProfileStandard.Description() == "" {
+		t.Fatal("profile description empty")
 	}
 }
 
@@ -70,8 +69,8 @@ func TestRunnerBinarySeparatesProfiles(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	got := d.RunnerBinary("canary", string(ProfileMinimal))
-	want := filepath.Join(d.Versions, "canary", "minimal", name)
+	got := d.RunnerBinary("canary", string(ProfileStandard))
+	want := filepath.Join(d.Versions, "canary", "standard", name)
 	if got != want {
 		t.Fatalf("RunnerBinary = %q, want %q", got, want)
 	}
@@ -79,30 +78,30 @@ func TestRunnerBinarySeparatesProfiles(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		legacyName += ".exe"
 	}
-	if got, want := d.LegacyRunnerBinary("canary", string(ProfileMinimal)), filepath.Join(d.Versions, "canary", "minimal", legacyName); got != want {
+	if got, want := d.LegacyRunnerBinary("canary", string(ProfileStandard)), filepath.Join(d.Versions, "canary", "standard", legacyName); got != want {
 		t.Fatalf("LegacyRunnerBinary = %q, want %q", got, want)
 	}
 }
 
 func TestRuntimeBinarySeparatesProfilesAndBuilds(t *testing.T) {
 	d := Dirs{Versions: "/versions"}
-	got := d.RuntimeBinary("canary", string(ProfileMinimal), string(BuildTiny))
+	got := d.RuntimeBinary("canary", string(ProfileStandard), string(BuildNormal))
 	name := "wago-runtime"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	want := filepath.Join("/versions", "canary", "minimal", "tiny", name)
+	want := filepath.Join("/versions", "canary", "standard", "normal", name)
 	if got != want {
 		t.Fatalf("RuntimeBinary = %q, want %q", got, want)
 	}
 }
 
 func TestParseBuild(t *testing.T) {
-	if got, err := ParseBuild("Tiny"); err != nil || got != BuildTiny {
-		t.Fatalf("ParseBuild(Tiny) = %q, %v", got, err)
+	if got, err := ParseBuild("Normal"); err != nil || got != BuildNormal {
+		t.Fatalf("ParseBuild(Normal) = %q, %v", got, err)
 	}
-	if _, err := ParseBuild("small"); err == nil {
-		t.Fatal("ParseBuild(small) succeeded")
+	if _, err := ParseBuild("tiny"); err == nil {
+		t.Fatal("ParseBuild(tiny) succeeded")
 	}
 }
 
@@ -154,13 +153,5 @@ func TestFishCompletionPathRejectsRelativeHome(t *testing.T) {
 func TestRISCV64RuntimeBuildSupport(t *testing.T) {
 	if err := BuildNormal.ValidatePlatform("linux", "riscv64"); err != nil {
 		t.Fatal(err)
-	}
-	if err := BuildTiny.ValidatePlatform("linux", "riscv64"); err == nil {
-		t.Fatal("riscv64 TinyGo runtime accepted")
-	}
-	for _, arch := range []string{"amd64", "arm64"} {
-		if err := BuildTiny.ValidatePlatform("linux", arch); err != nil {
-			t.Fatal(err)
-		}
 	}
 }

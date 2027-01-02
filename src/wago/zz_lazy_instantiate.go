@@ -719,7 +719,7 @@ func (c *Compiled) computeFastLazyEligibility(memo *validateMemo, s *Compiled) {
 			}
 		}
 	}
-	syncMode := syncHostControlForImage && s.needsPublicFuncrefHostReentry()
+	syncMode := syncHostControlForImage && (s.needsPublicFuncrefHostReentry() || s.hasLazyStubs())
 	if memo.memoryLimitPages != 0 && s.HasMemory && uint64(s.MemMinPages) > uint64(memo.memoryLimitPages) {
 		return
 	}

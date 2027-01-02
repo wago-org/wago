@@ -2474,6 +2474,28 @@ func (in *Instance) newHostDispatch() resolvedHostCall {
 }
 
 func (in *Instance) dispatchHostCall(ctrl uintptr, importIdx uint32, args, results []uint64, invocation hostInvocationContext) {
+	if lazyCompilationSupported && importIdx&shared.LazyCompileDispatchBit != 0 && in.c.isLazy() {
+		slot := int(importIdx &^ shared.LazyCompileDispatchBit)
+		localIdx := slot >> 1
+		if err := in.c.ensureLazyCompiled1(localIdx); err != nil {
+			panic(err)
+		}
+		if slot&1 == 0 {
+			results[0] = uint64(in.base + uintptr(internalEntryOffset(in.c.InternalEntry[localIdx])))
+		} else {
+			results[0] = uint64(in.base + uintptr(in.c.Entry[localIdx]))
+		}
+		return
+	}
+	if tierUpCompilationSupported && importIdx&shared.TierUpDispatchBit != 0 && in.c.isTierUp() {
+		localIdx := int(importIdx &^ shared.TierUpDispatchBit)
+		addr, err := in.c.lazyState().tierUpFunc(localIdx)
+		if err != nil {
+			panic(err)
+		}
+		results[0] = uint64(addr)
+		return
+	}
 	if atomicWaitRuntimeBuilt && importIdx&shared.AtomicWaitDispatchBit != 0 {
 		if importIdx&(gcStructDispatchBit|hostFuncRefDispatchBit) != 0 {
 			panic(atomicWaitHelperError{err: fmt.Errorf("invalid overlapping atomic helper dispatch index %#x", importIdx)})

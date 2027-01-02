@@ -43,7 +43,7 @@ func (selection pluginRuntimeSelection) resolveEnvironment() (pluginEnvironment,
 
 func pluginBuildVariantWithDefault(fallback string) string {
 	switch value := strings.ToLower(strings.TrimSpace(os.Getenv("WAGO_RUNTIME_BUILD"))); value {
-	case string(wagopaths.BuildNormal), string(wagopaths.BuildTiny):
+	case string(wagopaths.BuildNormal):
 		return value
 	}
 	return fallback

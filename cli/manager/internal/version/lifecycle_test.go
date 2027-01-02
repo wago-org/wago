@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -116,7 +115,7 @@ func TestProfileInstallationState(t *testing.T) {
 		Config: filepath.Join(root, "config"), Data: filepath.Join(root, "data"),
 		Versions: filepath.Join(root, "data", "versions"), Cache: filepath.Join(root, "cache"),
 	}
-	for _, profile := range []wagopaths.Profile{wagopaths.ProfileStandard, wagopaths.ProfileMinimal} {
+	for _, profile := range []wagopaths.Profile{wagopaths.ProfileStandard} {
 		path := d.RunnerBinary("canary", string(profile))
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
@@ -125,14 +124,14 @@ func TestProfileInstallationState(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := strings.Join(installedProfiles(d, "canary"), ","); got != "standard/normal,minimal/normal" {
+	if got := strings.Join(installedProfiles(d, "canary"), ","); got != "standard/normal" {
 		t.Fatalf("installed profiles = %q", got)
 	}
-	if err := setActiveInstallation(d, "canary", wagopaths.ProfileMinimal, wagopaths.BuildNormal); err != nil {
+	if err := setActiveInstallation(d, "canary", wagopaths.ProfileStandard, wagopaths.BuildNormal); err != nil {
 		t.Fatal(err)
 	}
 	path, version, profile, build, ok := activeRunner(d)
-	if !ok || version != "canary" || profile != wagopaths.ProfileMinimal || build != wagopaths.BuildNormal || path != d.RunnerBinary("canary", string(profile)) {
+	if !ok || version != "canary" || profile != wagopaths.ProfileStandard || build != wagopaths.BuildNormal || path != d.RunnerBinary("canary", string(profile)) {
 		t.Fatalf("active runtime = %q, %q, %q, %q, %v", path, version, profile, build, ok)
 	}
 }
@@ -152,14 +151,14 @@ func TestRuntimeBuildsInstallSideBySide(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := setActiveInstallation(d, "canary", wagopaths.ProfileStandard, wagopaths.BuildTiny); err != nil {
+	if err := setActiveInstallation(d, "canary", wagopaths.ProfileStandard, wagopaths.BuildNormal); err != nil {
 		t.Fatal(err)
 	}
 	path, version, profile, build, ok := activeRunner(d)
-	if !ok || version != "canary" || profile != wagopaths.ProfileStandard || build != wagopaths.BuildTiny {
+	if !ok || version != "canary" || profile != wagopaths.ProfileStandard || build != wagopaths.BuildNormal {
 		t.Fatalf("active runtime = %q, %q, %q, %q, %v", path, version, profile, build, ok)
 	}
-	if want := d.RuntimeBinary("canary", "standard", "tiny"); path != want {
+	if want := d.RuntimeBinary("canary", "standard", "normal"); path != want {
 		t.Fatalf("active path = %q, want %q", path, want)
 	}
 }
@@ -170,7 +169,7 @@ func TestVersionUseDoesNotShowInstallationLocation(t *testing.T) {
 		Config: filepath.Join(root, "config"), Data: filepath.Join(root, "data"),
 		Versions: filepath.Join(root, "data", "versions"), Cache: filepath.Join(root, "cache"),
 	}
-	path := d.RunnerBinary("canary", string(wagopaths.ProfileMinimal))
+	path := d.RunnerBinary("canary", string(wagopaths.ProfileStandard))
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +184,7 @@ func TestVersionUseDoesNotShowInstallationLocation(t *testing.T) {
 	}
 	os.Stdout = write
 	t.Cleanup(func() { os.Stdout = oldStdout })
-	vmUse(d, "canary", wagopaths.ProfileMinimal, wagopaths.BuildNormal)
+	vmUse(d, "canary", wagopaths.ProfileStandard, wagopaths.BuildNormal)
 	_ = write.Close()
 	os.Stdout = oldStdout
 	output, err := io.ReadAll(read)
@@ -193,7 +192,7 @@ func TestVersionUseDoesNotShowInstallationLocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if text := string(output); !strings.Contains(text, "Using Wago Canary (minimal/normal)") {
+	if text := string(output); !strings.Contains(text, "Using Wago Canary (standard/normal)") {
 		t.Fatalf("version use output missing result:\n%s", text)
 	} else if strings.Contains(text, "location") || strings.Contains(text, path) {
 		t.Fatalf("version use unexpectedly showed installation location:\n%s", text)
@@ -284,12 +283,12 @@ func TestReleaseAssetVersionCanonicalizesNumericShorthand(t *testing.T) {
 }
 
 func TestUseInstalledPickerUsesRadioButtonsAndDefaultsYes(t *testing.T) {
-	p := useInstalledPicker("canary", wagopaths.ProfileMinimal, wagopaths.BuildTiny)
+	p := useInstalledPicker("canary", wagopaths.ProfileStandard, wagopaths.BuildNormal)
 	if got := p.Selected(); got != "yes" {
 		t.Fatalf("default selection = %q, want yes", got)
 	}
 	frame := p.Frame()
-	for _, want := range []string{"Use Wago Canary (minimal/tiny) now?", "› ◉ Yes", "○ No", "↑/↓ move · enter/→ select · ←/esc cancel"} {
+	for _, want := range []string{"Use Wago Canary (standard/normal) now?", "› ◉ Yes", "○ No", "↑/↓ move · enter/→ select · ←/esc cancel"} {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("use picker missing %q:\n%s", want, frame)
 		}
@@ -408,7 +407,7 @@ func TestInstalledVersionPickerShowsCurrentProfileAndBrowsesProfiles(t *testing.
 		}
 	}
 	installProfile("canary", wagopaths.ProfileStandard)
-	installProfile("v0.1.0-beta.1", wagopaths.ProfileMinimal)
+	installProfile("v0.1.0-beta.1", wagopaths.ProfileStandard)
 	if err := setActiveInstallation(d, "canary", wagopaths.ProfileStandard, wagopaths.BuildNormal); err != nil {
 		t.Fatal(err)
 	}
@@ -419,32 +418,15 @@ func TestInstalledVersionPickerShowsCurrentProfileAndBrowsesProfiles(t *testing.
 		"Select installed Wago version",
 		"› ◉ canary        (standard/normal) →  current",
 		"current",
-		"○ v0.1.0-beta.1 (minimal/normal)  →",
+		"○ v0.1.0-beta.1 (standard/normal) →",
 		"→ select/browse",
 	} {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("installed picker missing %q:\n%s", want, frame)
 		}
 	}
-	if done, cancelled := p.Apply(tui.KeyRight); done || cancelled {
-		t.Fatalf("right arrow unexpectedly finished picker")
-	}
-	profiles := p.Frame()
-	for _, want := range []string{
-		"Standard", "Minimal",
-		"Everything", "Run only",
-		"current", "not installed", "←/esc back",
-	} {
-		if !strings.Contains(profiles, want) {
-			t.Fatalf("profile picker missing %q:\n%s", want, profiles)
-		}
-	}
 	if got, want := p.Selected(), installedSelectionValue("canary", wagopaths.ProfileStandard, wagopaths.BuildNormal); got != want {
 		t.Fatalf("selected profile = %q, want %q", got, want)
-	}
-	p.Apply(tui.KeyDown)
-	if got, want := p.Selected(), installedSelectionValue("canary", wagopaths.ProfileMinimal, wagopaths.BuildNormal); got != want {
-		t.Fatalf("switched profile = %q, want %q", got, want)
 	}
 }
 
@@ -456,8 +438,8 @@ func TestInstalledWagoLabel(t *testing.T) {
 		build     wagopaths.Build
 		want      string
 	}{
-		{"canary", "v0.1.0-canary.g7d8c58a", wagopaths.ProfileStandard, wagopaths.BuildTiny, "Wago Canary (7d8c58a/standard/tiny)"},
-		{"v0.1.0-beta.1", "v0.1.0-beta.1", wagopaths.ProfileMinimal, wagopaths.BuildNormal, "Wago Beta (minimal/normal)"},
+		{"canary", "v0.1.0-canary.g7d8c58a", wagopaths.ProfileStandard, wagopaths.BuildNormal, "Wago Canary (7d8c58a/standard/normal)"},
+		{"v0.1.0-beta.1", "v0.1.0-beta.1", wagopaths.ProfileStandard, wagopaths.BuildNormal, "Wago Beta (standard/normal)"},
 		{"v0.2.0", "v0.2.0", wagopaths.ProfileStandard, wagopaths.BuildNormal, "Wago v0.2.0 (standard/normal)"},
 	}
 	for _, tt := range tests {
@@ -668,19 +650,14 @@ func TestInstallPickerProfilePageReturnsToReleasePage(t *testing.T) {
 		t.Fatalf("left did not return to release page: done %v, cancelled %v, pages %d", done, cancelled, p.Depth())
 	}
 	p.Apply(tui.KeyAccept)
-	p.Apply(tui.KeyDown) // Minimal
 	if done, cancelled := p.Apply(tui.KeyAccept); done || cancelled {
 		t.Fatalf("profile accept unexpectedly finished picker")
 	}
-	if frame := p.Frame(); !strings.Contains(frame, "Choose Wago build") || !strings.Contains(frame, "Normal") || !strings.Contains(frame, "Tiny") {
-		t.Fatalf("build page is incomplete:\n%s", frame)
-	}
-	p.Apply(tui.KeyDown) // Tiny
 	if done, cancelled := p.Apply(tui.KeyAccept); !done || cancelled {
 		t.Fatalf("build accept = done %v, cancelled %v", done, cancelled)
 	}
 	version, profile, build, ok := parseInstalledSelection(p.Selected())
-	if !ok || version != canaryCommitTarget(commits[0].SHA) || profile != wagopaths.ProfileMinimal || build != wagopaths.BuildTiny {
+	if !ok || version != canaryCommitTarget(commits[0].SHA) || profile != wagopaths.ProfileStandard || build != wagopaths.BuildNormal {
 		t.Fatalf("install selection = %q, %q, %q, %v", version, profile, build, ok)
 	}
 }
@@ -742,17 +719,10 @@ func TestRelativeReleaseAgeUsesCompactElapsedUnits(t *testing.T) {
 }
 
 func TestRISCV64InstallBuildSelection(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "riscv64" {
-		t.Skip("native riscv64 build selection")
-	}
 	if _, err := requestedBuild("tiny"); err == nil {
-		t.Fatal("TinyGo install accepted on riscv64")
+		t.Fatal("TinyGo install accepted")
 	}
 	if got := availableBuilds(); !slices.Equal(got, []wagopaths.Build{wagopaths.BuildNormal}) {
 		t.Fatalf("available builds = %v", got)
-	}
-	dir := t.TempDir()
-	if err := installRunnerPayload("canary", wagopaths.ProfileStandard, wagopaths.BuildTiny, filepath.Join(dir, "runtime"), false, nil); err == nil || !strings.Contains(err.Error(), "--build normal") {
-		t.Fatalf("unsupported install did not fail before discovery: %v", err)
 	}
 }

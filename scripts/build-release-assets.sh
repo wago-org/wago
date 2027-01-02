@@ -22,82 +22,14 @@ go_build() {
 
 manager="${release_out}/wago-${release_target}"
 installer="${release_out}/wago-installer-${release_target}"
-standard_normal="${release_out}/wago-runtime-standard-normal-${release_target}"
-minimal_normal="${release_out}/wago-runtime-minimal-normal-${release_target}"
-standard_tiny="${release_out}/wago-runtime-standard-tiny-${release_target}"
-minimal_tiny="${release_out}/wago-runtime-minimal-tiny-${release_target}"
+runtime_bin="${release_out}/wago-runtime-${release_target}"
 
 go_build "" "$manager" ./cli/wago
 go_build "" "$installer" ./cli/wago-installer
-# The manager builds a separate runtime when plugin providers are selected.
-stock_runtime_tags=wago_runtime,wago_runtime_no_plugins
-go_build "$stock_runtime_tags" "$standard_normal" ./cli/wago
-go_build "$stock_runtime_tags,wago_minimal" "$minimal_normal" ./cli/wago
+# Ship a single full-ability runtime binary per platform (no standard/minimal split).
+go_build "wago_runtime,wago_runtime_no_plugins" "$runtime_bin" ./cli/wago
 
-tinygo_build() {
-  local tags="$1"
-  local output="$2"
-  local package="$3"
-  local collector
-  collector=$(bash "$(dirname "${BASH_SOURCE[0]}")/tinygo-collector.sh" "$GOOS" "$GOARCH")
-  local -a args=(
-    build -scheduler="${TINYGO_SCHEDULER:-tasks}" -stack-size="${TINYGO_STACK_SIZE:-256KB}"
-    -no-debug -opt=z "-gc=$collector"
-    -ldflags "-X main.version=${WAGO_VERSION}"
-  )
-  if [[ -n "$tags" ]]; then
-    args+=(-tags "$tags")
-  fi
-  if [[ "$GOOS/$GOARCH" == darwin/arm64 ]]; then
-    args+=(-llvm-features=+lse)
-  fi
-  GOOS="$GOOS" GOARCH="$GOARCH" tinygo "${args[@]}" -o "$output" "$package"
-}
-
-try_tinygo_build() {
-  local tags="$1"
-  local output="$2"
-  local package="$3"
-  if tinygo_build "$tags" "$output" "$package"; then
-    return 0
-  fi
-  rm -f "$output"
-  printf 'warning: TinyGo could not build %s/%s; omitting unsupported asset\n' \
-    "$GOOS" "$(basename "$output")" >&2
-  return 0
-}
-
-if [[ "$release_target" == linux-riscv64 ]]; then
-  # Wago's riscv64 backend requires standard Go; do not publish TinyGo stubs.
-  rm -f "$standard_tiny" "$minimal_tiny" "$standard_tiny.sha256" "$minimal_tiny.sha256"
-else
-  try_tinygo_build "$stock_runtime_tags" "$standard_tiny" ./cli/wago
-  try_tinygo_build "$stock_runtime_tags,wago_lean,wago_minimal" "$minimal_tiny" ./cli/wago
-fi
-
-# TinyGo's no-debug Linux binaries do not use DWARF unwind tables for panic
-# reporting or Wago's native trap path. Darwin's linker still retains a large
-# local symbol/string table after -no-debug; Apple strip -x removes it while
-# preserving the external symbols and valid ad-hoc signature needed to run.
-for asset in "$standard_tiny" "$minimal_tiny"; do
-  if [[ -s "$asset" ]]; then
-    case "$GOOS" in
-      darwin)
-        strip -x "$asset"
-        ;;
-      linux)
-        strip -s --strip-section-headers \
-          --remove-section=.eh_frame --remove-section=.eh_frame_hdr \
-          --remove-section=.comment "$asset"
-        ;;
-    esac
-  fi
-done
-
-for asset in \
-  "$manager" "$installer" \
-  "$standard_normal" "$minimal_normal" \
-  "$standard_tiny" "$minimal_tiny"; do
+for asset in "$manager" "$installer" "$runtime_bin"; do
   if [[ ! -s "$asset" ]]; then
     continue
   fi

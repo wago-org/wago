@@ -252,7 +252,7 @@ func cloneCompiledMetadataWithDataPolicy(c *Compiled, compactExecution, nativeDa
 
 func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeData bool) *Compiled {
 	var entries packedCloneStorage[int]
-	if !c.isLazy() && len(c.Entry)+len(c.InternalEntry) > 0 {
+	if !c.usesJITArena() && len(c.Entry)+len(c.InternalEntry) > 0 {
 		entries.values = make([]int, len(c.Entry)+len(c.InternalEntry))
 	}
 	var funcSigs packedCloneStorage[FuncSig]
@@ -313,7 +313,7 @@ func cloneCompiledMetadataFromPlan(c *Compiled, plan compiledClonePlan, nativeDa
 		out = new(Compiled)
 		*out = *c
 	}
-	if c.isLazy() {
+	if c.usesJITArena() {
 		out.Entry = c.Entry
 		out.InternalEntry = c.InternalEntry
 	} else {

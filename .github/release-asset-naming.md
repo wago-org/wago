@@ -70,21 +70,14 @@ The `Publish installers` workflow copies these bootstrap scripts to the
 installer site. It stages the full site checkout so that removed bootstrap
 files are also removed from the published site.
 
-The CLI installs and switches runtimes. Runtime files use this name format:
+The CLI installs and switches runtimes. Current releases ship a single
+full-ability runtime binary per platform:
 
-`wago-runtime-<profile>-<build>-<os>-<arch>`
+`wago-runtime-<os>-<arch>`
 
-## Profiles
+For example, `wago-runtime-linux-arm64` is the full-ability runtime for Linux
+arm64. Each binary has a sibling `.sha256` checksum file.
 
-- `standard` — everything
-- `minimal` — run only
-
-## Builds
-
-- `normal` — built with standard Go; choose this for the fastest runtime
-- `tiny` — built with TinyGo; choose this for a smaller executable
-
-For example, `wago-runtime-minimal-tiny-linux-arm64` is the smaller run-only
-runtime for Linux arm64. Each binary has a sibling `.sha256` checksum file.
-Normal builds are available for every successful platform. Tiny builds are
-available where TinyGo supports all features required by that profile.
+For backwards compatibility with older releases, the CLI manager falls back to
+legacy profile/build-specific names (`wago-runtime-<profile>-<build>-<os>-<arch>`)
+when `wago-runtime-<os>-<arch>` is not present in a release.

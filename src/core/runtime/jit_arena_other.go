@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (((linux || darwin || windows) && (amd64 || arm64)) || (linux && riscv64 && !tinygo && !wago_target_tinygo)) && !((darwin && (arm64 || amd64) && (!tinygo || !wago_minimal)) || (linux && (((amd64 || arm64) && (!tinygo || !wago_minimal)) || (riscv64 && !tinygo && !wago_target_tinygo))))
+//go:build (((linux || darwin || windows) && (amd64 || arm64)) || (linux && riscv64 && !tinygo && !wago_target_tinygo)) && !((darwin && (arm64 || amd64)) || (linux && (amd64 || arm64 || (riscv64 && !tinygo && !wago_target_tinygo))))
 
 package runtime
 
@@ -69,6 +69,10 @@ func (a *JITArena) Base() uintptr { return 0 }
 
 func (a *JITArena) PublishBatchAtOffset(int, int, func([]byte, int) (int, error)) (int, int, error) {
 	return 0, 0, fmt.Errorf("jit: contiguous MAP_JIT slab unsupported on this platform")
+}
+
+func (a *JITArena) PatchWordAt(int, uint32) error {
+	return fmt.Errorf("jit: contiguous MAP_JIT slab unsupported on this platform")
 }
 
 func (a *JITArena) UsedBytes() int {

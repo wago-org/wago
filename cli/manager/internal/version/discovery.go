@@ -507,7 +507,10 @@ func installRunnerPayloadContext(ctx context.Context, ref string, profile wagopa
 		return err
 	}
 	if _, _, canaryArtifact := canaryArtifactReference(ref); canaryArtifact {
-		err := downloadCanaryArtifactContext(ctx, ref, versionAsset(profile, build), dest, progress)
+		err := downloadCanaryArtifactContext(ctx, ref, unifiedRuntimeAsset(), dest, progress)
+		if err != nil {
+			err = downloadCanaryArtifactContext(ctx, ref, versionAsset(profile, build), dest, progress)
+		}
 		if err == nil {
 			return nil
 		}

@@ -17,9 +17,8 @@ fi
 
 manager="$release_dir/wago-$target"
 installer="$release_dir/wago-installer-$target"
-standard="$release_dir/wago-runtime-standard-normal-$target"
-minimal="$release_dir/wago-runtime-minimal-normal-$target"
-for asset in "$manager" "$installer" "$standard" "$minimal"; do
+runtime_bin="$release_dir/wago-runtime-$target"
+for asset in "$manager" "$installer" "$runtime_bin"; do
   [[ -s "$asset" && ! -L "$asset" ]] || {
     echo "missing smoke-test asset: $asset" >&2
     exit 1
@@ -46,28 +45,16 @@ grep -Eq '"managerVersion"[[:space:]]*:[[:space:]]*"'"$version_pattern"'"' <<<"$
   exit 1
 }
 
-runtimes=("$standard" "$minimal")
-for runtime in "$release_dir"/wago-runtime-*-tiny-"$target"; do
-  [[ -e "$runtime" ]] || continue
-  [[ -s "$runtime" && ! -L "$runtime" ]] || {
-    echo "invalid smoke-test runtime: $runtime" >&2
-    exit 1
-  }
-  runtimes+=("$runtime")
-done
-
 fixture="$repository_root/tests/fixtures/wasm/fib.wasm"
-for runtime in "${runtimes[@]}"; do
-  runtime_version=$("$runtime" --json --version)
-  grep -Eq '"release"[[:space:]]*:[[:space:]]*"'"$version_pattern"'"' <<<"$runtime_version" || {
-    echo "$(basename "$runtime") does not report release version $version" >&2
-    exit 1
-  }
-  output=$("$runtime" run --invoke fib "$fixture" 20)
-  [[ "$output" == "6765" ]] || {
-    echo "$(basename "$runtime") raw wasm smoke output: $output" >&2
-    exit 1
-  }
-done
+runtime_version=$("$runtime_bin" --json --version)
+grep -Eq '"release"[[:space:]]*:[[:space:]]*"'"$version_pattern"'"' <<<"$runtime_version" || {
+  echo "$(basename "$runtime_bin") does not report release version $version" >&2
+  exit 1
+}
+output=$("$runtime_bin" run --invoke fib "$fixture" 20)
+[[ "$output" == "6765" ]] || {
+  echo "$(basename "$runtime_bin") raw wasm smoke output: $output" >&2
+  exit 1
+}
 
 printf 'smoke-tested qualified release assets for %s at %s\n' "$target" "$version"

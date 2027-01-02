@@ -243,7 +243,10 @@ func (*zT1Fn) compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeL
 	// preserve the base, index, and X16. Branches and unknown words terminate the
 	// proof, so check-elided code can use the same local reuse safely.
 	coldLarge := false
-	if !policy.CompactNative && !hints.hasTailTransfer() {
+	if sc != nil && sc.tierCounterAddr != 0 {
+		coldLarge = true
+		pinLocals = false
+	} else if !policy.CompactNative && !hints.hasTailTransfer() {
 		if sc != nil && sc.tierPlan != nil {
 			isHotT1 := sc.tierPlan.IsExportHot(funcIdx) ||
 				(hints.hasFuncEHOps() && hints.flags.has(hintHasLoop))
@@ -1006,6 +1009,17 @@ func (*zT1Fn) compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeL
 		return f.a.B, f.relocs, internalOff, nil
 	}
 
+	wrapperTierBranchPos := -1
+	if f.sc != nil && f.sc.tierCounterAddr != 0 {
+		f.sc.tierDispatchBranchOff = -1
+		f.a.Nop() // atomic CMODX patch slot -> B t3Entry
+		f.a.MovImm64(X16, f.sc.tierCounterAddr)
+		f.a.Load32(X17, X16, 0)
+		f.a.SubImm32(X17, X17, 1)
+		f.a.Store32(X17, X16, 0)
+		wrapperTierBranchPos = f.a.Cbz32(X17)
+		f.sc.tierResumeOff = f.a.Len()
+	}
 	f.prologue(hints.localScore)
 	if !f.coldLarge {
 		f.preloadLoopIntConsts(hints)
@@ -1031,6 +1045,18 @@ func (*zT1Fn) compileFuncAttempt(m *wasm.Module, gcTypeLayouts []codegen.GCTypeL
 	f.emitV6ColdStubs()
 	f.emitTrapStubs()
 	f.emitPrivateZeroFillStubs()
+	if wrapperTierBranchPos >= 0 {
+		coldOff := f.a.Len()
+		if f.a.PatchBranch19(wrapperTierBranchPos, coldOff) {
+			f.a.MovReg64(linMemReg, X1) // wrapper ABI passes linMem in X1
+			f.a.MovImm32(X16, int32(f.sc.tierFuncIdx))
+			f.sc.tierDispatchBranchOff = f.a.Len()
+			f.a.Branch() // patched to tierUpDispatch during PublishBatchAtOffset
+		} else {
+			binary.LittleEndian.PutUint32(f.a.B[wrapperTierBranchPos:], 0xD503201F)
+			f.sc.tierDispatchBranchOff = -1
+		}
+	}
 	f.emitPhasePadding()
 	if err := f.patchFrameAdjusts(); err != nil {
 		return nil, nil, 0, err
@@ -1860,6 +1886,17 @@ func (f *zT1Body) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint3
 		}
 	}
 	internalOff := a.Len()
+	tierUpBranchPos := -1
+	if f.sc != nil && f.sc.tierCounterAddr != 0 {
+		f.sc.tierDispatchBranchOff = -1
+		a.Nop() // atomic CMODX patch slot: overwritten with `B t3InternalOff` on tier-up
+		a.MovImm64(X16, f.sc.tierCounterAddr)
+		a.Load32(X17, X16, 0)
+		a.SubImm32(X17, X17, 1)
+		a.Store32(X17, X16, 0)
+		tierUpBranchPos = a.Cbz32(X17)
+		f.sc.tierResumeOff = a.Len() - internalOff
+	}
 	f.beginNativeImportVariant()
 	if f.makesCalls {
 		a.StpPre(FP, LR, SP, -16) // save FP/LR frame record (BL clobbers LR)
@@ -2081,6 +2118,17 @@ func (f *zT1Body) emitRegABI(c *wasm.Func, hostAdapter bool, localScores []uint3
 	f.emitV6ColdStubs()
 	f.emitTrapStubs()
 	f.emitPrivateZeroFillStubs()
+	if tierUpBranchPos >= 0 {
+		coldOff := a.Len()
+		if a.PatchBranch19(tierUpBranchPos, coldOff) {
+			a.MovImm32(X16, int32(f.sc.tierFuncIdx))
+			f.sc.tierDispatchBranchOff = a.Len()
+			a.Branch() // patched to tierUpDispatch during PublishBatchAtOffset
+		} else {
+			binary.LittleEndian.PutUint32(a.B[tierUpBranchPos:], 0xD503201F)
+			f.sc.tierDispatchBranchOff = -1
+		}
+	}
 	f.emitPhasePadding()
 
 	f.elideRegisterOnlyFrame()
@@ -2264,6 +2312,13 @@ func (f *zT1Body) finalizeNativeCode(internalOff int) (int, error) {
 			return 0, err
 		}
 		f.adapterReturnOff = mapped
+	}
+	if f.sc != nil && f.sc.tierDispatchBranchOff >= 0 {
+		mapped, err := mapFinalOffset(offsets, f.sc.tierDispatchBranchOff, codeLen, "tier dispatch branch")
+		if err != nil {
+			return 0, err
+		}
+		f.sc.tierDispatchBranchOff = mapped
 	}
 	if f.trapBodyEnd > f.trapBodyOff {
 		mappedOff, err := mapFinalOffset(offsets, f.trapBodyOff, codeLen, "trap body start")

@@ -16,7 +16,7 @@ func TestPluginEnvironmentUsesSharedGlobalIntentAndToolchainBuild(t *testing.T) 
 	t.Setenv("WAGO_LOCAL", "")
 	t.Setenv("WAGO_BARE", "")
 	t.Setenv("WAGO_RUNTIME_PROFILE", "standard")
-	t.Setenv("WAGO_RUNTIME_BUILD", "tiny")
+	t.Setenv("WAGO_RUNTIME_BUILD", "normal")
 
 	wd, err := os.Getwd()
 	if err != nil {
@@ -42,7 +42,7 @@ func TestPluginEnvironmentUsesSharedGlobalIntentAndToolchainBuild(t *testing.T) 
 	if environment.scope != "global" || environment.manifestDir != dirs.Data {
 		t.Fatalf("global environment = %+v", environment)
 	}
-	wantBuild := filepath.Join(dirs.Versions, managerVersion(), "standard", "tiny", "plugins")
+	wantBuild := filepath.Join(dirs.Versions, managerVersion(), "standard", "normal", "plugins")
 	if environment.buildDir != wantBuild {
 		t.Fatalf("global build dir = %q, want %q", environment.buildDir, wantBuild)
 	}

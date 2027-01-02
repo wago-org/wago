@@ -1,5 +1,3 @@
-//go:build !wago_minimal
-
 package runtime
 
 import (

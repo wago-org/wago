@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build linux && tinygo && wago_lean && wago_minimal
+//go:build linux && tinygo && wago_lean
 
 package atomicfile
 

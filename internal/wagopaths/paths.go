@@ -22,55 +22,46 @@ type Build string
 
 const (
 	ProfileStandard Profile = "standard"
-	ProfileMinimal  Profile = "minimal"
 
 	BuildNormal Build = "normal"
-	BuildTiny   Build = "tiny"
 )
 
-var Profiles = []Profile{ProfileStandard, ProfileMinimal}
-var Builds = []Build{BuildNormal, BuildTiny}
+var Profiles = []Profile{ProfileStandard}
+var Builds = []Build{BuildNormal}
 
 func ParseProfile(value string) (Profile, error) {
-	profile := Profile(strings.ToLower(strings.TrimSpace(value)))
-	for _, candidate := range Profiles {
-		if profile == candidate {
-			return profile, nil
-		}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "standard", "full":
+		return ProfileStandard, nil
+	default:
+		return "", fmt.Errorf("unknown profile %q (want: standard)", value)
 	}
-	return "", fmt.Errorf("unknown profile %q (want: standard or minimal)", value)
 }
 
 func (p Profile) Description() string {
 	switch p {
 	case ProfileStandard:
-		return "Everything"
-	case ProfileMinimal:
-		return "Run only"
+		return "Full Wago runtime"
 	default:
 		return ""
 	}
 }
 
 func ParseBuild(value string) (Build, error) {
-	build := Build(strings.ToLower(strings.TrimSpace(value)))
-	for _, candidate := range Builds {
-		if build == candidate {
-			return build, nil
-		}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "normal":
+		return BuildNormal, nil
+	default:
+		return "", fmt.Errorf("unknown build %q (want: normal)", value)
 	}
-	return "", fmt.Errorf("unknown build %q (want: normal or tiny)", value)
 }
 
-// ValidatePlatform rejects runtime builds without an implementation on the host.
+// ValidatePlatform validates that the runtime build is supported on the host.
 func (b Build) ValidatePlatform(goos, goarch string) error {
-	if b == BuildTiny && goos == "linux" && goarch == "riscv64" {
-		return fmt.Errorf("TinyGo runtimes are not supported on linux/riscv64; use --build normal")
-	}
 	return nil
 }
 
-// TinyGoTargetFlags selects the collector and instruction features for the target.
+// TinyGoTargetFlags selects the collector and instruction features for standalone TinyGo builds.
 func TinyGoTargetFlags(goos, goarch string) []string {
 	switch {
 	case goos == "linux" && goarch == "amd64":
@@ -85,9 +76,7 @@ func TinyGoTargetFlags(goos, goarch string) []string {
 func (b Build) Description() string {
 	switch b {
 	case BuildNormal:
-		return "Standard Go · fastest runtime"
-	case BuildTiny:
-		return "TinyGo · smaller binary"
+		return "Standard Go"
 	default:
 		return ""
 	}

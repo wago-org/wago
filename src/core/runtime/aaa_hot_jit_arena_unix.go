@@ -5,13 +5,15 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 Wago authors and contributors
 
-//go:build (linux && (((amd64 || arm64) && (!tinygo || !wago_minimal)) || (riscv64 && !tinygo && !wago_target_tinygo))) || (darwin && amd64 && (!tinygo || !wago_minimal))
+//go:build (linux && (amd64 || arm64 || (riscv64 && !tinygo && !wago_target_tinygo))) || (darwin && amd64)
 
 package runtime
 
 import (
 	"fmt"
+	"os"
 	"sync"
+	"syscall"
 	"unsafe"
 )
 
@@ -199,6 +201,35 @@ func (a *JITArena) PublishBatchAtOffset(needBytes, _ int, writeFn func(slab []by
 		a.total += n
 	}
 	return start, n, nil
+}
+
+// PatchWordAt overwrites a 4-byte aligned instruction word at byte offset off
+// in the primary slab under W^X protection toggling.
+func (a *JITArena) PatchWordAt(off int, word uint32) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || len(a.slabs) == 0 {
+		return fmt.Errorf("jit: arena unavailable")
+	}
+	s := &a.slabs[0]
+	if off < 0 || off&3 != 0 || off+4 > len(s.mem) {
+		return fmt.Errorf("jit: invalid patch offset %d", off)
+	}
+	ps := os.Getpagesize()
+	pageStart := (off / ps) * ps
+	pageEnd := pageStart + ps
+	if pageEnd > len(s.mem) {
+		pageEnd = len(s.mem)
+	}
+	page := s.mem[pageStart:pageEnd]
+	if err := syscall.Mprotect(page, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+		return err
+	}
+	*(*uint32)(unsafe.Pointer(&s.mem[off])) = word
+	if err := protectCodeRX(page); err != nil {
+		return err
+	}
+	return nil
 }
 
 // PublishedSpan returns a read-only slice over the contiguous published bytes

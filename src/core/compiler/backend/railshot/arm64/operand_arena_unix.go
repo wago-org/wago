@@ -11,14 +11,22 @@ package arm64
 
 import (
 	"runtime"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 )
 
+var pooledOperandArena atomic.Pointer[operandArena]
+
 // Match the AMD64 amortization threshold. This is data scratch, so Darwin
-// needs an anonymous read-write mapping without MAP_JIT.
+// needs an anonymous read-write mapping without MAP_JIT. On standard Go
+// (!tinygo), keep small/medium modules on the reusable Go scratch slice to
+// avoid per-module mmap/munmap syscalls (which dominate fast T1 compiles).
 func shouldMapOperands(bodyBytes int) bool {
+	if retainIdleControlStorage {
+		return bodyBytes >= 512<<10
+	}
 	if runtime.GOOS == "linux" {
 		return bodyBytes >= 16<<10
 	}
@@ -26,6 +34,10 @@ func shouldMapOperands(bodyBytes int) bool {
 }
 
 func newOperandArena() *operandArena {
+	if a := pooledOperandArena.Swap(nil); a != nil && len(a.mapping) == int(shared.MaxRetainedStackArenaBytes) {
+		a.used = 0
+		return a
+	}
 	return newOperandArenaWithLimit(shared.MaxRetainedStackArenaBytes)
 }
 
@@ -41,6 +53,12 @@ func newOperandArenaWithLimit(limit uint64) *operandArena {
 func (arena *operandArena) close() {
 	if arena == nil || len(arena.mapping) == 0 {
 		return
+	}
+	if len(arena.mapping) == int(shared.MaxRetainedStackArenaBytes) {
+		arena.used = 0
+		if pooledOperandArena.CompareAndSwap(nil, arena) {
+			return
+		}
 	}
 	if err := syscall.Munmap(arena.mapping); err != nil {
 		setOperandArenaFinalizer(arena, finalizeOperandArena)

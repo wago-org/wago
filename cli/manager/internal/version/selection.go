@@ -273,54 +273,7 @@ func chooseInstallVariant(profileValue, buildValue string) (wagopaths.Profile, w
 	if profileErr != nil || buildErr != nil {
 		return "", "", false
 	}
-	if (profileValue != "" && buildValue != "") || !tui.StdinIsTTY() {
-		return profile, build, true
-	}
-	if profileValue != "" {
-		items := make([]tui.Item, 0, len(availableBuilds()))
-		for _, candidate := range availableBuilds() {
-			items = append(items, tui.Item{Label: titleBuild(candidate), Description: candidate.Description(), Value: string(candidate)})
-		}
-		choice, ok := tui.Choose("Choose Wago build", items)
-		if !ok {
-			return "", "", false
-		}
-		build, buildErr = wagopaths.ParseBuild(choice)
-		return profile, build, buildErr == nil
-	}
-	items := make([]tui.Item, 0, len(wagopaths.Profiles))
-	for _, candidate := range wagopaths.Profiles {
-		item := tui.Item{Label: titleProfile(candidate), Description: candidate.Description()}
-		if buildValue != "" {
-			item.Value = string(candidate)
-		} else {
-			item.AcceptTitle = "Choose Wago build"
-			for _, candidateBuild := range availableBuilds() {
-				item.AcceptItems = append(item.AcceptItems, tui.Item{
-					Label:       titleBuild(candidateBuild),
-					Description: candidateBuild.Description(),
-					Value:       string(candidate) + "\x00" + string(candidateBuild),
-				})
-			}
-		}
-		items = append(items, item)
-	}
-	p := tui.NewPicker("Choose Wago profile", items)
-	submitted, cancelled := tui.Run(p)
-	if !submitted || cancelled {
-		return "", "", false
-	}
-	if buildValue != "" {
-		profile, profileErr = wagopaths.ParseProfile(p.Selected())
-		return profile, build, profileErr == nil
-	}
-	parts := strings.SplitN(p.Selected(), "\x00", 2)
-	if len(parts) != 2 {
-		return "", "", false
-	}
-	profile, profileErr = wagopaths.ParseProfile(parts[0])
-	build, buildErr = wagopaths.ParseBuild(parts[1])
-	return profile, build, profileErr == nil && buildErr == nil
+	return profile, build, true
 }
 
 func titleProfile(profile wagopaths.Profile) string {

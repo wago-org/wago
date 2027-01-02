@@ -475,7 +475,7 @@ func (c *Compiled) arenaNeedForImports(imports resolvedImports, syncMode bool) i
 		return need + railshotNativeTailArenaBytes(c)
 	}
 	baselineHostBytes := 0
-	if c.needsPublicFuncrefHostReentry() || c.usesGCStructHelpers() || c.usesGCArrayHelpers() || c.needsOwnedExceptionReferences() || c.usesDynamicFuncRefTest() || c.usesAtomicWaitHelpers() || c.usesGuestGlobalStoreHelper() {
+	if c.needsPublicFuncrefHostReentry() || c.usesGCStructHelpers() || c.usesGCArrayHelpers() || c.needsOwnedExceptionReferences() || c.usesDynamicFuncRefTest() || c.usesAtomicWaitHelpers() || c.usesGuestGlobalStoreHelper() || c.hasLazyStubs() {
 		baselineHostBytes = c.hostCtrlFrameBytes()
 	} else if hostFunctionImportsBuilt && len(c.Imports) > 0 {
 		baselineHostBytes = runtime.HostCallLogBytes
@@ -802,7 +802,7 @@ func (rb *instantiateRollback) runNonPanicCleanup() {
 
 func (b *instanceBuilder) canInstantiateDirectWasm1(target *Instance) bool {
 	c, opts := b.c, b.opts
-	if target != nil || c == nil || c.stackSwitching != nil || c.isLazy() ||
+	if target != nil || c == nil || c.stackSwitching != nil || c.usesJITArena() ||
 		c.HasStart || c.NumImports != 0 || len(c.Imports) != 0 || c.memoryImport != "" ||
 		(c.memoryDir != nil && len(c.memoryDir.defs) > 1) ||
 		c.ImportedGlobalCount() != 0 || (len(c.Globals) != 0 && !globalsForImage) ||

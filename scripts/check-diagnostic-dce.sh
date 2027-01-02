@@ -8,17 +8,16 @@ trap 'rm -rf -- "$check_dir"' EXIT
 for target_os in linux darwin windows; do
   for arch in amd64 arm64 riscv64; do
     [[ "$arch" != riscv64 || "$target_os" == linux ]] || continue
-    for flavor in manager runtime minimal embed; do
+    for flavor in manager runtime embed; do
       build_tags=""
       build_package=./cli/wago
       case "$flavor" in
         runtime) build_tags=wago_runtime,wago_runtime_no_plugins ;;
-        minimal) build_tags=wago_runtime,wago_runtime_no_plugins,wago_minimal ;;
         embed) build_package=./scripts/testdata/diagnostic-dce ;;
       esac
       CGO_ENABLED=0 GOOS="$target_os" GOARCH="$arch" go build -tags="$build_tags" -o "$check_dir/wago-$arch" "$build_package"
       go tool nm "$check_dir/wago-$arch" > "$check_dir/symbols-$arch"
-      if [[ "$flavor" == runtime || "$flavor" == minimal ]]; then
+      if [[ "$flavor" == runtime ]]; then
         if grep -E ' T github\.com/wago-org/wago/src/wago\.(validateImmutablePlan|resolveInstructionLowerings)$' "$check_dir/symbols-$arch"; then
           echo "plugin implementation retained in $target_os/$arch $flavor" >&2
           exit 1

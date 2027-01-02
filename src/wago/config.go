@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
+	railshared "github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/frontend"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 	coreruntime "github.com/wago-org/wago/src/core/runtime"
@@ -215,6 +216,28 @@ func FeatureInfoByName(name string) (FeatureInfo, bool) {
 	return FeatureInfo{}, false
 }
 
+// OptLevel selects the compiler optimization tier and compile-time vs
+// execution-speed trade-off. It composes with WithLazyCompilation and WithTierUp.
+type OptLevel = railshared.OptimizationLevel
+
+const (
+	// OptAuto (default) uses Wago's automatic tier router (T1/T2/T3) to balance
+	// compile latency, steady-state execution speed, and peak RSS.
+	OptAuto OptLevel = railshared.OptAuto
+	// OptNone locks compilation to the ultra-fast baseline tier (T0 on supported
+	// targets, else T1) with no promotion: fastest compile time and lowest RSS.
+	OptNone OptLevel = railshared.OptNone
+	// OptFastCompile locks compilation to T1 (single-pass native compiler):
+	// fast compile time, fastest cold end-to-end, low RSS.
+	OptFastCompile OptLevel = railshared.OptFastCompile
+	// OptBalanced locks compilation to T2 (lightweight SSA): fast compile with
+	// strong steady-state execution speed.
+	OptBalanced OptLevel = railshared.OptBalanced
+	// OptMaxSpeed locks compilation to T3 (full optimizing SSA): maximum
+	// steady-state execution speed.
+	OptMaxSpeed OptLevel = railshared.OptMaxSpeed
+)
+
 // BoundsCheckMode selects how out-of-bounds linear-memory accesses are caught.
 type BoundsCheckMode int
 
@@ -271,7 +294,9 @@ type RuntimeConfig struct {
 	gcProfile                GCProfile // explicit or env-selected GC profile for compile-time ABI selection
 	independentInstances     bool      // allow unrelated instances to execute native code concurrently
 	lazyCompilation          bool      // compile local functions on demand into incremental MAP_JIT Arena B
-	fuelMetering             bool      // instrument modules with deterministic instruction fuel metering
+	tierUp                   bool      // eagerly compile all functions with baseline T0/T1 and tier up hot functions to T3
+	optLevel                 OptLevel
+	fuelMetering             bool // instrument modules with deterministic instruction fuel metering
 	instanceLimits           *runtimeInstanceLimits
 }
 
@@ -326,6 +351,7 @@ func NewRuntimeConfig() *RuntimeConfig {
 		bounds = BoundsChecksExplicit
 		boundsSet = true
 	}
+	optLevel, _ := railshared.ParseOptimizationLevel(os.Getenv("WAGO_OPT_LEVEL"))
 	config := &RuntimeConfig{
 		features:             defaultCoreFeatures(),
 		trustedOptimizations: true,
@@ -335,10 +361,12 @@ func NewRuntimeConfig() *RuntimeConfig {
 		maxMemoriesPerModule: DefaultMaxMemoriesPerModule,
 		boundsChecks:         bounds,
 		boundsChecksSet:      boundsSet,
-		functionWorkers:      1,
+		functionWorkers:      envCompileWorkersDefault(),
 		nativeStackBytes:     DefaultNativeStackBytes,
 		independentInstances: true,
-		lazyCompilation:      false,
+		lazyCompilation:      lazyCompilationSupported && os.Getenv("WAGO_LAZY_COMPILE") == "1",
+		tierUp:               tierUpCompilationSupported && os.Getenv("WAGO_TIERUP") == "1",
+		optLevel:             optLevel,
 	}
 	if p, ok := envGCProfileOverride(); ok {
 		config.gcProfile = p
@@ -347,6 +375,24 @@ func NewRuntimeConfig() *RuntimeConfig {
 		config.initializeOptimizationDefaults()
 	}
 	return config
+}
+
+func envCompileWorkersDefault() int {
+	raw := strings.TrimSpace(os.Getenv("WAGO_COMPILE_WORKERS"))
+	if raw == "" {
+		return 1
+	}
+	v := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 1
+		}
+		v = v*10 + int(raw[i]-'0')
+		if v > 64 {
+			return 64
+		}
+	}
+	return v
 }
 
 func (c *RuntimeConfig) optEnabled(name string) bool {
@@ -610,9 +656,12 @@ func (c *RuntimeConfig) WithIndependentInstanceExecution(enabled bool) *RuntimeC
 	return &n
 }
 
-// WithLazyCompilation is retained for API compatibility. Wago compiles modules
-// eagerly via the deterministic T1/T2/T3 router for predictable execution
-// latency with zero first-call compilation stalls.
+// WithLazyCompilation toggles branch-bounded lazy compilation on supported
+// targets (Darwin/Linux ARM64 and AMD64). When enabled, Compile eagerly
+// compiles exported functions (plus local start) and direct callees within a
+// bounded conditional-branch depth; deeper cold branches and unexported/table
+// functions compile on demand via immutable dispatch stubs. Default is false
+// (eager compilation). May also be enabled via WAGO_LAZY_COMPILE=1.
 func (c *RuntimeConfig) WithLazyCompilation(enabled bool) *RuntimeConfig {
 	n := *c
 	n.lazyCompilation = enabled
@@ -621,6 +670,34 @@ func (c *RuntimeConfig) WithLazyCompilation(enabled bool) *RuntimeConfig {
 
 // LazyCompilation reports whether per-function lazy compilation is enabled.
 func (c *RuntimeConfig) LazyCompilation() bool { return c.lazyCompilation }
+
+// WithTierUp toggles eager T1 baseline compilation with automatic hot-function
+// tier-up to T3 on supported targets (Darwin/Linux ARM64). When enabled, Compile
+// eagerly compiles 100% of functions to native T1 machine code and promotes hot
+// functions to full RailIR T3 on repeated execution. May also be enabled via
+// WAGO_TIERUP=1.
+func (c *RuntimeConfig) WithTierUp(enabled bool) *RuntimeConfig {
+	n := *c
+	n.tierUp = enabled
+	return &n
+}
+
+// TierUp reports whether eager baseline + hot-function tier-up is enabled.
+func (c *RuntimeConfig) TierUp() bool { return c.tierUp }
+
+// WithOptLevel selects the compiler optimization tier and compile-time vs
+// execution-speed trade-off (OptAuto, OptNone, OptFastCompile, OptBalanced,
+// OptMaxSpeed). It composes with WithLazyCompilation and WithTierUp. May also
+// be configured via WAGO_OPT_LEVEL (auto, none/t0/o0, fast/t1/o1, balanced/t2/o2,
+// speed/max/t3/o3).
+func (c *RuntimeConfig) WithOptLevel(level OptLevel) *RuntimeConfig {
+	n := *c
+	n.optLevel = level
+	return &n
+}
+
+// OptLevel reports the configured compiler optimization level.
+func (c *RuntimeConfig) OptLevel() OptLevel { return c.optLevel }
 
 // WithCompileWorkers is retained for source compatibility.
 // Deprecated: use WithFunctionWorkers.
@@ -935,6 +1012,9 @@ func (c *RuntimeConfig) Validate() error {
 	if c.functionWorkers < 0 {
 		return fmt.Errorf("wago: function workers must be non-negative, got %d", c.functionWorkers)
 	}
+	if !c.optLevel.Valid() {
+		return fmt.Errorf("wago: invalid optimization level %d", c.optLevel)
+	}
 	if err := c.validateNativeStack(); err != nil {
 		return err
 	}
@@ -973,6 +1053,9 @@ func (c *RuntimeConfig) validateNativeStack() error {
 func ValidateStandaloneExecutionConfig(c *RuntimeConfig) error {
 	if err := c.validateBoundsMode(); err != nil {
 		return err
+	}
+	if !c.optLevel.Valid() {
+		return fmt.Errorf("wago: invalid optimization level %d", c.optLevel)
 	}
 	if err := c.validateNativeStack(); err != nil {
 		return err
