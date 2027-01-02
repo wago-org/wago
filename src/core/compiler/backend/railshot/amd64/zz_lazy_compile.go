@@ -409,6 +409,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	sc := owner.prepare(stackCap)
 	sc.lazyCompile = true
 	sc.tierPlan = nil
+	sc.policy = lc.policy
 	sc.amd64Features = lc.opts.AMD64Features
 	sc.calleeSavedGP = lc.calleeSavedGP
 	sc.calleeSavedFP = lc.calleeSavedFP
