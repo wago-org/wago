@@ -335,7 +335,7 @@ func NewRuntimeConfig() *RuntimeConfig {
 		maxMemoriesPerModule: DefaultMaxMemoriesPerModule,
 		boundsChecks:         bounds,
 		boundsChecksSet:      boundsSet,
-		functionWorkers:      1,
+		functionWorkers:      envCompileWorkersDefault(),
 		nativeStackBytes:     DefaultNativeStackBytes,
 		independentInstances: true,
 		lazyCompilation:      lazyCompilationSupported && os.Getenv("WAGO_LAZY_COMPILE") == "1",
@@ -347,6 +347,24 @@ func NewRuntimeConfig() *RuntimeConfig {
 		config.initializeOptimizationDefaults()
 	}
 	return config
+}
+
+func envCompileWorkersDefault() int {
+	raw := strings.TrimSpace(os.Getenv("WAGO_COMPILE_WORKERS"))
+	if raw == "" {
+		return 1
+	}
+	v := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 1
+		}
+		v = v*10 + int(raw[i]-'0')
+		if v > 64 {
+			return 64
+		}
+	}
+	return v
 }
 
 func (c *RuntimeConfig) optEnabled(name string) bool {

@@ -24,6 +24,7 @@ import (
 	"unsafe"
 
 	"github.com/wago-org/wago/internal/buildfeatures"
+	"github.com/wago-org/wago/internal/functionworkers"
 	railcore "github.com/wago-org/wago/src/core/compiler/backend/railshot"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/analysis"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
@@ -1670,7 +1671,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 	boundsFacts := policy.EnabledOption(optBoundsFacts) && !opts.NoBoundsFacts
 	n := len(m.Code)
 	workers := 1
-	_ = opts.Workers
+	hintWorkers := functionworkers.Resolve(opts.Workers, n, -1)
 	relocs := make([][]callReloc, n)
 	var literalWords []uint64
 	var literalOffsets []uint32
@@ -1684,7 +1685,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 	if diagnosticsEnabled && (opts.Stats != nil || explainEnabled) {
 		hintStart = time.Now()
 	}
-	allHints, hintSidecar, globalScores, err := computeModuleHintsWithWorkersResidencyPolicy(m, nGlobals, importedFuncs, workers, opts.Codegen.Module.GCTypeLayouts, opts.GCStructHelpers, policy, diagnosticsEnabled && (opts.Stats != nil || explainEnabled), true)
+	allHints, hintSidecar, globalScores, err := computeModuleHintsWithWorkersResidencyPolicy(m, nGlobals, importedFuncs, hintWorkers, opts.Codegen.Module.GCTypeLayouts, opts.GCStructHelpers, policy, diagnosticsEnabled && (opts.Stats != nil || explainEnabled), true)
 	if err != nil {
 		return nil, fmt.Errorf("amd64: %w", err)
 	}
@@ -2063,15 +2064,86 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			}
 			return nil
 		}
+		compileWorkers := functionworkers.Resolve(opts.Workers, n, totalBody)
+		canParallelWave := compileWorkers > 1 && totalBody >= 4<<10 && !profileEnabled && !regallocCheckEnabled &&
+			opts.Stats == nil && !policy.CompactNative && len(opts.CustomInstructions) == 0 && opts.GCFrameRoots == nil &&
+			literalOffsets == nil
+		if canParallelWave && len(waveGroups) > 2 {
+			waveGroups = buildTwoWaveGroups(n, allHints)
+			if funcWave != nil {
+				for w, grp := range waveGroups {
+					for _, idx := range grp {
+						funcWave[idx] = uint32(w)
+					}
+				}
+			}
+		}
+		commitParallelWave := func(grp []int, res []parallelCompiledFunc, recordClobber bool, myWave uint32) error {
+			for pos, i := range grp {
+				r := &res[pos]
+				if pad := functionStartPadding(len(codeBuffer.Bytes()), len(m.Code[i].BodyBytes), hostAdapters[i], allHints[i], policy); pad != 0 {
+					if err := codeBuffer.AppendZeros(pad); err != nil {
+						return fmt.Errorf("amd64: grow code image: %w", err)
+					}
+				}
+				code := codeBuffer.Bytes()
+				entry[i] = len(code)
+				internalEntry[i] = len(code) + r.internalOff
+				if recordClobber {
+					recordAMD64ClobberSummaryInto(i, r.relocs, allHints[i], callsImport[i], r.lastRailIRClobber, sc.calleeSavedGP, sc.calleeSavedFP, sc.calleeClobbers, waveClobberOut, myWave, funcWave)
+					if r.returnFact.Flags != 0 {
+						waveReturnOut[i] = r.returnFact
+					}
+				}
+				requiresBMI2 = requiresBMI2 || r.requiresBMI2
+				requiresBitCount |= r.requiresBitCount
+				usedAMD64Features |= r.usedAMD64Features
+				if r.directPrepared {
+					directPrepared = markDirectPrepared(directPrepared, n, i)
+				}
+				if r.directPreparedBounded {
+					directPreparedBounded = markDirectPrepared(directPreparedBounded, n, i)
+				}
+				gcHelperUses |= r.gcHelperUses
+				atomicHelperUses |= r.atomicHelperUses
+				if r.gcDeadBatchLayout != 0 {
+					if gcDeadBatchLayouts == nil {
+						gcDeadBatchLayouts = make([]uint64, n)
+					}
+					gcDeadBatchLayouts[i] = r.gcDeadBatchLayout
+				}
+				if r.gcI31Induction {
+					gcI31Inductions = markDirectPrepared(gcI31Inductions, n, i)
+				}
+				if r.gcReducedBounded {
+					gcReducedBounded = markDirectPrepared(gcReducedBounded, n, i)
+				}
+				relocs[i] = r.relocs
+				if err := codeBuffer.Append(r.code); err != nil {
+					return fmt.Errorf("amd64: grow code image: %w", err)
+				}
+			}
+			return nil
+		}
 		if len(waveGroups) > 1 {
 			for w, grp := range waveGroups {
 				if w > 0 {
 					sc.calleeReturnFacts = calleeReturnFacts
 				}
 				record := w < len(waveGroups)-1
-				for _, i := range grp {
-					if err := emitFunc(i, record, uint32(w)); err != nil {
+				if canParallelWave && len(grp) >= 2 {
+					res, err := compileWaveParallel(grp, compileWorkers, m, opts, policy, guardMode, boundsFacts, moduleHasSIMD, modGlobals, hostAdapters, allHints, hintSidecar, immutableTables, referenceWrapperTargets, sc)
+					if err != nil {
 						return nil, err
+					}
+					if err := commitParallelWave(grp, res, record, uint32(w)); err != nil {
+						return nil, err
+					}
+				} else {
+					for _, i := range grp {
+						if err := emitFunc(i, record, uint32(w)); err != nil {
+							return nil, err
+						}
 					}
 				}
 				if record {
@@ -2084,6 +2156,18 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 						}
 					}
 				}
+			}
+		} else if canParallelWave && n >= 2 {
+			allIdx := make([]int, n)
+			for i := range allIdx {
+				allIdx[i] = i
+			}
+			res, err := compileWaveParallel(allIdx, compileWorkers, m, opts, policy, guardMode, boundsFacts, moduleHasSIMD, modGlobals, hostAdapters, allHints, hintSidecar, immutableTables, referenceWrapperTargets, sc)
+			if err != nil {
+				return nil, err
+			}
+			if err := commitParallelWave(allIdx, res, false, 0); err != nil {
+				return nil, err
 			}
 		} else {
 			for i := range m.Code {
