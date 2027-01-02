@@ -16,7 +16,6 @@ import (
 	"github.com/wago-org/wago/cli/internal/project"
 	pluginbuild "github.com/wago-org/wago/cli/manager/internal/plugin/build"
 	"github.com/wago-org/wago/internal/filelock"
-	"github.com/wago-org/wago/internal/wagopaths"
 )
 
 func init() {
@@ -488,17 +487,6 @@ func (testEnvironment) SelectScope(global, local, bare bool) error {
 
 func (testEnvironment) RuntimeBinary() (string, bool, error) {
 	return RuntimeBinary()
-}
-
-func TestRuntimePathForInvocationLeavesMinimalRuntimeAlone(t *testing.T) {
-	const base = "/runtime/wago"
-	got, err := Resolve(base, wagopaths.ProfileMinimal, []string{"run", "module.wasm"}, testEnvironment{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != base {
-		t.Fatalf("minimal runtime path = %q, want %q", got, base)
-	}
 }
 
 func testManagerLockEntry(id string) project.LockEntry {

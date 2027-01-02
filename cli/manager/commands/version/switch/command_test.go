@@ -28,12 +28,12 @@ func TestRunForwardsSelection(t *testing.T) {
 	environment := &testEnvironment{}
 	Command(environment).Run(command.NewContext(
 		[]string{"canary"},
-		map[string]string{"profile": "minimal", "build": "tiny"},
+		map[string]string{"profile": "standard", "build": "normal"},
 		nil,
 	))
 	if environment.version != "canary" ||
-		environment.profile != "minimal" ||
-		environment.build != "tiny" {
+		environment.profile != "standard" ||
+		environment.build != "normal" {
 		t.Fatalf("selection = %q/%s/%s", environment.version, environment.profile, environment.build)
 	}
 }

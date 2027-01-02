@@ -623,7 +623,7 @@ if [[ ${1:-} == --tinygo ]]; then
     tinygo_command=(env "GOROOT=$WAGO_TINYGO_GOROOT" GOTOOLCHAIN=local "PATH=$WAGO_TINYGO_GOROOT/bin:$PATH" tinygo)
   fi
   tinygo_flags=(-scheduler=tasks -stack-size=256KB -no-debug -opt=z -gc=conservative)
-  tinygo_tags=wago_lean,wago_minimal
+  tinygo_tags=wago_lean
   tinygo_symbols() {
     local tags=$1 package=$2
     "${tinygo_command[@]}" build "${tinygo_flags[@]}" -tags "$tinygo_tags,$tags" -o "$check_dir/artifact" "$package"

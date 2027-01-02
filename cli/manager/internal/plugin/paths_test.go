@@ -50,7 +50,7 @@ func TestPluginBuildTargetsActiveRuntime(t *testing.T) {
 	t.Setenv("WAGO_HOME", root)
 	const currentManager = "manager-new"
 	dirs := wago.DirsFor(currentManager)
-	if err := managerversion.SetActiveInstallation(dirs, "canary-old", wagopaths.ProfileMinimal, wagopaths.BuildTiny); err != nil {
+	if err := managerversion.SetActiveInstallation(dirs, "canary-old", wagopaths.ProfileStandard, wagopaths.BuildNormal); err != nil {
 		t.Fatal(err)
 	}
 	oldVersion := configuredManagerVersion
@@ -60,14 +60,14 @@ func TestPluginBuildTargetsActiveRuntime(t *testing.T) {
 	if got := pluginRuntimeVersion(); got != "canary-old" {
 		t.Fatalf("plugin runtime version = %q, want canary-old", got)
 	}
-	if got := pluginBuildDefaultVariant(); got != "tiny" {
-		t.Fatalf("plugin runtime build = %q, want tiny", got)
+	if got := pluginBuildDefaultVariant(); got != "normal" {
+		t.Fatalf("plugin runtime build = %q, want normal", got)
 	}
 	dir, err := localPluginBuildDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantSuffix := filepath.Join(".wago", "builds", "canary-old", "standard", "tiny")
+	wantSuffix := filepath.Join(".wago", "builds", "canary-old", "standard", "normal")
 	if !filepath.IsAbs(dir) || !strings.HasSuffix(filepath.Clean(dir), wantSuffix) {
 		t.Fatalf("plugin build dir = %q, want suffix %q", dir, wantSuffix)
 	}
@@ -78,7 +78,7 @@ func TestPluginOperationKeepsCapturedRuntime(t *testing.T) {
 	t.Setenv("WAGO_RUNTIME_BUILD", "")
 	t.Setenv("WAGO_RUNTIME_PROFILE", "")
 	dirs := wagopaths.DirsFor(managerVersion())
-	if err := managerversion.SetActiveInstallation(dirs, "runtime-a", wagopaths.ProfileMinimal, wagopaths.BuildTiny); err != nil {
+	if err := managerversion.SetActiveInstallation(dirs, "runtime-a", wagopaths.ProfileStandard, wagopaths.BuildNormal); err != nil {
 		t.Fatal(err)
 	}
 	selection := capturePluginRuntime()
@@ -92,7 +92,7 @@ func TestPluginOperationKeepsCapturedRuntime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := filepath.Join("runtime-a", "standard", "tiny")
+		want := filepath.Join("runtime-a", "standard", "normal")
 		if !strings.Contains(dir, want) {
 			t.Fatalf("captured build dir %q does not contain %q", dir, want)
 		}

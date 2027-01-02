@@ -11,14 +11,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	goversion "go/version"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 
@@ -36,7 +34,6 @@ var (
 	buildRunnerSource    = buildRunnerFromSourceContext
 	buildManagerSource   = buildManagerFromSourceContext
 	sourceArchiveMaximum = sourceArchiveLimit
-	tinyGoVersionRange   = regexp.MustCompile(`(?m)^requires go version [0-9]+\.[0-9]+ through ([0-9]+\.[0-9]+), got (go[0-9]+\.[0-9]+)\r?$`)
 )
 
 func sourceRepository() string {
@@ -81,46 +78,7 @@ func buildRunnerFromSourceContext(ctx context.Context, ref string, profile wagop
 	}
 	defer os.Remove(tempRunner)
 	if progress != nil {
-		progress.Begin("building " + string(profile) + " runtime from source")
-	}
-	if build == wagopaths.BuildTiny {
-		if _, err := exec.LookPath("tinygo"); err != nil {
-			return fmt.Errorf("build tiny runtime from source: TinyGo is not installed")
-		}
-		args := []string{
-			"build", "-scheduler=tasks", "-stack-size=256KB", "-no-debug", "-opt=z",
-			"-ldflags", "-X main.version=" + stamp,
-		}
-		args = append(args, wagopaths.TinyGoTargetFlags(runtime.GOOS, runtime.GOARCH)...)
-		if tags := sourceBuildTag(profile); tags != "" {
-			args = append(args, "-tags", tags)
-		}
-		args = append(args, "-o", tempRunner, "./cli/wago")
-		output, buildErr := runSourceCommand(ctx, source, sourceCommandEnv(), "tinygo", args...)
-		if buildErr != nil && ctx.Err() == nil {
-			// Read the ceiling from TinyGo so newer releases work without Wago changes.
-			if match := tinyGoVersionRange.FindSubmatch(output); match != nil && goversion.Compare(string(match[2]), "go"+string(match[1])) > 0 {
-				toolchain := "go" + string(match[1]) + ".0"
-				if progress != nil {
-					progress.Begin("retrying TinyGo build with " + toolchain)
-				}
-				env := sourceCommandEnv("GOTOOLCHAIN=" + toolchain)
-				output, buildErr = runSourceCommand(ctx, source, env, "tinygo", args...)
-				if buildErr != nil {
-					buildErr = fmt.Errorf("retry with %s: %w", toolchain, buildErr)
-				}
-			}
-		}
-		if buildErr != nil {
-			if progress != nil {
-				progress.Fail("TinyGo source build failed")
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			return commandFailure("tinygo build", buildErr, output)
-		}
-		return finishSourceBuild(tempRunner, dest, progress, "built "+string(profile)+" runtime with TinyGo")
+		progress.Begin("building Wago runtime from source")
 	}
 
 	tags := sourceBuildTag(profile)
@@ -398,13 +356,8 @@ func publishSourceUsing(source, dest string, progress *managerprogress.Progress,
 	return nil
 }
 
-func sourceBuildTag(profile wagopaths.Profile) string {
-	switch profile {
-	case wagopaths.ProfileMinimal:
-		return "wago_runtime,wago_minimal"
-	default:
-		return "wago_runtime"
-	}
+func sourceBuildTag(wagopaths.Profile) string {
+	return "wago_runtime,wago_runtime_no_plugins"
 }
 
 var runSourceCommand = executeSourceCommand

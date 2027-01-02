@@ -21,14 +21,14 @@ func TestInspectReportsActiveRuntime(t *testing.T) {
 		Cache:    filepath.Join(root, "cache", "canary"),
 		Version:  "canary",
 	}
-	runtimePath := dirs.RuntimeBinary("beta", "minimal", "tiny")
+	runtimePath := dirs.RuntimeBinary("beta", "standard", "normal")
 	if err := os.MkdirAll(filepath.Dir(runtimePath), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(runtimePath, []byte("runtime"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := managerversion.SetActiveInstallation(dirs, "beta", wagopaths.ProfileMinimal, wagopaths.BuildTiny); err != nil {
+	if err := managerversion.SetActiveInstallation(dirs, "beta", wagopaths.ProfileStandard, wagopaths.BuildNormal); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(project.BareEnv, "1")
@@ -38,7 +38,7 @@ func TestInspectReportsActiveRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.RuntimeVersion != "beta" || report.RuntimeProfile != "minimal" || report.RuntimeBuild != "tiny" || report.RuntimePath != runtimePath {
+	if report.RuntimeVersion != "beta" || report.RuntimeProfile != "standard" || report.RuntimeBuild != "normal" || report.RuntimePath != runtimePath {
 		t.Fatalf("runtime report = %#v", report)
 	}
 	if report.Scope != "bare" {
