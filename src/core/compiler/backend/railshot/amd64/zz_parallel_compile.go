@@ -49,7 +49,7 @@ func buildTwoWaveGroups(n int, allHints []funcHints) [][]int {
 	leaves := make([]int, 0, n/2)
 	callers := make([]int, 0, n/2)
 	for i := 0; i < n; i++ {
-		if !allHints[i].flags.has(hintHasCall | hintHasNonDirectCall) {
+		if !allHints[i].flags.has(hintHasCall) && !allHints[i].hasNonDirectCall() {
 			leaves = append(leaves, i)
 		} else {
 			callers = append(callers, i)
