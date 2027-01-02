@@ -32,7 +32,7 @@ func Command(environment Environment) *command.Cmd {
 			{Name: "canary", Bool: true, Help: "refresh the canary built from main"},
 			{Name: "force", Short: "f", Bool: true, Help: "reinstall even when the commit matches"},
 			{Name: "profile", Short: "p", Arg: "<name>", Help: "profile to refresh (default active)"},
-			{Name: "build", Short: "b", Arg: "<name>", Help: "normal or tiny (default active)"},
+			{Name: "build", Short: "b", Arg: "<name>", Help: "runtime build (default active)"},
 			{Name: "use", Short: "u", Bool: true, Help: "make the updated runtime active without prompting"},
 			{Name: "no-use", Bool: true, Help: "do not make the updated runtime active"},
 		},

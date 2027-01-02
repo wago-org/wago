@@ -34,11 +34,11 @@ func TestRunForwardsOptions(t *testing.T) {
 	environment := &testEnvironment{}
 	Command(environment).Run(command.NewContext(
 		nil,
-		map[string]string{"profile": "minimal", "build": "tiny"},
+		map[string]string{"profile": "standard", "build": "normal"},
 		map[string]bool{"canary": true, "force": true},
 	))
 	if len(environment.args) != 0 || environment.beta || !environment.canary || !environment.force ||
-		environment.profile != "minimal" || environment.build != "tiny" {
+		environment.profile != "standard" || environment.build != "normal" {
 		t.Fatalf("update = %#v", environment)
 	}
 }
