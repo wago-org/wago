@@ -8192,9 +8192,20 @@ func tryCompileRailIR(
 		memAddr64 = mt0.Limits.Addr64
 	}
 	effGuardMode := guardMode && !memAddr64
-	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
+	optLevel := shared.OptAuto
+	if sc != nil {
+		optLevel = sc.optLevel
+	}
+	if optLevel == shared.OptNone || optLevel == shared.OptFastCompile {
+		return nil, nil, 0, errRailIRFallback
+	}
+	forceT2 := os.Getenv("WAGO_RAILIR_FORCE_T2") == "1" || optLevel == shared.OptBalanced
+	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1" || optLevel == shared.OptMaxSpeed || forceT2
 	lazyCompile := sc != nil && sc.lazyCompile
 	routedTier := t2.TierT3
+	if forceT2 {
+		routedTier = t2.TierT2
+	}
 	smallMod := false
 	hasRoute := !lazyCompile && sc != nil && sc.tierPlan != nil && funcIdx >= 0 && funcIdx < len(sc.tierPlan.Tiers)
 	if hasRoute {
@@ -8305,7 +8316,7 @@ func tryCompileRailIR(
 		LocalTypes:           t2Locals,
 		Body:                 body,
 		AllowInline:          allowInline,
-		FastTier:             hasRoute && routedTier == t2.TierT2,
+		FastTier:             forceT2 || (hasRoute && routedTier == t2.TierT2),
 		RegABIEnabled:        true,
 		HasTailCall:          hints.hasFuncTailCall(),
 		InHotCaller:          inHotCaller,
@@ -8388,12 +8399,12 @@ func tryCompileRailIR(
 	if len(m.Code) < 32 {
 		fastRPOCap = 256
 	}
-	fastTier := !forceAll && (routedTier == t2.TierT2 ||
+	fastTier := forceT2 || (!forceAll && (routedTier == t2.TierT2 ||
 		(v6GCMode && !smallMod && len(m.Code) >= 256 && !ir.HasAnyLoop && len(ir.Nodes) > 128) ||
 		((lazyCompile || hasRoute) && (len(ir.RPO) > 2048 || len(ir.Nodes) > 32768)) ||
 		(!lazyCompile && !hasRoute && (len(ir.RPO) > fastRPOCap || len(ir.Nodes) > 4096 ||
 			(len(m.Code) >= 32 && len(ir.Nodes) > 2048 && len(ir.RPO) > 128) ||
-			(ir.HasAnyCall && len(m.Code) >= 32 && (len(ir.RPO) > 96 || len(ir.Nodes) > 1536)))))
+			(ir.HasAnyCall && len(m.Code) >= 32 && (len(ir.RPO) > 96 || len(ir.Nodes) > 1536))))))
 	var privOwner []int32
 	if sc != nil {
 		privOwner = sc.privateGlobalOwner
@@ -8416,7 +8427,7 @@ func tryCompileRailIR(
 		BodyLen:              len(body),
 		GuardMode:            effGuardMode,
 		FastTier:             fastTier,
-		ForceAll:             forceAll,
+		ForceAll:             forceAll && !forceT2,
 		LazyCompile:          lazyCompile,
 		SmallModule:          smallMod,
 		MemNoGrowKnown:       memNoGrowKnown,

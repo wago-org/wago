@@ -762,8 +762,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 	for i := range m.Code {
 		totalBody += len(m.Code[i].BodyBytes)
 	}
-	tierPlan := planARM64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0)
-	needT1Setup := !railIREnabled || tierPlan.T1Funcs > 0
+	tierPlan := planARM64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0, opts.OptimizationLevel)
+	skipRailIR := opts.OptimizationLevel == shared.OptNone || opts.OptimizationLevel == shared.OptFastCompile
+	needT1Setup := !railIREnabled || skipRailIR || tierPlan.T1Funcs > 0
 	classifier := wasm.NewModuleInstructionClassifier(m, true)
 	for i := range allHints {
 		if tierPlan.Tiers[i] != tierT1 {
@@ -834,6 +835,12 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		sc.startReachable = hintSidecar.startReachable
 		sc.startFuncIdx = hintSidecar.startFuncIdx
 		sc.tierPlan = &tierPlan
+		sc.optLevel = opts.OptimizationLevel
+		sc.skipRailIR = skipRailIR
+		defer func() {
+			sc.optLevel = shared.OptAuto
+			sc.skipRailIR = false
+		}()
 		sc.mappedOperands = mapOperands
 		releaseStack := sc.mappedOperands
 		if releaseStack {
@@ -917,7 +924,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 		var waveClobberOut []calleeClobberSummary
 		var calleeReturnFacts []analysis.ReturnFact
 		var waveReturnOut []analysis.ReturnFact
-		if waveClobberSummaryEnabled && !policy.CompactNative && n > 1 && n <= 2048 && totalBody <= 1024<<10 && opts.GCFrameRoots == nil && !opts.Profile && !opts.SourceMaps && !opts.UnwindMaps {
+		if waveClobberSummaryEnabled && railIREnabled && (tierPlan.T2Funcs > 0 || tierPlan.T3Funcs > 0) && !policy.CompactNative && n > 1 && n <= 2048 && totalBody <= 1024<<10 && opts.GCFrameRoots == nil && !opts.Profile && !opts.SourceMaps && !opts.UnwindMaps {
 			waveGroups, funcWave, calleeClobbers = buildModuleSCCWaves(m, allHints, hostAdapters)
 			if len(waveGroups) > 1 {
 				waveClobberOut = make([]calleeClobberSummary, n)
@@ -1140,7 +1147,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			return nil
 		}
 		compileWorkers := functionworkers.Resolve(opts.Workers, n, totalBody)
-		canParallelWave := compileWorkers > 1 && totalBody >= 4<<10 && !profileEnabled && !regallocCheckEnabled &&
+		canParallelWave := compileWorkers > 1 && totalBody >= 16<<10 && !profileEnabled && !regallocCheckEnabled &&
 			opts.Stats == nil && !policy.CompactNative && len(opts.CustomInstructions) == 0 && opts.GCFrameRoots == nil &&
 			adapterTails == nil && adapters == nil
 		if canParallelWave && len(waveGroups) > 2 {
@@ -1159,7 +1166,17 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 			for pos, i := range grp {
 				r := &res[pos]
 				if pad := functionStartPadding(len(codeBuffer.Bytes()), len(m.Code[i].BodyBytes), hostAdapters[i], allHints[i], policy); pad != 0 {
-					if err := codeBuffer.AppendZeros(pad); err != nil {
+					if streamingImage {
+						var zero [64]byte
+						for pad > 0 {
+							n := min(pad, len(zero))
+							if err := codeBuffer.AppendStreamed(zero[:n]); err != nil {
+								return err
+							}
+							pad -= n
+						}
+						streamingImage = codeBuffer.StreamingStaging()
+					} else if err := codeBuffer.AppendZeros(pad); err != nil {
 						return fmt.Errorf("arm64: grow code image: %w", err)
 					}
 				}
@@ -1213,6 +1230,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*a64.CompiledModule
 					if err := codeBuffer.Append(r.code); err != nil {
 						return fmt.Errorf("arm64: grow code image: %w", err)
 					}
+					codeBuffer.ReclaimStagingPrefix()
 				}
 			}
 			return nil
@@ -3087,7 +3105,14 @@ type scratch struct {
 	sharedTailAdapterReturn bool
 	v6NoExternRef           int8 // 0 = unknown, 1 = false, 2 = true
 	lazyCompile             bool
+	tierUpHot               bool
 	skipRailIR              bool
+	optLevel                shared.OptimizationLevel
+	tierCounterAddr         uint64
+	tierFuncIdx             int
+	tierResumeOff           int
+	tierDispatchBranchOff   int
+	indirectCallHints       map[uint32]uint32
 	arm64Features           shared.ARM64Features
 	v6FuncNoGC              []bool
 	v6FuncReadOnly          []bool
@@ -3452,7 +3477,8 @@ type CompileOptions struct {
 	// Workers forces the maximum number of per-function compiler workers.
 	// Values <= 1 retain the exact serial fast path. Values > 1 are capped by
 	// the scheduler's available parallelism and the module's local-function count.
-	Workers int
+	Workers           int
+	OptimizationLevel shared.OptimizationLevel
 	// DeferCodeMapping retains native bytes on the Go heap until the first
 	// instance needs executable code. Public compilation uses this to avoid an
 	// executable mapping for modules that are cached, serialized, or discarded.

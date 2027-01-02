@@ -12,6 +12,7 @@ package amd64
 import (
 	"os"
 
+	"github.com/wago-org/wago/src/core/compiler/backend/railshot/shared"
 	"github.com/wago-org/wago/src/core/compiler/backend/railshot/t2"
 	"github.com/wago-org/wago/src/core/compiler/wasm"
 )
@@ -97,13 +98,20 @@ type moduleTierPlan = t2.ModuleTierPlan
 
 const tierT1 = t2.TierT1
 
-func planAMD64ModuleTiers(m *wasm.Module, allHints []funcHints, hostAdapters []bool, hasStartConsts bool) moduleTierPlan {
+func planAMD64ModuleTiers(m *wasm.Module, allHints []funcHints, hostAdapters []bool, hasStartConsts bool, optLevel shared.OptimizationLevel) moduleTierPlan {
 	n := len(m.Code)
+	if optLevel == shared.OptNone || optLevel == shared.OptFastCompile {
+		tiers := make([]t2.Tier, n)
+		for i := range tiers {
+			tiers[i] = t2.TierT1
+		}
+		return moduleTierPlan{Tiers: tiers, T1Funcs: n}
+	}
 	infos, routeArena := t2.NewRouteInfos(n)
 	if routeArena != nil {
 		defer routeArena.Close()
 	}
-	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1"
+	forceAll := os.Getenv("WAGO_RAILIR_FORCE_ALL") == "1" || optLevel == shared.OptMaxSpeed || optLevel == shared.OptBalanced
 	for i := 0; i < n; i++ {
 		h := &allHints[i]
 		bl := len(m.Code[i].BodyBytes)

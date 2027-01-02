@@ -802,7 +802,7 @@ func (rb *instantiateRollback) runNonPanicCleanup() {
 
 func (b *instanceBuilder) canInstantiateDirectWasm1(target *Instance) bool {
 	c, opts := b.c, b.opts
-	if target != nil || c == nil || c.stackSwitching != nil || c.isLazy() ||
+	if target != nil || c == nil || c.stackSwitching != nil || c.usesJITArena() ||
 		c.HasStart || c.NumImports != 0 || len(c.Imports) != 0 || c.memoryImport != "" ||
 		(c.memoryDir != nil && len(c.memoryDir.defs) > 1) ||
 		c.ImportedGlobalCount() != 0 || (len(c.Globals) != 0 && !globalsForImage) ||

@@ -408,6 +408,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	}
 	sc := owner.prepare(stackCap)
 	sc.lazyCompile = true
+	sc.optLevel = lc.opts.OptimizationLevel
 	sc.tierPlan = nil
 	sc.policy = lc.policy
 	sc.amd64Features = lc.opts.AMD64Features
@@ -422,6 +423,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	sc.classifier = lc.classifier
 	defer func() {
 		sc.lazyCompile = false
+		sc.optLevel = shared.OptAuto
 		sc.calleeSavedGP = 0
 		sc.calleeSavedFP = 0
 		sc.calleeClobbers = nil

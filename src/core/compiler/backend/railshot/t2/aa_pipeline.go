@@ -80,16 +80,16 @@ func (f *Func) recheckFastTier(cfg *OptimizeConfig, fastRPOCap, nCode int) bool 
 	if cfg.ForceAll {
 		return false
 	}
-	if cfg.LazyCompile {
-		return len(f.RPO) > 2048 || len(f.Nodes) > 32768 ||
-			(t2LeanTinyGo && f.OpFlags&FlagBrTable != 0 && len(f.RPO) > 512 && len(f.Nodes) > 5000)
-	}
 	if cfg.SmallModule {
 		rpoCap := 4096
 		if t2LeanTinyGo {
 			rpoCap = 2048
 		}
 		return len(f.RPO) > rpoCap || len(f.Nodes) > 32768 ||
+			(t2LeanTinyGo && f.OpFlags&FlagBrTable != 0 && len(f.RPO) > 512 && len(f.Nodes) > 5000)
+	}
+	if cfg.LazyCompile {
+		return len(f.RPO) > 2048 || len(f.Nodes) > 32768 ||
 			(t2LeanTinyGo && f.OpFlags&FlagBrTable != 0 && len(f.RPO) > 512 && len(f.Nodes) > 5000)
 	}
 	if !cfg.FastTier {
@@ -805,7 +805,7 @@ func (zc *zColdFunc) optimizeLoopT3(
 		if dynUnrolled {
 			zc.foldUnrolledConstants()
 		}
-		smallUnrolled := (nCode <= 96 || (len(f.RPO) <= 128 && len(f.Nodes) <= 2048)) && zc.unrollSmallInnerLoops(4)
+		smallUnrolled := (cfg.ForceAll || nCode <= 96 || (len(f.RPO) <= 128 && len(f.Nodes) <= 2048)) && zc.unrollSmallInnerLoops(4)
 		if smallUnrolled {
 			zc.foldUnrolledConstants()
 		}

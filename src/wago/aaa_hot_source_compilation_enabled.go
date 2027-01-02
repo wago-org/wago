@@ -101,7 +101,7 @@ func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmByte
 	decodeFeatures := wasm.ValidationFeatures{MultiMemory: features.MultiMemory}
 	source := wasmBytes
 	var staged *wruntime.Arena
-	if compilerInputStaging && !(lazyCompilationSupported && cfg.lazyCompilation) && len(wasmBytes) >= 128<<10 && len(wasmBytes) <= 1<<20 &&
+	if compilerInputStaging && !(lazyCompilationSupported && cfg.lazyCompilation) && !(tierUpCompilationSupported && cfg.tierUp) && len(wasmBytes) >= 128<<10 && len(wasmBytes) <= 1<<20 &&
 		cfg.codeProfile == nil && !codegen.SourceChecks && !hasPluginInstructions(instructions) {
 		staged, _ = wruntime.NewArena(len(wasmBytes))
 		if staged != nil {
@@ -112,7 +112,7 @@ func compileWithFrontendFeaturesAndInstructionsFull(cfg *RuntimeConfig, wasmByte
 		}
 	}
 	var decodeScratch *wasm.CompilerDecodeScratch
-	if retainCompilerDecodeScratch && !(lazyCompilationSupported && cfg.lazyCompilation) &&
+	if retainCompilerDecodeScratch && !(lazyCompilationSupported && cfg.lazyCompilation) && !(tierUpCompilationSupported && cfg.tierUp) &&
 		cfg.codeProfile == nil && !codegen.SourceChecks && !hasPluginInstructions(instructions) {
 		decodeScratch = borrowCompilerDecodeScratch()
 		defer returnCompilerDecodeScratch(decodeScratch)
@@ -371,7 +371,7 @@ func compileWithValidatedModuleInner(
 			syncHostSlots = max(syncHostSlots, rv64GenericArrayFixedSlots)
 		}
 	}
-	compileOptions := railshotCompileOptions{BitCountFeatures: bitCountHostFeaturesSupported(), Workers: workers, DeferCodeMapping: deferCodeMappingDefault, Optimizations: cfg.optimizations, OptimizationSnapshot: cfg.optimizationSnapshot, OptimizationDeltas: cfg.optimizationDeltas, ElideBoundsChecks: elide, NoBoundsFacts: cfg.noDeferBounds, ImportBindings: dynamicBindings, SyncHostCalls: atomicWaitHelpers || ownedExceptionReferences || foreignFunctionSubtypeHelpers, SyncHostSlots: syncHostSlots, GCTypeSubtypingRefTest: gcFunctionRefTest, GCStructHelpers: gcStructHelpers, GCArrayHelpers: gcArrayHelpers, GCV6ABI: v6FastGC, GCFrameRoots: gcFrameRoots, Interruptible: !wruntime.HostInterruptSupported(), MemoryPressureAt: pressureAt, MemoryPressure: pressure, CustomInstructions: customInstructions, Codegen: codegen.Options{Module: codegen.ModuleInfo{GCTypeDescs: gcMetadata.Descs, GCTypeLayouts: gcMetadata.Layouts}}, Stats: gcCodeStats, SourceMaps: codeProfileEnabled && cfg.codeProfile.IncludeSources(), UnwindMaps: codeProfileEnabled && cfg.codeProfile.IncludeUnwind(), Profile: codeProfileEnabled && cfg.codeProfile != nil}
+	compileOptions := railshotCompileOptions{BitCountFeatures: bitCountHostFeaturesSupported(), Workers: workers, OptimizationLevel: cfg.optLevel, DeferCodeMapping: deferCodeMappingDefault, Optimizations: cfg.optimizations, OptimizationSnapshot: cfg.optimizationSnapshot, OptimizationDeltas: cfg.optimizationDeltas, ElideBoundsChecks: elide, NoBoundsFacts: cfg.noDeferBounds, ImportBindings: dynamicBindings, SyncHostCalls: atomicWaitHelpers || ownedExceptionReferences || foreignFunctionSubtypeHelpers, SyncHostSlots: syncHostSlots, GCTypeSubtypingRefTest: gcFunctionRefTest, GCStructHelpers: gcStructHelpers, GCArrayHelpers: gcArrayHelpers, GCV6ABI: v6FastGC, GCFrameRoots: gcFrameRoots, Interruptible: !wruntime.HostInterruptSupported(), MemoryPressureAt: pressureAt, MemoryPressure: pressure, CustomInstructions: customInstructions, Codegen: codegen.Options{Module: codegen.ModuleInfo{GCTypeDescs: gcMetadata.Descs, GCTypeLayouts: gcMetadata.Layouts}}, Stats: gcCodeStats, SourceMaps: codeProfileEnabled && cfg.codeProfile.IncludeSources(), UnwindMaps: codeProfileEnabled && cfg.codeProfile.IncludeUnwind(), Profile: codeProfileEnabled && cfg.codeProfile != nil}
 	setCapturedOptimizationSelection(&compileOptions, cfg)
 	if err := railshotConfigureCPUFeatures(cfg, &compileOptions); err != nil {
 		return nil, wrapContextError("compile", err)
@@ -386,13 +386,17 @@ func compileWithValidatedModuleInner(
 		cfg, m, validationAnalysis, requiredByModule, len(customInstructions),
 		exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers,
 	)
+	useTierUp := !useLazy && !gcOptChanged && tierUpCompilationEligible(
+		cfg, m, validationAnalysis, requiredByModule, len(customInstructions),
+		exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers,
+	)
 	var hostSegmentProofs *shared.HostSegmentProofs
-	if !useLazy && cfg.optEnabled("prepared-bounded-entry") && len(customInstructions) == 0 && importedFuncs > 0 && importedFuncs <= 64 && len(m.Code) != 0 {
+	if !useLazy && !useTierUp && cfg.optEnabled("prepared-bounded-entry") && len(customInstructions) == 0 && importedFuncs > 0 && importedFuncs <= 64 && len(m.Code) != 0 {
 		hostSegmentProofs = railshotHostSegmentProofs(m, &compileOptions)
 	}
 	var growCallCapacity int
 	var growCalls *shared.GrowCallSummary
-	if !useLazy && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && len(m.Code) <= 4096 && validationAnalysis.ValidFor(m) && validationAnalysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow != 0 {
+	if !useLazy && !useTierUp && goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" && boundsMode == BoundsChecksSignalsBased && len(m.Code) <= 4096 && validationAnalysis.ValidFor(m) && validationAnalysis.Flags()&wasm.ValidatedFuncUsesMemoryGrow != 0 {
 		railshotGrowCallCapacity(&compileOptions, &growCallCapacity)
 		if _, multipleMemories := m.MemoryType(1); !multipleMemories && workers <= 1 && validationAnalysis.Flags()&wasm.ValidatedFuncHasDirectCall != 0 {
 			growCalls = railshotGrowCallSummary(m, &compileOptions)
@@ -415,8 +419,23 @@ func compileWithValidatedModuleInner(
 		} else {
 			useLazy = false
 		}
+	} else if useTierUp {
+		lazyState, err = newCompiledTierUpState(m, compileOptions, validationAnalysis)
+		if err != nil {
+			return nil, wrapContextError("compile", err)
+		}
+		if lazyState != nil {
+			lazyEntry, lazyInternal := lazyState.entrySlices()
+			cm = &railshotCompiledModule{
+				Entry:                  lazyEntry,
+				InternalEntry:          lazyInternal,
+				PreparedIsolatedTables: lazyState.preparedIsolatedTables(),
+			}
+		} else {
+			useTierUp = false
+		}
 	}
-	if !useLazy {
+	if !useLazy && !useTierUp {
 		maybeTinyGoCompileGC(len(wasmBytes))
 		railshotEnableStaging(&compileOptions)
 		cm, err = compileValidatedModuleEager(m, compileOptions, validationAnalysis, validationFeatures)
@@ -442,7 +461,7 @@ func compileWithValidatedModuleInner(
 		}
 	}
 	code, entry, internalEntry := cm.Code, cm.Entry, cm.InternalEntry
-	if !useLazy {
+	if !useLazy && !useTierUp {
 		if (goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64" && cfg.optEnabled("direct-go-host-import")) && importedFuncs > 0 && len(customInstructions) == 0 && len(internalEntry) != 0 {
 			internalEntry[0] = int(uint(internalEntry[0]) | goHostDispatchTagMask)
 		}
@@ -567,7 +586,7 @@ func compileWithValidatedModuleInner(
 		c.fixedSharedHostInteger = (goruntime.GOARCH == "arm64" || goruntime.GOARCH == "amd64") && c.fixedSharedHostSegments && integerHostModuleRegistersFor(m, true)
 	}
 	numCodeFuncs := len(m.Code)
-	if !useLazy && numCodeFuncs > 16 {
+	if !useLazy && !useTierUp && numCodeFuncs > 16 {
 		// Release decoded function body wrappers and validation scratch before
 		// constructing compiled metadata and the frozen execution snapshot.
 		m.Code = nil
@@ -791,6 +810,42 @@ func compileWithValidatedModuleInner(
 	return published, nil
 }
 
+func tierUpCompilationEligible(
+	cfg *RuntimeConfig,
+	m *wasm.Module,
+	_ *wasm.ValidatedModuleAnalysis,
+	required CoreFeatures,
+	customInstructionCount int,
+	exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers bool,
+) bool {
+	wantTierUpPath := cfg.tierUp || cfg.optLevel == OptNone
+	if !tierUpCompilationSupported || !wantTierUpPath || cfg.lazyCompilation ||
+		cfg.boundsChecks == BoundsChecksExplicit ||
+		codeProfileEnabled || customInstructionCount != 0 || codegen.SourceChecks ||
+		exactNativeGCRoots || gcAllocationSites || gcStructHelpers || gcArrayHelpers || atomicWaitHelpers ||
+		required.IsEnabled(CoreFeatureGC) || required.IsEnabled(CoreFeatureTypedFunctionReferences) || required.IsEnabled(CoreFeatureThreads) || required.IsEnabled(CoreFeatureExceptionHandling) ||
+		cfg.maxNativeCodeBytes != 0 || cfg.gcCodeTelemetry || len(m.Code) == 0 {
+		return false
+	}
+	// Tiny 1-2 function micro-modules (e.g. host-call benchmarks) compile faster
+	// directly through the eager path and retain direct scalar/host-call fast paths.
+	if len(m.Code) <= 2 {
+		totalBody := 0
+		for i := range m.Code {
+			totalBody += len(m.Code[i].BodyBytes)
+		}
+		if totalBody <= 256 {
+			return false
+		}
+	}
+	for i := range m.Customs {
+		if m.Customs[i].Name == ".debug_line" {
+			return false
+		}
+	}
+	return true
+}
+
 func lazyCompilationEligible(
 	cfg *RuntimeConfig,
 	m *wasm.Module,
@@ -802,7 +857,7 @@ func lazyCompilationEligible(
 	if !lazyCompilationSupported || !cfg.lazyCompilation || cfg.functionWorkers > 1 ||
 		codeProfileEnabled || customInstructionCount != 0 || codegen.SourceChecks ||
 		exactNativeGCRoots || gcAllocationSites || gcStructHelpers || gcArrayHelpers || atomicWaitHelpers ||
-		required.IsEnabled(CoreFeatureGC) || required.IsEnabled(CoreFeatureTypedFunctionReferences) || required.IsEnabled(CoreFeatureThreads) ||
+		required.IsEnabled(CoreFeatureGC) || required.IsEnabled(CoreFeatureTypedFunctionReferences) || required.IsEnabled(CoreFeatureThreads) || required.IsEnabled(CoreFeatureExceptionHandling) ||
 		m.ImportedTableCount() != 0 || analysis.Flags()&wasm.ValidatedFuncUsesRefFunc != 0 ||
 		cfg.maxNativeCodeBytes != 0 || cfg.gcCodeTelemetry || len(m.Code) == 0 {
 		return false

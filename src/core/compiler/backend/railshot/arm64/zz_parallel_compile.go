@@ -142,12 +142,16 @@ func compileWaveParallel(
 			wsc.startReachable = templateSC.startReachable
 			wsc.startFuncIdx = templateSC.startFuncIdx
 			wsc.tierPlan = templateSC.tierPlan
+			wsc.optLevel = templateSC.optLevel
+			wsc.skipRailIR = templateSC.skipRailIR
 			wsc.memNoGrowMod = templateSC.memNoGrowMod
 			wsc.classifier = templateSC.classifier
 			wsc.moduleTypes = templateSC.moduleTypes
 			wsc.hostSegmentProofs = templateSC.hostSegmentProofs
 			defer func() {
 				wsc.tierPlan = nil
+				wsc.optLevel = shared.OptAuto
+				wsc.skipRailIR = false
 				wsc.memNoGrowMod = nil
 				wsc.calleeClobbers = nil
 				wsc.calleeReturnFacts = nil

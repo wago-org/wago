@@ -68,6 +68,11 @@ func downloadBinaryContext(ctx context.Context, baseURL, ver string, profile wag
 }
 
 func downloadBinaryWithProgressContext(ctx context.Context, baseURL, ver string, profile wagopaths.Profile, build wagopaths.Build, dest string, progress *managerprogress.Progress) error {
+	// Prefer the unified full-ability runtime asset published by current releases,
+	// falling back to legacy profile/build-specific assets for older releases.
+	if err := downloadReleaseAssetWithProgressContext(ctx, baseURL, ver, unifiedRuntimeAsset(), dest, progress); err == nil || !releaseAssetUnavailable(err) {
+		return err
+	}
 	asset := versionAsset(profile, build)
 	return downloadReleaseAssetWithProgressContext(ctx, baseURL, ver, asset, dest, progress)
 }
@@ -240,6 +245,10 @@ func parseReleaseChecksum(data []byte, asset string) ([sha256.Size]byte, error) 
 	}
 	copy(digest[:], decoded)
 	return digest, nil
+}
+
+func unifiedRuntimeAsset() string {
+	return "wago-runtime-" + runtime.GOOS + "-" + runtime.GOARCH
 }
 
 func versionAsset(profile wagopaths.Profile, build wagopaths.Build) string {

@@ -153,6 +153,7 @@ type irBuilder struct {
 	v6NoRefRegABI        bool
 	LazyCompile          bool
 	smallModule          bool
+	indirectCallHints    map[uint32]uint32
 	nonNullParams        uint64
 	nonI31Blk            uint16
 	nonI31Val            uint16
@@ -1244,6 +1245,7 @@ func (*irBuilder) build(cfg *BuildConfig) (*Func, error) {
 		noExternRef:          cfg.ModuleNoExternRef == 2,
 		LazyCompile:          lazyCompile,
 		smallModule:          smallModule,
+		indirectCallHints:    cfg.IndirectCallHints,
 		importedFuncs:        m.ImportedFuncCount(),
 		localTypes:           localTypes,
 		curDefs:              irf.RACurDefs,
@@ -2124,7 +2126,7 @@ func (b *irBuilder) lowerStream(r *wasm.Reader, inlined bool) error {
 			}
 
 		case 0x11: // call_indirect
-			if err := b.lowerCallIndirect(r); err != nil {
+			if err := b.lowerCallIndirect(uint32(r.Offset()-1), r); err != nil {
 				return err
 			}
 
@@ -4449,7 +4451,7 @@ func TableTypeIsCompactRef(m *wasm.Module, tt wasm.TableType) bool {
 	}
 }
 
-func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
+func (b *irBuilder) lowerCallIndirect(opOff uint32, r *wasm.Reader) error {
 	typeIdx, err := r.U32()
 	if err != nil {
 		return ErrFallback
@@ -4526,26 +4528,44 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 				}
 			}
 		}
-		// Closed-table hot-loop inline PIC (1..2 compact targets):
-		// inside loops, when immutable local table 0 has only 1..2 initialized
-		// compact local targets matching canon (<= 160B each so they inline),
+		// Closed-table hot-loop inline PIC (1..2 compact targets) OR
+		// runtime-observed monomorphic IC feedback from baseline execution:
 		// lower call_indirect to explicit slot checks + lowerCall (eliminating
-		// call overhead and register clobbers inside the loop), trapping on any
-		// unmatched slot (spec-exact).
-		if useRegABI && b.allowInline && b.inlineDepth == 0 && b.LoopDepth > 0 && !tt.Limits.Addr64 &&
+		// call overhead and register clobbers, and inlining compact targets),
+		// falling back to spec-exact OpCallIndirect on any unmatched slot.
+		if useRegABI && b.allowInline && b.inlineDepth == 0 && (b.LoopDepth > 0 || len(b.indirectCallHints) > 0) && !tt.Limits.Addr64 &&
 			p <= 8 && len(ft.Results) <= 1 &&
 			b.inlineNodes < 4096 && len(b.fn.Nodes) < MaxNodes-512 && len(b.fn.Blocks) < MaxBlocks-24 {
-			if matches, nMatch, okM := b.resolveImmutableTableMatchingSlots(canon, 2); okM {
-				allCompact := true
-				for mi := 0; mi < nMatch; mi++ {
-					li := matches[mi].absFunc - b.importedFuncs
-					if li < 0 || li >= len(b.m.Code) || len(b.m.Code[li].BodyBytes) > 160 {
-						allCompact = false
-						break
+			var matches [3]immutableTableMatch
+			var nMatch int
+			var okM bool
+			if b.LoopDepth > 0 {
+				matches, nMatch, okM = b.resolveImmutableTableMatchingSlots(canon, 2)
+				if okM {
+					for mi := 0; mi < nMatch; mi++ {
+						li := matches[mi].absFunc - b.importedFuncs
+						if li < 0 || li >= len(b.m.Code) || len(b.m.Code[li].BodyBytes) > 160 {
+							okM = false
+							break
+						}
 					}
 				}
-				if allCompact {
-					var argsBuf [8]uint16
+			}
+			if !okM && len(b.indirectCallHints) > 0 {
+				if obsSlot, okHint := b.indirectCallHints[opOff]; okHint {
+					if absTarget, okSlot := b.resolveImmutableTableSlot(obsSlot); okSlot && absTarget >= b.importedFuncs {
+						if dt, okDT := b.m.FuncTypeIndex(uint32(absTarget)); okDT {
+							if tk, okTK := b.cachedTypeKey(dt.Index); okTK && tk == canon {
+								matches[0] = immutableTableMatch{slot: obsSlot, absFunc: absTarget}
+								nMatch = 1
+								okM = true
+							}
+						}
+					}
+				}
+			}
+			if okM {
+				var argsBuf [8]uint16
 					args := argsBuf[:p]
 					for i := p - 1; i >= 0; i-- {
 						v, err := b.popVal()
@@ -4738,7 +4758,6 @@ func (b *irBuilder) lowerCallIndirect(r *wasm.Reader) error {
 				}
 			}
 		}
-	}
 	argStart := len(b.fn.ExtraArgs)
 	b.fn.ExtraArgs = SlabAppendSlice(b.fn.Slab,
 

@@ -128,7 +128,14 @@ type Asm struct {
 
 // word appends one 32-bit instruction little-endian.
 func (a *Asm) word(w uint32) {
-	a.B = append(a.B, byte(w), byte(w>>8), byte(w>>16), byte(w>>24))
+	n := len(a.B)
+	if n+4 <= cap(a.B) {
+		b := a.B[:n+4]
+		binary.LittleEndian.PutUint32(b[n:], w)
+		a.B = b
+		return
+	}
+	a.B = binary.LittleEndian.AppendUint32(a.B, w)
 }
 
 // Len is the current code length in bytes (also the offset of the next word).

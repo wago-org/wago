@@ -99,7 +99,7 @@ type boundedMultiHostLayout struct{ shapes []uint32 }
 
 func (in *Instance) hasBoundedMultiHostView() bool {
 	state := in.pluginState.Load()
-	return state != nil && state.multiHost != nil && in.boundedHostSegments() && !in.hostCallNeedsGCSuspension()
+	return state != nil && state.multiHost != nil && in.boundedHostSegments() && !in.hostCallNeedsGCSuspension() && !in.c.hasLazyStubs()
 }
 
 func (a *hostLoopActivation) dispatchBoundedMultiHostView(args, results []uint64) {

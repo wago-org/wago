@@ -15,6 +15,7 @@ import (
 )
 
 const lazyCompilationSupported = true
+const tierUpCompilationSupported = false
 
 type compiledLazyState struct {
 	lc *railshot.LazyCompiler
@@ -28,10 +29,16 @@ func newCompiledLazyState(m *wasm.Module, opts railshotCompileOptions, analysis 
 	return &compiledLazyState{lc: lc}, nil
 }
 
+func newCompiledTierUpState(*wasm.Module, railshotCompileOptions, *wasm.ValidatedModuleAnalysis) (*compiledLazyState, error) {
+	return nil, nil
+}
+
 func initDeferredCompiledLazyState(*compiledLazyState, *wasm.Module, railshotCompileOptions, *wasm.ValidatedModuleAnalysis, []int) (*compiledLazyState, error) {
 	return nil, nil
 }
 
+func (s *compiledLazyState) isLazyOnly() bool { return s != nil && s.lc != nil }
+func (s *compiledLazyState) isTierUp() bool   { return false }
 func (s *compiledLazyState) hasDeferredStubs() bool {
 	return s != nil && s.lc != nil && s.lc.HasDeferredStubs()
 }
@@ -82,6 +89,7 @@ func (s *compiledLazyState) ensureCompiled1(localIdx int) error {
 func (s *compiledLazyState) ensureCompiledStart(startLocalIdx int) error {
 	return s.ensureCompiled1(startLocalIdx)
 }
+func (s *compiledLazyState) tierUpFunc(int) (uintptr, error) { return 0, nil }
 func (s *compiledLazyState) compiledCount() int {
 	if s == nil || s.lc == nil {
 		return 0

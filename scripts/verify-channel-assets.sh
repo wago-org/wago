@@ -28,32 +28,8 @@ for manager in "${managers[@]}"; do
   assets=(
     "$manager"
     "wago-installer-${target}"
-    "wago-runtime-standard-normal-${target}"
-    "wago-runtime-minimal-normal-${target}"
+    "wago-runtime-${target}"
   )
-  tiny_assets=(
-    "wago-runtime-standard-tiny-${target}"
-    "wago-runtime-minimal-tiny-${target}"
-  )
-  # TinyGo supports the subprocesses needed by Standard on Linux. Other
-  # hosts still publish every Tiny profile their TinyGo port can build (notably
-  # Minimal) without sacrificing the complete Normal set.
-  if [[ "$target" == linux-amd64 || "$target" == linux-arm64 ]]; then
-    assets+=("${tiny_assets[@]}")
-  elif [[ "$target" == linux-riscv64 ]]; then
-    for asset in "${tiny_assets[@]}"; do
-      if [[ -e "$asset" || -e "$asset.sha256" ]]; then
-        echo "unsupported riscv64 TinyGo release asset: $asset" >&2
-        exit 1
-      fi
-    done
-  else
-    for asset in "${tiny_assets[@]}"; do
-      if [[ -s "$asset" ]]; then
-        assets+=("$asset")
-      fi
-    done
-  fi
   for asset in "${assets[@]}"; do
     if [[ ! -s "$asset" ]]; then
       echo "missing release asset: $asset" >&2
@@ -87,4 +63,4 @@ if [[ "${REQUIRE_INSTALLER_APE:-0}" == "1" || -e "wago-installer.com" || -e "wag
   fi
 fi
 
-printf 'verified %d platform set(s): installer + CLI + complete Normal runtimes and supported Tiny runtimes\n' "${#managers[@]}"
+printf 'verified %d platform set(s): installer + CLI + full runtime\n' "${#managers[@]}"

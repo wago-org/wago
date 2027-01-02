@@ -252,7 +252,7 @@ func TestCanaryWorkflowArtifactPreferredForRuntimeAndManager(t *testing.T) {
 	if err := installManagerPayload(ref, manager, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	wantAssets := []string{versionAsset(wagopaths.ProfileMinimal, wagopaths.BuildTiny), managerAsset()}
+	wantAssets := []string{unifiedRuntimeAsset(), managerAsset()}
 	if fmt.Sprint(assets) != fmt.Sprint(wantAssets) {
 		t.Fatalf("downloaded assets = %v, want %v", assets, wantAssets)
 	}

@@ -71,6 +71,10 @@ func (a *JITArena) PublishBatchAtOffset(int, int, func([]byte, int) (int, error)
 	return 0, 0, fmt.Errorf("jit: contiguous MAP_JIT slab unsupported on this platform")
 }
 
+func (a *JITArena) PatchWordAt(int, uint32) error {
+	return fmt.Errorf("jit: contiguous MAP_JIT slab unsupported on this platform")
+}
+
 func (a *JITArena) UsedBytes() int {
 	a.mu.Lock()
 	n := a.total

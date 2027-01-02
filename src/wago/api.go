@@ -1224,7 +1224,7 @@ func (zc *zColdCompiled) validateStructuralMetadata() error {
 	if len(c.Entry) != len(c.Funcs) {
 		return fmt.Errorf("compiled metadata invalid: Entry length %d != Funcs length %d", len(c.Entry), len(c.Funcs))
 	}
-	if !c.isLazy() {
+	if !c.usesJITArena() {
 		for i, off := range c.Entry {
 			if off < 0 || off >= len(c.code) {
 				return fmt.Errorf("compiled metadata invalid: Entry[%d] offset %d out of code range %d", i, off, len(c.code))

@@ -724,6 +724,10 @@ func TestDownloadBinaryChecksum(t *testing.T) {
 }
 
 func TestVersionAssetsIncludeProfileAndHost(t *testing.T) {
+	wantUnified := "wago-runtime-" + runtime.GOOS + "-" + runtime.GOARCH
+	if got := unifiedRuntimeAsset(); got != wantUnified {
+		t.Fatalf("unifiedRuntimeAsset() = %q, want %q", got, wantUnified)
+	}
 	for _, profile := range wagopaths.Profiles {
 		for _, build := range wagopaths.Builds {
 			want := "wago-runtime-" + string(profile) + "-" + string(build) + "-" + runtime.GOOS + "-" + runtime.GOARCH

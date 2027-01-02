@@ -591,6 +591,7 @@ type scratch struct {
 	mappedOperands          bool // amortize mapping setup across a nontrivial module
 	taskDirectCalls         bool // local direct calls cannot yield to a TinyGo task
 	lazyCompile             bool // on-demand compilation of invoked functions only
+	optLevel                shared.OptimizationLevel
 	v6GCABI                 bool // cached WAGO_GC_PROFILE != "" per module compile
 	sharedTailAdapterReturn bool
 	v6NoExternRef           int8 // 0 = unknown, 1 = false, 2 = true
@@ -1423,7 +1424,8 @@ type CompileOptions struct {
 	// Workers forces the maximum number of per-function compiler workers.
 	// Values <= 1 retain the exact serial fast path. Values > 1 are capped by
 	// runtime.GOMAXPROCS(0) and the module's local-function count.
-	Workers int
+	Workers           int
+	OptimizationLevel shared.OptimizationLevel
 	// DeferCodeMapping defers executable code mapping until the first instance.
 	DeferCodeMapping bool
 	// MapDeferredCode permits non-executable staging with an owning runtime.
@@ -1815,8 +1817,9 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 		sc.startGlobalConsts = hintSidecar.startGlobalConsts
 		sc.startReachable = hintSidecar.startReachable
 		sc.startFuncIdx = hintSidecar.startFuncIdx
-		tierPlan := planAMD64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0)
-		needT1Setup := !railIREnabled || tierPlan.T1Funcs > 0
+		tierPlan := planAMD64ModuleTiers(m, allHints, hostAdapters, len(hintSidecar.startGlobalConsts) > 0, opts.OptimizationLevel)
+		needT1Setup := !railIREnabled || opts.OptimizationLevel == shared.OptNone || opts.OptimizationLevel == shared.OptFastCompile || tierPlan.T1Funcs > 0
+		sc.optLevel = opts.OptimizationLevel
 		sc.tierPlan = &tierPlan
 		sc.amd64Features = opts.AMD64Features
 		sc.asm.BitCountState = opts.BitCountFeatures & 0x07
@@ -2065,7 +2068,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			return nil
 		}
 		compileWorkers := functionworkers.Resolve(opts.Workers, n, totalBody)
-		canParallelWave := compileWorkers > 1 && totalBody >= 4<<10 && !profileEnabled && !regallocCheckEnabled &&
+		canParallelWave := compileWorkers > 1 && totalBody >= 16<<10 && !profileEnabled && !regallocCheckEnabled &&
 			opts.Stats == nil && !policy.CompactNative && len(opts.CustomInstructions) == 0 && opts.GCFrameRoots == nil &&
 			literalOffsets == nil
 		if canParallelWave && len(waveGroups) > 2 {
@@ -2177,6 +2180,7 @@ func compileModuleWith(m *wasm.Module, opts CompileOptions) (*amd64.CompiledModu
 			}
 		}
 		sc.tierPlan = nil
+		sc.optLevel = shared.OptAuto
 		sc.memNoGrowMod = nil
 		sc.calleeClobbers = nil
 		sc.calleeReturnFacts = nil

@@ -14,6 +14,10 @@ import "github.com/wago-org/wago/src/core/compiler/wasm"
 // gcStructDispatchBit (1<<30), and AtomicWaitDispatchBit (1<<29).
 const LazyCompileDispatchBit uint32 = 1 << 28
 
+// TierUpDispatchBit tags parked host-control frames issued by T1 hot-function
+// tier-up stubs to promote a function (and its hot direct callees) to T3.
+const TierUpDispatchBit uint32 = 1 << 27
+
 // LazyFrontierConfig bounds how much of the call graph starting from exported
 // functions (or a newly invoked lazy root) is compiled eagerly in one batch.
 type LazyFrontierConfig struct {

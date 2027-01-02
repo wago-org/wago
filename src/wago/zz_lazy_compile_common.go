@@ -21,6 +21,19 @@ func (c *Compiled) lazyState() *compiledLazyState {
 
 // isLazy reports whether c uses toggleable branch-bounded lazy compilation.
 func (c *Compiled) isLazy() bool {
+	s := c.lazyState()
+	return s != nil && s.isLazyOnly()
+}
+
+// isTierUp reports whether c uses eager T1 + hot-function T3 tier-up.
+func (c *Compiled) isTierUp() bool {
+	s := c.lazyState()
+	return s != nil && s.isTierUp()
+}
+
+// usesJITArena reports whether c's native code lives in a contiguous JITArena
+// (either lazy compilation or eager T1 + hot-function tier-up) rather than c.code.
+func (c *Compiled) usesJITArena() bool {
 	return c.lazyState() != nil
 }
 

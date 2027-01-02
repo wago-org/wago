@@ -212,6 +212,31 @@ func (a *JITArena) PublishBatchAtOffset(needBytes, align int, writeFn func(slab 
 	return start, n, nil
 }
 
+// PatchWordAt atomically overwrites a 4-byte aligned ARM64 instruction word at
+// byte offset off in the primary MAP_JIT slab and flushes the instruction cache.
+// Used for CMODX-safe NOP -> B tier-up patching.
+func (a *JITArena) PatchWordAt(off int, word uint32) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || len(a.slabs) == 0 {
+		return fmt.Errorf("jit: arena unavailable")
+	}
+	s := &a.slabs[0]
+	if off < 0 || off&3 != 0 || off+4 > len(s.mem) {
+		return fmt.Errorf("jit: invalid patch offset %d", off)
+	}
+	lockJITThread()
+	pthreadJITWriteProtectNP(0)
+	defer func() {
+		pthreadJITWriteProtectNP(1)
+		unlockJITThread()
+	}()
+	p := unsafe.Pointer(&s.mem[off])
+	*(*uint32)(p) = word
+	sysIcacheInvalidate(uintptr(p), 4)
+	return nil
+}
+
 // UsedBytes returns the total number of executable bytes published so far.
 func (a *JITArena) UsedBytes() int {
 	a.mu.Lock()

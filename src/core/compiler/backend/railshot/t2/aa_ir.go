@@ -771,6 +771,7 @@ type BuildConfig struct {
 	HasTailCall          bool
 	LazyCompile          bool
 	SmallModule          bool
+	IndirectCallHints    map[uint32]uint32 // call_indirect opcode offset -> runtime-observed monomorphic table 0 slot
 	Reuse                *Func
 }
 

@@ -443,6 +443,15 @@ func (a *hostLoopActivation) dispatchActive(active *Instance, ctrl uintptr, impo
 		}
 		return
 	}
+	if tierUpCompilationSupported && importIdx&shared.TierUpDispatchBit != 0 && active.c.isTierUp() {
+		localIdx := int(importIdx &^ shared.TierUpDispatchBit)
+		addr, err := active.c.lazyState().tierUpFunc(localIdx)
+		if err != nil {
+			panic(err)
+		}
+		results[0] = uint64(addr)
+		return
+	}
 	root := a.root
 	if functionSubtypeHelperForImage && importIdx == functionSubtypeDispatchIndex {
 		if codeProfileEnabled && a.invocation.profileSession() != nil {
@@ -1332,7 +1341,7 @@ func (in *Instance) hasSingleExpandedTypedScalarHost() bool {
 }
 
 func (in *Instance) singleTypedScalarHostEligible() bool {
-	return len(in.syncHosts) == 1 && !in.hostCallNeedsGCSuspension()
+	return len(in.syncHosts) == 1 && !in.hostCallNeedsGCSuspension() && !in.c.hasLazyStubs()
 }
 
 func (in *Instance) hasSingleHostCallPortal() bool {

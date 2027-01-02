@@ -423,6 +423,8 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	}
 	sc := owner.prepare(stackCap)
 	sc.lazyCompile = true
+	sc.optLevel = lc.opts.OptimizationLevel
+	sc.skipRailIR = lc.opts.OptimizationLevel == shared.OptNone || lc.opts.OptimizationLevel == shared.OptFastCompile
 	sc.tierPlan = nil
 	sc.taskDirectCalls = lc.taskDirectCalls
 	sc.arm64Features = lc.opts.ARM64Features
@@ -439,6 +441,8 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 	sc.hostSegmentProofs = lc.opts.HostSegmentProofs
 	defer func() {
 		sc.lazyCompile = false
+		sc.optLevel = shared.OptAuto
+		sc.skipRailIR = false
 		sc.calleeSavedGP = 0
 		sc.calleeSavedFP = 0
 		sc.calleeClobbers = nil
