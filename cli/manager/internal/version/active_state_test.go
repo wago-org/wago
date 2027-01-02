@@ -97,6 +97,12 @@ func TestActiveStateLegacyMigrationAndCorruption(t *testing.T) {
 	if err != nil || state.Version != "" || state.Profile != wagopaths.ProfileStandard || state.Build != wagopaths.BuildNormal {
 		t.Fatalf("cleared selection = %+v, %v; want empty version with standard/normal defaults", state, err)
 	}
+	if err := os.WriteFile(d.ConfigFile(activeStateFile), []byte(`{"format":1,"version":"new","profile":"minimal","build":"tiny"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if migrated, err := readActiveInstallation(d); err != nil || migrated.Version != "new" || migrated.Profile != wagopaths.ProfileStandard || migrated.Build != wagopaths.BuildNormal {
+		t.Fatalf("legacy minimal/tiny migration = %+v, %v", migrated, err)
+	}
 	if err := os.WriteFile(d.ConfigFile(activeStateFile), []byte(`{"format":1,"version":"new","profile":"bad","build":"normal"}`), 0600); err != nil {
 		t.Fatal(err)
 	}

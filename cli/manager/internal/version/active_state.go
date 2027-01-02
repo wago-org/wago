@@ -75,6 +75,14 @@ func readActiveInstallationLocked(d wagopaths.Dirs) (activeInstallationState, er
 			return state, err
 		}
 	}
+	// Migrate legacy minimal/tiny active selections seamlessly to the unified
+	// full runtime so existing installations upgrade cleanly via `wago update`.
+	if state.Profile == "minimal" {
+		state.Profile = wagopaths.ProfileStandard
+	}
+	if state.Build == "tiny" {
+		state.Build = wagopaths.BuildNormal
+	}
 	if err := validateActiveState(state); err != nil {
 		return activeInstallationState{}, err
 	}
