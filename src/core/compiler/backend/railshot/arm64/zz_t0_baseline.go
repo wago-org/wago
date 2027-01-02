@@ -90,16 +90,16 @@ type t0Ctrl struct {
 // using unsupported opcodes or shapes immediately returns ok=false and falls
 // back to T1.
 type t0Compiler struct {
-	m             *wasm.Module
-	importedFuncs int
-	funcIdx       int
-	ft            *wasm.CompType
+	m              *wasm.Module
+	importedFuncs  int
+	funcIdx        int
+	ft             *wasm.CompType
 	privTable0     bool
 	pinGlobal0     bool
 	allocICSlot    func(opOff uint32) uint64
 	adapterCallOff int
 	a              a64.Asm
-	relocs        []callReloc
+	relocs         []callReloc
 
 	nParams  int
 	nLocals  int
@@ -1721,8 +1721,8 @@ func (t *t0Compiler) emitNumeric(op byte) bool {
 		idx, dst := t.allocGP()
 		t.a.MovReg32(X16, X16)
 		t.a.FmovFromGpr(0, X16, true)
-		t.a.B = binary.LittleEndian.AppendUint32(t.a.B, 0x0E205800) // CNT V0.8B, V0.8B
-		t.a.B = binary.LittleEndian.AppendUint32(t.a.B, 0x0E31B800) // ADDV B0, V0.8B
+		t.a.B = binary.LittleEndian.AppendUint32(t.a.B, 0x0E205800)                // CNT V0.8B, V0.8B
+		t.a.B = binary.LittleEndian.AppendUint32(t.a.B, 0x0E31B800)                // ADDV B0, V0.8B
 		t.a.B = binary.LittleEndian.AppendUint32(t.a.B, 0x0E013C00|uint32(dst&31)) // UMOV Wd, V0.B[0]
 		return t.pushGPReg(idx, mtI32)
 
@@ -1814,8 +1814,8 @@ func (t *t0Compiler) emitNumeric(op byte) bool {
 		}
 		idx, dst := t.allocGP()
 		t.a.FmovFromGpr(0, X16, true)
-		t.a.B = binary.LittleEndian.AppendUint32(t.a.B, 0x0E205800) // CNT V0.8B, V0.8B
-		t.a.B = binary.LittleEndian.AppendUint32(t.a.B, 0x0E31B800) // ADDV B0, V0.8B
+		t.a.B = binary.LittleEndian.AppendUint32(t.a.B, 0x0E205800)                // CNT V0.8B, V0.8B
+		t.a.B = binary.LittleEndian.AppendUint32(t.a.B, 0x0E31B800)                // ADDV B0, V0.8B
 		t.a.B = binary.LittleEndian.AppendUint32(t.a.B, 0x0E013C00|uint32(dst&31)) // UMOV Wd, V0.B[0]
 		return t.pushGPReg(idx, mtI64)
 

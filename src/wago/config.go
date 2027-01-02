@@ -296,7 +296,7 @@ type RuntimeConfig struct {
 	lazyCompilation          bool      // compile local functions on demand into incremental MAP_JIT Arena B
 	tierUp                   bool      // eagerly compile all functions with baseline T0/T1 and tier up hot functions to T3
 	optLevel                 OptLevel
-	fuelMetering             bool      // instrument modules with deterministic instruction fuel metering
+	fuelMetering             bool // instrument modules with deterministic instruction fuel metering
 	instanceLimits           *runtimeInstanceLimits
 }
 

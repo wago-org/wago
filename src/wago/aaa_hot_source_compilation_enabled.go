@@ -622,9 +622,7 @@ func compileWithValidatedModuleInner(
 	if err := compileModuleMetadata(c, constExprCtx, features, requirements, unsafeDirectTailImports, gcArrayProduct, gcTypeSubtypingProduct, indexedFunctionRefOps); err != nil {
 		return nil, err
 	}
-	if lazyState != nil {
-		lazyState.trimAfterMetadata(m)
-	} else {
+	if lazyState == nil {
 		m.DropPostMetadataRetainedData()
 		constExprCtx = nil
 		typeConverter = wasmTypeDescriptorConverter{}
@@ -768,10 +766,9 @@ func compileWithValidatedModuleInner(
 	}
 	if useLazy {
 		if compiled.HasStart && !compiled.StartIsImport && !compiled.startInfallible {
-			_ = lazyState.ensureCompiledStart(compiled.StartLocalFunc)
+			_ = lazyState.ensureCompiled1(compiled.StartLocalFunc)
 		}
 		m.DropPostMetadataRetainedData()
-		lazyState.compactCode(wasmBytes)
 	}
 	compiled.gcV6ABI = v6FastGC
 	if !v6FastGC && buildfeatures.GC != 0 && requiredByModule.IsEnabled(CoreFeatureGC) && supportsCompleteCore3Backend(goruntime.GOOS, goruntime.GOARCH) {
@@ -821,7 +818,7 @@ func tierUpCompilationEligible(
 	wantTierUpPath := cfg.tierUp || cfg.optLevel == OptNone
 	if !tierUpCompilationSupported || !wantTierUpPath || cfg.lazyCompilation ||
 		cfg.boundsChecks == BoundsChecksExplicit ||
-		codeProfileEnabled || customInstructionCount != 0 || codegen.SourceChecks ||
+		codeProfileEnabled || customInstructionCount != 0 ||
 		exactNativeGCRoots || gcAllocationSites || gcStructHelpers || gcArrayHelpers || atomicWaitHelpers ||
 		required.IsEnabled(CoreFeatureGC) || required.IsEnabled(CoreFeatureTypedFunctionReferences) || required.IsEnabled(CoreFeatureThreads) || required.IsEnabled(CoreFeatureExceptionHandling) ||
 		cfg.maxNativeCodeBytes != 0 || cfg.gcCodeTelemetry || len(m.Code) == 0 {
@@ -855,7 +852,7 @@ func lazyCompilationEligible(
 	exactNativeGCRoots, gcAllocationSites, gcStructHelpers, gcArrayHelpers, atomicWaitHelpers bool,
 ) bool {
 	if !lazyCompilationSupported || !cfg.lazyCompilation || cfg.functionWorkers > 1 ||
-		codeProfileEnabled || customInstructionCount != 0 || codegen.SourceChecks ||
+		codeProfileEnabled || customInstructionCount != 0 ||
 		exactNativeGCRoots || gcAllocationSites || gcStructHelpers || gcArrayHelpers || atomicWaitHelpers ||
 		required.IsEnabled(CoreFeatureGC) || required.IsEnabled(CoreFeatureTypedFunctionReferences) || required.IsEnabled(CoreFeatureThreads) || required.IsEnabled(CoreFeatureExceptionHandling) ||
 		m.ImportedTableCount() != 0 || analysis.Flags()&wasm.ValidatedFuncUsesRefFunc != 0 ||

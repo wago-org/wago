@@ -170,6 +170,7 @@ type (
 	OffsetInit                      = impl.OffsetInit
 	OperationIdentity               = impl.OperationIdentity
 	OptKnobInfo                     = impl.OptKnobInfo
+	OptLevel                        = impl.OptLevel
 	PackedType                      = impl.PackedType
 	PassiveDataInit                 = impl.PassiveDataInit
 	Plugin                          = impl.Plugin
@@ -355,6 +356,11 @@ const (
 	MaxNativeStackBytes                        = impl.MaxNativeStackBytes
 	MinNativeStackBytes                        = impl.MinNativeStackBytes
 	NoPluginOverrides                          = impl.NoPluginOverrides
+	OptAuto                                    = impl.OptAuto
+	OptBalanced                                = impl.OptBalanced
+	OptFastCompile                             = impl.OptFastCompile
+	OptMaxSpeed                                = impl.OptMaxSpeed
+	OptNone                                    = impl.OptNone
 	PackedTypeI16                              = impl.PackedTypeI16
 	PackedTypeI8                               = impl.PackedTypeI8
 	PluginPhaseAuthorize                       = impl.PluginPhaseAuthorize

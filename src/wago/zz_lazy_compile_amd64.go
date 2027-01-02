@@ -33,10 +33,6 @@ func newCompiledTierUpState(*wasm.Module, railshotCompileOptions, *wasm.Validate
 	return nil, nil
 }
 
-func initDeferredCompiledLazyState(*compiledLazyState, *wasm.Module, railshotCompileOptions, *wasm.ValidatedModuleAnalysis, []int) (*compiledLazyState, error) {
-	return nil, nil
-}
-
 func (s *compiledLazyState) isLazyOnly() bool { return s != nil && s.lc != nil }
 func (s *compiledLazyState) isTierUp() bool   { return false }
 func (s *compiledLazyState) hasDeferredStubs() bool {
@@ -45,8 +41,6 @@ func (s *compiledLazyState) hasDeferredStubs() bool {
 func (s *compiledLazyState) preparedIsolatedTables() bool {
 	return s != nil && s.lc != nil && s.lc.PreparedIsolatedTables()
 }
-func (s *compiledLazyState) compactCode([]byte)             {}
-func (s *compiledLazyState) trimAfterMetadata(*wasm.Module) {}
 func (s *compiledLazyState) entrySlices() ([]int, []int) {
 	if s == nil || s.lc == nil {
 		return nil, nil
@@ -85,9 +79,6 @@ func (s *compiledLazyState) ensureCompiled1(localIdx int) error {
 		return nil
 	}
 	return s.lc.EnsureCompiled1(localIdx)
-}
-func (s *compiledLazyState) ensureCompiledStart(startLocalIdx int) error {
-	return s.ensureCompiled1(startLocalIdx)
 }
 func (s *compiledLazyState) tierUpFunc(int) (uintptr, error) { return 0, nil }
 func (s *compiledLazyState) compiledCount() int {

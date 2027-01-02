@@ -74,8 +74,8 @@ func TestTierUpMonomorphicICAndFallback(t *testing.T) {
 	expBody = append(expBody, 0x00, 4) // func 4
 	exportSec := tierUpSec(7, expBody)
 	elemSec := tierUpSec(9, []byte{
-		1,          // 1 active elem
-		0,          // table 0
+		1,             // 1 active elem
+		0,             // table 0
 		0x41, 0, 0x0b, // i32.const 0; end
 		4, 0, 1, 2, 3, // funcs 0..3
 	})
