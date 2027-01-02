@@ -492,10 +492,10 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			lc.requiresBMI2.Store(true)
 		}
 		if sc.asm.BitCountState>>4 != 0 {
-			lc.requiresBitCount.Or(uint32(sc.asm.BitCountState >> 4))
+			lc.requiresBitCount.Store(lc.requiresBitCount.Load() | uint32(sc.asm.BitCountState>>4))
 		}
 		if sc.usedAMD64Features != 0 {
-			lc.usedAMD64Features.Or(uint32(sc.usedAMD64Features))
+			lc.usedAMD64Features.Store(lc.usedAMD64Features.Load() | uint32(sc.usedAMD64Features))
 		}
 		var rlCopy []callReloc
 		if len(rl) > 0 {

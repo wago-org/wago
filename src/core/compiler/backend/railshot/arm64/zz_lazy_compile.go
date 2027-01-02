@@ -509,7 +509,7 @@ func (lc *LazyCompiler) compileAndPublishBatchLocked(batch []int) error {
 			lc.requiresLSE.Store(true)
 		}
 		if sc.fnState.usedARM64Features != 0 {
-			lc.usedARM64Features.Or(uint32(sc.fnState.usedARM64Features))
+			lc.usedARM64Features.Store(lc.usedARM64Features.Load() | uint32(sc.fnState.usedARM64Features))
 		}
 		var rlCopy []callReloc
 		if len(rl) > 0 {
